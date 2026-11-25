@@ -1,97 +1,125 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { invoke, isTauri } from '@tauri-apps/api/core';
-  import { listen } from '@tauri-apps/api/event';
+  import { cockpit } from '$lib/stores/cockpit.svelte';
+  import Sidebar from '$lib/components/Sidebar.svelte';
+  import ChatHeader from '$lib/components/ChatHeader.svelte';
+  import MessageStream from '$lib/components/MessageStream.svelte';
+  import Composer from '$lib/components/Composer.svelte';
+  import RightDrawer from '$lib/components/RightDrawer.svelte';
+  import UsageDashboard from '$lib/components/UsageDashboard.svelte';
+  import ProvidersView from '$lib/components/ProvidersView.svelte';
+  import SettingsModal from '$lib/components/SettingsModal.svelte';
+  import CommandPalette from '$lib/components/CommandPalette.svelte';
 
-  // Mirrors the cockpit-core serde representation for this mock IPC smoke test.
-  type MockTurnEvent =
-    | { type: 'text_delta'; text: string }
-    | { type: 'turn_complete'; stop_reason: string | null };
-
-  let text = $state('');
-  let streaming = $state(false);
-  let ready = $state(false);
-  let status = $state('Open the desktop app to stream a mock turn.');
+  let composerDraft = $state('');
 
   onMount(() => {
-    if (!isTauri()) return;
-    let disposed = false;
-    let unlisten: (() => void) | undefined;
+    cockpit.initTheme();
+    void cockpit.refreshQuotas();
 
-    void listen<MockTurnEvent>('cockpit://turn-event', ({ payload }) => {
-      if (payload.type === 'text_delta') text += payload.text;
-      if (payload.type === 'turn_complete') {
-        streaming = false;
-        status = 'Mock turn complete';
-      }
-    }).then((cleanup) => {
-      if (disposed) cleanup();
-      else {
-        unlisten = cleanup;
-        ready = true;
-        status = 'Ready for a mock turn';
-      }
-    }).catch((error: unknown) => {
-      status = `Could not subscribe: ${String(error)}`;
-    });
+    const onKeydown = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
 
-    return () => {
-      disposed = true;
-      unlisten?.();
+      if (mod && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        cockpit.commandPaletteOpen = !cockpit.commandPaletteOpen;
+        return;
+      }
+      if (mod && e.key.toLowerCase() === 'b') {
+        e.preventDefault();
+        cockpit.sidebarCollapsed = !cockpit.sidebarCollapsed;
+        return;
+      }
+      if (mod && e.key === '\\') {
+        e.preventDefault();
+        cockpit.toggleRightDrawer();
+        return;
+      }
+      if (mod && e.key.toLowerCase() === 'm') {
+        e.preventDefault();
+        cockpit.activeView = 'chat';
+        cockpit.modelPickerOpen = !cockpit.modelPickerOpen;
+        return;
+      }
+      if (mod && e.shiftKey && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        cockpit.createSession('work');
+        return;
+      }
+      if (mod && !e.shiftKey && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        cockpit.createSession('chat');
+        return;
+      }
+      if (e.key === 'Escape') {
+        if (cockpit.commandPaletteOpen) {
+          cockpit.commandPaletteOpen = false;
+        } else if (cockpit.settingsOpen) {
+          cockpit.settingsOpen = false;
+        } else if (cockpit.modelPickerOpen) {
+          cockpit.modelPickerOpen = false;
+        } else if (cockpit.activeSession.status === 'streaming') {
+          cockpit.cancelTurn();
+        }
+      }
     };
-  });
 
-  async function startMockTurn() {
-    text = '';
-    streaming = true;
-    status = 'Streaming mock turn…';
-    try {
-      await invoke('stream_mock_turn');
-    } catch (error: unknown) {
-      streaming = false;
-      status = `Mock turn failed: ${String(error)}`;
-    }
-  }
+    window.addEventListener('keydown', onKeydown);
+    return () => window.removeEventListener('keydown', onKeydown);
+  });
 </script>
 
-<svelte:head><title>Cockpit</title><meta name="description" content="Cockpit desktop shell" /></svelte:head>
+<svelte:head>
+  <title>Cockpit</title>
+</svelte:head>
 
-<div class="grid min-h-screen grid-cols-[220px_minmax(0,1fr)_260px] max-md:grid-cols-[160px_minmax(0,1fr)]">
-  <aside class="flex flex-col border-r border-white/10 bg-[#15181d] p-5" aria-label="Workspaces and conversations">
-    <h1 class="text-lg font-semibold tracking-tight">Cockpit</h1>
-    <p class="mt-1 text-xs text-slate-400">Phase 0 · skeleton</p>
-    <h2 class="mt-10 text-xs font-medium uppercase tracking-widest text-slate-500">Conversations</h2>
-    <p class="mt-4 text-sm text-slate-400">No conversations yet</p>
-  </aside>
+<div class="flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+  {#if !cockpit.sidebarCollapsed}
+    <Sidebar />
+  {/if}
 
-  <main class="flex min-w-0 flex-col">
-    <header class="flex items-center justify-between border-b border-white/10 px-7 py-5">
-      <h2 class="font-medium">Conversation</h2>
-      <span class="rounded border border-white/10 px-2 py-1 text-xs text-slate-400">Chat</span>
-    </header>
-    <section class="flex flex-1 flex-col justify-center px-7 py-12" aria-label="Message stream">
-      {#if text}
-        <div class="mx-auto w-full max-w-2xl">
-          <p class="mb-3 text-xs text-slate-500">Mock assistant</p>
-          <p class="whitespace-pre-wrap text-lg leading-relaxed">{text}</p>
-        </div>
-      {:else}
-        <div class="text-center">
-          <h3 class="text-xl font-medium">Your conversation starts here</h3>
-          <p class="mt-3 text-sm text-slate-400">Stream a mock turn to check the desktop event channel.</p>
-        </div>
-      {/if}
-    </section>
-    <footer class="border-t border-white/10 px-7 py-5">
-      <button class="rounded-md bg-slate-200 px-4 py-2 text-sm font-medium text-slate-950" disabled={!ready || streaming} onclick={startMockTurn}>
-        {streaming ? 'Streaming…' : 'Stream mock turn'}
-      </button>
-      <p class="mt-3 text-xs text-slate-500" role="status">{status}</p>
-    </footer>
+  <main class="flex min-w-0 flex-1 flex-col overflow-hidden">
+    {#if cockpit.activeView === 'chat'}
+      <ChatHeader />
+      <MessageStream />
+      <Composer bind:draft={composerDraft} />
+    {:else if cockpit.activeView === 'usage'}
+      <UsageDashboard />
+    {:else if cockpit.activeView === 'providers'}
+      <ProvidersView />
+    {/if}
   </main>
 
-  <aside class="border-l border-white/10 bg-[#15181d] p-5 max-md:hidden" aria-label="Context drawer">
-    <h2 class="text-sm font-medium">Context</h2>
-    <p class="mt-5 text-sm leading-relaxed text-slate-400">Subagent and memory inspector placeholder</p>
-  </aside>
+  {#if cockpit.activeView === 'chat' && cockpit.rightDrawerOpen}
+    <RightDrawer />
+  {/if}
 </div>
+
+{#if cockpit.settingsOpen}
+  <SettingsModal />
+{/if}
+
+{#if cockpit.commandPaletteOpen}
+  <CommandPalette />
+{/if}
+
+{#if cockpit.toasts.length > 0}
+  <div
+    class="pointer-events-none fixed right-4 bottom-4 z-50 flex flex-col gap-2"
+    aria-live="polite"
+  >
+    {#each cockpit.toasts as toast (toast.id)}
+      <div
+        class="pointer-events-auto rounded-lg border px-3.5 py-2 text-xs font-medium shadow-lg {toast.tone === 'success'
+          ? 'border-[var(--accent-green)]/40 bg-[var(--bg-elevated)] text-[var(--accent-green)]'
+          : toast.tone === 'warning'
+            ? 'border-[var(--accent-amber)]/40 bg-[var(--bg-elevated)] text-[var(--accent-amber)]'
+            : toast.tone === 'error'
+              ? 'border-[var(--accent-red)]/40 bg-[var(--bg-elevated)] text-[var(--accent-red)]'
+              : 'border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)]'}"
+      >
+        {toast.message}
+      </div>
+    {/each}
+  </div>
+{/if}

@@ -1,0 +1,355 @@
+<script lang="ts">
+  import { cockpit } from '$lib/stores/cockpit.svelte';
+  import type { AttachmentItem } from '$lib/types/cockpit';
+  import { formatCacheRate, formatTokens } from '$lib/utils/format';
+  import Icon from './Icon.svelte';
+  import ModelSelector from './ModelSelector.svelte';
+
+  let {
+    draft = $bindable('')
+  }: {
+    draft?: string;
+  } = $props();
+
+  let textareaEl = $state<HTMLTextAreaElement | null>(null);
+  let fileInputEl = $state<HTMLInputElement | null>(null);
+  let attachments = $state<AttachmentItem[]>([]);
+  let isDragging = $state(false);
+  let mentionIndex = $state(0);
+
+  let isStreaming = $derived(cockpit.activeSession.status === 'streaming');
+  let stats = $derived(cockpit.activeSessionStats);
+  let activeBinding = $derived(cockpit.activeBinding);
+
+  let mentionMatch = $derived.by(() => {
+    if (cockpit.activeSession.mode !== 'work' || !cockpit.activeWorkspace) return null;
+    const match = draft.match(/(?:^|\s)@([^\s@]*)$/);
+    return match ? match[1] : null;
+  });
+
+  let mentionCandidates = $derived.by(() => {
+    if (mentionMatch === null || !cockpit.activeWorkspace) return [];
+    const q = mentionMatch.toLowerCase();
+    return cockpit.activeWorkspace.sample_files
+      .filter((f) => f.toLowerCase().includes(q))
+      .slice(0, 6);
+  });
+
+  let unsupportedAttachmentWarning = $derived.by(() => {
+    if (attachments.length === 0) return null;
+    const hasImage = attachments.some((a) => a.kind === 'image');
+    if (hasImage && cockpit.activeModel.supports_attachments === false) {
+      return `${cockpit.activeModel.display_name}: image attachments unsupported`;
+    }
+    return null;
+  });
+
+  $effect(() => {
+    void draft;
+    if (!textareaEl) return;
+    textareaEl.style.height = 'auto';
+    textareaEl.style.height = `${Math.min(textareaEl.scrollHeight, 220)}px`;
+  });
+
+  function pickMention(filePath: string) {
+    draft = draft.replace(/(?:^|\s)@[^\s@]*$/, (m) => (m.startsWith(' ') ? ' ' : ''));
+    if (!attachments.some((a) => a.path === filePath)) {
+      const name = filePath.split('/').pop() ?? filePath;
+      attachments = [
+        ...attachments,
+        {
+          id: `att-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+          name,
+          path: filePath,
+          kind: 'workspace_file'
+        }
+      ];
+    }
+    textareaEl?.focus();
+  }
+
+  function addFiles(files: FileList | null) {
+    if (!files) return;
+    const added: AttachmentItem[] = [];
+    for (const file of Array.from(files)) {
+      const isImage = file.type.startsWith('image/');
+      added.push({
+        id: `att-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+        name: file.name,
+        path: file.name,
+        kind: isImage ? 'image' : 'file',
+        media_type: file.type || undefined,
+        size_bytes: file.size
+      });
+    }
+    attachments = [...attachments, ...added];
+  }
+
+  function removeAttachment(id: string) {
+    attachments = attachments.filter((a) => a.id !== id);
+  }
+
+  function submit() {
+    if (isStreaming || unsupportedAttachmentWarning) return;
+    if (!draft.trim() && attachments.length === 0) return;
+    const text = draft;
+    const attached = [...attachments];
+    draft = '';
+    attachments = [];
+    cockpit.sendUserMessage(text, attached);
+  }
+
+  function handleKeydown(e: KeyboardEvent) {
+    if (mentionCandidates.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        mentionIndex = (mentionIndex + 1) % mentionCandidates.length;
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        mentionIndex = (mentionIndex - 1 + mentionCandidates.length) % mentionCandidates.length;
+        return;
+      }
+      if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        pickMention(mentionCandidates[mentionIndex] ?? mentionCandidates[0]);
+        return;
+      }
+    }
+
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      submit();
+    }
+  }
+
+  function handleDrop(e: DragEvent) {
+    e.preventDefault();
+    isDragging = false;
+    addFiles(e.dataTransfer?.files ?? null);
+  }
+</script>
+
+<footer
+  class="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-4 pt-3 pb-2.5 sm:px-7"
+>
+  <div class="relative mx-auto w-full max-w-[780px]">
+    {#if mentionCandidates.length > 0}
+      <div
+        class="absolute bottom-full left-0 z-20 mb-2 w-full max-w-md overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1"
+        style="box-shadow: var(--shadow-popover);"
+      >
+        {#each mentionCandidates as file, idx (file)}
+          <button
+            type="button"
+            class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition {idx ===
+            mentionIndex
+              ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'}"
+            onclick={() => pickMention(file)}
+          >
+            <Icon name="file-code" size={13} class="text-[var(--accent-blue)]" />
+            <span class="font-mono-code truncate">{file}</span>
+          </button>
+        {/each}
+      </div>
+    {/if}
+
+    {#if unsupportedAttachmentWarning}
+      <div
+        class="mb-2 flex items-center gap-2 rounded-lg border border-[var(--accent-amber)]/40 bg-[var(--accent-amber-soft)] px-3 py-1.5 text-xs text-[var(--accent-amber)]"
+      >
+        <Icon name="alert" size={13} />
+        <span>{unsupportedAttachmentWarning}</span>
+      </div>
+    {/if}
+
+    <!-- Composer surface -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div
+      class="relative rounded-2xl border transition {isDragging
+        ? 'border-[var(--accent-blue)] bg-[var(--accent-blue-soft)]'
+        : 'border-[var(--border-strong)] bg-[var(--bg-surface)] focus-within:border-[var(--border-focus)]'}"
+      ondragover={(e) => {
+        e.preventDefault();
+        isDragging = true;
+      }}
+      ondragleave={() => (isDragging = false)}
+      ondrop={handleDrop}
+    >
+      {#if isDragging}
+        <div
+          class="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-2xl bg-[var(--bg-elevated)]/90 text-xs font-medium text-[var(--accent-blue)]"
+        >
+          Drop to attach
+        </div>
+      {/if}
+
+      {#if attachments.length > 0}
+        <div class="flex flex-wrap gap-1.5 px-3.5 pt-2.5">
+          {#each attachments as att (att.id)}
+            <span
+              class="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-[0.72rem] text-[var(--text-primary)]"
+            >
+              <Icon
+                name={att.kind === 'image' ? 'image' : 'file-code'}
+                size={12}
+                class="text-[var(--accent-blue)]"
+              />
+              <span class="font-mono-code max-w-[180px] truncate">{att.name}</span>
+              <button
+                type="button"
+                class="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                onclick={() => removeAttachment(att.id)}
+                aria-label="Remove attachment"
+              >
+                <Icon name="x" size={11} />
+              </button>
+            </span>
+          {/each}
+        </div>
+      {/if}
+
+      <textarea
+        bind:this={textareaEl}
+        bind:value={draft}
+        onkeydown={handleKeydown}
+        rows="1"
+        placeholder="Message…"
+        class="block max-h-[220px] w-full resize-none bg-transparent px-4 pt-3 pb-2 text-[0.92rem] leading-relaxed text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+      ></textarea>
+
+      <!-- Bottom toolbar: Model Switcher + Attach + @File + Send/Stop -->
+      <div class="flex items-center justify-between gap-2 px-3 pb-2.5 pt-0.5">
+        <div class="flex items-center gap-1.5">
+          <!-- Model Switcher at bottom -->
+          <div class="relative">
+            <button
+              type="button"
+              class="flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-xs transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+              onclick={() => (cockpit.modelPickerOpen = !cockpit.modelPickerOpen)}
+              title="Switch model (Ctrl+M)"
+            >
+              <span class="h-2 w-2 shrink-0 rounded-full prov-dot-{cockpit.activeProvider.accent}"></span>
+              <span class="font-medium text-[var(--text-primary)]">
+                {cockpit.activeModel.display_name}
+              </span>
+              {#if cockpit.activeModel.supports_reasoning}
+                <span
+                  class="rounded bg-[var(--bg-hover)] px-1.5 py-[1px] text-[0.64rem] capitalize text-[var(--text-secondary)]"
+                >
+                  {cockpit.activeSession.reasoning_effort}
+                </span>
+              {/if}
+              <Icon name="chevron-down" size={12} class="text-[var(--text-muted)]" />
+            </button>
+
+            {#if cockpit.modelPickerOpen}
+              <ModelSelector />
+            {/if}
+          </div>
+
+          <input
+            bind:this={fileInputEl}
+            type="file"
+            multiple
+            class="hidden"
+            onchange={(e) => {
+              addFiles((e.currentTarget as HTMLInputElement).files);
+              e.currentTarget.value = '';
+            }}
+          />
+          <button
+            type="button"
+            class="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            onclick={() => fileInputEl?.click()}
+            title="Attach"
+            aria-label="Attach"
+          >
+            <Icon name="paperclip" size={14} />
+          </button>
+
+          {#if cockpit.activeSession.mode === 'work' && cockpit.activeWorkspace}
+            <button
+              type="button"
+              class="rounded-lg px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              onclick={() => {
+                draft = draft ? `${draft} @` : '@';
+                textareaEl?.focus();
+              }}
+              title="Attach workspace file"
+            >
+              <span class="font-mono-code font-semibold">@</span>
+            </button>
+          {/if}
+        </div>
+
+        <div class="flex items-center gap-2">
+          {#if isStreaming}
+            <button
+              type="button"
+              class="flex items-center gap-1.5 rounded-lg bg-[var(--accent-red)] px-3 py-1.5 text-xs font-medium text-white transition hover:opacity-90"
+              onclick={() => cockpit.cancelTurn()}
+              title="Stop (Esc)"
+            >
+              <Icon name="square" size={11} />
+              <span>Stop</span>
+            </button>
+          {:else}
+            <button
+              type="button"
+              class="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--accent-primary)] text-[var(--text-inverse)] transition hover:bg-[var(--accent-primary-hover)]"
+              disabled={(!draft.trim() && attachments.length === 0) ||
+                Boolean(unsupportedAttachmentWarning)}
+              onclick={submit}
+              title="Send"
+              aria-label="Send"
+            >
+              <Icon name="send" size={15} />
+            </button>
+          {/if}
+        </div>
+      </div>
+    </div>
+
+    <!-- Compact numeric status strip (shown once session has turns or warm binding) -->
+    {#if stats.turns > 0 || activeBinding}
+      <div
+        class="tabular-nums mt-2 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-1 text-[0.68rem] text-[var(--text-muted)]"
+        role="status"
+      >
+        <div class="flex items-center gap-2">
+          {#if activeBinding}
+            <span class="flex items-center gap-1.5">
+              <span class="h-1.5 w-1.5 rounded-full bg-[var(--accent-green)]"></span>
+              <span>#{activeBinding.last_synced_msg_seq}</span>
+            </span>
+            <span>·</span>
+          {/if}
+          <span>{stats.turns} {stats.turns === 1 ? 'turn' : 'turns'}</span>
+        </div>
+
+        <div class="flex items-center gap-2">
+          <span>
+            {formatTokens(stats.input)} in / {formatTokens(stats.output)} out
+            {#if stats.cacheRead !== null}
+              / {formatTokens(stats.cacheRead)} cached
+            {/if}
+            {#if stats.source === 'estimated'}
+              <span class="ml-0.5 text-[var(--accent-amber)]">~est</span>
+            {/if}
+          </span>
+          <span>·</span>
+          <span
+            class={stats.cacheRate !== null && stats.cacheRate >= 50
+              ? 'font-medium text-[var(--accent-green)]'
+              : ''}
+          >
+            {formatCacheRate(stats.cacheRate)}
+          </span>
+        </div>
+      </div>
+    {/if}
+  </div>
+</footer>

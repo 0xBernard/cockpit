@@ -1,0 +1,198 @@
+<script lang="ts">
+  import { cockpit } from '$lib/stores/cockpit.svelte';
+  import Icon, { type IconName } from './Icon.svelte';
+
+  interface CommandItem {
+    id: string;
+    group: string;
+    label: string;
+    hint?: string;
+    icon: IconName;
+    run: () => void;
+  }
+
+  let query = $state('');
+  let selectedIdx = $state(0);
+
+  let commands = $derived.by<CommandItem[]>(() => {
+    const items: CommandItem[] = [
+      {
+        id: 'new-work',
+        group: 'Actions',
+        label: 'New Project Session',
+        hint: 'Ctrl+Shift+N',
+        icon: 'folder',
+        run: () => cockpit.createSession('work')
+      },
+      {
+        id: 'new-chat',
+        group: 'Actions',
+        label: 'New Chat',
+        hint: 'Ctrl+N',
+        icon: 'message',
+        run: () => cockpit.createSession('chat')
+      },
+      {
+        id: 'open-usage',
+        group: 'Views',
+        label: 'Usage & Limits',
+        icon: 'bar-chart',
+        run: () => (cockpit.activeView = 'usage')
+      },
+      {
+        id: 'open-providers',
+        group: 'Views',
+        label: 'Providers',
+        icon: 'cpu',
+        run: () => (cockpit.activeView = 'providers')
+      },
+      {
+        id: 'open-settings',
+        group: 'Actions',
+        label: 'Settings',
+        icon: 'settings',
+        run: () => (cockpit.settingsOpen = true)
+      },
+      {
+        id: 'toggle-theme',
+        group: 'Actions',
+        label: 'Toggle Theme',
+        icon: cockpit.theme === 'light' ? 'moon' : 'sun',
+        run: () => cockpit.toggleThemeQuick()
+      }
+    ];
+
+    for (const s of cockpit.sessions) {
+      items.push({
+        id: `sess-${s.id}`,
+        group: 'Sessions',
+        label: s.title,
+        hint: s.mode === 'work' ? cockpit.getWorkspace(s.workspace_id)?.name ?? 'Work' : 'Chat',
+        icon: s.mode === 'work' ? 'folder' : 'message',
+        run: () => cockpit.selectSession(s.id)
+      });
+    }
+
+    for (const p of cockpit.providers) {
+      for (const m of p.models) {
+        items.push({
+          id: `model-${p.id}-${m.model_id}`,
+          group: 'Models',
+          label: `${p.name} · ${m.display_name}`,
+          hint: p.transport,
+          icon: 'sparkles',
+          run: () => {
+            cockpit.activeView = 'chat';
+            cockpit.selectModel(p.id, m.model_id);
+          }
+        });
+      }
+    }
+
+    const q = query.trim().toLowerCase();
+    if (!q) return items.slice(0, 14);
+    return items
+      .filter(
+        (i) =>
+          i.label.toLowerCase().includes(q) ||
+          i.group.toLowerCase().includes(q) ||
+          (i.hint?.toLowerCase().includes(q) ?? false)
+      )
+      .slice(0, 16);
+  });
+
+  $effect(() => {
+    if (selectedIdx >= commands.length) {
+      selectedIdx = Math.max(0, commands.length - 1);
+    }
+  });
+
+  function execute(item: CommandItem) {
+    cockpit.commandPaletteOpen = false;
+    item.run();
+  }
+
+  function handleKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      cockpit.commandPaletteOpen = false;
+      return;
+    }
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (commands.length > 0) selectedIdx = (selectedIdx + 1) % commands.length;
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (commands.length > 0) selectedIdx = (selectedIdx - 1 + commands.length) % commands.length;
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const target = commands[selectedIdx];
+      if (target) execute(target);
+    }
+  }
+</script>
+
+<div
+  class="fixed inset-0 z-50 flex items-start justify-center bg-black/55 px-4 pt-[13vh] backdrop-blur-[2px]"
+  role="dialog"
+  aria-modal="true"
+  aria-label="Command palette"
+>
+  <button
+    type="button"
+    class="fixed inset-0 cursor-default"
+    aria-label="Close"
+    onclick={() => (cockpit.commandPaletteOpen = false)}
+  ></button>
+
+  <div
+    class="relative z-10 w-full max-w-[520px] overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-elevated)]"
+    style="box-shadow: var(--shadow-popover);"
+  >
+    <div class="flex items-center gap-2.5 border-b border-[var(--border-subtle)] px-4 py-3">
+      <Icon name="search" size={15} class="text-[var(--text-muted)]" />
+      <!-- svelte-ignore a11y_autofocus -->
+      <input
+        type="text"
+        autofocus
+        bind:value={query}
+        onkeydown={handleKeydown}
+        placeholder="Search…"
+        class="w-full bg-transparent text-sm text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+      />
+      <kbd class="font-mono-code rounded border border-[var(--border-subtle)] px-1.5 py-0.5 text-[0.65rem] text-[var(--text-muted)]">
+        Esc
+      </kbd>
+    </div>
+
+    <div class="max-h-[360px] overflow-y-auto p-1.5">
+      {#if commands.length === 0}
+        <div class="py-6 text-center text-xs text-[var(--text-muted)]">No results</div>
+      {:else}
+        {#each commands as item, idx (item.id)}
+          <button
+            type="button"
+            class="flex w-full items-center justify-between gap-3 rounded-lg px-3 py-2 text-left text-xs transition {idx ===
+            selectedIdx
+              ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'}"
+            onmouseenter={() => (selectedIdx = idx)}
+            onclick={() => execute(item)}
+          >
+            <span class="flex min-w-0 items-center gap-2.5">
+              <Icon name={item.icon} size={14} class="text-[var(--text-muted)]" />
+              <span class="truncate font-medium text-[var(--text-primary)]">{item.label}</span>
+              <span class="rounded bg-[var(--bg-hover)] px-1.5 py-[1px] text-[0.62rem] text-[var(--text-muted)]">
+                {item.group}
+              </span>
+            </span>
+            {#if item.hint}
+              <span class="font-mono-code shrink-0 text-[0.66rem] text-[var(--text-muted)]">
+                {item.hint}
+              </span>
+            {/if}
+          </button>
+        {/each}
+      {/if}
+    </div>
+  </div>
+</div>

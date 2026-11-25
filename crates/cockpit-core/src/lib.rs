@@ -4,4 +4,6 @@ pub mod backend;
 pub mod config;
 pub mod migrations;
 pub mod parsers;
+pub mod quota;
 pub use backend::*;
+pub use quota::{ProviderQuota, QuotaStatus, QuotaWindow, QuotaWindowKind};

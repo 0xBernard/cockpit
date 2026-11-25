@@ -1,0 +1,267 @@
+// Exact TypeScript mirrors of cockpit-core Rust contracts (crates/cockpit-core/src/backend.rs)
+// plus frontend domain models matching migrations/001_initial.sql.
+
+export type UsageGranularity = 'exact_tokens' | 'estimated_only' | 'none';
+export type Mode = 'chat' | 'work';
+export type ApprovalPolicy = 'manual' | 'yolo';
+export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh';
+export type UsageSource = 'exact' | 'estimated' | 'unavailable';
+export type ActiveView = 'chat' | 'usage' | 'providers';
+export type RightDrawerTab = 'subagents' | 'memory';
+export type ThemePreference = 'dark' | 'light' | 'system';
+
+export interface BackendCapabilities {
+  supports_resume: boolean;
+  supports_streaming: boolean;
+  supports_native_tools: boolean;
+  supports_mcp_injection: boolean;
+  supports_attachments: boolean;
+  supports_tool_disable: boolean;
+  usage_granularity: UsageGranularity;
+}
+
+export interface BackendHealth {
+  reachable: boolean;
+  authenticated: boolean | null;
+  version: string | null;
+  message: string | null;
+  checked_at: string;
+}
+
+export interface ModelSpec {
+  provider_id: string;
+  model_id: string;
+  display_name: string;
+  context_window: number | null;
+  supports_reasoning: boolean;
+  supports_attachments?: boolean;
+  effort_levels?: ReasoningEffort[];
+  tag?: string;
+}
+
+export interface ProviderProfile {
+  id: string;
+  name: string;
+  accent: 'gemini' | 'codex' | 'opencode' | 'ollama';
+  transport: string;
+  available_transports?: Array<{
+    id: string;
+    label: string;
+    note: string;
+    deferred?: boolean;
+  }>;
+  binary?: string;
+  base_url?: string;
+  api_key_env?: string;
+  default_effort?: ReasoningEffort;
+  capabilities: BackendCapabilities;
+  health: BackendHealth;
+  models: ModelSpec[];
+}
+
+export type TurnEvent =
+  | { type: 'session_bound'; provider_session_id: string }
+  | { type: 'text_delta'; text: string }
+  | { type: 'reasoning_delta'; text: string }
+  | {
+      type: 'tool_call_start';
+      call_id: string;
+      name: string;
+      args_json: Record<string, unknown>;
+      is_subagent: boolean;
+    }
+  | {
+      type: 'tool_call_result';
+      call_id: string;
+      output: string;
+      is_error: boolean;
+      duration_ms: number | null;
+    }
+  | {
+      type: 'usage_report';
+      input: number | null;
+      output: number | null;
+      cache_read: number | null;
+      cache_write: number | null;
+      reasoning: number | null;
+      raw_json?: Record<string, unknown> | null;
+    }
+  | { type: 'warning'; code: string; message: string }
+  | { type: 'turn_complete'; stop_reason: string | null }
+  | { type: 'turn_error'; code: string; message: string; retryable: boolean };
+
+export interface GitChange {
+  status: 'M' | 'A' | 'D' | '??';
+  path: string;
+}
+
+export interface Workspace {
+  id: string;
+  name: string;
+  root_path: string;
+  branch: string;
+  default_provider: string;
+  default_model: string;
+  project_md: string;
+  memory_md: string;
+  memory_sha256: string;
+  git_changes: GitChange[];
+  sample_files: string[];
+  created_at: string;
+  last_opened_at: string;
+}
+
+export interface SessionBinding {
+  id: string;
+  session_id: string;
+  provider_id: string;
+  transport_kind: string;
+  model_id: string;
+  provider_session_id: string;
+  last_synced_msg_seq: number;
+  memory_sha256: string | null;
+  created_at: string;
+  last_used_at: string;
+  invalidated_at: string | null;
+}
+
+export interface AttachmentItem {
+  id: string;
+  name: string;
+  path: string;
+  kind: 'workspace_file' | 'image' | 'file';
+  media_type?: string;
+  size_bytes?: number;
+}
+
+export interface ToolInvocation {
+  id: string;
+  call_id: string;
+  tool_name: string;
+  is_subagent: boolean;
+  status: 'running' | 'ok' | 'error' | 'timeout';
+  args_json: Record<string, unknown>;
+  result_text: string | null;
+  is_error: boolean;
+  started_at: string;
+  ended_at: string | null;
+  duration_ms: number | null;
+  // Subagent fields (when is_subagent === true)
+  target_provider?: string;
+  target_model?: string;
+  target_mode?: 'readonly' | 'work';
+  target_provider_session_id?: string;
+  prompt_text?: string;
+  streaming_output?: string;
+  files_modified?: string[];
+  subagent_tools?: Array<{ name: string; summary: string; duration_ms?: number }>;
+  usage?: MessageUsage | null;
+  truncated?: boolean;
+  source?: 'broker' | 'agy_native';
+}
+
+export interface MessageUsage {
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cache_read_tokens: number | null;
+  cache_write_tokens: number | null;
+  reasoning_tokens: number | null;
+  latency_ms: number | null;
+  usage_source: UsageSource;
+}
+
+export interface MessageWarning {
+  code: string;
+  message: string;
+}
+
+export interface Message {
+  id: string;
+  session_id: string;
+  seq: number;
+  role: 'user' | 'assistant' | 'handoff';
+  provider_id: string | null;
+  transport_kind?: string | null;
+  model_id: string | null;
+  reasoning_effort?: ReasoningEffort | null;
+  content_md: string;
+  reasoning_md: string | null;
+  reasoning_duration_ms?: number | null;
+  attachments: AttachmentItem[];
+  tool_invocations: ToolInvocation[];
+  warnings: MessageWarning[];
+  usage: MessageUsage | null;
+  stop_reason: string | null;
+  created_at: string;
+  handoff_meta?: {
+    from_provider: string;
+    from_model: string;
+    to_provider: string;
+    to_model: string;
+    reused_binding: boolean;
+    synced_from_seq: number;
+  };
+}
+
+export interface Session {
+  id: string;
+  workspace_id: string | null;
+  mode: Mode;
+  approval_policy: ApprovalPolicy;
+  title: string;
+  active_provider: string;
+  active_model: string;
+  reasoning_effort: ReasoningEffort;
+  status: 'idle' | 'streaming' | 'error';
+  created_at: string;
+  updated_at: string;
+  messages: Message[];
+  bindings: SessionBinding[];
+}
+
+export interface UsageEvent {
+  id: string;
+  session_id: string;
+  workspace_id: string | null;
+  provider_id: string;
+  model_id: string;
+  role_kind: 'driver' | 'subagent';
+  mode: Mode;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cache_read_tokens: number | null;
+  cache_write_tokens: number | null;
+  reasoning_tokens: number | null;
+  latency_ms: number | null;
+  usage_source: UsageSource;
+  created_at: string;
+}
+
+export type QuotaWindowKind = 'five_hour' | 'weekly' | 'monthly';
+export type QuotaStatus = 'available' | 'partial' | 'unavailable' | 'error';
+
+export interface QuotaWindow {
+  kind: QuotaWindowKind;
+  label: string;
+  used_percent: number | null;
+  used_label: string | null;
+  limit_label: string | null;
+  resets_at: string | null;
+  resets_in: string | null;
+}
+
+export interface ProviderQuota {
+  provider_id: string;
+  provider_name: string;
+  status: QuotaStatus;
+  source: string;
+  windows: QuotaWindow[];
+  checked_at: string;
+  note: string | null;
+}
+
+export interface ToastNotice {
+  id: string;
+  tone: 'info' | 'success' | 'warning' | 'error';
+  message: string;
+}
