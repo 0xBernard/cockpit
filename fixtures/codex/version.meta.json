@@ -3,10 +3,10 @@
     "/opt/node-v22/bin/codex",
     "--version"
   ],
-  "cwd": "/tmp/cockpit-probe-extra-dsa2a6q6",
+  "cwd": "/tmp/cockpit-probe-j3csb6pz",
   "timeout_seconds": 45,
-  "write_isolation": "Landlock: only scratch writable",
+  "write_isolation": "Landlock: scratch plus ['/home/agent/.codex'] writable",
   "stdin": null,
   "exit_code": 0,
-  "elapsed_seconds": 0.096
+  "elapsed_seconds": 0.045
 }

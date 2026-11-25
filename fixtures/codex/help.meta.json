@@ -4,10 +4,10 @@
     "exec",
     "--help"
   ],
-  "cwd": "/tmp/cockpit-probe-tgun4h_z",
+  "cwd": "/tmp/cockpit-probe-j3csb6pz",
   "timeout_seconds": 45,
-  "write_isolation": "Landlock: only scratch writable",
+  "write_isolation": "Landlock: scratch plus ['/home/agent/.codex'] writable",
   "stdin": null,
   "exit_code": 0,
-  "elapsed_seconds": 0.074
+  "elapsed_seconds": 0.054
 }

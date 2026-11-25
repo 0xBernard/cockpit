@@ -435,3 +435,36 @@ Re-run without that isolation, both CLIs work fine on this host:
 Usage field mapping for the adapters: codex `usage.cached_input_tokens` -> `cache_read_tokens`,
 `cache_write_input_tokens` -> `cache_write_input_tokens`; opencode `tokens.cache.read` / `.write`
 map the same way. `reasoning`/`reasoning_output_tokens` map to `reasoning_tokens`.
+
+## Supplemental probes 2 (Mira, 2026-11-25, fixed harness)
+
+Root-caused the Phase 0 probe failures: the harness's Landlock confinement blocked Codex's
+session init (`~/.codex` unwritable) and OpenCode's helper-process spawn entirely. Fixes in
+`scripts/probe/probe.py`: Codex probes now get `~/.codex` writable; OpenCode probes run
+unconfined (spawn incompatible with Landlock); cloud Ollama probes authenticate with
+`$OLLAMA_API_KEY` (placeholder recorded in meta, key never written to fixtures).
+
+Results after fix (all committed under `fixtures/`):
+
+- **codex turn**: exit 0, 345 B JSONL — `thread.started` (`thread_id`),
+  `turn.started`, `item.completed`/`agent_message`, `turn.completed` with
+  `usage{input_tokens, cached_input_tokens, cache_write_input_tokens, output_tokens,
+  reasoning_output_tokens}`. Identical shape for `--ephemeral` turn.
+- **opencode turn / standalone-turn**: exit 0, 1023 B JSONL — `step_start`,
+  `text` (`text`, `time.start/end`), `step_finish` with `reason="stop"`,
+  `cost` (float USD), `tokens{input, output, reasoning, cache{read, write}}`.
+  `sessionID` populated on every event. `opencode models` exit 0, catalog includes
+  GLM/DeepSeek/others via Fireworks.
+- **ollama cloud (keyed)**: `GET https://ollama.com/api/tags` and
+  `POST /api/chat` both work with `Authorization: Bearer $OLLAMA_API_KEY`.
+  `/api/chat` returns `prompt_eval_count`, `prompt_eval_cached_count` (cache hits),
+  `eval_count`. OpenAI-compatible surface also confirmed:
+  `POST https://ollama.com/v1/chat/completions` → `usage.prompt_tokens_details.cached_tokens`,
+  and `GET /v1/models` lists the hosted catalog (glm-5.3, deepseek-v4.1-flash,
+  kimi-k3.1-pro, mistral-large-4, ...). Adapter can target either native `/api/chat`
+  (richest usage fields) or `/v1/chat/completions` (OpenAI-compatible, one code path).
+- Local (unkeyed) Ollama at 127.0.0.1:11434 still connection-refused; nothing was started.
+
+Unchanged unknowns: codex `resume` behavior, strict tool suppression, ephemeral MCP
+injection syntax per CLI, Gemini direct-API surface, mid-stream delta shapes for
+codex/opencode (both probes produced single-shot items only).

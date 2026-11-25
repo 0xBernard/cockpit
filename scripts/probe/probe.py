@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 LIBC = ctypes.CDLL(None, use_errno=True)
 
 
-def restrict_writes(scratch):
+def restrict_writes(scratch, extra_writable=()):
     # Landlock ABI 1 write rights, plus REFER (ABI 2) and TRUNCATE (ABI 3).
     abi = LIBC.syscall(444, 0, 0, 1)
     if abi < 1:
@@ -35,17 +35,19 @@ def restrict_writes(scratch):
         _fields_ = [('allowed_access', ctypes.c_uint64), ('parent_fd', ctypes.c_int32)]
     attr = Ruleset(rights)
     fd = LIBC.syscall(444, ctypes.byref(attr), ctypes.sizeof(attr), 0)
-    parent_fd = os.open(scratch, os.O_PATH | os.O_CLOEXEC)
-    rule = PathBeneath(rights, parent_fd)
-    if fd < 0 or LIBC.syscall(445, fd, 1, ctypes.byref(rule), 0) < 0:
-        raise RuntimeError('Cannot configure Landlock')
+    writable = [scratch] + [p for p in extra_writable if os.path.isdir(p)]
+    for path in writable:
+        parent_fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
+        rule = PathBeneath(rights, parent_fd)
+        if fd < 0 or LIBC.syscall(445, fd, 1, ctypes.byref(rule), 0) < 0:
+            raise RuntimeError(f'Cannot configure Landlock for {path}')
+        os.close(parent_fd)
     if LIBC.prctl(38, 1, 0, 0, 0) != 0 or LIBC.syscall(446, fd, 0) != 0:
         raise RuntimeError('Cannot enforce Landlock')
-    os.close(parent_fd)
     os.close(fd)
 
 
-def capture(provider, name, argv, scratch, timeout=45, stdin=None):
+def capture(provider, name, argv, scratch, timeout=45, stdin=None, extra_writable=(), secret_env=None, confine=True):
     target = ROOT / 'fixtures' / provider
     target.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
@@ -55,12 +57,16 @@ def capture(provider, name, argv, scratch, timeout=45, stdin=None):
         env[key] = str(directory)
     started = time.monotonic()
     metadata = {'command': argv, 'cwd': str(scratch), 'timeout_seconds': timeout,
-                'write_isolation': 'Landlock: only scratch writable', 'stdin': stdin}
+                'write_isolation': (f'Landlock: scratch plus {list(extra_writable)} writable' if confine else 'none (helper-spawn incompatible with Landlock)'), 'stdin': stdin}
     stdout = stderr = b''
     try:
-        process = subprocess.Popen(argv, cwd=scratch, env=env, stdin=subprocess.PIPE,
+        real_argv = list(argv)
+        if secret_env:
+            for key in secret_env:
+                real_argv = [a.replace(f'${{{key}}}', os.environ.get(key, '')) for a in real_argv]
+        process = subprocess.Popen(real_argv, cwd=scratch, env=env, stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   start_new_session=True, preexec_fn=lambda: restrict_writes(str(scratch)))
+                                   start_new_session=True, preexec_fn=(lambda: restrict_writes(str(scratch), [os.path.expanduser(p) for p in extra_writable])) if confine else None)
         try:
             stdout, stderr = process.communicate(None if stdin is None else stdin.encode(), timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -88,6 +94,8 @@ def capture(provider, name, argv, scratch, timeout=45, stdin=None):
 
 
 def main():
+    import sys
+    only = sys.argv[1] if len(sys.argv) > 1 else None
     home = os.path.expanduser('~')
     agy = home + '/.local/bin/agy'
     codex = '/opt/node-v22/bin/codex'
@@ -114,8 +122,25 @@ def main():
             ('opencode', 'stats-help', [opencode, 'stats', '--help']),
             ('ollama', 'tags', ['curl', '-sS', '--max-time', '5', 'http://localhost:11434/api/tags']),
         ]
+        cloud = [
+            ('ollama', 'cloud-tags', ['curl', '-sS', '--max-time', '15', '-H', 'Authorization: Bearer ${OLLAMA_API_KEY}', 'https://ollama.com/api/tags'], {}, ['OLLAMA_API_KEY']),
+            ('ollama', 'cloud-chat', ['curl', '-sS', '--max-time', '60', '-H', 'Authorization: Bearer ${OLLAMA_API_KEY}', '-H', 'Content-Type: application/json', '-d', '{"model": "gpt-oss:20b", "messages": [{"role": "user", "content": "Reply with exactly OK"}], "stream": false}', 'https://ollama.com/api/chat'], {}, ['OLLAMA_API_KEY']),
+        ]
+        codex_state = [home + '/.codex']
+        opencode_state = [home + '/.opencode', home + '/.local/share/opencode', home + '/.local/state/opencode', home + '/.cache/opencode']
         for provider, name, argv in probes:
-            capture(provider, name, argv, scratch)
+            if only and only not in f'{provider}/{name}':
+                continue
+            if provider == 'opencode':
+                # Landlock breaks opencode's helper-spawn even with state dirs writable; run unconfined.
+                capture(provider, name, argv, scratch, extra_writable=(), confine=False)
+            else:
+                extra = codex_state if provider == 'codex' else ()
+                capture(provider, name, argv, scratch, extra_writable=extra)
+        for provider, name, argv, extra, secrets in cloud:
+            if only and only not in f'{provider}/{name}':
+                continue
+            capture(provider, name, argv, scratch, extra_writable=extra, secret_env=secrets)
 
 
 if __name__ == '__main__':

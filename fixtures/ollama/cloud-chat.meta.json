@@ -1,0 +1,21 @@
+{
+  "command": [
+    "curl",
+    "-sS",
+    "--max-time",
+    "60",
+    "-H",
+    "Authorization: Bearer ${OLLAMA_API_KEY}",
+    "-H",
+    "Content-Type: application/json",
+    "-d",
+    "{\"model\": \"gpt-oss:20b\", \"messages\": [{\"role\": \"user\", \"content\": \"Reply with exactly OK\"}], \"stream\": false}",
+    "https://ollama.com/api/chat"
+  ],
+  "cwd": "/tmp/cockpit-probe-zvuaso9e",
+  "timeout_seconds": 45,
+  "write_isolation": "Landlock: scratch plus [] writable",
+  "stdin": null,
+  "exit_code": 0,
+  "elapsed_seconds": 0.778
+}
