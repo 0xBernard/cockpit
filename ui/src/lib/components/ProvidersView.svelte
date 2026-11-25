@@ -32,18 +32,18 @@
   </header>
 
   <div class="flex-1 overflow-y-auto px-5 py-5">
-    <div class="mx-auto grid max-w-[1040px] gap-4 lg:grid-cols-2">
+    <div class="mx-auto grid min-w-0 max-w-[1040px] gap-4 lg:grid-cols-2">
       {#each cockpit.providers as provider (provider.id)}
         {@const checking = cockpit.checkingProviderId === provider.id}
-        <section class="flex flex-col justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+        <section class="flex min-w-0 flex-col justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
           <div>
             <div class="flex items-start justify-between gap-3">
-              <div class="flex items-center gap-2.5">
+              <div class="flex min-w-0 items-center gap-2.5">
                 <span class="h-2.5 w-2.5 rounded-full prov-dot-{provider.accent}"></span>
-                <div>
-                  <div class="flex items-center gap-2">
+                <div class="min-w-0">
+                  <div class="flex min-w-0 items-center gap-2">
                     <h2 class="text-sm font-semibold text-[var(--text-primary)]">{provider.name}</h2>
-                    <span class="font-mono-code rounded bg-[var(--bg-hover)] px-1.5 py-0.5 text-[0.65rem] text-[var(--text-secondary)]">
+                    <span class="font-mono-code min-w-0 truncate rounded bg-[var(--bg-hover)] px-1.5 py-0.5 text-[0.65rem] text-[var(--text-secondary)]">
                       {provider.transport}
                     </span>
                   </div>
@@ -103,14 +103,14 @@
                     value={provider.binary}
                     onchange={(e) =>
                       cockpit.updateProviderConfig(provider.id, { binary: e.currentTarget.value })}
-                    class="font-mono-code w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                    class="font-mono-code min-w-0 w-full truncate rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
                   />
                 </div>
               {/if}
 
               {#if provider.base_url !== undefined}
-                <div class="grid grid-cols-2 gap-2">
-                  <div>
+                <div class="grid min-w-0 grid-cols-2 gap-2">
+                  <div class="min-w-0">
                     <label
                       for="url-{provider.id}"
                       class="mb-1 block text-[0.68rem] font-medium text-[var(--text-muted)]"
@@ -123,10 +123,10 @@
                       value={provider.base_url}
                       onchange={(e) =>
                         cockpit.updateProviderConfig(provider.id, { base_url: e.currentTarget.value })}
-                      class="font-mono-code w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                      class="font-mono-code min-w-0 w-full truncate rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
                     />
                   </div>
-                  <div>
+                  <div class="min-w-0">
                     <label
                       for="env-{provider.id}"
                       class="mb-1 block text-[0.68rem] font-medium text-[var(--text-muted)]"
@@ -139,7 +139,7 @@
                       value={provider.api_key_env ?? ''}
                       onchange={(e) =>
                         cockpit.updateProviderConfig(provider.id, { api_key_env: e.currentTarget.value })}
-                      class="font-mono-code w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                      class="font-mono-code min-w-0 w-full truncate rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
                     />
                   </div>
                 </div>

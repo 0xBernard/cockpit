@@ -220,7 +220,7 @@
   </header>
 
   <div class="flex-1 overflow-y-auto px-5 py-5">
-    <div class="mx-auto max-w-[1040px] space-y-5">
+    <div class="mx-auto min-w-0 max-w-[1040px] space-y-5">
       <!-- Provider Rate Limits (5h / Weekly / Monthly) -->
       <section>
         <div class="mb-2.5 flex items-center justify-between">
@@ -228,10 +228,10 @@
             Provider Limits (5h / Weekly / Monthly)
           </h2>
         </div>
-        <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div class="grid min-w-0 gap-3 sm:grid-cols-2 lg:grid-cols-4">
           {#each cockpit.quotas as quota (quota.provider_id)}
             {@const prov = cockpit.getProvider(quota.provider_id)}
-            <div class="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
+            <div class="min-w-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
               <div class="mb-3 flex items-center justify-between gap-2">
                 <div class="flex items-center gap-2">
                   <span class="h-2 w-2 rounded-full prov-dot-{prov?.accent ?? 'gemini'}"></span>
@@ -325,8 +325,8 @@
       </div>
 
       <!-- KPI cards -->
-      <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <div class="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
+      <div class="grid min-w-0 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div class="min-w-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
           <div class="text-xs text-[var(--text-muted)]">Turns</div>
           <div class="tabular-nums mt-1 flex items-baseline gap-2">
             <span class="text-xl font-semibold text-[var(--text-primary)]">{kpis.driverTurns}</span>
@@ -336,7 +336,7 @@
           </div>
         </div>
 
-        <div class="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
+        <div class="min-w-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
           <div class="text-xs text-[var(--text-muted)]">Input / Output</div>
           <div class="tabular-nums mt-1 text-xl font-semibold text-[var(--text-primary)]">
             {formatTokens(kpis.input)}
@@ -344,10 +344,10 @@
           </div>
         </div>
 
-        <div class="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
+        <div class="min-w-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
           <div class="text-xs text-[var(--text-muted)]">Cache Hit</div>
           <div class="tabular-nums mt-1 flex items-baseline gap-2">
-            <span class="text-xl font-semibold text-[var(--accent-green)]">
+            <span class="text-xl font-semibold {kpis.cacheRate === null ? 'text-[var(--text-primary)]' : 'text-[var(--accent-green)]'}">
               {formatCacheRate(kpis.cacheRate)}
             </span>
             <span class="text-xs text-[var(--text-secondary)]">
@@ -356,7 +356,7 @@
           </div>
         </div>
 
-        <div class="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
+        <div class="min-w-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
           <div class="text-xs text-[var(--text-muted)]">Median Latency</div>
           <div class="tabular-nums mt-1 text-xl font-semibold text-[var(--text-primary)]">
             {formatDuration(kpis.medianLatency)}
@@ -365,7 +365,7 @@
       </div>
 
       <!-- Provider -> Model Table -->
-      <div class="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+      <div class="min-w-0 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
         <div class="overflow-x-auto">
           <table class="w-full border-collapse text-left text-xs">
             <thead>
@@ -384,7 +384,7 @@
             <tbody class="tabular-nums divide-y divide-[var(--border-subtle)]">
               {#if groupedRows.length === 0}
                 <tr>
-                  <td colspan="9" class="px-4 py-8 text-center text-[var(--text-muted)]">—</td>
+                  <td colspan="9" class="px-4 py-10 text-center text-[var(--text-muted)]">No turns recorded yet. Rows appear here once you or a subagent run one.</td>
                 </tr>
               {:else}
                 {#each groupedRows as row (`${row.provider_id}-${row.model_id}`)}

@@ -9,6 +9,11 @@
   let newProjPath = $state('');
   let editingId = $state<string | null>(null);
   let editTitle = $state('');
+  const hasLimitData = $derived(
+    cockpit.quotas.some((quota) =>
+      quota.windows.some((w) => w.used_percent !== null || w.used_label || w.limit_label),
+    ),
+  );
 
   function startRename(s: Session, e: MouseEvent) {
     e.stopPropagation();
@@ -208,7 +213,7 @@
 
                 <button
                   type="button"
-                  class="shrink-0 rounded p-0.5 text-[var(--text-muted)] opacity-0 transition hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] group-hover:opacity-100"
+                  class="shrink-0 rounded p-0.5 text-[var(--text-muted)] opacity-0 transition hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] group-hover:opacity-100 focus-visible:opacity-100"
                   title="New session in {ws.name}"
                   onclick={() => cockpit.createSession('work', ws.id)}
                 >
@@ -262,10 +267,10 @@
                           <span class="truncate text-xs">{session.title}</span>
                         </div>
                         <div class="flex shrink-0 items-center gap-0.5">
-                          <span class="tabular-nums text-[0.64rem] text-[var(--text-muted)] group-hover:hidden">
+                          <span class="tabular-nums text-[0.64rem] text-[var(--text-muted)] group-hover:hidden group-focus-within:hidden">
                             {formatRelativeTime(session.updated_at)}
                           </span>
-                          <div class="hidden items-center gap-0.5 group-hover:flex">
+                          <div class="hidden items-center gap-0.5 group-hover:flex group-focus-within:flex">
                             <button
                               type="button"
                               class="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
@@ -367,10 +372,10 @@
                 </div>
 
                 <div class="flex shrink-0 items-center gap-0.5">
-                  <span class="tabular-nums text-[0.64rem] text-[var(--text-muted)] group-hover:hidden">
+                  <span class="tabular-nums text-[0.64rem] text-[var(--text-muted)] group-hover:hidden group-focus-within:hidden">
                     {formatRelativeTime(session.updated_at)}
                   </span>
-                  <div class="hidden items-center gap-0.5 group-hover:flex">
+                  <div class="hidden items-center gap-0.5 group-hover:flex group-focus-within:flex">
                     <button
                       type="button"
                       class="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
@@ -429,6 +434,9 @@
         onclick={() => (cockpit.activeView = 'usage')}
         title="Open Usage & Limits"
       >
+        {#if !hasLimitData}
+          <p class="text-[0.66rem] text-[var(--text-muted)]">No limit data yet</p>
+        {/if}
         {#each cockpit.quotas as quota (quota.provider_id)}
           {@const prov = cockpit.getProvider(quota.provider_id)}
           <div class="space-y-0.5">
@@ -437,22 +445,26 @@
                 <span class="h-1.5 w-1.5 rounded-full prov-dot-{prov?.accent ?? 'gemini'}"></span>
                 <span>{quota.provider_name}</span>
               </span>
-              <span class="tabular-nums flex items-center gap-1.5 text-[0.62rem] text-[var(--text-muted)]">
-                <span>5h {shortWindowValue(quota.windows[0])}</span>
-                <span>W {shortWindowValue(quota.windows[1])}</span>
-                <span>M {shortWindowValue(quota.windows[2])}</span>
-              </span>
+              {#if hasLimitData}
+                <span class="tabular-nums flex items-center gap-1.5 text-[0.62rem] text-[var(--text-muted)]">
+                  <span>5h {shortWindowValue(quota.windows[0])}</span>
+                  <span>W {shortWindowValue(quota.windows[1])}</span>
+                  <span>M {shortWindowValue(quota.windows[2])}</span>
+                </span>
+              {/if}
             </div>
-            <div class="grid grid-cols-3 gap-1">
-              {#each quota.windows as w (w.kind)}
-                <div class="h-1 overflow-hidden rounded-full bg-[var(--bg-hover)]">
-                  <div
-                    class="h-full rounded-full transition-all {quotaBarColor(w.used_percent)}"
-                    style="width: {w.used_percent !== null ? Math.max(4, w.used_percent) : 0}%;"
-                  ></div>
-                </div>
-              {/each}
-            </div>
+            {#if hasLimitData}
+              <div class="grid grid-cols-3 gap-1">
+                {#each quota.windows as w (w.kind)}
+                  <div class="h-1 overflow-hidden rounded-full bg-[var(--bg-hover)]">
+                    <div
+                      class="h-full rounded-full transition-all {quotaBarColor(w.used_percent)}"
+                      style="width: {w.used_percent !== null ? Math.max(4, w.used_percent) : 0}%;"
+                    ></div>
+                  </div>
+                {/each}
+              </div>
+            {/if}
           </div>
         {/each}
       </button>

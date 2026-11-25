@@ -53,16 +53,18 @@
     {#if messages.length === 0}
       <div class="flex h-full items-center justify-center">
         <div class="flex flex-col items-center gap-3 text-center">
-          <div class="flex items-center gap-2 text-sm font-medium text-[var(--text-secondary)]">
+          <div class="inline-flex items-center gap-2 text-sm font-medium text-[var(--text-secondary)]">
             <span class="h-2 w-2 rounded-full prov-dot-{cockpit.activeProvider.accent}"></span>
             <span>{cockpit.activeModel.display_name}</span>
-            {#if cockpit.activeSession.mode === 'work' && cockpit.activeWorkspace}
-              <span class="text-[var(--text-muted)]">·</span>
-              <span class="font-mono-code text-xs text-[var(--text-muted)]">
-                {cockpit.activeWorkspace.name}
-              </span>
-            {/if}
           </div>
+          {#if cockpit.activeSession.mode === 'work' && cockpit.activeWorkspace}
+            <p class="text-[0.78rem] text-[var(--text-secondary)]">
+              {cockpit.activeWorkspace.name}
+            </p>
+          {/if}
+          <p class="text-[0.68rem] text-[var(--text-muted)]">
+            Ctrl K — commands · @ — files (Work) · Ctrl N — new chat
+          </p>
           {#if cockpit.isDesktop}
             <button
               type="button"
