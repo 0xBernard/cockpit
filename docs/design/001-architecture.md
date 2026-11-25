@@ -1,6 +1,6 @@
 # Cockpit — Architecture Design (001)
 
-- **Status:** Draft (first-pass architecture)
+- **Status:** Ratified by Nathan 2026-11-25 ("looks good, we'll tweak as I use it"). Open items tracked in-section; revisit via PR.
 - **Date:** 2026-11-25
 - **Audience:** Nathan (review/decisions), Codex CLI (implementation)
 - **Thesis:** A Tauri v2 desktop shell over a pure-Rust `cockpit-core` engine that fronts sanctioned AI CLIs and OpenAI-compatible HTTP endpoints behind one `Backend` trait, backed by local SQLite state, append-mostly workspace memory, and an embedded local MCP server so any driver model can invoke other models as inline tool calls.
@@ -267,7 +267,7 @@ Three-pane collapsible layout, keyboard-first, dark/light theme:
 
 1. ~~**Target desktop OS(es):**~~ **Answered 2026-11-25:** Windows is Nathan's desktop; Cockpit is Windows-first (Tauri v2 + WebView2). Linux/macOS untested.
 2. ~~**Work-mode tool approvals:**~~ **Answered 2026-11-25:** Both, as a per-session toggle — manual approve and YOLO/auto-approve, standard approval UX. Delegate to each CLI's sandbox/approval policy under the hood rather than building bespoke prompts in v1.
-3. ~~**`.cockpit/` memory location:**~~ **Answered 2026-11-25 (proposed default, Nathan asked for tradeoff):** canonical memory in app storage keyed by workspace root; repos stay untouched; export-to-repo is a possible later feature. Pending Nathan's final confirmation.
+3. ~~**`.cockpit/` memory location:**~~ **Decided 2026-11-25:** canonical memory lives in Cockpit app storage keyed by workspace root; repos stay untouched; export-to-repo is a possible later feature. (Nathan: "looks good, we'll tweak as I use it.")
 4. **Ollama keyed usage:** Plain API key against the Ollama-hosted endpoint (same provider family as the agent box's ollama-cloud). Treat as OpenAI-compatible HTTP with bearer auth; no CLI. Open: whether Ollama models get built-in Work-mode file/shell tools (Phase 4) or stay Chat + subagent-only.
 5. ~~**Mid-conversation model switch UX:**~~ **Answered 2026-11-25:** inline switching in the same thread via handoff delta (as designed).
 6. ~~**Subagent defaults:**~~ **Answered 2026-11-25** (after Neon's agy swarm research — see `docs/research/agy-swarm.md`): `max_depth = 1`, `timeout_secs = 300`, parallel `readonly` subagents, serialized `work` subagents with per-workspace write lock, `work` subagents require explicit user confirmation. Rationale: mirrors agy's own shape (depth-1, worktree/branch isolation for writing workers) without cloning its quota-heavy coordinator swarm.
