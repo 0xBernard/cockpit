@@ -1,0 +1,140 @@
+use serde::{Deserialize, Serialize};
+use std::{future::Future, path::PathBuf, pin::Pin};
+use tokio::sync::{mpsc, watch};
+
+macro_rules! identifier {
+    ($name:ident) => {
+        #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(pub String);
+    };
+}
+identifier!(ProviderId);
+// UUIDv7 text; generation and validation are deferred to session creation.
+identifier!(SessionId);
+identifier!(WorkspaceId);
+
+pub type BackendResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub type BackendFuture<'a, T> = Pin<Box<dyn Future<Output = BackendResult<T>> + Send + 'a>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageGranularity { ExactTokens, EstimatedOnly, None }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BackendCapabilities {
+    pub supports_resume: bool,
+    pub supports_streaming: bool,
+    pub supports_native_tools: bool,
+    pub supports_mcp_injection: bool,
+    pub supports_attachments: bool,
+    pub supports_tool_disable: bool,
+    pub usage_granularity: UsageGranularity,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BackendHealth {
+    pub reachable: bool,
+    /// None means auth was not checked, rather than unauthenticated.
+    pub authenticated: Option<bool>,
+    pub version: Option<String>,
+    pub message: Option<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModelSpec {
+    pub provider_id: ProviderId,
+    pub model_id: String,
+    pub display_name: String,
+    pub context_window: Option<u64>,
+    pub supports_reasoning: Option<bool>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode { Chat, Work }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Attachment {
+    pub path: PathBuf,
+    pub media_type: Option<String>,
+    pub display_name: Option<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct McpBinding {
+    pub loopback_url: String,
+    pub bearer_token: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: Option<String>,
+    pub parameters: serde_json::Value,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TurnRequest {
+    pub session_id: SessionId,
+    pub provider_session_id: Option<String>,
+    pub model_id: String,
+    pub mode: Mode,
+    pub workspace_root: Option<PathBuf>,
+    pub seed_prefix: Option<String>,
+    pub context_delta: Option<String>,
+    pub user_text: String,
+    pub attachments: Vec<Attachment>,
+    pub mcp_binding: Option<McpBinding>,
+    pub tools: Vec<ToolSpec>,
+    pub reasoning_effort: Option<String>,
+}
+
+/// IPC and persistence vocabulary, independent of any provider's wire schema.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TurnEvent {
+    SessionBound { provider_session_id: String },
+    TextDelta { text: String },
+    ReasoningDelta { text: String },
+    ToolCallStart { call_id: String, name: String, args_json: serde_json::Value, is_subagent: bool },
+    ToolCallResult { call_id: String, output: String, is_error: bool, duration_ms: Option<u64> },
+    UsageReport { input: Option<u64>, output: Option<u64>, cache_read: Option<u64>, cache_write: Option<u64>, reasoning: Option<u64>, raw_json: Option<serde_json::Value> },
+    Warning { code: String, message: String },
+    TurnComplete { stop_reason: Option<String> },
+    TurnError { code: String, message: String, retryable: bool },
+}
+
+/// The cancellation signal is durable even if cancellation precedes polling.
+/// Phase 1 adapters must observe it and own process-group/HTTP abort cleanup.
+pub struct TurnHandle {
+    pub events: mpsc::Receiver<TurnEvent>,
+    cancel_tx: watch::Sender<bool>,
+}
+impl TurnHandle {
+    pub fn channel(capacity: usize) -> (Self, mpsc::Sender<TurnEvent>, watch::Receiver<bool>) {
+        let (events_tx, events) = mpsc::channel(capacity);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        (Self { events, cancel_tx }, events_tx, cancel_rx)
+    }
+    pub fn cancel(&self) { self.cancel_tx.send_replace(true); }
+}
+impl Drop for TurnHandle {
+    fn drop(&mut self) { self.cancel(); }
+}
+
+/// Object-safe asynchronous contract; implementations are intentionally Phase 1+.
+pub trait Backend: Send + Sync {
+    fn id(&self) -> ProviderId;
+    fn capabilities(&self) -> BackendCapabilities;
+    fn health_check(&self) -> BackendFuture<'_, BackendHealth>;
+    fn list_models(&self) -> BackendFuture<'_, Vec<ModelSpec>>;
+    fn send_turn(&self, req: TurnRequest) -> BackendFuture<'_, TurnHandle>;
+    fn close_session<'a>(&'a self, provider_session_id: &'a str) -> BackendFuture<'a, ()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cancellation_survives_until_adapter_observes_it() {
+        let (handle, _, signal) = TurnHandle::channel(1);
+        handle.cancel();
+        assert!(*signal.borrow());
+        let (handle, _, signal) = TurnHandle::channel(1);
+        drop(handle);
+        assert!(*signal.borrow());
+    }
+}

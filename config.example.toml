@@ -1,0 +1,19 @@
+# Copy to ~/.config/cockpit/config.toml when real adapters are implemented.
+# Phase 0 only defines the loader; the mock desktop does not load this file.
+[providers.gemini]
+transport = "agy_cli"
+binary = "agy"
+default_effort = "high"
+
+[providers.codex]
+transport = "codex_cli"
+binary = "codex"
+
+[providers.opencode]
+transport = "opencode_cli"
+binary = "opencode"
+
+[providers.ollama]
+transport = "openai_compat"
+base_url = "http://localhost:11434/v1"
+# api_key_env = "OLLAMA_API_KEY"

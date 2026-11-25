@@ -1,0 +1,13 @@
+@import 'tailwindcss';
+
+:root {
+  font-family: Inter, ui-sans-serif, system-ui, sans-serif;
+  color: #e5e7eb;
+  background: #101216;
+  font-synthesis: none;
+}
+
+body { margin: 0; }
+button { font: inherit; cursor: pointer; }
+button:disabled { cursor: default; opacity: 0.5; }
+button:focus-visible { outline: 2px solid #93c5fd; outline-offset: 4px; }
