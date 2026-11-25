@@ -60,4 +60,25 @@ memory and a shared working tree.
 
 ## Status
 
-Repo seeded 2026-11-25. Design pass pending. Nothing is built yet.
+Architecture ratified 2026-11-25: [design 001](docs/design/001-architecture.md).
+Phase 0 adds a typed Rust core, fixture parsers, SQLite migrations, and a Tauri/Svelte
+mock streaming shell. Real backend adapters are deferred to later phases.
+
+## Development
+
+```sh
+cargo test
+cargo check -p cockpit-core
+cd ui
+npm ci
+npm run build
+```
+
+The workspace defaults to `cockpit-core` so its tests do not require desktop WebView
+libraries. Check the desktop shell explicitly with `cargo check -p cockpit-desktop`;
+Linux requires the Tauri v2 GTK/WebKitGTK development libraries and `pkg-config`.
+The shell's only command streams mock events; it does not invoke any AI backend.
+
+See [CLI probes](docs/research/phase0-cli-probes.md) and the
+[Phase 0 report](docs/research/phase0-report.md) for captured evidence, commands,
+and verification limits.

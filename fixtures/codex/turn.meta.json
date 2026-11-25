@@ -1,0 +1,17 @@
+{
+  "command": [
+    "/opt/node-v22/bin/codex",
+    "exec",
+    "--json",
+    "--skip-git-repo-check",
+    "-C",
+    "/tmp/cockpit-probe-j3csb6pz",
+    "Reply with exactly OK"
+  ],
+  "cwd": "/tmp/cockpit-probe-j3csb6pz",
+  "timeout_seconds": 45,
+  "write_isolation": "Landlock: scratch plus ['/home/agent/.codex'] writable",
+  "stdin": null,
+  "exit_code": 0,
+  "elapsed_seconds": 4.972
+}

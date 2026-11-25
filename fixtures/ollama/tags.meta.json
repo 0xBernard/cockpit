@@ -1,0 +1,15 @@
+{
+  "command": [
+    "curl",
+    "-sS",
+    "--max-time",
+    "5",
+    "http://localhost:11434/api/tags"
+  ],
+  "cwd": "/tmp/cockpit-probe-zvuaso9e",
+  "timeout_seconds": 45,
+  "write_isolation": "Landlock: scratch plus [] writable",
+  "stdin": null,
+  "exit_code": 7,
+  "elapsed_seconds": 0.008
+}

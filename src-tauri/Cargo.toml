@@ -1,0 +1,13 @@
+[package]
+name = "cockpit-desktop"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+cockpit-core = { path = "../crates/cockpit-core" }
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["time"] }

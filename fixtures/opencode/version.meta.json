@@ -1,0 +1,12 @@
+{
+  "command": [
+    "/home/agent/.opencode/bin/opencode",
+    "--version"
+  ],
+  "cwd": "/tmp/cockpit-probe-pgy9rhzz",
+  "timeout_seconds": 45,
+  "write_isolation": "none (helper-spawn incompatible with Landlock)",
+  "stdin": null,
+  "exit_code": 0,
+  "elapsed_seconds": 0.083
+}

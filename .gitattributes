@@ -1,0 +1,3 @@
+# Raw captures and verbatim help retain the CLI's original whitespace.
+fixtures/** -whitespace
+docs/research/phase0-cli-probes.md -whitespace

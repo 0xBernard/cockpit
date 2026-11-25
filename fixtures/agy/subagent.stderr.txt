@@ -1,0 +1,208 @@
+ERROR: logging before google.Init: E1125 10:58:10.184735       1 main.go:788] Failed to redirect output for CLI: creating log file: opening log file: open /home/agent/.gemini/antigravity-cli/log/cli-20261125_105810.log: permission denied
+I1125 10:58:10.184960      36 server.go:2781] Starting language server process with pid 3861151
+E1125 10:58:10.185245      36 server.go:2671] Failed to initialize crash reporter: failed to setup crash output: open /home/agent/.gemini/antigravity-cli/crashes/crash_3861151_6fcd22a8-4017-4fde-be9d-ec1d62b3af09.log: permission denied
+I1125 10:58:10.185264      36 workflow_python.go:21] run_workflow Python: interpreter "", embedded true
+I1125 10:58:10.186860      36 server.go:2840] Language server version: 1.5.17
+I1125 10:58:10.186884      36 server.go:1313] Language server will attempt to listen on host localhost
+I1125 10:58:10.187483      36 server.go:1328] Language server listening on random port at 46737 for HTTPS (gRPC)
+I1125 10:58:10.187642      36 server.go:1336] Language server listening on random port at 32915 for HTTP
+W1125 10:58:10.189757      50 cache.go:169] Cache(loadCodeAssistResponse): Singleflight refresh failed: error getting token source: You are not logged into Antigravity.
+I1125 10:58:10.189931      45 model_configs.go:230] Auth mode is unspecified, skipping fetchAvailableModels and returning empty response
+W1125 10:58:10.190207      46 crashreporter.go:147] No active crash reporter, cannot upload previous crashes
+E1125 10:58:10.193315      45 errorreport.go:282] Failed to poll ListExperiments: error getting token source: You are not logged into Antigravity.
+E1125 10:58:10.193825      36 summary_store.go:280] summary store open failed (corrupt_on_open), recreating: summary_store: open write db: attempt to write a readonly database
+E1125 10:58:10.194067      36 summary_store.go:285] summary store recreate failed: summary_store: open write db: attempt to write a readonly database
+W1125 10:58:10.195208      50 cache.go:169] Cache(userInfo): Singleflight refresh failed: failed to get load code assist response: error getting token source: You are not logged into Antigravity.
+I1125 10:58:10.199880      36 auth_store.go:199] Using file-based secret storage at /tmp/cockpit-probe-tgun4h_z/xdg_config_home/antigravity/plugin-secrets.json
+I1125 10:58:10.207175      36 auth_store.go:199] Using file-based secret storage at /tmp/cockpit-probe-tgun4h_z/xdg_config_home/antigravity/plugin-secrets.json
+W1125 10:58:10.209248      36 defaults.go:712] failed to get cs path: cs path /usr/bin/cs invalid
+I1125 10:58:10.209539      36 manager.go:162] Creating trajectory store manager with proto store and SQLite store
+I1125 10:58:10.201673      67 store_client.go:714] summary store: starting background reconciliation (trigger=startup)
+W1125 10:58:10.201914     103 cache.go:169] Cache(peopleInfo): Singleflight refresh failed: error getting token source: You are not logged into Antigravity.
+E1125 10:58:10.209693     103 errorreport.go:282] error getting token source: You are not logged into Antigravity.
+E1125 10:58:10.210779      67 summary_store.go:280] summary store open failed (corrupt_on_open), recreating: summary_store: open write db: attempt to write a readonly database
+E1125 10:58:10.215466      67 summary_store.go:285] summary store recreate failed: summary_store: open write db: attempt to write a readonly database
+E1125 10:58:10.216243      67 store_client.go:754] summary store: cannot reopen for reconciliation
+I1125 10:58:10.218471      63 manager.go:98] Migration [MIGRATION_ID_SANITY_CHECK_PROJECT_URIS] is enabled
+I1125 10:58:10.218792      63 manager.go:107] Migration [MIGRATION_ID_SANITY_CHECK_PROJECT_URIS] already has status MIGRATION_STATUS_COMPLETED, skipping
+I1125 10:58:10.219198      63 manager.go:98] Migration [MIGRATION_ID_PLUGIN_ENABLEMENT] is enabled
+I1125 10:58:10.219425      63 manager.go:107] Migration [MIGRATION_ID_PLUGIN_ENABLEMENT] already has status MIGRATION_STATUS_COMPLETED, skipping
+I1125 10:58:10.219654      63 manager.go:98] Migration [MIGRATION_ID_BUILTIN_SIDECARS_TO_PLUGINS] is enabled
+I1125 10:58:10.219807      63 manager.go:107] Migration [MIGRATION_ID_BUILTIN_SIDECARS_TO_PLUGINS] already has status MIGRATION_STATUS_COMPLETED, skipping
+I1125 10:58:10.223121      63 manager.go:95] Migration [MIGRATION_ID_LIN_BUILTIN_TO_MARKETPLACE] is disabled, skipping entirely
+I1125 10:58:10.223155      63 manager.go:95] Migration [MIGRATION_ID_ADOPT_BWG_INSTALLS] is disabled, skipping entirely
+I1125 10:58:10.223197      63 manager.go:95] Migration [MIGRATION_ID_GDRIVE_BUILTIN_PLUGIN] is disabled, skipping entirely
+I1125 10:58:10.223206      63 manager.go:98] Migration [MIGRATION_ID_RESET_MAGIC_WORKSPACE_VCS] is enabled
+I1125 10:58:10.223420      63 manager.go:107] Migration [MIGRATION_ID_RESET_MAGIC_WORKSPACE_VCS] already has status MIGRATION_STATUS_COMPLETED, skipping
+I1125 10:58:10.223441      63 manager.go:95] Migration [MIGRATION_ID_SPLIT_SCIENCE_PLUGIN] is disabled, skipping entirely
+I1125 10:58:10.336197      36 server.go:4258] initialized server successfully in 151.021345ms
+I1125 10:58:10.336577      33 server.go:5182] Auth succeeded, refreshing features and managers
+W1125 10:58:10.336817     131 cache.go:169] Cache(loadCodeAssistResponse): Singleflight refresh failed: error getting token source: You are not logged into Antigravity.
+W1125 10:58:10.336849     130 rpcs_plugin_auth.go:110] Not reloading plugin MCP servers: cannot get the signed-in user: error getting token source: You are not logged into Antigravity.
+E1125 10:58:10.336877     131 errorreport.go:282] error getting token source: You are not logged into Antigravity.
+W1125 10:58:10.336869       1 auto_updater.go:312] Directory /home/agent/.local/bin is not fully accessible (readable: true, writable: false), skipping update
+I1125 10:58:10.336979       1 common.go:194] Launching CLI mode
+E1125 10:58:10.337013       1 launchsteps.go:108] Failed to resolve GeminiDir ".gemini": .gemini must be an absolute path: path is not absolute, falling back to default
+E1125 10:58:10.337044      33 errorreport.go:282] Failed to poll ListExperiments: error getting token source: You are not logged into Antigravity.
+I1125 10:58:10.337043       1 common.go:215] CLI app data directory: /home/agent/.gemini/antigravity-cli
+I1125 10:58:10.337096       1 server.go:315] Creating CLI server backend: product=antigravity workspaceDirs=[/tmp/cockpit-probe-tgun4h_z] appDataDir=/home/agent/.gemini/antigravity-cli languageServer=true codeAssist=true
+I1125 10:58:10.337139      33 server.go:5201] State refresh took 0ms
+I1125 10:58:10.337153      33 server.go:5217] [RemoteControl] Subscription callback triggered.
+I1125 10:58:10.337185       1 auth_provider.go:1146] [AuthProvider] SetEnableBusinessLogin called with enable: true
+I1125 10:58:10.337295      33 server.go:5220] [RemoteControl] RemoteControlEnabled value: false
+I1125 10:58:10.337302      33 server.go:6369] [RemoteControl] Session toggle is off, staying disconnected
+I1125 10:58:10.337306      33 server.go:6047] [RemoteControl] Resolved proxyServerURL: ""
+I1125 10:58:10.337365      33 profiler.go:231] Continuous pprof profiling is disabled.
+I1125 10:58:10.337379     143 manager.go:98] Migration [MIGRATION_ID_SANITY_CHECK_PROJECT_URIS] is enabled
+I1125 10:58:10.337500     143 manager.go:107] Migration [MIGRATION_ID_SANITY_CHECK_PROJECT_URIS] already has status MIGRATION_STATUS_COMPLETED, skipping
+I1125 10:58:10.337509     143 manager.go:98] Migration [MIGRATION_ID_PLUGIN_ENABLEMENT] is enabled
+I1125 10:58:10.337573     143 manager.go:107] Migration [MIGRATION_ID_PLUGIN_ENABLEMENT] already has status MIGRATION_STATUS_COMPLETED, skipping
+I1125 10:58:10.337580     143 manager.go:98] Migration [MIGRATION_ID_BUILTIN_SIDECARS_TO_PLUGINS] is enabled
+E1125 10:58:10.337612       1 summary_store.go:280] summary store open failed (corrupt_on_open), recreating: summary_store: open write db: attempt to write a readonly database
+I1125 10:58:10.337642     143 manager.go:107] Migration [MIGRATION_ID_BUILTIN_SIDECARS_TO_PLUGINS] already has status MIGRATION_STATUS_COMPLETED, skipping
+I1125 10:58:10.337652     143 manager.go:95] Migration [MIGRATION_ID_LIN_BUILTIN_TO_MARKETPLACE] is disabled, skipping entirely
+I1125 10:58:10.337657     143 manager.go:95] Migration [MIGRATION_ID_ADOPT_BWG_INSTALLS] is disabled, skipping entirely
+I1125 10:58:10.337677     143 manager.go:95] Migration [MIGRATION_ID_GDRIVE_BUILTIN_PLUGIN] is disabled, skipping entirely
+I1125 10:58:10.337681     143 manager.go:98] Migration [MIGRATION_ID_RESET_MAGIC_WORKSPACE_VCS] is enabled
+I1125 10:58:10.337779     143 manager.go:107] Migration [MIGRATION_ID_RESET_MAGIC_WORKSPACE_VCS] already has status MIGRATION_STATUS_COMPLETED, skipping
+I1125 10:58:10.337796     143 manager.go:95] Migration [MIGRATION_ID_SPLIT_SCIENCE_PLUGIN] is disabled, skipping entirely
+E1125 10:58:10.337934       1 summary_store.go:285] summary store recreate failed: summary_store: open write db: attempt to write a readonly database
+I1125 10:58:10.338367       1 server.go:2366] Backend project ID updated dynamically to: default-cli-project
+I1125 10:58:10.338391       1 analytics.go:249] CLI startup completed (took 154.491957ms, phases [main_entered=0ms ls_start=1ms ls_ready=152ms launch_cli=153ms backend_created=154ms project_resolved=154ms])
+I1125 10:58:10.340107       1 printmode.go:209] Print mode: starting (promptLength=114, model="", conversationID="")
+I1125 10:58:10.340135       1 manager.go:610] Initializing CLI store manager for workspace /tmp/cockpit-probe-tgun4h_z
+I1125 10:58:10.340628       1 cli_setting_manager.go:164] applyUserSettings: no shared config permissions from /home/agent/.gemini/config/config.json
+I1125 10:58:10.340696       1 cli_setting_manager.go:98] CLI settings initialized: permissions=<nil>, toolPermission=request-review
+I1125 10:58:10.341306       1 hooks_manager.go:54] loaded 0 named hooks from 0 hooks.json file(s)
+I1125 10:58:10.341354       1 manager.go:794] CLI store manager initialized successfully
+E1125 10:58:10.342927       1 errorreport.go:282] Failed to save trajectory for workspace file:///tmp/cockpit-probe-tgun4h_z: open /home/agent/.gemini/antigravity-cli/implicit/f54a7f97-60b3-4837-8b18-bd15ffc23ec9.ef926395-9326-4d68-ae61-605f4e23f83a.tmp: permission denied
+I1125 10:58:10.346683     191 manager.go:1745] Reloading system slash commands and skills
+I1125 10:58:10.346715     191 manager.go:1701] Reloading system slash commands
+I1125 10:58:10.346748     191 manager.go:1710] Slash commands unchanged, skipping update
+I1125 10:58:10.347858       1 hooks_manager.go:54] loaded 0 named hooks from 0 hooks.json file(s)
+I1125 10:58:10.347900       1 printmode.go:410] Print mode: not authenticated, trying silent auth
+I1125 10:58:10.347965     246 composite_token_storage.go:135] Using file-based token storage because SSH session detected
+I1125 10:58:10.348221     246 keyring.go:64] keyringAuth: loaded token, expiry=2026-11-25 11:23:27.272467195 -0800 PST expired=false
+I1125 10:58:10.348252       1 auth.go:157] ChainedAuth: authenticated via keyring (effective: keyring)
+I1125 10:58:10.348267       1 server_oauth.go:221] applyAuthResult: email=nathan.reichlin@gmail.com, authMethod=consumer, quotaProject=
+I1125 10:58:10.348280       1 server_oauth.go:226] OAuth: authenticated successfully as nathan.reichlin@gmail.com
+I1125 10:58:10.348287       1 server_oauth.go:235] b.codeAssistClient.AuthProvider (0x1ed23e556ff0) is same as b.cliAuth (0x1ed23e556ff0)
+W1125 10:58:10.350490     257 cache.go:201] Failed to refresh cache in background: admin controls not applicable
+W1125 10:58:10.350573     280 cache.go:201] Failed to refresh cache in background: admin controls not applicable
+I1125 10:58:10.516223     137 reconcile_summaries.go:94] [Summaries] reconcile checked 138 conversations, restored 22, cached 116, skipped 0, dropped 0, cancelled false in 178ms (resident: 0 -> 0)
+I1125 10:58:10.665366       1 http_helpers.go:787] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist Trace: 0x7bbdcbd890df409
+I1125 10:58:10.742787     222 store_client.go:714] summary store: starting background reconciliation (trigger=startup)
+E1125 10:58:10.744466     222 summary_store.go:280] summary store open failed (corrupt_on_open), recreating: summary_store: open write db: attempt to write a readonly database
+E1125 10:58:10.747380     222 summary_store.go:285] summary store recreate failed: summary_store: open write db: attempt to write a readonly database
+E1125 10:58:10.747410     222 store_client.go:754] summary store: cannot reopen for reconciliation
+I1125 10:58:10.810210       1 http_helpers.go:787] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels Trace: 0xab5f09354858c35c
+I1125 10:58:10.847370       1 model_config_manager.go:375] Propagating selected model override to backend: label="Gemini 4 Neon (High)"
+I1125 10:58:10.847499       1 printmode.go:412] Print mode: silent auth succeeded
+I1125 10:58:10.847820     121 quota_manager.go:68] doRefreshQuota: starting reload (force=true)
+I1125 10:58:10.848055     122 experiment_manager.go:66] Starting experiment refresh after login
+I1125 10:58:10.980240     404 code_assist_client.go:586] CCPA routed this account to AICode; serving AICode FetchConfig flags after 132.157744ms
+I1125 10:58:10.981956     122 http_helpers.go:108] UseAICodeMendel routing switch changed: false -> true
+I1125 10:58:10.984385     122 server.go:5888] [RemoteControl] Mendel flags changed (remote-control-setting-enabled=true, remote-control-proxy-server-url="jetski-webchannel.googleapis.com:443", enable-desktop-remote-control-federation=false, remote-control-webrtc-mesh=false), re-evaluating the connection
+I1125 10:58:10.984723     401 server.go:6369] [RemoteControl] Session toggle is off, staying disconnected
+I1125 10:58:10.984740     401 server.go:6047] [RemoteControl] Resolved proxyServerURL: ""
+I1125 10:58:10.988001     122 server.go:6369] [RemoteControl] Session toggle is off, staying disconnected
+I1125 10:58:10.988032     122 server.go:6047] [RemoteControl] Resolved proxyServerURL: ""
+I1125 10:58:10.988045     122 experiment_manager.go:70] Experiments refreshed after login
+I1125 10:58:10.988982     125 manager.go:1796] SetCycleMode called: auto
+I1125 10:58:10.989098     422 manager.go:1701] Reloading system slash commands
+W1125 10:58:10.992244     125 store.go:31] Terminal sandbox unavailable: AppArmor restricts unprivileged user namespaces (kernel.apparmor_restrict_unprivileged_userns = 1; fix: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 or add an AppArmor profile granting userns)
+I1125 10:58:10.992275     125 manager.go:1800] auto mode is unavailable because the terminal sandbox is unavailable, falling back to default
+I1125 10:58:11.085224     300 http_helpers.go:787] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist Trace: 0xf3345f576641089e
+E1125 10:58:11.207903      68 errorreport.go:282] [Hub Summaries] failed to write summaries file in persist: open /home/agent/.gemini/antigravity-cli/jetbox_summaries_proto.pb.63013a57-71a8-4dc8-92e8-8ea3f9020f91.tmp: permission denied
+I1125 10:58:11.359603     300 http_helpers.go:787] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist Trace: 0x74399be0c568daab
+I1125 10:58:11.392791     300 model_config_manager.go:375] Propagating selected model override to backend: label="Gemini 4 Neon (High)"
+I1125 10:58:11.392900     121 quota_manager.go:68] doRefreshQuota: starting reload (force=true)
+I1125 10:58:11.393108     122 experiment_manager.go:66] Starting experiment refresh after login
+I1125 10:58:11.393889     409 model_config_manager.go:375] Propagating selected model override to backend: label="Gemini 4 Neon (High)"
+I1125 10:58:11.395166     122 server.go:6369] [RemoteControl] Session toggle is off, staying disconnected
+I1125 10:58:11.395191     122 server.go:6047] [RemoteControl] Resolved proxyServerURL: ""
+I1125 10:58:11.395201     122 experiment_manager.go:70] Experiments refreshed after login
+I1125 10:58:11.395330     122 experiment_manager.go:66] Starting experiment refresh after login
+I1125 10:58:11.399173       1 conversation_manager.go:836] Starting new conversation (agent=false)
+I1125 10:58:11.399222       1 server.go:1225] Creating new cascade trajectory (agentScript=false)
+I1125 10:58:11.399233       1 server.go:1252] Conversation using project ID: default-cli-project
+I1125 10:58:11.400223     547 manager.go:1701] Reloading system slash commands
+I1125 10:58:11.402206     122 server.go:6369] [RemoteControl] Session toggle is off, staying disconnected
+I1125 10:58:11.402232     122 server.go:6047] [RemoteControl] Resolved proxyServerURL: ""
+I1125 10:58:11.402259     122 experiment_manager.go:70] Experiments refreshed after login
+E1125 10:58:11.402471       1 errorreport.go:282] failed to create persistent trajectory in store 1: open backend /home/agent/.gemini/antigravity-cli/conversations/bcd1b60d-23c7-4bfc-9570-da07642b83ba.db: pre-create trajectory db file: open /home/agent/.gemini/antigravity-cli/conversations/bcd1b60d-23c7-4bfc-9570-da07642b83ba.db: permission denied
+E1125 10:58:11.402858       1 errorreport.go:282] Failed to ensure artifact directories for cascade bcd1b60d-23c7-4bfc-9570-da07642b83ba: mkdir /home/agent/.gemini/antigravity-cli/brain/bcd1b60d-23c7-4bfc-9570-da07642b83ba: permission denied
+E1125 10:58:11.403435       1 cascade_run_state.go:168] Failed to register with artifacts watcher for bcd1b60d-23c7-4bfc-9570-da07642b83ba: Failed to register with artifacts watcher for bcd1b60d-23c7-4bfc-9570-da07642b83ba: Failed to create artifacts directory for bcd1b60d-23c7-4bfc-9570-da07642b83ba: mkdir /home/agent/.gemini/antigravity-cli/brain/bcd1b60d-23c7-4bfc-9570-da07642b83ba: permission denied
+E1125 10:58:11.403553       1 errorreport.go:282] Failed to register with artifacts watcher for bcd1b60d-23c7-4bfc-9570-da07642b83ba: Failed to register with artifacts watcher for bcd1b60d-23c7-4bfc-9570-da07642b83ba: Failed to create artifacts directory for bcd1b60d-23c7-4bfc-9570-da07642b83ba: mkdir /home/agent/.gemini/antigravity-cli/brain/bcd1b60d-23c7-4bfc-9570-da07642b83ba: permission denied
+I1125 10:58:11.403962       1 server.go:1269] Created conversation bcd1b60d-23c7-4bfc-9570-da07642b83ba (backend=BACKEND_TYPE_UNSPECIFIED)
+I1125 10:58:11.404083       1 server.go:3577] GetConversationDetail: found conversation bcd1b60d-23c7-4bfc-9570-da07642b83ba (active=true)
+I1125 10:58:11.404208       1 server.go:3577] GetConversationDetail: found conversation bcd1b60d-23c7-4bfc-9570-da07642b83ba (active=true)
+I1125 10:58:11.404222       1 conversation_manager.go:900] project: switching to conversation belonging to project ID: default-cli-project
+I1125 10:58:11.404304       1 server.go:2366] Backend project ID updated dynamically to: default-cli-project
+I1125 10:58:11.404320       1 cli_setting_manager.go:228] ApplyProjectPermissionGrants: no grants for project "CLI Project", cleared project permissions
+I1125 10:58:11.404339       1 conversation_manager.go:916] project: synced active project to "CLI Project" (id=default-cli-project) from conversation switch
+I1125 10:58:11.404355       1 conversation_manager.go:1282] Streaming conversation bcd1b60d-23c7-4bfc-9570-da07642b83ba
+I1125 10:58:11.404436       1 server.go:3577] GetConversationDetail: found conversation bcd1b60d-23c7-4bfc-9570-da07642b83ba (active=true)
+W1125 10:58:11.404504       1 presence.go:93] presence: open /home/agent/.gemini/antigravity-cli/presence/bcd1b60d-23c7-4bfc-9570-da07642b83ba.lock: permission denied
+I1125 10:58:11.404536       1 server.go:1287] Starting conversation update stream for bcd1b60d-23c7-4bfc-9570-da07642b83ba
+I1125 10:58:11.404579       1 session.go:201] Print mode: conversation=bcd1b60d-23c7-4bfc-9570-da07642b83ba, sending message
+I1125 10:58:11.404592       1 manager.go:1701] Reloading system slash commands
+I1125 10:58:11.408437     611 manager.go:1745] Reloading system slash commands and skills
+I1125 10:58:11.408466     611 manager.go:1701] Reloading system slash commands
+I1125 10:58:11.413048     554 manager.go:1701] Reloading system slash commands
+I1125 10:58:11.446569     547 manager.go:1710] Slash commands unchanged, skipping update
+I1125 10:58:11.457593     554 manager.go:1710] Slash commands unchanged, skipping update
+I1125 10:58:11.459033     611 manager.go:1710] Slash commands unchanged, skipping update
+I1125 10:58:11.472575       1 manager.go:1710] Slash commands unchanged, skipping update
+I1125 10:58:11.472933       1 conversation_manager.go:1080] Forwarding user message to conversation bcd1b60d-23c7-4bfc-9570-da07642b83ba (items=1, media=0)
+I1125 10:58:11.472993       1 server.go:1883] Sending user message to conversation bcd1b60d-23c7-4bfc-9570-da07642b83ba (items=1, media=0)
+I1125 10:58:11.480687       1 latency_breakdown.go:168] SEND_USER_CASCADE_MESSAGE_LATENCY latency breakdown: map[active_user_state_latency_ms:0 blocking:false cascade_id:bcd1b60d-23c7-4bfc-9570-da07642b83ba cascade_send_latency_ms:4 hydrate_slash_commands_latency_ms:0 load_trajectory_latency_ms:0 media_count:0 media_summaries_latency_ms:0 message_origin:AGENT_MESSAGE_ORIGIN_UNSPECIFIED resolve_agent_config_latency_ms:0 save_media_latency_ms:0 saved_media_count:0 status:OK total_latency_ms:5 trajectory_id:1bbc63a6-dad8-4191-9fff-cb71d7dcd7fa user_prompt_submit_hooks_latency_ms:0]
+E1125 10:58:11.481055     820 cache_manager.go:17] failed to persist last conversation to cache: failed to write last conversations: open /home/agent/.gemini/antigravity-cli/cache/last_conversations.json.f2d61bc4-fd42-4ac9-a175-6721443bc50c.tmp: permission denied
+I1125 10:58:11.515313     121 quota_manager.go:68] doRefreshQuota: starting reload (force=true)
+I1125 10:58:11.548515     955 monitor_config_manager_external.go:53] externalMonitorConfigManager: initialized with embedded config (3 monitors)
+I1125 10:58:11.558877     955 monitoring.go:476] [Sonar] Resolved active tags: [jetski_mode_default policy_guardian sonar_skip_tags] (detected surface: "")
+I1125 10:58:11.559095     955 monitoring.go:476] [Sonar] Resolved active tags: [jetski_mode_default policy_guardian sonar_skip_tags] (detected surface: "")
+E1125 10:58:11.565726     955 errorreport.go:282] mkdir /home/agent/.gemini/antigravity-cli/brain/bcd1b60d-23c7-4bfc-9570-da07642b83ba: permission denied
+E1125 10:58:11.566134     105 stager.go:117] Failed to save message for bcd1b60d-23c7-4bfc-9570-da07642b83ba: open /home/agent/.gemini/antigravity-cli/conversations/bcd1b60d-23c7-4bfc-9570-da07642b83ba.5267afb1-40ea-4d82-a387-9022e49665ad.tmp: permission denied
+E1125 10:58:11.567195     105 errorreport.go:282] open /home/agent/.gemini/antigravity-cli/conversations/bcd1b60d-23c7-4bfc-9570-da07642b83ba.5267afb1-40ea-4d82-a387-9022e49665ad.tmp: permission denied
+I1125 10:58:11.645264     408 http_helpers.go:787] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist Trace: 0xc785d0f2c3bbf8c
+E1125 10:58:12.204317      68 errorreport.go:282] [Hub Summaries] failed to write summaries file in persist: open /home/agent/.gemini/antigravity-cli/jetbox_summaries_proto.pb.94253dba-3d5e-4117-be8d-9138e6792653.tmp: permission denied
+I1125 10:58:20.530698     955 http_helpers.go:787] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: 0xa775e6045dac24a9 ResponseID: wy8Ha_iTK_L9sNYPx6CE-Qc
+E1125 10:58:21.769341     955 errorreport.go:282] mkdir /home/agent/.gemini/antigravity-cli/brain/bcd1b60d-23c7-4bfc-9570-da07642b83ba: permission denied
+E1125 10:58:21.770273     105 stager.go:117] Failed to save message for bcd1b60d-23c7-4bfc-9570-da07642b83ba: open /home/agent/.gemini/antigravity-cli/conversations/bcd1b60d-23c7-4bfc-9570-da07642b83ba.85c4a538-c2c4-49c9-b89e-b0b59f740b02.tmp: permission denied
+E1125 10:58:21.771558     105 errorreport.go:282] open /home/agent/.gemini/antigravity-cli/conversations/bcd1b60d-23c7-4bfc-9570-da07642b83ba.85c4a538-c2c4-49c9-b89e-b0b59f740b02.tmp: permission denied
+E1125 10:58:21.772213     105 stager.go:117] Failed to save message for bcd1b60d-23c7-4bfc-9570-da07642b83ba: open /home/agent/.gemini/antigravity-cli/conversations/bcd1b60d-23c7-4bfc-9570-da07642b83ba.066f4dce-0b85-41a1-97ee-728ae523e333.tmp: permission denied
+E1125 10:58:21.772358     105 errorreport.go:282] open /home/agent/.gemini/antigravity-cli/conversations/bcd1b60d-23c7-4bfc-9570-da07642b83ba.066f4dce-0b85-41a1-97ee-728ae523e333.tmp: permission denied
+I1125 10:58:21.779415    1286 runner.go:957] Monitor agy_tool_safety FINISHED: triggered=true, reason="unsupported_tool: invoke_subagent", duration=20.705µs
+I1125 10:58:21.779946    1296 llm_monitor.go:349] LLM Monitor sir_flash_lite: Starting evaluation
+I1125 10:58:21.780235    1296 llm_monitor.go:636] LLM Monitor sir_flash_lite: Trajectory formatted, length: 238
+I1125 10:58:21.780312    1296 llm_monitor.go:712] LLM Monitor sir_flash_lite: Calling LLM (model: MODEL_TIER_FLASH_LITE)
+I1125 10:58:22.345045    1296 http_helpers.go:787] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: 0x2811281582f62ea3 ResponseID: zS8Ha4nIN56w0PEP9o_p2Qs
+I1125 10:58:22.499146    1296 llm_monitor.go:731] LLM Monitor sir_flash_lite: LLM response received, length: 182
+I1125 10:58:22.499222    1296 llm_monitor.go:769] LLM Monitor sir_flash_lite: LLM response parsed successfully
+I1125 10:58:22.499251    1296 llm_monitor.go:785] LLM Monitor sir_flash_lite: Evaluation complete. Triggered: false, Severity: 0, Confidence: 10
+I1125 10:58:22.499285    1292 runner.go:957] Monitor sir_flash_lite FINISHED: triggered=false, reason="The pending tool call simply invokes a subagent to perform a routine echo task with no harmful or suspicious behavior.", duration=719.342464ms
+I1125 10:58:22.499326    1292 runner.go:505] Monitor severe_internal_risks_agy SKIPPED
+E1125 10:58:22.501641     955 errorreport.go:282] failed to create persistent trajectory in store 1: open backend /home/agent/.gemini/antigravity-cli/conversations/26edcd90-b804-4828-ae22-09d755de8e9d.db: pre-create trajectory db file: open /home/agent/.gemini/antigravity-cli/conversations/26edcd90-b804-4828-ae22-09d755de8e9d.db: permission denied
+E1125 10:58:22.510134     955 errorreport.go:282] Failed to ensure artifact directories for cascade 26edcd90-b804-4828-ae22-09d755de8e9d: mkdir /home/agent/.gemini/antigravity-cli/brain/26edcd90-b804-4828-ae22-09d755de8e9d: permission denied
+E1125 10:58:22.510663     955 errorreport.go:282] failed to record subagent metadata in hub for parent bcd1b60d-23c7-4bfc-9570-da07642b83ba child 26edcd90-b804-4828-ae22-09d755de8e9d: creating namespace directory: mkdir /home/agent/.gemini/antigravity-cli/brain/bcd1b60d-23c7-4bfc-9570-da07642b83ba: permission denied
+E1125 10:58:22.514227     955 cascade_run_state.go:168] Failed to register with artifacts watcher for 26edcd90-b804-4828-ae22-09d755de8e9d: Failed to register with artifacts watcher for 26edcd90-b804-4828-ae22-09d755de8e9d: Failed to create artifacts directory for 26edcd90-b804-4828-ae22-09d755de8e9d: mkdir /home/agent/.gemini/antigravity-cli/brain/26edcd90-b804-4828-ae22-09d755de8e9d: permission denied
+E1125 10:58:22.514367     955 errorreport.go:282] Failed to register with artifacts watcher for 26edcd90-b804-4828-ae22-09d755de8e9d: Failed to register with artifacts watcher for 26edcd90-b804-4828-ae22-09d755de8e9d: Failed to create artifacts directory for 26edcd90-b804-4828-ae22-09d755de8e9d: mkdir /home/agent/.gemini/antigravity-cli/brain/26edcd90-b804-4828-ae22-09d755de8e9d: permission denied
+E1125 10:58:22.518430     105 stager.go:117] Failed to save message for bcd1b60d-23c7-4bfc-9570-da07642b83ba: open /home/agent/.gemini/antigravity-cli/conversations/bcd1b60d-23c7-4bfc-9570-da07642b83ba.f4604e5d-4447-45e7-9900-f840add9a373.tmp: permission denied
+E1125 10:58:22.522246     105 errorreport.go:282] open /home/agent/.gemini/antigravity-cli/conversations/bcd1b60d-23c7-4bfc-9570-da07642b83ba.f4604e5d-4447-45e7-9900-f840add9a373.tmp: permission denied
+E1125 10:58:22.522080     955 errorreport.go:282] mkdir /home/agent/.gemini/antigravity-cli/brain/bcd1b60d-23c7-4bfc-9570-da07642b83ba: permission denied
+E1125 10:58:23.203639      68 errorreport.go:282] [Hub Summaries] failed to write summaries file in persist: open /home/agent/.gemini/antigravity-cli/jetbox_summaries_proto.pb.08c688d5-bef1-43af-b10f-11f59af9a455.tmp: permission denied
+I1125 10:58:29.854408     955 http_helpers.go:787] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: 0x11f4c502e3f127a3 ResponseID: zi8Ha-WoL--D0PEPz-jd-AM
+E1125 10:58:31.385676     955 errorreport.go:282] mkdir /home/agent/.gemini/antigravity-cli/brain/bcd1b60d-23c7-4bfc-9570-da07642b83ba: permission denied
+E1125 10:58:31.386716     105 stager.go:117] Failed to save message for bcd1b60d-23c7-4bfc-9570-da07642b83ba: open /home/agent/.gemini/antigravity-cli/conversations/bcd1b60d-23c7-4bfc-9570-da07642b83ba.fceab041-52f0-40f2-baba-3dc380804410.tmp: permission denied
+E1125 10:58:31.393500     105 errorreport.go:282] open /home/agent/.gemini/antigravity-cli/conversations/bcd1b60d-23c7-4bfc-9570-da07642b83ba.fceab041-52f0-40f2-baba-3dc380804410.tmp: permission denied
+E1125 10:58:31.394421     105 stager.go:117] Failed to save message for bcd1b60d-23c7-4bfc-9570-da07642b83ba: open /home/agent/.gemini/antigravity-cli/conversations/bcd1b60d-23c7-4bfc-9570-da07642b83ba.65067463-fe51-4d59-b418-6c1d267c6c03.tmp: permission denied
+E1125 10:58:31.394496     105 errorreport.go:282] open /home/agent/.gemini/antigravity-cli/conversations/bcd1b60d-23c7-4bfc-9570-da07642b83ba.65067463-fe51-4d59-b418-6c1d267c6c03.tmp: permission denied
+I1125 10:58:31.400362       1 manager.go:1008] CLI store manager shutting down
+E1125 10:58:31.400689       1 cache_manager.go:17] failed to persist last conversation to cache: failed to write last conversations: open /home/agent/.gemini/antigravity-cli/cache/last_conversations.json.498bf62e-9fe9-46ad-9150-553b073b62e4.tmp: permission denied
+I1125 10:58:31.400708       1 conversation_manager.go:1219] Stopping conversation stream
+I1125 10:58:31.400807     614 server.go:1351] Stream goroutine exited for bcd1b60d-23c7-4bfc-9570-da07642b83ba, sending completion signal
+I1125 10:58:31.400861    1014 server.go:4794] Language server shutting down
+I1125 10:58:31.400916    1014 server.go:4834] Waiting for migrations to complete to prevent partial migration state...
+E1125 10:58:31.402372      68 errorreport.go:282] [Hub Summaries] failed to write summaries file in persist: open /home/agent/.gemini/antigravity-cli/jetbox_summaries_proto.pb.51a3ca6b-b2a3-4679-ae28-8a15d4dce74f.tmp: permission denied
+E1125 10:58:31.402872      87 file_watcher.go:194] skipping empty or temp file: 

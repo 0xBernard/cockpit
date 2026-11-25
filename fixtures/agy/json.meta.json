@@ -1,0 +1,15 @@
+{
+  "command": [
+    "/home/agent/.local/bin/agy",
+    "-p",
+    "Reply with exactly OK",
+    "--output-format",
+    "json"
+  ],
+  "cwd": "/tmp/cockpit-probe-tgun4h_z",
+  "timeout_seconds": 45,
+  "write_isolation": "Landlock: only scratch writable",
+  "stdin": null,
+  "exit_code": 0,
+  "elapsed_seconds": 4.894
+}
