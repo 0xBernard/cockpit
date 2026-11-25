@@ -176,6 +176,12 @@ The driver model must invoke other models as **inline tool calls** and receive r
   - `files_modified`: workspace-relative paths changed (pre/post `git status` diff when `mode = "work"`)
   - `usage?`: token summary if reported
 
+### What agy does natively (research: `docs/research/agy-swarm.md`, 2026-11-25)
+- agy has three multi-agent mechanisms: (1) native tool-driven subagents (`define_subagent` / `invoke_subagent` / `manage_subagent` / `send_message`) with async wakeup and per-worker workspace isolation (`inherit` | `branch` clone | `share` worktree, including uncommitted changes since 1.5.5); (2) `/swarm` — a user-only, quota-heavy coordinator + shared append-only board (`board.jsonl` + `members.json`), worker `@mention` wakeups, `waiting` members park at zero token cost; (3) `run_workflow` Python orchestration.
+- Print mode (`-p`) supports subagents out of the box; `subagent_info` events (`conversation_id`, `log_uri`, `workspace_uris`) stream in `stream-json`, so Cockpit can surface subagent state from an agy driver without any custom plumbing.
+- **Decision:** Cockpit's own `delegate_subagent` broker stays the canonical cross-provider path (it is the only option for codex/opencode/ollama drivers). The same UI inspector renders both agy-native subagents (parsed from `subagent_info`) and broker-dispatched ones. `/swarm` is NOT adopted: user-invoked only, quota-heavy, Gemini-only; if Nathan ever wants it, it's a future opt-in, not part of the core loop.
+- Useful borrow from agy: worktree/branch isolation for writing subagents. Phase 3+ should support `workspace: branch|share|inherit` on `delegate_subagent` instead of only a global write lock.
+
 ### Guardrails & UI Inspection
 - **Recursion depth cap:** Default `max_depth = 1` (subagents do not receive `delegate_subagent`), preventing runaway loops.
 - **Concurrency:** Multiple `readonly` subagents run in parallel (e.g., GLM + DeepSeek critiques); `work` subagents acquire a per-workspace write lock by default.
@@ -259,10 +265,10 @@ Three-pane collapsible layout, keyboard-first, dark/light theme:
 
 ## 11. Open Questions for Nathan
 
-1. **Target desktop OS(es):** Linux only (which distro/DE, Wayland or X11?), macOS, or both? Affects WebView packaging, OS keychain integration, and file-watcher testing.
-2. **Work-mode tool approvals:** Should Cockpit delegate approvals to each CLI's non-interactive/sandbox policy (e.g., Codex `workspace-write`, `agy --mode accept-edits`, `opencode --auto`), or surface interactive per-tool approve/deny prompts inside Cockpit's UI?
-3. **`.cockpit/` memory location:** Keep inside each repo (`<repo>/.cockpit/`, optionally `.gitignored`) so tools and git see it naturally, or store externally under `~/.local/share/cockpit/workspaces/<id>/` to keep working trees completely untouched?
-4. **Ollama keyed usage details:** What exact endpoint/auth mechanism does "ollama keyed usage" use (Ollama cloud key, local proxy, OpenAI-compatible gateway)? Should Ollama models get built-in Work-mode file/shell tools (Phase 4) or stay Chat + subagent-only?
-5. **Mid-conversation model switch UX:** Prefer inline switching in the same thread via handoff delta (designed above) or forking a new branch on switch?
-6. **Subagent defaults:** Confirm default guardrails — `max_depth = 1`, `timeout_secs = 300`, parallel `readonly` subagents, serialized `work` subagents (and whether `work` subagents require explicit user confirmation).
-7. **Auth boundary:** Confirm Cockpit should strictly inherit existing CLI credentials (`agy`, `~/.codex`, `~/.opencode`) and never run provider OAuth flows itself, only reading API keys (Ollama / future direct API) from OS keychain or env vars.
+1. ~~**Target desktop OS(es):**~~ **Answered 2026-11-25:** Windows is Nathan's desktop; Cockpit is Windows-first (Tauri v2 + WebView2). Linux/macOS untested.
+2. ~~**Work-mode tool approvals:**~~ **Answered 2026-11-25:** Both, as a per-session toggle — manual approve and YOLO/auto-approve, standard approval UX. Delegate to each CLI's sandbox/approval policy under the hood rather than building bespoke prompts in v1.
+3. ~~**`.cockpit/` memory location:**~~ **Answered 2026-11-25 (proposed default, Nathan asked for tradeoff):** canonical memory in app storage keyed by workspace root; repos stay untouched; export-to-repo is a possible later feature. Pending Nathan's final confirmation.
+4. **Ollama keyed usage:** Plain API key against the Ollama-hosted endpoint (same provider family as the agent box's ollama-cloud). Treat as OpenAI-compatible HTTP with bearer auth; no CLI. Open: whether Ollama models get built-in Work-mode file/shell tools (Phase 4) or stay Chat + subagent-only.
+5. ~~**Mid-conversation model switch UX:**~~ **Answered 2026-11-25:** inline switching in the same thread via handoff delta (as designed).
+6. ~~**Subagent defaults:**~~ **Answered 2026-11-25** (after Neon's agy swarm research — see `docs/research/agy-swarm.md`): `max_depth = 1`, `timeout_secs = 300`, parallel `readonly` subagents, serialized `work` subagents with per-workspace write lock, `work` subagents require explicit user confirmation. Rationale: mirrors agy's own shape (depth-1, worktree/branch isolation for writing workers) without cloning its quota-heavy coordinator swarm.
+7. **Auth boundary:** **Answered 2026-11-25:** Yes — inherit CLI credentials; Cockpit never runs provider OAuth itself. Note: post-2026-12-02 Google opening, running our own system prompt/tooling through the Gemini surface likely becomes *more* efficient, which favors the direct-adapter path in §8.
