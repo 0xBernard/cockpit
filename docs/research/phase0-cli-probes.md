@@ -414,3 +414,24 @@ GLOBAL FLAGS
 ```
 
 All other help, full diagnostics, exact settings/catalog data and raw events remain in the adjacent fixture tree. No output was redacted or synthesized.
+
+## Supplemental probes (Mira, 2026-11-25, post-Codex-run)
+
+The Phase 0 harness's filesystem isolation (read-only outside scratch dirs) blocked Codex's
+session init and OpenCode's helper-process spawn, producing the error-only fixtures above.
+Re-run without that isolation, both CLIs work fine on this host:
+
+- `codex exec --json --skip-git-repo-check -m gpt-6.1-sol -c model_reasoning_effort=low "..."` ->
+  `fixtures/codex/supplemental-turn.jsonl`. Observed shapes: `thread.started` (`thread_id` UUID),
+  `turn.started`, `item.completed` with `item.type == "agent_message"` and `item.text`, and
+  `turn.completed` with `usage{input_tokens, cached_input_tokens, cache_write_input_tokens,
+  output_tokens, reasoning_output_tokens}`. No incremental text deltas observed in a plain turn;
+  resume-model session continuity still unverified.
+- `opencode run --format json "..."` -> `fixtures/opencode/supplemental-turn.jsonl`. Observed
+  shapes: `step_start`; `text` (part with `text`, `time.start/end`); `step_finish` with
+  `part.reason == "stop"` and `part.tokens{input, output, reasoning, cache{read, write}}` plus
+  `cost`. `sessionID` is populated on all events. No error path observed.
+
+Usage field mapping for the adapters: codex `usage.cached_input_tokens` -> `cache_read_tokens`,
+`cache_write_input_tokens` -> `cache_write_input_tokens`; opencode `tokens.cache.read` / `.write`
+map the same way. `reasoning`/`reasoning_output_tokens` map to `reasoning_tokens`.
