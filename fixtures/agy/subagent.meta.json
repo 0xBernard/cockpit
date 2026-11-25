@@ -1,0 +1,15 @@
+{
+  "command": [
+    "/home/agent/.local/bin/agy",
+    "-p",
+    "Invoke the 'research' subagent once with Role 'Echo' and Prompt 'Reply with exactly SUBAGENT_OK'. Then reply DONE.",
+    "--output-format",
+    "stream-json"
+  ],
+  "cwd": "/tmp/cockpit-probe-tgun4h_z",
+  "timeout_seconds": 45,
+  "write_isolation": "Landlock: only scratch writable",
+  "stdin": null,
+  "exit_code": 0,
+  "elapsed_seconds": 21.693
+}

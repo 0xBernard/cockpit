@@ -1,0 +1,25 @@
+{
+  "command": [
+    "/opt/node-v22/bin/codex",
+    "exec",
+    "--json",
+    "--ephemeral",
+    "--ignore-user-config",
+    "--ignore-rules",
+    "--skip-git-repo-check",
+    "-c",
+    "log_dir=\"/tmp/cockpit-probe-codex-6x2gr_si/logs\"",
+    "-c",
+    "sqlite_home=\"/tmp/cockpit-probe-codex-6x2gr_si/state\"",
+    "-C",
+    "/tmp/cockpit-probe-codex-6x2gr_si",
+    "Reply with exactly OK"
+  ],
+  "cwd": "/tmp/cockpit-probe-codex-6x2gr_si",
+  "timeout_seconds": 45,
+  "write_isolation": "Landlock: only scratch writable",
+  "stdin": null,
+  "timed_out": true,
+  "exit_code": 0,
+  "elapsed_seconds": 45.074
+}

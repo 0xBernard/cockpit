@@ -1,0 +1,4 @@
+WARNING: failed to clean up stale arg0 temp dirs: Permission denied (os error 13)
+WARNING: proceeding, even though we could not create PATH aliases: Permission denied (os error 13) at path "/home/agent/.codex/tmp/arg0-linux/codex-arg01bSlpO"
+Reading additional input from stdin...
+Error: failed to initialize in-process app-server client: Permission denied (os error 13)

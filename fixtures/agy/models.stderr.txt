@@ -1,0 +1,175 @@
+ERROR: logging before google.Init: E1125 10:58:32.004795       1 main.go:788] Failed to redirect output for CLI: creating log file: opening log file: open /home/agent/.gemini/antigravity-cli/log/cli-20261125_105832.log: permission denied
+I1125 10:58:32.005074      50 server.go:2781] Starting language server process with pid 3864064
+E1125 10:58:32.005374      50 server.go:2671] Failed to initialize crash reporter: failed to setup crash output: open /home/agent/.gemini/antigravity-cli/crashes/crash_3864064_bad0765f-500d-4eb1-ba03-246609a68285.log: permission denied
+I1125 10:58:32.005403      50 workflow_python.go:21] run_workflow Python: interpreter "", embedded true
+I1125 10:58:32.007778      50 server.go:2840] Language server version: 1.5.17
+I1125 10:58:32.007870      50 server.go:1313] Language server will attempt to listen on host localhost
+I1125 10:58:32.008650      50 server.go:1328] Language server listening on random port at 37687 for HTTPS (gRPC)
+I1125 10:58:32.008930      50 server.go:1336] Language server listening on random port at 32777 for HTTP
+W1125 10:58:32.011366      30 cache.go:169] Cache(loadCodeAssistResponse): Singleflight refresh failed: error getting token source: You are not logged into Antigravity.
+W1125 10:58:32.011438      30 cache.go:169] Cache(userInfo): Singleflight refresh failed: failed to get load code assist response: error getting token source: You are not logged into Antigravity.
+I1125 10:58:32.011488      59 model_configs.go:230] Auth mode is unspecified, skipping fetchAvailableModels and returning empty response
+W1125 10:58:32.011630      31 cache.go:169] Cache(loadCodeAssistResponse): Singleflight refresh failed: error getting token source: You are not logged into Antigravity.
+E1125 10:58:32.011669      31 errorreport.go:282] error getting token source: You are not logged into Antigravity.
+W1125 10:58:32.011803      60 crashreporter.go:147] No active crash reporter, cannot upload previous crashes
+E1125 10:58:32.012496      59 errorreport.go:282] Failed to poll ListExperiments: error getting token source: You are not logged into Antigravity.
+E1125 10:58:32.015588      50 summary_store.go:280] summary store open failed (corrupt_on_open), recreating: summary_store: open write db: attempt to write a readonly database
+E1125 10:58:32.015861      50 summary_store.go:285] summary store recreate failed: summary_store: open write db: attempt to write a readonly database
+I1125 10:58:32.019741      65 store_client.go:714] summary store: starting background reconciliation (trigger=startup)
+E1125 10:58:32.020856      65 summary_store.go:280] summary store open failed (corrupt_on_open), recreating: summary_store: open write db: attempt to write a readonly database
+E1125 10:58:32.021204      65 summary_store.go:285] summary store recreate failed: summary_store: open write db: attempt to write a readonly database
+E1125 10:58:32.021221      65 store_client.go:754] summary store: cannot reopen for reconciliation
+I1125 10:58:32.025798      50 auth_store.go:199] Using file-based secret storage at /tmp/cockpit-probe-tgun4h_z/xdg_config_home/antigravity/plugin-secrets.json
+I1125 10:58:32.026067      50 auth_store.go:199] Using file-based secret storage at /tmp/cockpit-probe-tgun4h_z/xdg_config_home/antigravity/plugin-secrets.json
+W1125 10:58:32.025916      92 cache.go:169] Cache(peopleInfo): Singleflight refresh failed: error getting token source: You are not logged into Antigravity.
+E1125 10:58:32.026233      92 errorreport.go:282] error getting token source: You are not logged into Antigravity.
+W1125 10:58:32.027141      50 defaults.go:712] failed to get cs path: cs path /usr/bin/cs invalid
+I1125 10:58:32.027183      50 manager.go:162] Creating trajectory store manager with proto store and SQLite store
+I1125 10:58:32.031976     116 manager.go:98] Migration [MIGRATION_ID_SANITY_CHECK_PROJECT_URIS] is enabled
+I1125 10:58:32.032198     116 manager.go:107] Migration [MIGRATION_ID_SANITY_CHECK_PROJECT_URIS] already has status MIGRATION_STATUS_COMPLETED, skipping
+I1125 10:58:32.032216     116 manager.go:98] Migration [MIGRATION_ID_PLUGIN_ENABLEMENT] is enabled
+I1125 10:58:32.032329     116 manager.go:107] Migration [MIGRATION_ID_PLUGIN_ENABLEMENT] already has status MIGRATION_STATUS_COMPLETED, skipping
+I1125 10:58:32.032342     116 manager.go:98] Migration [MIGRATION_ID_BUILTIN_SIDECARS_TO_PLUGINS] is enabled
+I1125 10:58:32.032450     116 manager.go:107] Migration [MIGRATION_ID_BUILTIN_SIDECARS_TO_PLUGINS] already has status MIGRATION_STATUS_COMPLETED, skipping
+I1125 10:58:32.032472     116 manager.go:95] Migration [MIGRATION_ID_LIN_BUILTIN_TO_MARKETPLACE] is disabled, skipping entirely
+I1125 10:58:32.032480     116 manager.go:95] Migration [MIGRATION_ID_ADOPT_BWG_INSTALLS] is disabled, skipping entirely
+I1125 10:58:32.032509     116 manager.go:95] Migration [MIGRATION_ID_GDRIVE_BUILTIN_PLUGIN] is disabled, skipping entirely
+I1125 10:58:32.032516     116 manager.go:98] Migration [MIGRATION_ID_RESET_MAGIC_WORKSPACE_VCS] is enabled
+I1125 10:58:32.032627     116 manager.go:107] Migration [MIGRATION_ID_RESET_MAGIC_WORKSPACE_VCS] already has status MIGRATION_STATUS_COMPLETED, skipping
+I1125 10:58:32.032643     116 manager.go:95] Migration [MIGRATION_ID_SPLIT_SCIENCE_PLUGIN] is disabled, skipping entirely
+I1125 10:58:32.145712      50 server.go:4258] initialized server successfully in 140.423966ms
+I1125 10:58:32.146008     138 server.go:5182] Auth succeeded, refreshing features and managers
+W1125 10:58:32.146222     118 cache.go:169] Cache(loadCodeAssistResponse): Singleflight refresh failed: error getting token source: You are not logged into Antigravity.
+E1125 10:58:32.146484     118 errorreport.go:282] error getting token source: You are not logged into Antigravity.
+W1125 10:58:32.146482       1 auto_updater.go:312] Directory /home/agent/.local/bin is not fully accessible (readable: true, writable: false), skipping update
+W1125 10:58:32.146355     117 rpcs_plugin_auth.go:110] Not reloading plugin MCP servers: cannot get the signed-in user: error getting token source: You are not logged into Antigravity.
+I1125 10:58:32.146713       1 common.go:194] Launching CLI mode
+E1125 10:58:32.146744       1 launchsteps.go:108] Failed to resolve GeminiDir ".gemini": .gemini must be an absolute path: path is not absolute, falling back to default
+I1125 10:58:32.146778       1 common.go:215] CLI app data directory: /home/agent/.gemini/antigravity-cli
+I1125 10:58:32.146813       1 server.go:315] Creating CLI server backend: product=antigravity workspaceDirs=[/tmp/cockpit-probe-tgun4h_z] appDataDir=/home/agent/.gemini/antigravity-cli languageServer=true codeAssist=true
+I1125 10:58:32.146884       1 auth_provider.go:1146] [AuthProvider] SetEnableBusinessLogin called with enable: true
+E1125 10:58:32.147315       1 summary_store.go:280] summary store open failed (corrupt_on_open), recreating: summary_store: open write db: attempt to write a readonly database
+E1125 10:58:32.147653       1 summary_store.go:285] summary store recreate failed: summary_store: open write db: attempt to write a readonly database
+I1125 10:58:32.148132       1 server.go:2366] Backend project ID updated dynamically to: default-cli-project
+I1125 10:58:32.148158       1 manager.go:610] Initializing CLI store manager for workspace /tmp/cockpit-probe-tgun4h_z
+I1125 10:58:32.148625       1 cli_setting_manager.go:164] applyUserSettings: no shared config permissions from /home/agent/.gemini/config/config.json
+I1125 10:58:32.148698       1 cli_setting_manager.go:98] CLI settings initialized: permissions=<nil>, toolPermission=request-review
+E1125 10:58:32.149501     166 summary_store.go:280] summary store open failed (corrupt_on_open), recreating: summary_store: open write db: attempt to write a readonly database
+E1125 10:58:32.149734     166 summary_store.go:285] summary store recreate failed: summary_store: open write db: attempt to write a readonly database
+W1125 10:58:32.149750     166 search_index.go:181] failed to open sqlite conversation search index: summary_store: store unavailable
+I1125 10:58:32.150525       1 hooks_manager.go:54] loaded 0 named hooks from 0 hooks.json file(s)
+I1125 10:58:32.150566       1 manager.go:794] CLI store manager initialized successfully
+I1125 10:58:32.150590       1 common.go:349] CLI store manager created successfully
+I1125 10:58:32.150608       1 cli_setting_manager.go:228] ApplyProjectPermissionGrants: no grants for project "CLI Project", cleared project permissions
+Fetching available models...
+E1125 10:58:32.150916     138 errorreport.go:282] Failed to poll ListExperiments: error getting token source: You are not logged into Antigravity.
+I1125 10:58:32.151051     138 server.go:5201] State refresh took 5ms
+I1125 10:58:32.151077     138 server.go:5217] [RemoteControl] Subscription callback triggered.
+I1125 10:58:32.151126     154 composite_token_storage.go:135] Using file-based token storage because SSH session detected
+I1125 10:58:32.151283     138 server.go:5220] [RemoteControl] RemoteControlEnabled value: false
+I1125 10:58:32.151294     138 server.go:6369] [RemoteControl] Session toggle is off, staying disconnected
+I1125 10:58:32.151302     138 server.go:6047] [RemoteControl] Resolved proxyServerURL: ""
+I1125 10:58:32.151316     154 keyring.go:64] keyringAuth: loaded token, expiry=2026-11-25 11:23:27.272467195 -0800 PST expired=false
+I1125 10:58:32.151344       1 auth.go:157] ChainedAuth: authenticated via keyring (effective: keyring)
+I1125 10:58:32.151353       1 server_oauth.go:221] applyAuthResult: email=nathan.reichlin@gmail.com, authMethod=consumer, quotaProject=
+I1125 10:58:32.151367       1 server_oauth.go:226] OAuth: authenticated successfully as nathan.reichlin@gmail.com
+I1125 10:58:32.151374       1 server_oauth.go:235] b.codeAssistClient.AuthProvider (0x200e2054b1d0) is same as b.cliAuth (0x200e2054b1d0)
+I1125 10:58:32.151373     138 profiler.go:231] Continuous pprof profiling is disabled.
+I1125 10:58:32.151392     194 manager.go:98] Migration [MIGRATION_ID_SANITY_CHECK_PROJECT_URIS] is enabled
+I1125 10:58:32.151538     194 manager.go:107] Migration [MIGRATION_ID_SANITY_CHECK_PROJECT_URIS] already has status MIGRATION_STATUS_COMPLETED, skipping
+I1125 10:58:32.151554     194 manager.go:98] Migration [MIGRATION_ID_PLUGIN_ENABLEMENT] is enabled
+I1125 10:58:32.151665     194 manager.go:107] Migration [MIGRATION_ID_PLUGIN_ENABLEMENT] already has status MIGRATION_STATUS_COMPLETED, skipping
+I1125 10:58:32.151675     194 manager.go:98] Migration [MIGRATION_ID_BUILTIN_SIDECARS_TO_PLUGINS] is enabled
+I1125 10:58:32.151781     194 manager.go:107] Migration [MIGRATION_ID_BUILTIN_SIDECARS_TO_PLUGINS] already has status MIGRATION_STATUS_COMPLETED, skipping
+I1125 10:58:32.151798     194 manager.go:95] Migration [MIGRATION_ID_LIN_BUILTIN_TO_MARKETPLACE] is disabled, skipping entirely
+I1125 10:58:32.151807     194 manager.go:95] Migration [MIGRATION_ID_ADOPT_BWG_INSTALLS] is disabled, skipping entirely
+I1125 10:58:32.151838     194 manager.go:95] Migration [MIGRATION_ID_GDRIVE_BUILTIN_PLUGIN] is disabled, skipping entirely
+I1125 10:58:32.151845     194 manager.go:98] Migration [MIGRATION_ID_RESET_MAGIC_WORKSPACE_VCS] is enabled
+I1125 10:58:32.151951     194 manager.go:107] Migration [MIGRATION_ID_RESET_MAGIC_WORKSPACE_VCS] already has status MIGRATION_STATUS_COMPLETED, skipping
+I1125 10:58:32.151965     194 manager.go:95] Migration [MIGRATION_ID_SPLIT_SCIENCE_PLUGIN] is disabled, skipping entirely
+W1125 10:58:32.152887     211 cache.go:201] Failed to refresh cache in background: admin controls not applicable
+W1125 10:58:32.152931     218 cache.go:201] Failed to refresh cache in background: admin controls not applicable
+I1125 10:58:32.153362     171 quota_manager.go:68] doRefreshQuota: starting reload (force=true)
+E1125 10:58:32.166012     166 server.go:3378] Failed to read conversations directory /home/agent/.gemini/antigravity/conversations: open /home/agent/.gemini/antigravity/conversations: no such file or directory
+I1125 10:58:32.166082     166 server.go:3243] ListConversations: cache miss for 19 conversations, loading 19 in parallel, deferring 0
+E1125 10:58:32.212319     166 server_cache.go:333] failed to write conversation cache: open /home/agent/.gemini/antigravity-cli/cache/conversation_metadata.json.30176699-edee-4dae-847e-c45e0368b44c.tmp: permission denied
+I1125 10:58:32.212504     166 server.go:3264] ListConversations returning 134 summaries
+I1125 10:58:32.364280     124 reconcile_summaries.go:94] [Summaries] reconcile checked 138 conversations, restored 22, cached 116, skipped 0, dropped 0, cancelled false in 212ms (resident: 0 -> 0)
+I1125 10:58:32.558584       1 http_helpers.go:787] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist Trace: 0xfbe036d3a5944c14
+I1125 10:58:32.634882     288 store_client.go:714] summary store: starting background reconciliation (trigger=startup)
+E1125 10:58:32.636317     288 summary_store.go:280] summary store open failed (corrupt_on_open), recreating: summary_store: open write db: attempt to write a readonly database
+E1125 10:58:32.636813     288 summary_store.go:285] summary store recreate failed: summary_store: open write db: attempt to write a readonly database
+E1125 10:58:32.636932     288 store_client.go:754] summary store: cannot reopen for reconciliation
+I1125 10:58:32.685702       1 http_helpers.go:787] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels Trace: 0x61218b97fe964196
+I1125 10:58:32.727724       1 model_config_manager.go:375] Propagating selected model override to backend: label="Gemini 4 Neon (High)"
+I1125 10:58:32.731481     172 experiment_manager.go:66] Starting experiment refresh after login
+I1125 10:58:32.733122     358 server.go:4794] Language server shutting down
+I1125 10:58:32.733830     172 server.go:6369] [RemoteControl] Session toggle is off, staying disconnected
+I1125 10:58:32.733848     172 server.go:6047] [RemoteControl] Resolved proxyServerURL: ""
+I1125 10:58:32.733858     172 experiment_manager.go:70] Experiments refreshed after login
+I1125 10:58:32.733937     363 manager.go:1701] Reloading system slash commands
+I1125 10:58:32.736148     175 manager.go:1796] SetCycleMode called: auto
+I1125 10:58:32.736213     358 server.go:4834] Waiting for migrations to complete to prevent partial migration state...
+W1125 10:58:32.736384     175 store.go:31] Terminal sandbox unavailable: AppArmor restricts unprivileged user namespaces (kernel.apparmor_restrict_unprivileged_userns = 1; fix: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 or add an AppArmor profile granting userns)
+I1125 10:58:32.736397     175 manager.go:1800] auto mode is unavailable because the terminal sandbox is unavailable, falling back to default
+E1125 10:58:32.738246      66 errorreport.go:282] [Hub Summaries] failed to write summaries file in persist: open /home/agent/.gemini/antigravity-cli/jetbox_summaries_proto.pb.c0724ecc-4547-4b0d-a531-e5aec903b958.tmp: permission denied
+E1125 10:58:32.738804      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738833      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738867      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738872      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738876      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738880      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738884      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738888      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738892      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738895      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738899      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738903      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738906      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738910      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738914      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738917      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738921      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738925      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738929      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738932      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738936      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738940      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738944      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738947      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738951      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738954      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738958      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738961      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738975      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738978      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738982      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738985      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738989      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738992      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.738996      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.739001      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.739005      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.739009      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.739013      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.739017      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.739021      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.739024      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.739027      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.739031      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.739035      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.739039      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.739042      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.739045      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.739049      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.739052      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.739056      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.739060      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.739063      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.739067      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.739070      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.739073      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.739077      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.739081      79 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:32.740307      79 file_watcher.go:194] skipping empty or temp file: 
+I1125 10:58:32.765031     171 quota_manager.go:68] doRefreshQuota: starting reload (force=true)

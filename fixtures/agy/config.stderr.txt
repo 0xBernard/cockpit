@@ -1,0 +1,527 @@
+ERROR: logging before google.Init: E1125 10:58:33.294190       1 main.go:788] Failed to redirect output for CLI: creating log file: opening log file: open /home/agent/.gemini/antigravity-cli/log/cli-20261125_105833.log: permission denied
+I1125 10:58:33.294691      20 server.go:2781] Starting language server process with pid 3864228
+E1125 10:58:33.295163      20 server.go:2671] Failed to initialize crash reporter: failed to setup crash output: open /home/agent/.gemini/antigravity-cli/crashes/crash_3864228_36ee4045-c44a-472d-8af9-6a7a1452dc99.log: permission denied
+I1125 10:58:33.295197      20 workflow_python.go:21] run_workflow Python: interpreter "", embedded true
+I1125 10:58:33.298584      20 server.go:2840] Language server version: 1.5.17
+I1125 10:58:33.298615      20 server.go:1313] Language server will attempt to listen on host localhost
+I1125 10:58:33.299751      20 server.go:1328] Language server listening on random port at 42455 for HTTPS (gRPC)
+I1125 10:58:33.300005      20 server.go:1336] Language server listening on random port at 42911 for HTTP
+I1125 10:58:33.303055      67 model_configs.go:230] Auth mode is unspecified, skipping fetchAvailableModels and returning empty response
+W1125 10:58:33.303321      68 crashreporter.go:147] No active crash reporter, cannot upload previous crashes
+W1125 10:58:33.305500      29 cache.go:169] Cache(loadCodeAssistResponse): Singleflight refresh failed: error getting token source: You are not logged into Antigravity.
+W1125 10:58:33.305617      29 cache.go:169] Cache(userInfo): Singleflight refresh failed: failed to get load code assist response: error getting token source: You are not logged into Antigravity.
+E1125 10:58:33.306384      67 errorreport.go:282] Failed to poll ListExperiments: error getting token source: You are not logged into Antigravity.
+E1125 10:58:33.306720      20 summary_store.go:280] summary store open failed (corrupt_on_open), recreating: summary_store: open write db: attempt to write a readonly database
+E1125 10:58:33.307093      20 summary_store.go:285] summary store recreate failed: summary_store: open write db: attempt to write a readonly database
+I1125 10:58:33.313979      73 store_client.go:714] summary store: starting background reconciliation (trigger=startup)
+I1125 10:58:33.318448      20 auth_store.go:199] Using file-based secret storage at /tmp/cockpit-probe-tgun4h_z/xdg_config_home/antigravity/plugin-secrets.json
+I1125 10:58:33.318504      20 auth_store.go:199] Using file-based secret storage at /tmp/cockpit-probe-tgun4h_z/xdg_config_home/antigravity/plugin-secrets.json
+W1125 10:58:33.319310     120 cache.go:169] Cache(peopleInfo): Singleflight refresh failed: error getting token source: You are not logged into Antigravity.
+E1125 10:58:33.319436     120 errorreport.go:282] error getting token source: You are not logged into Antigravity.
+W1125 10:58:33.320476      20 defaults.go:712] failed to get cs path: cs path /usr/bin/cs invalid
+I1125 10:58:33.320548      20 manager.go:162] Creating trajectory store manager with proto store and SQLite store
+E1125 10:58:33.323446      73 summary_store.go:280] summary store open failed (corrupt_on_open), recreating: summary_store: open write db: attempt to write a readonly database
+E1125 10:58:33.323881      73 summary_store.go:285] summary store recreate failed: summary_store: open write db: attempt to write a readonly database
+E1125 10:58:33.323912      73 store_client.go:754] summary store: cannot reopen for reconciliation
+I1125 10:58:33.332538     149 manager.go:98] Migration [MIGRATION_ID_SANITY_CHECK_PROJECT_URIS] is enabled
+I1125 10:58:33.332861     149 manager.go:107] Migration [MIGRATION_ID_SANITY_CHECK_PROJECT_URIS] already has status MIGRATION_STATUS_COMPLETED, skipping
+I1125 10:58:33.332886     149 manager.go:98] Migration [MIGRATION_ID_PLUGIN_ENABLEMENT] is enabled
+I1125 10:58:33.333054     149 manager.go:107] Migration [MIGRATION_ID_PLUGIN_ENABLEMENT] already has status MIGRATION_STATUS_COMPLETED, skipping
+I1125 10:58:33.333073     149 manager.go:98] Migration [MIGRATION_ID_BUILTIN_SIDECARS_TO_PLUGINS] is enabled
+I1125 10:58:33.333234     149 manager.go:107] Migration [MIGRATION_ID_BUILTIN_SIDECARS_TO_PLUGINS] already has status MIGRATION_STATUS_COMPLETED, skipping
+I1125 10:58:33.333266     149 manager.go:95] Migration [MIGRATION_ID_LIN_BUILTIN_TO_MARKETPLACE] is disabled, skipping entirely
+I1125 10:58:33.333277     149 manager.go:95] Migration [MIGRATION_ID_ADOPT_BWG_INSTALLS] is disabled, skipping entirely
+I1125 10:58:33.333313     149 manager.go:95] Migration [MIGRATION_ID_GDRIVE_BUILTIN_PLUGIN] is disabled, skipping entirely
+I1125 10:58:33.333332     149 manager.go:98] Migration [MIGRATION_ID_RESET_MAGIC_WORKSPACE_VCS] is enabled
+I1125 10:58:33.333518     149 manager.go:107] Migration [MIGRATION_ID_RESET_MAGIC_WORKSPACE_VCS] already has status MIGRATION_STATUS_COMPLETED, skipping
+I1125 10:58:33.333545     149 manager.go:95] Migration [MIGRATION_ID_SPLIT_SCIENCE_PLUGIN] is disabled, skipping entirely
+I1125 10:58:33.442441      42 server.go:5182] Auth succeeded, refreshing features and managers
+I1125 10:58:33.442471      20 server.go:4258] initialized server successfully in 147.485334ms
+W1125 10:58:33.442766      54 cache.go:169] Cache(loadCodeAssistResponse): Singleflight refresh failed: error getting token source: You are not logged into Antigravity.
+E1125 10:58:33.442812      54 errorreport.go:282] error getting token source: You are not logged into Antigravity.
+W1125 10:58:33.443004      53 rpcs_plugin_auth.go:110] Not reloading plugin MCP servers: cannot get the signed-in user: error getting token source: You are not logged into Antigravity.
+E1125 10:58:33.443152      42 errorreport.go:282] Failed to poll ListExperiments: error getting token source: You are not logged into Antigravity.
+W1125 10:58:33.443158       1 auto_updater.go:312] Directory /home/agent/.local/bin is not fully accessible (readable: true, writable: false), skipping update
+I1125 10:58:33.443242       1 common.go:194] Launching CLI mode
+E1125 10:58:33.443262       1 launchsteps.go:108] Failed to resolve GeminiDir ".gemini": .gemini must be an absolute path: path is not absolute, falling back to default
+I1125 10:58:33.443275      42 server.go:5201] State refresh took 0ms
+I1125 10:58:33.443280       1 common.go:215] CLI app data directory: /home/agent/.gemini/antigravity-cli
+I1125 10:58:33.443306       1 server.go:315] Creating CLI server backend: product=antigravity workspaceDirs=[/tmp/cockpit-probe-tgun4h_z] appDataDir=/home/agent/.gemini/antigravity-cli languageServer=true codeAssist=true
+I1125 10:58:33.443347      42 server.go:5217] [RemoteControl] Subscription callback triggered.
+I1125 10:58:33.443438       1 auth_provider.go:1146] [AuthProvider] SetEnableBusinessLogin called with enable: true
+E1125 10:58:33.443978       1 summary_store.go:280] summary store open failed (corrupt_on_open), recreating: summary_store: open write db: attempt to write a readonly database
+E1125 10:58:33.444341       1 summary_store.go:285] summary store recreate failed: summary_store: open write db: attempt to write a readonly database
+I1125 10:58:33.444852       1 server.go:2366] Backend project ID updated dynamically to: default-cli-project
+I1125 10:58:33.444886       1 analytics.go:249] CLI startup completed (took 152.069106ms, phases [main_entered=1ms ls_start=1ms ls_ready=150ms launch_cli=150ms backend_created=151ms project_resolved=152ms])
+I1125 10:58:33.444977       1 printmode.go:209] Print mode: starting (promptLength=7, model="", conversationID="")
+I1125 10:58:33.444998       1 manager.go:610] Initializing CLI store manager for workspace /tmp/cockpit-probe-tgun4h_z
+I1125 10:58:33.445259      42 server.go:5220] [RemoteControl] RemoteControlEnabled value: false
+I1125 10:58:33.445278      42 server.go:6369] [RemoteControl] Session toggle is off, staying disconnected
+I1125 10:58:33.445286      42 server.go:6047] [RemoteControl] Resolved proxyServerURL: ""
+I1125 10:58:33.445406      42 profiler.go:231] Continuous pprof profiling is disabled.
+I1125 10:58:33.445443     171 manager.go:98] Migration [MIGRATION_ID_SANITY_CHECK_PROJECT_URIS] is enabled
+I1125 10:58:33.445515       1 cli_setting_manager.go:164] applyUserSettings: no shared config permissions from /home/agent/.gemini/config/config.json
+I1125 10:58:33.445584       1 cli_setting_manager.go:98] CLI settings initialized: permissions=<nil>, toolPermission=request-review
+I1125 10:58:33.445595     171 manager.go:107] Migration [MIGRATION_ID_SANITY_CHECK_PROJECT_URIS] already has status MIGRATION_STATUS_COMPLETED, skipping
+I1125 10:58:33.445613     171 manager.go:98] Migration [MIGRATION_ID_PLUGIN_ENABLEMENT] is enabled
+I1125 10:58:33.445723     171 manager.go:107] Migration [MIGRATION_ID_PLUGIN_ENABLEMENT] already has status MIGRATION_STATUS_COMPLETED, skipping
+I1125 10:58:33.445735     171 manager.go:98] Migration [MIGRATION_ID_BUILTIN_SIDECARS_TO_PLUGINS] is enabled
+I1125 10:58:33.445831     171 manager.go:107] Migration [MIGRATION_ID_BUILTIN_SIDECARS_TO_PLUGINS] already has status MIGRATION_STATUS_COMPLETED, skipping
+I1125 10:58:33.445846     171 manager.go:95] Migration [MIGRATION_ID_LIN_BUILTIN_TO_MARKETPLACE] is disabled, skipping entirely
+I1125 10:58:33.445854     171 manager.go:95] Migration [MIGRATION_ID_ADOPT_BWG_INSTALLS] is disabled, skipping entirely
+I1125 10:58:33.445883     171 manager.go:95] Migration [MIGRATION_ID_GDRIVE_BUILTIN_PLUGIN] is disabled, skipping entirely
+I1125 10:58:33.445891     171 manager.go:98] Migration [MIGRATION_ID_RESET_MAGIC_WORKSPACE_VCS] is enabled
+I1125 10:58:33.445985     171 manager.go:107] Migration [MIGRATION_ID_RESET_MAGIC_WORKSPACE_VCS] already has status MIGRATION_STATUS_COMPLETED, skipping
+I1125 10:58:33.446000     171 manager.go:95] Migration [MIGRATION_ID_SPLIT_SCIENCE_PLUGIN] is disabled, skipping entirely
+I1125 10:58:33.446308       1 hooks_manager.go:54] loaded 0 named hooks from 0 hooks.json file(s)
+I1125 10:58:33.446335       1 manager.go:794] CLI store manager initialized successfully
+E1125 10:58:33.447183       1 errorreport.go:282] Failed to save trajectory for workspace file:///tmp/cockpit-probe-tgun4h_z: open /home/agent/.gemini/antigravity-cli/implicit/ca704b50-8ae2-4ec7-a2df-cbebff092c3e.b3e52224-a07d-4428-8b65-53aa3f190ffd.tmp: permission denied
+I1125 10:58:33.447536     208 manager.go:1745] Reloading system slash commands and skills
+I1125 10:58:33.447550     208 manager.go:1701] Reloading system slash commands
+I1125 10:58:33.447603     208 manager.go:1710] Slash commands unchanged, skipping update
+I1125 10:58:33.447962       1 hooks_manager.go:54] loaded 0 named hooks from 0 hooks.json file(s)
+I1125 10:58:33.448011       1 printmode.go:410] Print mode: not authenticated, trying silent auth
+I1125 10:58:33.448064     232 composite_token_storage.go:135] Using file-based token storage because SSH session detected
+I1125 10:58:33.448315     232 keyring.go:64] keyringAuth: loaded token, expiry=2026-11-25 11:23:27.272467195 -0800 PST expired=false
+I1125 10:58:33.448344       1 auth.go:157] ChainedAuth: authenticated via keyring (effective: keyring)
+I1125 10:58:33.448360       1 server_oauth.go:221] applyAuthResult: email=nathan.reichlin@gmail.com, authMethod=consumer, quotaProject=
+I1125 10:58:33.448375       1 server_oauth.go:226] OAuth: authenticated successfully as nathan.reichlin@gmail.com
+I1125 10:58:33.448382       1 server_oauth.go:235] b.codeAssistClient.AuthProvider (0xcaf97fec1e0) is same as b.cliAuth (0xcaf97fec1e0)
+W1125 10:58:33.449290     259 cache.go:201] Failed to refresh cache in background: admin controls not applicable
+W1125 10:58:33.449339     266 cache.go:201] Failed to refresh cache in background: admin controls not applicable
+I1125 10:58:33.600793     165 reconcile_summaries.go:94] [Summaries] reconcile checked 138 conversations, restored 22, cached 116, skipped 0, dropped 0, cancelled false in 155ms (resident: 0 -> 0)
+I1125 10:58:33.810335       1 http_helpers.go:787] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist Trace: 0x9015c62523a2a364
+I1125 10:58:33.879665     375 store_client.go:714] summary store: starting background reconciliation (trigger=startup)
+E1125 10:58:33.880815     375 summary_store.go:280] summary store open failed (corrupt_on_open), recreating: summary_store: open write db: attempt to write a readonly database
+E1125 10:58:33.883242     375 summary_store.go:285] summary store recreate failed: summary_store: open write db: attempt to write a readonly database
+E1125 10:58:33.883387     375 store_client.go:754] summary store: cannot reopen for reconciliation
+I1125 10:58:33.965314       1 http_helpers.go:787] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels Trace: 0x23c4ba60f15e0a1c
+I1125 10:58:34.000568       1 model_config_manager.go:375] Propagating selected model override to backend: label="Gemini 4 Neon (High)"
+I1125 10:58:34.000646       1 printmode.go:412] Print mode: silent auth succeeded
+I1125 10:58:34.000692     179 quota_manager.go:68] doRefreshQuota: starting reload (force=true)
+I1125 10:58:34.000745     180 experiment_manager.go:66] Starting experiment refresh after login
+I1125 10:58:34.128438     364 code_assist_client.go:586] CCPA routed this account to AICode; serving AICode FetchConfig flags after 127.63155ms
+I1125 10:58:34.132716     180 http_helpers.go:108] UseAICodeMendel routing switch changed: false -> true
+I1125 10:58:34.132997     180 server.go:5888] [RemoteControl] Mendel flags changed (remote-control-setting-enabled=true, remote-control-proxy-server-url="jetski-webchannel.googleapis.com:443", enable-desktop-remote-control-federation=false, remote-control-webrtc-mesh=false), re-evaluating the connection
+I1125 10:58:34.133366     180 server.go:6369] [RemoteControl] Session toggle is off, staying disconnected
+I1125 10:58:34.133380     180 server.go:6047] [RemoteControl] Resolved proxyServerURL: ""
+I1125 10:58:34.133389     180 experiment_manager.go:70] Experiments refreshed after login
+I1125 10:58:34.133973     183 manager.go:1796] SetCycleMode called: auto
+I1125 10:58:34.133973     421 manager.go:1701] Reloading system slash commands
+W1125 10:58:34.134177     183 store.go:31] Terminal sandbox unavailable: AppArmor restricts unprivileged user namespaces (kernel.apparmor_restrict_unprivileged_userns = 1; fix: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 or add an AppArmor profile granting userns)
+I1125 10:58:34.134189     183 manager.go:1800] auto mode is unavailable because the terminal sandbox is unavailable, falling back to default
+I1125 10:58:34.134725     384 server.go:6369] [RemoteControl] Session toggle is off, staying disconnected
+I1125 10:58:34.134745     384 server.go:6047] [RemoteControl] Resolved proxyServerURL: ""
+I1125 10:58:34.270834     380 http_helpers.go:787] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist Trace: 0x9b199aacc2145563
+E1125 10:58:34.318411      74 errorreport.go:282] [Hub Summaries] failed to write summaries file in persist: open /home/agent/.gemini/antigravity-cli/jetbox_summaries_proto.pb.4dbebe27-7f02-40d7-85ab-ff6583cfa2e8.tmp: permission denied
+I1125 10:58:34.541033     380 http_helpers.go:787] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist Trace: 0x154d68a6c012a285
+I1125 10:58:34.574475     380 model_config_manager.go:375] Propagating selected model override to backend: label="Gemini 4 Neon (High)"
+I1125 10:58:34.575667     442 model_config_manager.go:375] Propagating selected model override to backend: label="Gemini 4 Neon (High)"
+I1125 10:58:34.575918     179 quota_manager.go:68] doRefreshQuota: starting reload (force=true)
+I1125 10:58:34.576228     180 experiment_manager.go:66] Starting experiment refresh after login
+I1125 10:58:34.579836     180 server.go:6369] [RemoteControl] Session toggle is off, staying disconnected
+I1125 10:58:34.579918     180 server.go:6047] [RemoteControl] Resolved proxyServerURL: ""
+I1125 10:58:34.579962     180 experiment_manager.go:70] Experiments refreshed after login
+I1125 10:58:34.580501     506 manager.go:1701] Reloading system slash commands
+I1125 10:58:34.601271       1 printmode.go:332] Print mode: running slash command /config
+I1125 10:58:34.601797       1 manager.go:1008] CLI store manager shutting down
+W1125 10:58:34.602070     179 cache.go:169] Cache(retrieveUserQuotaSummary): Singleflight refresh failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary": context canceled
+I1125 10:58:34.602200     445 server.go:4794] Language server shutting down
+I1125 10:58:34.602230     445 server.go:4834] Waiting for migrations to complete to prevent partial migration state...
+E1125 10:58:34.602362     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602391     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602398     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602402     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602407     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602411     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602415     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602419     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602423     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602427     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602431     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602434     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602438     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602442     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602446     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602450     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602454     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602458     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602475     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602479     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602483     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602487     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602491     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602495     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602499     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602502     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602506     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602510     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602513     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602517     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602521     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602525     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602529     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602533     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602537     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602541     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602545     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602548     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602552     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602556     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602560     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602564     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602568     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602572     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602575     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602580     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602585     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602589     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602593     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602597     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602615     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602626     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602630     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602633     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602637     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602640     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602644     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602647     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602650     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602654     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602657     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602662     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602666     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602669     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602672     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602676     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602679     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602683     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602686     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602690     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602693     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602696     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602700     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602703     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602707     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602710     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602713     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602716     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602719     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602723     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602726     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602730     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602733     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602737     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602748     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602758     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602762     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602765     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602769     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602772     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602776     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602779     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602783     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602786     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602790     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602795     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602798     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602802     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602805     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602809     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602812     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602816     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602819     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602823     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602826     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602829     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602833     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602836     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602840     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602843     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602847     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602850     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602854     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602857     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602861     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602864     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602868     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602878     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602882     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602885     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602889     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602892     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602896     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602899     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602903     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602907     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602910     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602914     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602918     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602921     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602925     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602928     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602932     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602935     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602939     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602942     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602946     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602950     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602954     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602958     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602961     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602965     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602968     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602972     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602975     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602980     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602983     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602987     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602991     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.602994     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603004     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603008     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603012     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603015     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603019     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603022     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603033     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603037     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603041     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603044     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603047     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603051     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603054     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603058     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603062     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603066     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603070     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603073     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603077     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603103     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603109     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603113     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603116     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603119     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603123     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603127     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603130     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603133     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603137     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603140     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603143     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603147     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603150     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603160     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603164     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603167     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603170     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603174     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603177     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603181     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603184     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603188     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603191     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603195     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603198     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603203     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603206     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603210     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603213     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603217     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603221     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603224     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603227     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603231     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603234     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603238     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603241     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603245     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603249     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603252     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603255     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603259     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603262     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603266     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603269     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603273     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603281     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603284     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603288     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603292     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603295     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603299     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603302     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603305     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603309     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603312     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603316     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603319     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603322     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603326     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603329     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603332     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603336     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603339     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603343     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603346     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603349     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603353     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603356     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603359     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603363     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603366     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603369     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603373     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603376     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603381     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603384     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603387     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603391     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603395     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603399     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603402     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603406     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603410     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603414     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603417     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603421     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603424     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603428     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603431     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603434     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603438     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603441     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603444     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603448     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603451     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603456     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603459     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603463     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603466     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603469     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603473     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603476     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603479     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603483     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603486     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603490     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603493     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603496     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603500     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603503     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603506     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603511     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603515     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603518     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603522     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603525     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603529     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603532     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603536     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603539     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603543     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603546     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603550     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603553     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603558     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603561     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603565     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603569     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603573     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603591     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603595     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603599     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603603     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603607     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603611     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603616     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603620     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603623     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603627     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603631     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603635     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603639     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603644     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603649     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603660     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603664     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603668     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603672     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603676     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603680     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603684     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603688     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603692     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603696     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603700     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603704     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603709     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603713     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603717     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603721     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603725     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603729     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603733     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603737     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603741     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603745     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603751     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603755     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603759     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603763     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603768     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603772     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603776     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603780     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603786     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603790     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603794     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603799     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603804     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603808     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603812     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603816     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603820     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603824     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603828     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603832     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603836     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603840     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603845     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603850     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603855     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603859     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603862     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603866     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603869     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603873     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603877     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603882     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603886     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603890     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603894     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603899     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603904     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603908     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603912     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603916     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603921     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603926     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603930     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603933     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603938     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603942     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603946     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603950     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603954     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603957     134 file_watcher.go:194] skipping empty or temp file: 
+W1125 10:58:34.603939     444 cache.go:201] Failed to refresh cache in background: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary": context canceled
+E1125 10:58:34.603961     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603966     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603970     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603975     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603980     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603984     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603990     134 file_watcher.go:194] skipping empty or temp file: 
+E1125 10:58:34.603995     134 file_watcher.go:194] skipping empty or temp file: 
+I1125 10:58:34.617854     506 manager.go:1710] Slash commands unchanged, skipping update
