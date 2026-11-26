@@ -50,6 +50,11 @@
                   <p class="mt-0.5 text-[0.7rem] text-[var(--text-muted)]">
                     {provider.health.version ?? '—'} · {formatRelativeTime(provider.health.checked_at)}
                   </p>
+                  {#if provider.health.message}
+                    <p class="font-mono-code mt-0.5 truncate text-[0.64rem] text-[var(--text-muted)]" title={provider.health.message}>
+                      {provider.health.message}
+                    </p>
+                  {/if}
                 </div>
               </div>
 

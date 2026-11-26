@@ -4,7 +4,7 @@ use tokio::sync::{mpsc, watch};
 
 macro_rules! identifier {
     ($name:ident) => {
-        #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
         #[serde(transparent)]
         pub struct $name(pub String);
     };
@@ -97,6 +97,16 @@ pub enum TurnEvent {
     TurnError { code: String, message: String, retryable: bool },
 }
 
+#[derive(Clone)]
+pub struct CancelToken {
+    cancel_tx: watch::Sender<bool>,
+}
+impl CancelToken {
+    pub fn cancel(&self) {
+        self.cancel_tx.send_replace(true);
+    }
+}
+
 /// The cancellation signal is durable even if cancellation precedes polling.
 /// Phase 1 adapters must observe it and own process-group/HTTP abort cleanup.
 pub struct TurnHandle {
@@ -110,6 +120,9 @@ impl TurnHandle {
         (Self { events, cancel_tx }, events_tx, cancel_rx)
     }
     pub fn cancel(&self) { self.cancel_tx.send_replace(true); }
+    pub fn cancel_token(&self) -> CancelToken {
+        CancelToken { cancel_tx: self.cancel_tx.clone() }
+    }
 }
 impl Drop for TurnHandle {
     fn drop(&mut self) { self.cancel(); }

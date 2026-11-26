@@ -15,7 +15,10 @@
 
   onMount(() => {
     cockpit.initTheme();
-    void cockpit.refreshQuotas();
+    let cleanupDesktop: (() => void) | undefined;
+    void cockpit.initDesktop().then((fn) => {
+      cleanupDesktop = fn;
+    });
 
     const onKeydown = (e: KeyboardEvent) => {
       const mod = e.ctrlKey || e.metaKey;
@@ -65,7 +68,10 @@
     };
 
     window.addEventListener('keydown', onKeydown);
-    return () => window.removeEventListener('keydown', onKeydown);
+    return () => {
+      window.removeEventListener('keydown', onKeydown);
+      cleanupDesktop?.();
+    };
   });
 </script>
 

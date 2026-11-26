@@ -1,9 +1,14 @@
-//! Phase 0 contracts, observed wire-format parsers, and local persistence skeleton.
-//! No provider processes or HTTP services are started by this crate.
+//! Cockpit core engine: typed backend contracts, CLI adapters, SQLite persistence,
+//! wire-format parsers, configuration loader, and provider quota normalization.
+pub mod adapters;
 pub mod backend;
 pub mod config;
 pub mod migrations;
 pub mod parsers;
 pub mod quota;
+pub mod store;
+
+pub use adapters::BackendRegistry;
 pub use backend::*;
 pub use quota::{ProviderQuota, QuotaStatus, QuotaWindow, QuotaWindowKind};
+pub use store::CockpitDb;
