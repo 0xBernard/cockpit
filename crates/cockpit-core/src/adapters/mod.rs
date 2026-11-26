@@ -1,4 +1,5 @@
 pub mod agy;
+pub mod agy_acp;
 pub mod codex;
 pub mod opencode;
 
@@ -61,6 +62,11 @@ impl Default for BackendRegistry {
 
 pub fn build_backend_for_config(provider_id: &str, cfg: &ProviderConfig) -> Option<Arc<dyn Backend>> {
     match cfg.transport.as_str() {
+        "agy_acp" => Some(Arc::new(agy_acp::AgyAcpAdapter::new(
+            provider_id.to_string(),
+            cfg.binary.clone().unwrap_or_else(|| PathBuf::from("agy")),
+            cfg.default_effort.clone(),
+        ))),
         "agy_cli" => Some(Arc::new(agy::AgyCliAdapter::new(
             provider_id.to_string(),
             cfg.binary.clone().unwrap_or_else(|| PathBuf::from("agy")),

@@ -1,7 +1,7 @@
 # Copy to ~/.config/cockpit/config.toml when real adapters are implemented.
 # Phase 0 only defines the loader; the mock desktop does not load this file.
 [providers.gemini]
-transport = "agy_cli"
+transport = "agy_acp"
 binary = "agy"
 default_effort = "high"
 

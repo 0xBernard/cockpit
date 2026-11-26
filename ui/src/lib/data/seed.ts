@@ -13,9 +13,10 @@ export const INITIAL_PROVIDERS: ProviderProfile[] = [
     id: 'gemini',
     name: 'Gemini',
     accent: 'gemini',
-    transport: 'agy_cli',
+    transport: 'agy_acp',
     available_transports: [
-      { id: 'agy_cli', label: 'agy CLI', note: 'Active' },
+      { id: 'agy_acp', label: 'agy ACP (stdio)', note: 'Active' },
+      { id: 'agy_cli', label: 'agy CLI (headless)', note: 'Fallback' },
       { id: 'gemini_direct', label: 'Direct Gemini API', note: 'Deferred', deferred: true },
       { id: 'openai_compat', label: 'OpenAI-Compatible', note: 'Deferred', deferred: true }
     ],
@@ -40,7 +41,7 @@ export const INITIAL_PROVIDERS: ProviderProfile[] = [
     models: [
       {
         provider_id: 'gemini',
-        model_id: 'gemini-4-neon-high',
+        model_id: 'gemini-4-neon',
         display_name: 'Gemini 4 Neon',
         context_window: 1_000_000,
         supports_reasoning: true,
@@ -49,7 +50,7 @@ export const INITIAL_PROVIDERS: ProviderProfile[] = [
       },
       {
         provider_id: 'gemini',
-        model_id: 'gemini-4-carbon-high',
+        model_id: 'gemini-4-carbon',
         display_name: 'Gemini 4 Carbon',
         context_window: 1_000_000,
         supports_reasoning: true,
@@ -58,7 +59,7 @@ export const INITIAL_PROVIDERS: ProviderProfile[] = [
       },
       {
         provider_id: 'gemini',
-        model_id: 'gemini-4-argon-high',
+        model_id: 'gemini-4-argon',
         display_name: 'Gemini 4 Argon',
         context_window: 1_000_000,
         supports_reasoning: true,
@@ -67,7 +68,7 @@ export const INITIAL_PROVIDERS: ProviderProfile[] = [
       },
       {
         provider_id: 'gemini',
-        model_id: 'gemini-3.8-flash-high',
+        model_id: 'gemini-3.8-flash',
         display_name: 'Gemini 3.8 Flash',
         context_window: 1_000_000,
         supports_reasoning: true,
@@ -241,7 +242,7 @@ export const INITIAL_WORKSPACES: Workspace[] = [
     root_path: 'C:\\Users\\natha\\Documents\\Codex\\2026-11-25\\i\\cockpit',
     branch: 'main',
     default_provider: 'gemini',
-    default_model: 'gemini-4-neon-high',
+    default_model: 'gemini-4-neon',
     project_md: '',
     memory_md: '',
     memory_sha256: '00000000',
@@ -269,7 +270,7 @@ export const INITIAL_SESSIONS: Session[] = [
     approval_policy: 'manual',
     title: 'New chat',
     active_provider: 'gemini',
-    active_model: 'gemini-4-neon-high',
+    active_model: 'gemini-4-neon',
     reasoning_effort: 'high',
     status: 'idle',
     created_at: nowIso,

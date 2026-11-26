@@ -106,7 +106,7 @@ function mapRustSession(s: RustSessionRecord): Session {
     approval_policy: 'manual',
     title: s.title,
     active_provider: s.active_provider ?? 'gemini',
-    active_model: s.active_model ?? 'gemini-4-neon-high',
+    active_model: s.active_model ?? 'gemini-4-neon',
     reasoning_effort: 'high',
     status: s.status === 'streaming' ? 'idle' : s.status,
     created_at: s.created_at,

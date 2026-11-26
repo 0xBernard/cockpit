@@ -34,7 +34,7 @@ impl Config {
         providers.insert(
             "gemini".into(),
             ProviderConfig {
-                transport: "agy_cli".into(),
+                transport: "agy_acp".into(),
                 binary: Some(PathBuf::from("agy")),
                 base_url: None,
                 api_key_env: None,

@@ -1,0 +1,1040 @@
+use crate::{
+    adapters::{build_command, chat_scratch_dir, resolve_binary, select_cwd},
+    Backend, BackendCapabilities, BackendFuture, BackendHealth, Mode, ModelSpec, ProviderId,
+    TurnEvent, TurnHandle, TurnRequest, UsageGranularity,
+};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    process::Stdio,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin},
+    sync::{mpsc, oneshot, Mutex},
+};
+
+struct ActiveSessionSink {
+    tx: mpsc::Sender<TurnEvent>,
+    mode: Mode,
+    saw_usage: bool,
+}
+
+struct AcpClient {
+    _child: Mutex<Child>,
+    stdin: Arc<Mutex<ChildStdin>>,
+    next_id: AtomicU64,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
+    active_turns: Arc<Mutex<HashMap<String, ActiveSessionSink>>>,
+    agent_version: Option<String>,
+    agent_name: Option<String>,
+    alive: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl AcpClient {
+    async fn spawn(resolved_binary: &PathBuf) -> Result<Arc<Self>, String> {
+        let mut cmd = build_command(resolved_binary, &["acp".into(), "--stdio".into()]);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn agy acp: {e}"))?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Missing agy acp stdin pipe".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Missing agy acp stdout pipe".to_string())?;
+
+        let stdin_arc = Arc::new(Mutex::new(stdin));
+        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let active_turns: Arc<Mutex<HashMap<String, ActiveSessionSink>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+        // Background stdout JSON-RPC router
+        {
+            let pending_bg = pending.clone();
+            let turns_bg = active_turns.clone();
+            let stdin_bg = stdin_arc.clone();
+            let alive_bg = alive.clone();
+
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                        continue;
+                    };
+
+                    let has_id = msg.get("id").is_some();
+                    let method = msg.get("method").and_then(Value::as_str);
+
+                    if has_id && method.is_none() {
+                        // JSON-RPC Response to our request
+                        if let Some(id) = msg.get("id").and_then(Value::as_u64) {
+                            let sender = pending_bg.lock().await.remove(&id);
+                            if let Some(tx) = sender {
+                                if let Some(err) = msg.get("error") {
+                                    let err_msg = err
+                                        .get("message")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("ACP error")
+                                        .to_string();
+                                    let _ = tx.send(Err(err_msg));
+                                } else {
+                                    let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
+                                }
+                            }
+                        }
+                    } else if has_id && method.is_some() {
+                        // Agent-to-client JSON-RPC request (e.g., session/request_permission)
+                        let req_id = msg["id"].clone();
+                        let method_name = method.unwrap_or("");
+                        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                        let response =
+                            handle_agent_request(method_name, &params, &turns_bg).await;
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": response,
+                        });
+                        if let Ok(mut w) = stdin_bg.try_lock() {
+                            let _ = w.write_all(format!("{reply}\n").as_bytes()).await;
+                            let _ = w.flush().await;
+                        } else {
+                            let mut w = stdin_bg.lock().await;
+                            let _ = w.write_all(format!("{reply}\n").as_bytes()).await;
+                            let _ = w.flush().await;
+                        }
+                    } else if method == Some("session/update") {
+                        if let Some(params) = msg.get("params") {
+                            if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
+                                let events = parse_acp_session_update(params);
+                                if !events.is_empty() {
+                                    let mut map = turns_bg.lock().await;
+                                    if let Some(sink) = map.get_mut(sid) {
+                                        for ev in events {
+                                            if matches!(ev, TurnEvent::UsageReport { .. }) {
+                                                sink.saw_usage = true;
+                                            }
+                                            let _ = sink.tx.send(ev).await;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Process exited — wake all pending waiters cleanly
+                alive_bg.store(false, Ordering::SeqCst);
+                let mut pend = pending_bg.lock().await;
+                for (_, tx) in pend.drain() {
+                    let _ = tx.send(Err("agy acp process exited".into()));
+                }
+            });
+        }
+
+        let mut client = AcpClient {
+            _child: Mutex::new(child),
+            stdin: stdin_arc,
+            next_id: AtomicU64::new(1),
+            pending,
+            active_turns,
+            agent_version: None,
+            agent_name: None,
+            alive,
+        };
+
+        // Perform ACP initialize handshake
+        let init_result = client
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": {
+                        "fs": { "readTextFile": false, "writeTextFile": false },
+                        "terminal": false
+                    },
+                    "clientInfo": { "name": "cockpit", "version": "0.1.0" }
+                }),
+                Duration::from_secs(12),
+            )
+            .await?;
+
+        client.agent_name = init_result
+            .get("agentInfo")
+            .and_then(|a| a.get("name"))
+            .and_then(Value::as_str)
+            .map(String::from);
+        client.agent_version = init_result
+            .get("agentInfo")
+            .and_then(|a| a.get("version"))
+            .and_then(Value::as_str)
+            .map(String::from);
+
+        Ok(Arc::new(client))
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(id, tx);
+
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params
+        });
+
+        {
+            let mut w = self.stdin.lock().await;
+            w.write_all(format!("{payload}\n").as_bytes())
+                .await
+                .map_err(|e| format!("ACP write error: {e}"))?;
+            w.flush()
+                .await
+                .map_err(|e| format!("ACP flush error: {e}"))?;
+        }
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err("ACP response channel dropped".into()),
+            Err(_) => {
+                self.pending.lock().await.remove(&id);
+                Err(format!("ACP request '{method}' timed out"))
+            }
+        }
+    }
+
+    async fn notify(&self, method: &str, params: Value) -> Result<(), String> {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params
+        });
+        let mut w = self.stdin.lock().await;
+        w.write_all(format!("{payload}\n").as_bytes())
+            .await
+            .map_err(|e| format!("ACP notify error: {e}"))?;
+        w.flush()
+            .await
+            .map_err(|e| format!("ACP flush error: {e}"))?;
+        Ok(())
+    }
+}
+
+async fn handle_agent_request(
+    method: &str,
+    params: &Value,
+    active_turns: &Arc<Mutex<HashMap<String, ActiveSessionSink>>>,
+) -> Value {
+    if method == "session/request_permission" {
+        let sid = params.get("sessionId").and_then(Value::as_str).unwrap_or("");
+        let mode = active_turns
+            .lock()
+            .await
+            .get(sid)
+            .map(|s| s.mode)
+            .unwrap_or(Mode::Chat);
+
+        let options = params
+            .get("options")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        // Chat mode denies workspace tool execution; Work mode picks allow_once / allow_always.
+        let desired = if mode == Mode::Work {
+            options
+                .iter()
+                .find(|o| {
+                    matches!(
+                        o.get("kind").and_then(Value::as_str),
+                        Some("allow_once" | "allow_always")
+                    )
+                })
+                .or_else(|| options.first())
+        } else {
+            options.iter().find(|o| {
+                matches!(
+                    o.get("kind").and_then(Value::as_str),
+                    Some("reject_once" | "reject_always")
+                )
+            })
+        };
+
+        if let Some(opt) = desired.and_then(|o| o.get("optionId").and_then(Value::as_str)) {
+            return json!({
+                "outcome": {
+                    "outcome": "selected",
+                    "optionId": opt
+                }
+            });
+        }
+        return json!({ "outcome": { "outcome": "cancelled" } });
+    }
+    json!({})
+}
+
+/// Normalizes an ACP `session/update` params payload into Cockpit's `TurnEvent` stream.
+pub fn parse_acp_session_update(params: &Value) -> Vec<TurnEvent> {
+    let mut events = Vec::new();
+    let Some(update) = params.get("update") else {
+        return events;
+    };
+    let kind = update
+        .get("sessionUpdate")
+        .or_else(|| update.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    match kind {
+        "agent_message_chunk" => {
+            if let Some(text) = extract_content_text(update.get("content")) {
+                if !text.is_empty() {
+                    events.push(TurnEvent::TextDelta { text });
+                }
+            }
+        }
+        "agent_thought_chunk" => {
+            if let Some(text) = extract_content_text(update.get("content")) {
+                if !text.is_empty() {
+                    events.push(TurnEvent::ReasoningDelta { text });
+                }
+            }
+        }
+        "tool_call" => {
+            let call_id = update
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or("acp_tool")
+                .to_string();
+            let title = update
+                .get("title")
+                .or_else(|| update.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_string();
+            let raw_kind = update.get("kind").and_then(Value::as_str).unwrap_or("");
+            let is_subagent = raw_kind.contains("subagent")
+                || title.to_ascii_lowercase().contains("subagent");
+            let args_json = update
+                .get("rawInput")
+                .cloned()
+                .unwrap_or_else(|| json!({ "title": title, "kind": raw_kind }));
+            events.push(TurnEvent::ToolCallStart {
+                call_id,
+                name: title,
+                args_json,
+                is_subagent,
+            });
+        }
+        "tool_call_update" => {
+            let status = update.get("status").and_then(Value::as_str).unwrap_or("");
+            if matches!(status, "completed" | "failed" | "error") {
+                let call_id = update
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("acp_tool")
+                    .to_string();
+                let output = update
+                    .get("rawOutput")
+                    .map(|v| {
+                        v.as_str()
+                            .map(String::from)
+                            .unwrap_or_else(|| v.to_string())
+                    })
+                    .or_else(|| extract_tool_content_text(update.get("content")))
+                    .unwrap_or_default();
+                events.push(TurnEvent::ToolCallResult {
+                    call_id,
+                    output,
+                    is_error: status != "completed",
+                    duration_ms: None,
+                });
+            }
+        }
+        "usage_update" => {
+            if let Some(usage) = parse_acp_usage(update) {
+                events.push(usage);
+            }
+        }
+        _ => {}
+    }
+
+    events
+}
+
+fn extract_content_text(content: Option<&Value>) -> Option<String> {
+    let c = content?;
+    if let Some(s) = c.as_str() {
+        return Some(s.to_string());
+    }
+    c.get("text").and_then(Value::as_str).map(String::from)
+}
+
+fn extract_tool_content_text(content: Option<&Value>) -> Option<String> {
+    let arr = content?.as_array()?;
+    let mut parts = Vec::new();
+    for item in arr {
+        if let Some(t) = item
+            .get("content")
+            .and_then(|c| c.get("text"))
+            .and_then(Value::as_str)
+            .or_else(|| item.get("text").and_then(Value::as_str))
+        {
+            parts.push(t);
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
+
+pub fn parse_acp_usage(obj: &Value) -> Option<TurnEvent> {
+    let u = obj.get("usage").unwrap_or(obj);
+    let input = u
+        .get("inputTokens")
+        .or_else(|| u.get("input_tokens"))
+        .and_then(Value::as_u64);
+    let output = u
+        .get("outputTokens")
+        .or_else(|| u.get("output_tokens"))
+        .and_then(Value::as_u64);
+    let cache_read = u
+        .get("cachedReadTokens")
+        .or_else(|| u.get("cacheReadTokens"))
+        .or_else(|| u.get("cache_read_tokens"))
+        .and_then(Value::as_u64);
+    let cache_write = u
+        .get("cachedWriteTokens")
+        .or_else(|| u.get("cacheWriteTokens"))
+        .or_else(|| u.get("cache_write_tokens"))
+        .and_then(Value::as_u64);
+    let reasoning = u
+        .get("thoughtTokens")
+        .or_else(|| u.get("thinking_tokens"))
+        .or_else(|| u.get("reasoningTokens"))
+        .and_then(Value::as_u64);
+
+    if input.is_some()
+        || output.is_some()
+        || cache_read.is_some()
+        || cache_write.is_some()
+        || reasoning.is_some()
+    {
+        Some(TurnEvent::UsageReport {
+            input,
+            output,
+            cache_read,
+            cache_write,
+            reasoning,
+            raw_json: Some(u.clone()),
+        })
+    } else {
+        None
+    }
+}
+
+/// Extracts base model ID and effort when given either a base ID (`gemini-4-neon`)
+/// or a variant ID (`gemini-4-neon-high`).
+fn split_model_and_effort(
+    model_id: &str,
+    explicit_effort: Option<&str>,
+) -> (String, Option<String>) {
+    for suffix in ["-xhigh", "-high", "-medium", "-low"] {
+        if let Some(base) = model_id.strip_suffix(suffix) {
+            let derived = suffix.trim_start_matches('-').to_string();
+            return (
+                base.to_string(),
+                explicit_effort.map(String::from).or(Some(derived)),
+            );
+        }
+    }
+    (model_id.to_string(), explicit_effort.map(String::from))
+}
+
+/// Parses clean base models from `session/new`'s `configOptions` (or falls back to `models.availableModels`).
+pub fn parse_acp_models(provider_id: &ProviderId, session_new_result: &Value) -> Vec<ModelSpec> {
+    if let Some(opts) = session_new_result
+        .get("configOptions")
+        .and_then(Value::as_array)
+    {
+        if let Some(model_opt) = opts
+            .iter()
+            .find(|o| o.get("id").and_then(Value::as_str) == Some("model"))
+        {
+            if let Some(entries) = model_opt.get("options").and_then(Value::as_array) {
+                let parsed: Vec<ModelSpec> = entries
+                    .iter()
+                    .filter_map(|e| {
+                        let id = e.get("value").and_then(Value::as_str)?;
+                        let name = e.get("name").and_then(Value::as_str).unwrap_or(id);
+                        Some(ModelSpec {
+                            provider_id: provider_id.clone(),
+                            model_id: id.to_string(),
+                            display_name: name.to_string(),
+                            context_window: Some(1_000_000),
+                            supports_reasoning: Some(true),
+                        })
+                    })
+                    .collect();
+                if !parsed.is_empty() {
+                    return parsed;
+                }
+            }
+        }
+    }
+
+    if let Some(avail) = session_new_result
+        .get("models")
+        .and_then(|m| m.get("availableModels"))
+        .and_then(Value::as_array)
+    {
+        return avail
+            .iter()
+            .filter_map(|m| {
+                let id = m.get("modelId").and_then(Value::as_str)?;
+                let name = m.get("name").and_then(Value::as_str).unwrap_or(id);
+                Some(ModelSpec {
+                    provider_id: provider_id.clone(),
+                    model_id: id.to_string(),
+                    display_name: name.to_string(),
+                    context_window: Some(1_000_000),
+                    supports_reasoning: Some(true),
+                })
+            })
+            .collect();
+    }
+
+    Vec::new()
+}
+
+pub struct AgyAcpAdapter {
+    provider_id: ProviderId,
+    binary: PathBuf,
+    default_effort: Option<String>,
+    client: Mutex<Option<Arc<AcpClient>>>,
+    cached_models: Mutex<Option<Vec<ModelSpec>>>,
+}
+
+impl AgyAcpAdapter {
+    pub fn new(provider_id: String, binary: PathBuf, default_effort: Option<String>) -> Self {
+        Self {
+            provider_id: ProviderId(provider_id),
+            binary,
+            default_effort,
+            client: Mutex::new(None),
+            cached_models: Mutex::new(None),
+        }
+    }
+
+    async fn get_client(&self) -> Result<Arc<AcpClient>, String> {
+        let mut guard = self.client.lock().await;
+        if let Some(existing) = guard.as_ref() {
+            if existing.is_alive() {
+                return Ok(existing.clone());
+            }
+        }
+        let resolved = resolve_binary(&self.binary).ok_or_else(|| {
+            format!(
+                "agy binary not found at '{}'. Install agy or configure the path in Providers.",
+                self.binary.display()
+            )
+        })?;
+        let spawned = AcpClient::spawn(&resolved).await?;
+        *guard = Some(spawned.clone());
+        Ok(spawned)
+    }
+
+    fn fallback_models(&self) -> Vec<ModelSpec> {
+        vec![
+            ModelSpec {
+                provider_id: self.provider_id.clone(),
+                model_id: "gemini-4-neon".into(),
+                display_name: "Gemini 4 Neon".into(),
+                context_window: Some(1_000_000),
+                supports_reasoning: Some(true),
+            },
+            ModelSpec {
+                provider_id: self.provider_id.clone(),
+                model_id: "gemini-4-carbon".into(),
+                display_name: "Gemini 4 Carbon".into(),
+                context_window: Some(1_000_000),
+                supports_reasoning: Some(true),
+            },
+            ModelSpec {
+                provider_id: self.provider_id.clone(),
+                model_id: "gemini-4-argon".into(),
+                display_name: "Gemini 4 Argon".into(),
+                context_window: Some(1_000_000),
+                supports_reasoning: Some(true),
+            },
+            ModelSpec {
+                provider_id: self.provider_id.clone(),
+                model_id: "gemini-3.8-flash".into(),
+                display_name: "Gemini 3.8 Flash".into(),
+                context_window: Some(1_000_000),
+                supports_reasoning: Some(true),
+            },
+        ]
+    }
+}
+
+impl Backend for AgyAcpAdapter {
+    fn id(&self) -> ProviderId {
+        self.provider_id.clone()
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            supports_resume: true,
+            supports_streaming: true,
+            supports_native_tools: true,
+            supports_mcp_injection: true,
+            supports_attachments: true,
+            supports_tool_disable: true,
+            usage_granularity: UsageGranularity::ExactTokens,
+        }
+    }
+
+    fn health_check(&self) -> BackendFuture<'_, BackendHealth> {
+        Box::pin(async move {
+            match self.get_client().await {
+                Ok(client) => {
+                    let version = match (&client.agent_name, &client.agent_version) {
+                        (Some(name), Some(ver)) => Some(format!("{name} {ver}")),
+                        (_, Some(ver)) => Some(format!("agy acp {ver}")),
+                        _ => Some("agy acp".into()),
+                    };
+                    Ok(BackendHealth {
+                        reachable: true,
+                        authenticated: Some(true),
+                        version,
+                        message: Some("agy acp --stdio (warm)".into()),
+                    })
+                }
+                Err(msg) => Ok(BackendHealth {
+                    reachable: false,
+                    authenticated: None,
+                    version: None,
+                    message: Some(msg),
+                }),
+            }
+        })
+    }
+
+    fn list_models(&self) -> BackendFuture<'_, Vec<ModelSpec>> {
+        Box::pin(async move {
+            if let Some(cached) = self.cached_models.lock().await.clone() {
+                if !cached.is_empty() {
+                    return Ok(cached);
+                }
+            }
+            if let Ok(client) = self.get_client().await {
+                let cwd = chat_scratch_dir().display().to_string();
+                if let Ok(res) = client
+                    .request(
+                        "session/new",
+                        json!({ "cwd": cwd, "mcpServers": [] }),
+                        Duration::from_secs(12),
+                    )
+                    .await
+                {
+                    let models = parse_acp_models(&self.provider_id, &res);
+                    if let Some(sid) = res.get("sessionId").and_then(Value::as_str) {
+                        let _ = client
+                            .request(
+                                "session/close",
+                                json!({ "sessionId": sid }),
+                                Duration::from_secs(5),
+                            )
+                            .await;
+                    }
+                    if !models.is_empty() {
+                        *self.cached_models.lock().await = Some(models.clone());
+                        return Ok(models);
+                    }
+                }
+            }
+            Ok(self.fallback_models())
+        })
+    }
+
+    fn send_turn(&self, req: TurnRequest) -> BackendFuture<'_, TurnHandle> {
+        Box::pin(async move {
+            let client = self.get_client().await.map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+            let default_effort = self.default_effort.clone();
+            let (handle, events_tx, mut cancel_rx) = TurnHandle::channel(128);
+
+            tokio::spawn(async move {
+                let cwd = select_cwd(req.mode, req.workspace_root.as_ref())
+                    .display()
+                    .to_string();
+
+                // 1. Resume existing ACP session or create a new one
+                let mut active_sid: Option<String> = None;
+                if let Some(existing_sid) = req.provider_session_id.as_deref() {
+                    let resumed = client
+                        .request(
+                            "session/resume",
+                            json!({ "sessionId": existing_sid, "cwd": cwd, "mcpServers": [] }),
+                            Duration::from_secs(15),
+                        )
+                        .await;
+                    if resumed.is_ok() {
+                        active_sid = Some(existing_sid.to_string());
+                    } else {
+                        let loaded = client
+                            .request(
+                                "session/load",
+                                json!({ "sessionId": existing_sid, "cwd": cwd, "mcpServers": [] }),
+                                Duration::from_secs(15),
+                            )
+                            .await;
+                        if loaded.is_ok() {
+                            active_sid = Some(existing_sid.to_string());
+                        } else {
+                            let _ = events_tx
+                                .send(TurnEvent::Warning {
+                                    code: "stale_acp_session".into(),
+                                    message: "Previous ACP session expired; started a fresh binding."
+                                        .into(),
+                                })
+                                .await;
+                        }
+                    }
+                }
+
+                let sid = match active_sid {
+                    Some(s) => s,
+                    None => match client
+                        .request(
+                            "session/new",
+                            json!({ "cwd": cwd, "mcpServers": [] }),
+                            Duration::from_secs(15),
+                        )
+                        .await
+                    {
+                        Ok(res) => match res.get("sessionId").and_then(Value::as_str) {
+                            Some(s) if !s.is_empty() => {
+                                let _ = events_tx
+                                    .send(TurnEvent::SessionBound {
+                                        provider_session_id: s.to_string(),
+                                    })
+                                    .await;
+                                s.to_string()
+                            }
+                            _ => {
+                                let _ = events_tx
+                                    .send(TurnEvent::TurnError {
+                                        code: "acp_no_session_id".into(),
+                                        message: "ACP session/new returned no sessionId".into(),
+                                        retryable: false,
+                                    })
+                                    .await;
+                                return;
+                            }
+                        },
+                        Err(err) => {
+                            let _ = events_tx
+                                .send(TurnEvent::TurnError {
+                                    code: "acp_session_error".into(),
+                                    message: err,
+                                    retryable: true,
+                                })
+                                .await;
+                            return;
+                        }
+                    },
+                };
+
+                // 2. Apply selected model & thinking level without touching Antigravity's system prompt/tools
+                if !req.model_id.is_empty() {
+                    let (base_model, effort) = split_model_and_effort(
+                        &req.model_id,
+                        req.reasoning_effort
+                            .as_deref()
+                            .or(default_effort.as_deref()),
+                    );
+                    let set_model = client
+                        .request(
+                            "session/set_config_option",
+                            json!({ "sessionId": sid, "configId": "model", "value": base_model }),
+                            Duration::from_secs(8),
+                        )
+                        .await;
+                    if set_model.is_err() {
+                        let _ = client
+                            .request(
+                                "session/set_model",
+                                json!({ "sessionId": sid, "modelId": req.model_id }),
+                                Duration::from_secs(8),
+                            )
+                            .await;
+                    }
+                    if let Some(lvl) = effort {
+                        let _ = client
+                            .request(
+                                "session/set_config_option",
+                                json!({ "sessionId": sid, "configId": "thought_level", "value": lvl }),
+                                Duration::from_secs(8),
+                            )
+                            .await;
+                    }
+                }
+
+                // 3. Register streaming sink for session/update notifications
+                client.active_turns.lock().await.insert(
+                    sid.clone(),
+                    ActiveSessionSink {
+                        tx: events_tx.clone(),
+                        mode: req.mode,
+                        saw_usage: false,
+                    },
+                );
+
+                // 4. Build prompt content (preserving Antigravity's native prompt & tools)
+                let mut prompt_text = String::new();
+                if let Some(seed) = &req.seed_prefix {
+                    prompt_text.push_str(seed);
+                    prompt_text.push_str("\n\n");
+                }
+                if let Some(delta) = &req.context_delta {
+                    prompt_text.push_str(delta);
+                    prompt_text.push_str("\n\n");
+                }
+                prompt_text.push_str(&req.user_text);
+
+                let prompt_future = client.request(
+                    "session/prompt",
+                    json!({
+                        "sessionId": sid,
+                        "prompt": [{ "type": "text", "text": prompt_text }]
+                    }),
+                    Duration::from_secs(600),
+                );
+                tokio::pin!(prompt_future);
+
+                let outcome = tokio::select! {
+                    res = &mut prompt_future => Some(res),
+                    _ = cancel_rx.changed() => {
+                        if *cancel_rx.borrow() {
+                            let _ = client.notify("session/cancel", json!({ "sessionId": sid })).await;
+                            None
+                        } else {
+                            Some(prompt_future.await)
+                        }
+                    }
+                };
+
+                let saw_usage = client
+                    .active_turns
+                    .lock()
+                    .await
+                    .remove(&sid)
+                    .map(|s| s.saw_usage)
+                    .unwrap_or(false);
+
+                match outcome {
+                    None => {
+                        let _ = events_tx
+                            .send(TurnEvent::TurnComplete {
+                                stop_reason: Some("cancelled".into()),
+                            })
+                            .await;
+                    }
+                    Some(Ok(result)) => {
+                        if !saw_usage {
+                            if let Some(usage_ev) = parse_acp_usage(&result) {
+                                let _ = events_tx.send(usage_ev).await;
+                            }
+                        }
+                        let stop_reason = result
+                            .get("stopReason")
+                            .and_then(Value::as_str)
+                            .map(String::from)
+                            .or_else(|| Some("end_turn".into()));
+                        let _ = events_tx
+                            .send(TurnEvent::TurnComplete { stop_reason })
+                            .await;
+                    }
+                    Some(Err(err)) => {
+                        let _ = events_tx
+                            .send(TurnEvent::TurnError {
+                                code: "acp_prompt_error".into(),
+                                message: err,
+                                retryable: false,
+                            })
+                            .await;
+                    }
+                }
+            });
+
+            Ok(handle)
+        })
+    }
+
+    fn close_session<'a>(&'a self, provider_session_id: &'a str) -> BackendFuture<'a, ()> {
+        Box::pin(async move {
+            if let Ok(client) = self.get_client().await {
+                let _ = client
+                    .request(
+                        "session/close",
+                        json!({ "sessionId": provider_session_id }),
+                        Duration::from_secs(5),
+                    )
+                    .await;
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_acp_text_thought_tool_and_usage_updates() {
+        let msg_events = parse_acp_session_update(&json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Hello ACP" }
+            }
+        }));
+        assert_eq!(
+            msg_events,
+            vec![TurnEvent::TextDelta {
+                text: "Hello ACP".into()
+            }]
+        );
+
+        let thought_events = parse_acp_session_update(&json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": { "type": "text", "text": "Checking files..." }
+            }
+        }));
+        assert_eq!(
+            thought_events,
+            vec![TurnEvent::ReasoningDelta {
+                text: "Checking files...".into()
+            }]
+        );
+
+        let tool_start = parse_acp_session_update(&json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc_1",
+                "title": "Read file",
+                "kind": "read",
+                "rawInput": { "path": "README.md" }
+            }
+        }));
+        assert!(matches!(
+            &tool_start[0],
+            TurnEvent::ToolCallStart { call_id, name, is_subagent: false, .. }
+                if call_id == "tc_1" && name == "Read file"
+        ));
+
+        let tool_done = parse_acp_session_update(&json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc_1",
+                "status": "completed",
+                "rawOutput": "ok"
+            }
+        }));
+        assert!(matches!(
+            &tool_done[0],
+            TurnEvent::ToolCallResult { call_id, output, is_error: false, .. }
+                if call_id == "tc_1" && output == "ok"
+        ));
+
+        let usage = parse_acp_usage(&json!({
+            "usage": {
+                "inputTokens": 4200,
+                "outputTokens": 180,
+                "cachedReadTokens": 3100,
+                "thoughtTokens": 240
+            }
+        }));
+        assert!(matches!(
+            usage,
+            Some(TurnEvent::UsageReport {
+                input: Some(4200),
+                output: Some(180),
+                cache_read: Some(3100),
+                cache_write: None,
+                reasoning: Some(240),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn parses_base_models_from_acp_config_options() {
+        let res = json!({
+            "sessionId": "abc",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "options": [
+                        { "value": "gemini-4-neon", "name": "Gemini 4 Neon" },
+                        { "value": "claude-opus-5-5", "name": "Claude Opus 5.5" }
+                    ]
+                }
+            ]
+        });
+        let models = parse_acp_models(&ProviderId("gemini".into()), &res);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].model_id, "gemini-4-neon");
+        assert_eq!(models[1].display_name, "Claude Opus 5.5");
+    }
+
+    #[test]
+    fn splits_variant_suffix_into_base_model_and_effort() {
+        assert_eq!(
+            split_model_and_effort("gemini-4-neon-high", None),
+            ("gemini-4-neon".into(), Some("high".into()))
+        );
+        assert_eq!(
+            split_model_and_effort("gemini-4-neon", Some("xhigh")),
+            ("gemini-4-neon".into(), Some("xhigh".into()))
+        );
+    }
+}
