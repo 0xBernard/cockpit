@@ -1,5 +1,5 @@
 //! Cockpit core engine: typed backend contracts, CLI adapters, SQLite persistence,
-//! wire-format parsers, configuration loader, and provider quota normalization.
+//! turn execution, wire-format parsers, configuration loader, and provider quota normalization.
 pub mod adapters;
 pub mod backend;
 pub mod config;
@@ -7,8 +7,13 @@ pub mod migrations;
 pub mod parsers;
 pub mod quota;
 pub mod store;
+pub mod turn;
 
 pub use adapters::BackendRegistry;
 pub use backend::*;
 pub use quota::{ProviderQuota, QuotaStatus, QuotaWindow, QuotaWindowKind};
 pub use store::CockpitDb;
+pub use turn::{
+    StartedTurn, TurnEventEnvelope, TurnExecutor, TurnFinalStatus, TurnInput, TurnOutcome,
+    TurnStartError,
+};

@@ -129,6 +129,16 @@ pub struct MessageRecord {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionMeta {
+    pub id: String,
+    pub workspace_id: Option<String>,
+    pub mode: String,
+    pub title: String,
+    pub status: String,
+    pub message_count: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionRecord {
     pub id: String,
     pub workspace_id: Option<String>,
@@ -168,6 +178,12 @@ impl CockpitDb {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn exec_batch_for_test(&self, sql: &str) -> SqlResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(sql)
+    }
+
     pub fn list_workspaces(&self) -> SqlResult<Vec<WorkspaceRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -189,6 +205,72 @@ impl CockpitDb {
             })?
             .collect::<SqlResult<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    pub fn get_workspace(&self, workspace_id: &str) -> SqlResult<Option<WorkspaceRecord>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, name, root_path, memory_rel_path, default_provider, default_model, created_at, last_opened_at
+             FROM workspaces WHERE id = ?1",
+            params![workspace_id],
+            |r| {
+                Ok(WorkspaceRecord {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    root_path: r.get(2)?,
+                    memory_rel_path: r.get(3)?,
+                    default_provider: r.get(4)?,
+                    default_model: r.get(5)?,
+                    created_at: r.get(6)?,
+                    last_opened_at: r.get(7)?,
+                })
+            },
+        )
+        .optional()
+    }
+
+    pub fn get_session_meta(&self, session_id: &str) -> SqlResult<Option<SessionMeta>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT s.id, s.workspace_id, s.mode, s.title, s.status,
+                    (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
+             FROM sessions s
+             WHERE s.id = ?1",
+            params![session_id],
+            |r| {
+                Ok(SessionMeta {
+                    id: r.get(0)?,
+                    workspace_id: r.get(1)?,
+                    mode: r.get(2)?,
+                    title: r.get(3)?,
+                    status: r.get(4)?,
+                    message_count: r.get(5)?,
+                })
+            },
+        )
+        .optional()
+    }
+
+    /// Marks sessions left in `'streaming'` after an unexpected shutdown as `'idle'`
+    /// and tags any unfinished assistant messages with `stop_reason = 'interrupted'`.
+    pub fn recover_interrupted_sessions(&self) -> SqlResult<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let now = now_iso();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE messages
+             SET stop_reason = 'interrupted'
+             WHERE role = 'assistant'
+               AND stop_reason IS NULL
+               AND session_id IN (SELECT id FROM sessions WHERE status = 'streaming')",
+            [],
+        )?;
+        let recovered = tx.execute(
+            "UPDATE sessions SET status = 'idle', updated_at = ?1 WHERE status = 'streaming'",
+            params![&now],
+        )?;
+        tx.commit()?;
+        Ok(recovered)
     }
 
     pub fn upsert_workspace(

@@ -3,15 +3,13 @@
 use cockpit_core::{
     config::{Config, ProviderConfig},
     store::{MessageRecord, SessionRecord, UsageEventRecord, WorkspaceRecord},
-    Attachment, BackendHealth, BackendRegistry, CancelToken, CockpitDb, Mode, ModelSpec,
-    ProviderQuota, SessionId, TurnEvent, TurnRequest, UsageGranularity,
+    Attachment, BackendHealth, BackendRegistry, CockpitDb, Mode, ModelSpec, ProviderQuota,
+    TurnEvent, TurnExecutor, TurnInput,
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Mutex, RwLock},
-    time::Instant,
+    sync::{Arc, RwLock},
 };
 use tauri::{Emitter, Manager, State};
 
@@ -20,14 +18,7 @@ struct AppState {
     config_path: PathBuf,
     config: RwLock<Config>,
     registry: RwLock<BackendRegistry>,
-    active_cancels: Arc<Mutex<HashMap<String, CancelToken>>>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-struct TurnEventEnvelope {
-    session_id: String,
-    message_id: String,
-    event: TurnEvent,
+    turns: Arc<TurnExecutor>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -177,9 +168,7 @@ async fn rename_session(
 
 #[tauri::command]
 async fn delete_session(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
-    if let Some(token) = state.active_cancels.lock().unwrap().remove(&session_id) {
-        token.cancel();
-    }
+    state.turns.cancel_session(&session_id);
     state
         .db
         .delete_session(&session_id)
@@ -250,8 +239,12 @@ async fn send_turn(
 ) -> Result<SendTurnAck, String> {
     let backend = {
         let reg = state.registry.read().unwrap();
-        reg.get(&args.provider_id)
-            .ok_or_else(|| format!("Provider '{}' is not yet wired for live execution.", args.provider_id))?
+        reg.get(&args.provider_id).ok_or_else(|| {
+            format!(
+                "Provider '{}' is not yet wired for live execution.",
+                args.provider_id
+            )
+        })?
     };
 
     let transport_kind = {
@@ -262,275 +255,40 @@ async fn send_turn(
             .unwrap_or_else(|| args.provider_id.clone())
     };
 
-    // Look up session & workspace root
-    let sessions = state.db.list_sessions().map_err(|e| e.to_string())?;
-    let session = sessions
-        .into_iter()
-        .find(|s| s.id == args.session_id)
-        .ok_or_else(|| format!("Session '{}' not found", args.session_id))?;
+    let mut input = TurnInput::new(
+        args.session_id,
+        args.provider_id,
+        transport_kind,
+        args.model_id,
+        args.mode,
+        args.user_text,
+    );
+    input.reasoning_effort = args.reasoning_effort;
+    input.attachments = args.attachments.unwrap_or_default();
 
-    let workspace_root: Option<PathBuf> = if let Some(ref ws_id) = session.workspace_id {
-        state
-            .db
-            .list_workspaces()
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .find(|w| &w.id == ws_id)
-            .map(|w| PathBuf::from(w.root_path))
-    } else {
-        None
-    };
-
-    // Auto-title fresh sessions from first user prompt
-    let mut session_title = session.title.clone();
-    if session.messages.is_empty() && !args.user_text.trim().is_empty() {
-        let trimmed = args.user_text.trim();
-        session_title = if trimmed.chars().count() > 54 {
-            format!("{}…", trimmed.chars().take(54).collect::<String>().trim())
-        } else {
-            trimmed.to_string()
-        };
-        let _ = state.db.rename_session(&args.session_id, &session_title);
-    }
-
-    let _ = state
-        .db
-        .update_session_model(&args.session_id, &args.provider_id, &args.model_id);
-    let _ = state.db.set_session_status(&args.session_id, "streaming");
-
-    let attachments = args.attachments.unwrap_or_default();
-    let attachments_json = serde_json::to_string(&attachments).unwrap_or_else(|_| "[]".into());
-
-    let user_message = state
-        .db
-        .append_message(
-            &args.session_id,
-            "user",
-            None,
-            None,
-            &args.user_text,
-            &attachments_json,
-        )
+    let mut started = state
+        .turns
+        .start_turn(backend, input)
         .map_err(|e| e.to_string())?;
-
-    let assistant_message = state
-        .db
-        .append_message(
-            &args.session_id,
-            "assistant",
-            Some(&args.provider_id),
-            Some(&args.model_id),
-            "",
-            "[]",
-        )
-        .map_err(|e| e.to_string())?;
-
-    let existing_binding = state
-        .db
-        .get_active_binding(&args.session_id, &args.provider_id, &transport_kind, &args.model_id)
-        .map_err(|e| e.to_string())?;
-
-    let req = TurnRequest {
-        session_id: SessionId(args.session_id.clone()),
-        provider_session_id: existing_binding.as_ref().map(|b| b.provider_session_id.clone()),
-        model_id: args.model_id.clone(),
-        mode: args.mode,
-        workspace_root,
-        seed_prefix: None,
-        context_delta: None,
-        user_text: args.user_text.clone(),
-        attachments,
-        mcp_binding: None,
-        tools: Vec::new(),
-        reasoning_effort: args.reasoning_effort.clone(),
-    };
-
-    let db = state.db.clone();
-    let active_cancels = state.active_cancels.clone();
-    let session_id = args.session_id.clone();
-    let message_id = assistant_message.id.clone();
-    let message_seq = assistant_message.seq;
-    let workspace_id = session.workspace_id.clone();
-    let provider_id = args.provider_id.clone();
-    let model_id = args.model_id.clone();
-    let mode = args.mode;
-    let usage_source = match backend.capabilities().usage_granularity {
-        UsageGranularity::ExactTokens => "exact",
-        UsageGranularity::EstimatedOnly => "estimated",
-        UsageGranularity::None => "unavailable",
-    }
-    .to_string();
 
     tokio::spawn(async move {
-        let started_at = Instant::now();
-        let mut handle = match backend.send_turn(req).await {
-            Ok(h) => h,
-            Err(err) => {
-                let err_msg = err.to_string();
-                let _ = db.update_assistant_message(&message_id, "", None, Some("error"));
-                let _ = db.set_session_status(&session_id, "error");
-                let _ = window.emit(
-                    "cockpit://turn-event",
-                    TurnEventEnvelope {
-                        session_id,
-                        message_id,
-                        event: TurnEvent::TurnError {
-                            code: "adapter_error".into(),
-                            message: err_msg,
-                            retryable: false,
-                        },
-                    },
-                );
-                return;
-            }
-        };
-
-        let token = handle.cancel_token();
-        active_cancels.lock().unwrap().insert(session_id.clone(), token);
-
-        let mut content_buf = String::new();
-        let mut reasoning_buf = String::new();
-        let mut stop_reason: Option<String> = None;
-        let mut bound_remote_id: Option<String> =
-            existing_binding.map(|b| b.provider_session_id);
-        let mut had_error = false;
-
-        while let Some(ev) = handle.events.recv().await {
-            match &ev {
-                TurnEvent::SessionBound {
-                    provider_session_id,
-                } => {
-                    bound_remote_id = Some(provider_session_id.clone());
-                    let _ = db.upsert_session_binding(
-                        &session_id,
-                        &provider_id,
-                        &transport_kind,
-                        &model_id,
-                        provider_session_id,
-                        message_seq,
-                    );
-                }
-                TurnEvent::TextDelta { text } => {
-                    content_buf.push_str(text);
-                }
-                TurnEvent::ReasoningDelta { text } => {
-                    reasoning_buf.push_str(text);
-                }
-                TurnEvent::ToolCallStart {
-                    call_id,
-                    name,
-                    args_json,
-                    is_subagent,
-                } => {
-                    let _ = db.record_tool_start(
-                        &session_id,
-                        &message_id,
-                        call_id,
-                        name,
-                        *is_subagent,
-                        args_json,
-                    );
-                }
-                TurnEvent::ToolCallResult {
-                    call_id,
-                    output,
-                    is_error,
-                    duration_ms,
-                } => {
-                    let _ = db.record_tool_result(
-                        &session_id,
-                        &message_id,
-                        call_id,
-                        output,
-                        *is_error,
-                        *duration_ms,
-                    );
-                }
-                TurnEvent::UsageReport {
-                    input,
-                    output,
-                    cache_read,
-                    cache_write,
-                    reasoning,
-                    raw_json,
-                } => {
-                    let latency = started_at.elapsed().as_millis() as u64;
-                    let _ = db.record_usage_event(
-                        &session_id,
-                        Some(&message_id),
-                        workspace_id.as_deref(),
-                        &provider_id,
-                        &model_id,
-                        "driver",
-                        mode,
-                        *input,
-                        *output,
-                        *cache_read,
-                        *cache_write,
-                        *reasoning,
-                        Some(latency),
-                        &usage_source,
-                        raw_json.as_ref(),
-                    );
-                }
-                TurnEvent::TurnComplete { stop_reason: sr } => {
-                    stop_reason = sr.clone();
-                }
-                TurnEvent::TurnError { .. } => {
-                    had_error = true;
-                    stop_reason = Some("error".into());
-                }
-                TurnEvent::Warning { .. } => {}
-            }
-
-            let _ = window.emit(
-                "cockpit://turn-event",
-                TurnEventEnvelope {
-                    session_id: session_id.clone(),
-                    message_id: message_id.clone(),
-                    event: ev,
-                },
-            );
+        while let Some(env) = started.events.recv().await {
+            let _ = window.emit("cockpit://turn-event", env);
         }
-
-        let reasoning_opt = if reasoning_buf.is_empty() {
-            None
-        } else {
-            Some(reasoning_buf.as_str())
-        };
-        let _ = db.update_assistant_message(
-            &message_id,
-            &content_buf,
-            reasoning_opt,
-            stop_reason.as_deref(),
-        );
-        if let Some(remote_id) = bound_remote_id {
-            let _ = db.upsert_session_binding(
-                &session_id,
-                &provider_id,
-                &transport_kind,
-                &model_id,
-                &remote_id,
-                message_seq,
-            );
-        }
-        let _ = db.set_session_status(&session_id, if had_error { "error" } else { "idle" });
-        active_cancels.lock().unwrap().remove(&session_id);
     });
 
     Ok(SendTurnAck {
-        session_title,
-        user_message,
-        assistant_message,
+        session_title: started.session_title,
+        user_message: started.user_message,
+        assistant_message: started.assistant_message,
     })
 }
 
 #[tauri::command]
 async fn cancel_turn(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
-    if let Some(token) = state.active_cancels.lock().unwrap().remove(&session_id) {
-        token.cancel();
+    if !state.turns.cancel_session(&session_id) {
+        let _ = state.db.set_session_status(&session_id, "idle");
     }
-    let _ = state.db.set_session_status(&session_id, "idle");
     Ok(())
 }
 
@@ -650,6 +408,7 @@ fn main() {
                 .unwrap_or_else(|_| std::env::temp_dir().join("cockpit"));
             let db_path = data_dir.join("cockpit.db");
             let db = Arc::new(CockpitDb::open(&db_path)?);
+            let _ = db.recover_interrupted_sessions();
 
             let home_dir = app
                 .path()
@@ -658,13 +417,14 @@ fn main() {
             let config_path = Config::default_path(&home_dir);
             let config = Config::load_or_default(&config_path);
             let registry = BackendRegistry::from_config(&config);
+            let turns = Arc::new(TurnExecutor::new(db.clone()));
 
             app.manage(AppState {
                 db,
                 config_path,
                 config: RwLock::new(config),
                 registry: RwLock::new(registry),
-                active_cancels: Arc::new(Mutex::new(HashMap::new())),
+                turns,
             });
             Ok(())
         })
