@@ -34,6 +34,9 @@ impl BackendRegistry {
     pub fn from_config(config: &Config) -> Self {
         let mut reg = Self::new();
         for (id, cfg) in &config.providers {
+            if !cfg.enabled {
+                continue;
+            }
             if let Some(backend) = build_backend_for_config(id, cfg) {
                 reg.register(backend);
             }

@@ -42,6 +42,7 @@ export interface ModelSpec {
 export interface ProviderProfile {
   id: string;
   name: string;
+  enabled: boolean;
   accent: 'gemini' | 'codex' | 'opencode' | 'ollama';
   transport: string;
   available_transports?: Array<{

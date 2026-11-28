@@ -105,8 +105,8 @@ function mapRustSession(s: RustSessionRecord): Session {
     mode: s.mode,
     approval_policy: 'manual',
     title: s.title,
-    active_provider: s.active_provider ?? 'gemini',
-    active_model: s.active_model ?? 'gemini-4-neon',
+    active_provider: s.active_provider ?? 'codex',
+    active_model: s.active_model ?? 'gpt-5.3-codex',
     reasoning_effort: 'high',
     status: s.status === 'streaming' ? 'idle' : s.status,
     created_at: s.created_at,
@@ -340,6 +340,7 @@ class CockpitStore {
         for (const bp of data.providers) {
           const existing = this.providers.find((p) => p.id === bp.id);
           if (existing) {
+            existing.enabled = bp.enabled;
             existing.transport = bp.transport;
             if (bp.binary !== null) existing.binary = bp.binary;
             if (bp.base_url !== null) existing.base_url = bp.base_url;
@@ -406,18 +407,29 @@ class CockpitStore {
         }
 
         // Hydrate persisted SQLite sessions (or create one fresh persisted chat)
+        const fallbackProv =
+          this.providers.find((p) => p.enabled && p.health.reachable) ??
+          this.providers.find((p) => p.enabled) ??
+          this.providers[0];
         if (data.sessions.length > 0) {
-          this.sessions = data.sessions.map(mapRustSession);
+          this.sessions = data.sessions.map((raw) => {
+            const mapped = mapRustSession(raw);
+            // If an existing empty session points at a paused provider, switch it to an active one.
+            const p = this.getProvider(mapped.active_provider);
+            if (p && !p.enabled && mapped.messages.length === 0) {
+              mapped.active_provider = fallbackProv.id;
+              mapped.active_model = fallbackProv.models[0]?.model_id ?? 'gpt-5.3-codex';
+            }
+            return mapped;
+          });
           this.activeSessionId = this.sessions[0].id;
         } else {
-          const defaultProv =
-            this.providers.find((p) => p.health.reachable) ?? this.providers[0];
           const created = await transport.createSession({
             workspace_id: null,
             mode: 'chat',
             title: 'New chat',
-            active_provider: defaultProv.id,
-            active_model: defaultProv.models[0]?.model_id ?? 'gemini-4-neon-high'
+            active_provider: fallbackProv.id,
+            active_model: fallbackProv.models[0]?.model_id ?? 'gpt-5.3-codex'
           });
           if (created) {
             const mapped = mapRustSession(created);
@@ -514,12 +526,17 @@ class CockpitStore {
         : undefined;
 
     const preferredProv =
-      this.getProvider(ws?.default_provider ?? null) ??
-      this.providers.find((p) => p.health.reachable) ??
+      (ws?.default_provider && this.getProvider(ws.default_provider)?.enabled
+        ? this.getProvider(ws.default_provider)
+        : undefined) ??
+      this.providers.find((p) => p.enabled && p.health.reachable) ??
+      this.providers.find((p) => p.enabled) ??
       this.providers[0];
     const providerId = preferredProv.id;
     const modelId =
-      ws?.default_model ?? preferredProv.models[0]?.model_id ?? 'gemini-4-neon-high';
+      (ws?.default_provider === providerId ? ws?.default_model : undefined) ??
+      preferredProv.models[0]?.model_id ??
+      'gpt-5.3-codex';
     const title = mode === 'work' ? `New ${ws?.name ?? 'work'} session` : 'New chat';
 
     let newSession: Session;
@@ -627,6 +644,10 @@ class CockpitStore {
     const prevModel = session.active_model;
     const targetProvider = this.getProvider(providerId);
     if (!targetProvider) return;
+    if (!targetProvider.enabled) {
+      this.pushToast(`${targetProvider.name} is on hold until Dec 2.`, 'warning');
+      return;
+    }
 
     session.active_provider = providerId;
     session.active_model = modelId;
@@ -693,6 +714,11 @@ class CockpitStore {
     const provider = this.activeProvider;
     const model = this.activeModel;
 
+    if (!provider.enabled) {
+      this.pushToast(`${provider.name} is on hold until Dec 2.`, 'warning');
+      return;
+    }
+
     if (!this.isDesktop) {
       this.pushToast('Run the Cockpit desktop app to invoke live CLIs.', 'warning');
       return;
@@ -733,6 +759,11 @@ class CockpitStore {
     const nextSeq = (session.messages[session.messages.length - 1]?.seq ?? 0) + 1;
     const provider = this.activeProvider;
     const model = this.activeModel;
+
+    if (!provider.enabled) {
+      this.pushToast(`${provider.name} is on hold until Dec 2.`, 'warning');
+      return;
+    }
 
     const assistantMsg: Message = {
       id: `msg-ipc-${Date.now().toString(36)}`,
@@ -1001,8 +1032,8 @@ class CockpitStore {
       const saved = await transport.upsertWorkspace({
         name: cleanName,
         root_path: cleanPath,
-        default_provider: 'gemini',
-        default_model: 'gemini-4-neon-high'
+        default_provider: 'codex',
+        default_model: 'gpt-5.3-codex'
       });
       if (saved) id = saved.id;
     }
@@ -1012,8 +1043,8 @@ class CockpitStore {
       name: cleanName,
       root_path: cleanPath,
       branch: 'main',
-      default_provider: 'gemini',
-      default_model: 'gemini-4-neon-high',
+      default_provider: 'codex',
+      default_model: 'gpt-5.3-codex',
       project_md: '',
       memory_md: '',
       memory_sha256: quickHashHex(cleanPath),
@@ -1029,7 +1060,7 @@ class CockpitStore {
 
   async checkProviderHealth(providerId: string) {
     const provider = this.getProvider(providerId);
-    if (!provider) return;
+    if (!provider || !provider.enabled) return;
     this.checkingProviderId = providerId;
     try {
       const result = await transport.checkProviderHealth(provider);
@@ -1051,6 +1082,7 @@ class CockpitStore {
 
   async checkAllProvidersHealth() {
     for (const p of this.providers) {
+      if (!p.enabled) continue;
       await this.checkProviderHealth(p.id);
     }
   }

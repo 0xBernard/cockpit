@@ -10,8 +10,14 @@ pub struct Config {
     pub providers: BTreeMap<String, ProviderConfig>,
 }
 
+fn default_enabled() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProviderConfig {
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
     pub transport: String,
     pub binary: Option<PathBuf>,
     pub base_url: Option<String>,
@@ -34,6 +40,7 @@ impl Config {
         providers.insert(
             "gemini".into(),
             ProviderConfig {
+                enabled: false,
                 transport: "agy_acp".into(),
                 binary: Some(PathBuf::from("agy")),
                 base_url: None,
@@ -46,6 +53,7 @@ impl Config {
         providers.insert(
             "codex".into(),
             ProviderConfig {
+                enabled: true,
                 transport: "codex_cli".into(),
                 binary: Some(PathBuf::from("codex")),
                 base_url: None,
@@ -58,6 +66,7 @@ impl Config {
         providers.insert(
             "opencode".into(),
             ProviderConfig {
+                enabled: true,
                 transport: "opencode_cli".into(),
                 binary: Some(PathBuf::from("opencode")),
                 base_url: None,
@@ -70,6 +79,7 @@ impl Config {
         providers.insert(
             "ollama".into(),
             ProviderConfig {
+                enabled: true,
                 transport: "openai_compat".into(),
                 binary: None,
                 base_url: Some("http://localhost:11434/v1".into()),
@@ -119,9 +129,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.providers["gemini"].transport, "agy_cli");
+        assert!(config.providers["gemini"].enabled);
         assert_eq!(
             Config::default_path("home"),
             PathBuf::from("home/.config/cockpit/config.toml")
         );
+    }
+
+    #[test]
+    fn default_providers_hold_gemini_and_enable_other_backends() {
+        let defaults = Config::default_providers();
+        assert!(!defaults.providers["gemini"].enabled);
+        assert!(defaults.providers["codex"].enabled);
+        assert!(defaults.providers["opencode"].enabled);
+        assert!(defaults.providers["ollama"].enabled);
+        let reg = crate::BackendRegistry::from_config(&defaults);
+        assert!(reg.get("gemini").is_none());
+        assert!(reg.get("codex").is_some());
+        assert!(reg.get("opencode").is_some());
     }
 }

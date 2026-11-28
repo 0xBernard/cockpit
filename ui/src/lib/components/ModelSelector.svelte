@@ -30,6 +30,7 @@
   let flatOptions = $derived.by(() => {
     const items: Array<{ provider: ProviderProfile; model: ModelSpec }> = [];
     for (const g of filteredGroups) {
+      if (!g.provider.enabled) continue;
       for (const m of g.models) items.push({ provider: g.provider, model: m });
     }
     return items;
@@ -122,11 +123,17 @@
               </span>
             </div>
             <span
-              class="text-[0.62rem] {group.provider.health.reachable
-                ? 'text-[var(--accent-green)]'
-                : 'text-[var(--accent-amber)]'}"
+              class="text-[0.62rem] {!group.provider.enabled
+                ? 'text-[var(--accent-amber)]'
+                : group.provider.health.reachable
+                  ? 'text-[var(--accent-green)]'
+                  : 'text-[var(--accent-amber)]'}"
             >
-              {group.provider.health.reachable ? 'online' : 'offline'}
+              {!group.provider.enabled
+                ? 'on hold'
+                : group.provider.health.reachable
+                  ? 'online'
+                  : 'offline'}
             </span>
           </div>
 
@@ -146,11 +153,16 @@
               )}
               <button
                 type="button"
+                disabled={!group.provider.enabled}
                 class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition {flatIndex ===
-                highlightedIdx
+                highlightedIdx && group.provider.enabled
                   ? 'bg-[var(--bg-active)]'
-                  : 'hover:bg-[var(--bg-hover)]'}"
-                onmouseenter={() => (highlightedIdx = flatIndex)}
+                  : group.provider.enabled
+                    ? 'hover:bg-[var(--bg-hover)]'
+                    : 'opacity-45'}"
+                onmouseenter={() => {
+                  if (group.provider.enabled && flatIndex >= 0) highlightedIdx = flatIndex;
+                }}
                 onclick={() => cockpit.selectModel(group.provider.id, model.model_id)}
               >
                 <div class="min-w-0">

@@ -59,11 +59,13 @@
               </div>
 
               <span
-                class="rounded-full px-2 py-0.5 text-[0.68rem] font-medium {provider.health.reachable
-                  ? 'bg-[var(--accent-green-soft)] text-[var(--accent-green)]'
-                  : 'bg-[var(--accent-amber-soft)] text-[var(--accent-amber)]'}"
+                class="rounded-full px-2 py-0.5 text-[0.68rem] font-medium {!provider.enabled
+                  ? 'bg-[var(--accent-amber-soft)] text-[var(--accent-amber)]'
+                  : provider.health.reachable
+                    ? 'bg-[var(--accent-green-soft)] text-[var(--accent-green)]'
+                    : 'bg-[var(--accent-amber-soft)] text-[var(--accent-amber)]'}"
               >
-                {provider.health.reachable ? 'Online' : 'Offline'}
+                {!provider.enabled ? 'On hold' : provider.health.reachable ? 'Online' : 'Offline'}
               </span>
             </div>
 
@@ -178,11 +180,11 @@
             <button
               type="button"
               class="flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-              disabled={checking}
+              disabled={checking || !provider.enabled}
               onclick={() => cockpit.checkProviderHealth(provider.id)}
             >
               <Icon name="refresh" size={12} />
-              <span>{checking ? 'Checking…' : 'Check'}</span>
+              <span>{!provider.enabled ? 'Paused' : checking ? 'Checking…' : 'Check'}</span>
             </button>
           </div>
         </section>

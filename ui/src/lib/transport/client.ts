@@ -114,6 +114,7 @@ export interface RustSessionRecord {
 
 export interface RustProviderBootstrap {
   id: string;
+  enabled: boolean;
   transport: string;
   binary: string | null;
   base_url: string | null;
@@ -376,6 +377,7 @@ export class CockpitTransport {
   async updateProviderConfig(
     providerId: string,
     patch: {
+      enabled?: boolean;
       transport?: string;
       binary?: string;
       base_url?: string;

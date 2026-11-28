@@ -24,6 +24,7 @@ struct AppState {
 #[derive(Clone, Debug, Serialize)]
 struct ProviderBootstrap {
     id: String,
+    enabled: bool,
     transport: String,
     binary: Option<String>,
     base_url: Option<String>,
@@ -62,6 +63,7 @@ struct SendTurnArgs {
 
 #[derive(Clone, Debug, Deserialize)]
 struct ProviderConfigPatch {
+    enabled: Option<bool>,
     transport: Option<String>,
     binary: Option<String>,
     base_url: Option<String>,
@@ -89,29 +91,42 @@ async fn bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapPayload,
 
     let mut providers = Vec::with_capacity(backends.len());
     for (id, pcfg, backend) in backends {
-        let (health, models) = match backend {
-            Some(b) => {
-                let h = b.health_check().await.unwrap_or(BackendHealth {
-                    reachable: false,
-                    authenticated: None,
-                    version: None,
-                    message: Some("Health check failed".into()),
-                });
-                let m = b.list_models().await.unwrap_or_default();
-                (h, m)
-            }
-            None => (
+        let (health, models) = if !pcfg.enabled {
+            (
                 BackendHealth {
                     reachable: false,
                     authenticated: None,
                     version: None,
-                    message: Some("Adapter not enabled in Phase 1".into()),
+                    message: Some("On hold until Dec 2".into()),
                 },
                 Vec::new(),
-            ),
+            )
+        } else {
+            match backend {
+                Some(b) => {
+                    let h = b.health_check().await.unwrap_or(BackendHealth {
+                        reachable: false,
+                        authenticated: None,
+                        version: None,
+                        message: Some("Health check failed".into()),
+                    });
+                    let m = b.list_models().await.unwrap_or_default();
+                    (h, m)
+                }
+                None => (
+                    BackendHealth {
+                        reachable: false,
+                        authenticated: None,
+                        version: None,
+                        message: Some("Adapter not enabled in Phase 1".into()),
+                    },
+                    Vec::new(),
+                ),
+            }
         };
         providers.push(ProviderBootstrap {
             id,
+            enabled: pcfg.enabled,
             transport: pcfg.transport,
             binary: pcfg.binary.map(|p| p.display().to_string()),
             base_url: pcfg.base_url,
@@ -237,6 +252,17 @@ async fn send_turn(
     state: State<'_, AppState>,
     args: SendTurnArgs,
 ) -> Result<SendTurnAck, String> {
+    let is_enabled = {
+        let cfg = state.config.read().unwrap();
+        cfg.providers
+            .get(&args.provider_id)
+            .map(|p| p.enabled)
+            .unwrap_or(true)
+    };
+    if !is_enabled {
+        return Err(format!("Provider '{}' is on hold until Dec 2.", args.provider_id));
+    }
+
     let backend = {
         let reg = state.registry.read().unwrap();
         reg.get(&args.provider_id).ok_or_else(|| {
@@ -297,6 +323,22 @@ async fn check_provider_health(
     state: State<'_, AppState>,
     provider_id: String,
 ) -> Result<BackendHealth, String> {
+    let is_enabled = state
+        .config
+        .read()
+        .unwrap()
+        .providers
+        .get(&provider_id)
+        .map(|p| p.enabled)
+        .unwrap_or(true);
+    if !is_enabled {
+        return Ok(BackendHealth {
+            reachable: false,
+            authenticated: None,
+            version: None,
+            message: Some("On hold until Dec 2".into()),
+        });
+    }
     let backend = state.registry.read().unwrap().get(&provider_id);
     match backend {
         Some(b) => b.health_check().await.map_err(|e| e.to_string()),
@@ -333,6 +375,7 @@ async fn update_provider_config(
             .providers
             .entry(provider_id.clone())
             .or_insert_with(|| ProviderConfig {
+                enabled: patch.enabled.unwrap_or(true),
                 transport: patch.transport.clone().unwrap_or_else(|| "agy_cli".into()),
                 binary: None,
                 base_url: None,
@@ -341,6 +384,9 @@ async fn update_provider_config(
                 default_effort: None,
                 model_catalog: Vec::new(),
             });
+        if let Some(en) = patch.enabled {
+            entry.enabled = en;
+        }
         if let Some(t) = patch.transport {
             entry.transport = t;
         }
