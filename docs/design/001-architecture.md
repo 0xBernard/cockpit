@@ -221,7 +221,7 @@ Every completed driver turn and subagent invocation writes one row capturing: `p
 
 ## 8. Gemini Path (`agy` Now -> Direct API Later)
 
-- **Hard constraint:** Treat Google's expected early-Dec 2026 third-party harness opening (~Dec 2 mentioned as unconfirmed "first step") as **unconfirmed**. Nothing in Cockpit may depend on that date or on an unannounced auth/API spec.
+- **Hard constraint:** Treat Google's third-party harness access as unconfirmed until proven. There is now a concrete draft implementation to plan against: pi PR #12614 (Google AI plan / Interactions API per-user quota). The full incorporation plan lives in [002-google-ai-plan.md](002-google-ai-plan.md); this section only tracks the adapter seam.
 - **Config-level swap:** `"gemini"` is a logical provider slot in `~/.config/cockpit/config.toml` whose backing adapter is selected by `transport`:
   - **Today:** `providers.gemini`: `transport = "agy_cli"`, `binary = "agy"`, `default_effort = "high"` -> routes to `AgyCliAdapter` (uses existing `agy` login/subscription).
   - **After opening:** `providers.gemini`: `transport = "gemini_direct"` (or `"openai_compat"` if Google exposes an OpenAI-compatible surface), `base_url`, `auth_source` (`keychain` | `env`), `model_catalog` -> routes to a new `Backend` implementation with zero UI, schema, memory, or subagent broker changes.
@@ -259,7 +259,7 @@ Three-pane collapsible layout, keyboard-first, dark/light theme:
 | **2: Work Mode, Shared Memory, & Model Switching** | Add `workspaces`, `.cockpit/` memory reader/editor, Tier 1 seed + Tier 2 append-only delta assembler, Chat vs Work isolation, file/image attachments, and mid-conversation model switching (`last_synced_msg_seq` handoff). | Work session in a git repo switches Gemini -> Codex -> Gemini without re-explaining context; returning to Gemini resumes its prior `provider_session_id` with delta-only input. |
 | **3: `opencode`, `ollama`, & Subagent Broker** | Implement `OpenCodeCliAdapter` and `OpenAiCompatHttpAdapter`. Build embedded loopback MCP server + `SubagentBroker` (`delegate_subagent`, `list_available_models`, `memory_append`), recursion cap, workspace write lock, inline subagent cards, and Subagent Inspector drawer. | Gemini or Codex driver delegates to `opencode` (GLM/DeepSeek) and receives inline tool result in the same turn; subagent usage logs under `role_kind='subagent'`; live output visible in inspector. |
 | **4: Usage Dashboard & Daily-Driver Hardening** | Build Usage Dashboard (aggregates, cache-hit %, exports), Providers & Health screen, keyboard shortcuts, crash/timeout/stale-binding recovery, and optional minimal Work tools for HTTP backends. | All 4 backends pass health check; Usage Dashboard matches SQLite queries; mid-turn CLI kill recovers cleanly without corrupting session state. |
-| **5: Direct Gemini Swap (Deferred)** | Triggered only after Google publishes third-party harness access. Implement `GeminiDirectAdapter`; swap via `providers.gemini.transport` in `config.toml`. | Existing Gemini sessions continue via handoff with zero schema or UI changes. |
+| **5: Direct Gemini Swap (Deferred)** | Triggered once Nathan's Google OAuth client is approved for the per-user-quota scope. Implement `GoogleAiPlanAdapter` per [002-google-ai-plan.md](002-google-ai-plan.md); swap via `providers.gemini.transport` in `config.toml`. | Existing Gemini sessions continue via handoff with zero schema or UI changes; plan-quota errors (daily limit, not-on-plan, kill switch) surface as first-class states. |
 
 ---
 
