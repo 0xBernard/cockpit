@@ -139,3 +139,18 @@ Implements the existing `Backend` trait. Sketch of the work, mapped from the PR:
 2. Do you already have a route to request the per-user-quota approval (Google contact / partner program), or should we probe the Cloud Console for a self-serve path?
 3. If approval is refused: fall back to `agy` indefinitely, or pursue pi/Hermes as the daily driver instead of cockpit for Gemini?
 4. Sign-off on scope: doc-only for now, or green-light Phase-2 items (fixtures + adapter behind a flag) in parallel with the approval wait?
+
+---
+
+## 8. Approval process — what the evidence shows (2026-11-28)
+
+No public application process exists yet; everything below is inference from public artifacts. Treat as provisional until the expected ~2026-12-02 announcement.
+
+- **Pi was approved privately.** X thread (@ohayou792, 2026-11-27) and Pi's README state Google approved Pi's own OAuth client; Google has published nothing confirming it. Pi submitted an OAuth access request and Google approved it — per-app, not per-developer.
+- **Hermes/Nous got the same treatment earlier and quietly.** Solstice (Hermes's Google plan provider) launched hidden ~Oct 6 2026; its sign-in is brokered by Nous Portal (secret held server-side) and was restricted to approved testers — issue NousResearch/hermes-agent#160151 (2026-11-25): non-testers hit `403 access_denied` ("app has not completed the Google verification process… developer-approved testers only").
+- **Unapproved Pi forks/clients are dead on arrival.** `401 disabled_client` before consent (qiuhuiming, PR #12614, 2026-11-28). Google disables clients not approved for the scope.
+- **The scope exists in Cloud Console** (`generative-language.peruserquota`, listed under Gemini API: "Use your Google Account to access generative AI capabilities in this app"), but listing ≠ eligibility; the Oct 2026 developer-forum answer from Google staff said there were "no announced plans" for third-party consumer-plan access. The Dec 2 drop is expected to change that.
+- **Pattern across both approved apps:** Google approves *applications* (Pi, Hermes), not individuals; approval is per-client, revocable per-client (kill switch), and (for Hermes at least) gated to a tester list until verification completes.
+- **Google's current official line** (discuss.ai.google.dev, Oct 2026): consumer plan quota in third-party harnesses is not a supported self-serve flow; supported paths are AI Studio API key or Gemini Enterprise.
+
+**Implications for cockpit:** a personal/tool client with no org behind it is unlikely to be approved today. Realistic paths after Dec 2: (a) official self-serve/partner program announced; (b) ride Hermes/Nous Portal's approved path from cockpit (Nathan is changing Hermes on/around Dec 2 anyway); (c) keep `agy` as the Gemini route. Registering our own client now is still useful as a probe (add Nathan as test user, attempt consent; success/failure is information) but expect `access_denied`/`disabled_client` until Google opens the program.
