@@ -382,27 +382,25 @@ class CockpitStore {
           }
         }
 
-        // Hydrate workspaces
-        if (data.workspaces.length > 0) {
-          this.workspaces = data.workspaces.map((w) => ({
-            id: w.id,
-            name: w.name,
-            root_path: w.root_path,
-            branch: 'main',
-            default_provider: w.default_provider ?? 'gemini',
-            default_model: w.default_model ?? 'gemini-4-neon-high',
-            project_md: '',
-            memory_md: '',
-            memory_sha256: '00000000',
-            git_changes: [],
-            sample_files: [],
-            created_at: w.created_at,
-            last_opened_at: w.last_opened_at ?? w.created_at
-          }));
-          const expanded: Record<string, boolean> = {};
-          for (const w of this.workspaces) expanded[w.id] = true;
-          this.expandedProjects = expanded;
-        }
+        // Always hydrate workspaces from SQLite in desktop mode (never retain fake seed workspaces).
+        this.workspaces = data.workspaces.map((w) => ({
+          id: w.id,
+          name: w.name,
+          root_path: w.root_path,
+          branch: 'main',
+          default_provider: w.default_provider ?? 'codex',
+          default_model: w.default_model ?? 'gpt-6.2-astra',
+          project_md: '',
+          memory_md: '',
+          memory_sha256: '00000000',
+          git_changes: [],
+          sample_files: [],
+          created_at: w.created_at,
+          last_opened_at: w.last_opened_at ?? w.created_at
+        }));
+        const expanded: Record<string, boolean> = {};
+        for (const w of this.workspaces) expanded[w.id] = true;
+        this.expandedProjects = expanded;
 
         // Hydrate usage ledger & quotas
         this.usageEvents = data.usage_events.map((u) => ({
@@ -646,7 +644,7 @@ class CockpitStore {
     }
   }
 
-  switchMode(targetMode: Mode, workspaceId?: string) {
+  async switchMode(targetMode: Mode, workspaceId?: string) {
     const session = this.activeSession;
     if (!session || session.mode === targetMode) return;
 
@@ -656,13 +654,20 @@ class CockpitStore {
     }
 
     const ws = this.getWorkspace(workspaceId ?? this.workspaces[0]?.id ?? null);
-    if (!ws) return;
-    session.mode = 'work';
-    session.workspace_id = ws.id;
-    session.updated_at = new Date().toISOString();
-    void transport.updateSessionMode(session.id, 'work', ws.id);
-    this.rightDrawerOpen = true;
-    this.rightDrawerTab = 'memory';
+    if (!ws) {
+      this.pushToast('Add a project folder using "+" under Projects first.', 'warning');
+      return;
+    }
+    try {
+      await transport.updateSessionMode(session.id, 'work', ws.id);
+      session.mode = 'work';
+      session.workspace_id = ws.id;
+      session.updated_at = new Date().toISOString();
+      this.rightDrawerOpen = true;
+      this.rightDrawerTab = 'memory';
+    } catch (error: unknown) {
+      this.pushToast(`Failed to attach workspace: ${String(error)}`, 'error');
+    }
   }
 
   setApprovalPolicy(policy: ApprovalPolicy) {
