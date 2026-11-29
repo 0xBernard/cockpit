@@ -70,6 +70,10 @@ pub enum WorkflowStepDef {
         provider: Option<String>,
         #[serde(default)]
         model: Option<String>,
+        /// Optional inline verification command shorthand (e.g. `"auto"` or `"cargo check"`).
+        /// Expands into a `Check` step immediately following this skill step.
+        #[serde(default)]
+        verify: Option<String>,
     },
     Gate {
         id: String,
@@ -87,6 +91,8 @@ pub enum WorkflowStepDef {
         #[serde(default = "default_max_auto_fix")]
         max_auto_fix_attempts: u32,
         fix_step: String,
+        #[serde(default)]
+        skipped: bool,
     },
 }
 
@@ -131,11 +137,71 @@ pub struct WorkflowStepSummary {
     pub id: String,
     pub title: String,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_command: Option<String>,
 }
 
 impl WorkflowDefinition {
     pub fn parse_toml(raw: &str) -> Result<Self, String> {
-        toml::from_str::<Self>(raw).map_err(|e| format!("Invalid workflow TOML: {e}"))
+        let parsed =
+            toml::from_str::<Self>(raw).map_err(|e| format!("Invalid workflow TOML: {e}"))?;
+        Ok(parsed.expand_inline_verifications())
+    }
+
+    /// Expands any inline `verify = "..."` field on a `Skill` step into an immediately
+    /// following `Check` step so per-step overrides, skip toggles, and retries stay uniform.
+    pub fn expand_inline_verifications(mut self) -> Self {
+        let mut expanded = Vec::with_capacity(self.steps.len());
+        for step in self.steps.drain(..) {
+            match step {
+                WorkflowStepDef::Skill {
+                    id,
+                    title,
+                    skill,
+                    prompt,
+                    sandbox,
+                    fresh_context,
+                    captures_plan,
+                    include_diff,
+                    provider,
+                    model,
+                    verify,
+                } => {
+                    let inline_cmd = verify
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    expanded.push(WorkflowStepDef::Skill {
+                        id: id.clone(),
+                        title: title.clone(),
+                        skill,
+                        prompt,
+                        sandbox,
+                        fresh_context,
+                        captures_plan,
+                        include_diff,
+                        provider,
+                        model,
+                        verify: None,
+                    });
+                    if let Some(cmd) = inline_cmd {
+                        expanded.push(WorkflowStepDef::Check {
+                            id: format!("{id}_verify"),
+                            title: format!("Verify {title}"),
+                            command: cmd,
+                            timeout_secs: default_check_timeout(),
+                            max_auto_fix_attempts: default_max_auto_fix(),
+                            fix_step: id,
+                            skipped: false,
+                        });
+                    }
+                }
+                other => expanded.push(other),
+            }
+        }
+        self.steps = expanded;
+        self
     }
 
     pub fn to_summary(&self, source: impl Into<String>) -> WorkflowSummary {
@@ -162,6 +228,10 @@ impl WorkflowDefinition {
                     id: s.id().to_string(),
                     title: s.title().to_string(),
                     kind: s.kind_str().to_string(),
+                    default_command: match s {
+                        WorkflowStepDef::Check { command, .. } => Some(command.clone()),
+                        _ => None,
+                    },
                 })
                 .collect(),
         }
@@ -415,6 +485,19 @@ pub fn detect_workspace_check_command(workspace_root: &Path) -> Option<String> {
     if workspace_root.join("go.mod").is_file() {
         return Some("go test ./...".into());
     }
+    if let Ok(entries) = std::fs::read_dir(workspace_root) {
+        let has_dotnet = entries.flatten().any(|e| {
+            let p = e.path();
+            p.is_file()
+                && matches!(
+                    p.extension().and_then(|s| s.to_str()),
+                    Some("sln" | "slnx" | "csproj" | "fsproj")
+                )
+        });
+        if has_dotnet {
+            return Some("dotnet test".into());
+        }
+    }
     None
 }
 
@@ -478,7 +561,10 @@ pub struct StartWorkflowRequest {
     pub model_id: String,
     pub user_goal: String,
     pub reasoning_effort: Option<String>,
-    pub check_command_override: Option<String>,
+    /// Per-step verification command overrides keyed by `check` step ID.
+    pub check_commands: HashMap<String, String>,
+    /// Optional `check` step IDs to skip for this run.
+    pub skip_checks: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -695,23 +781,33 @@ impl PipelineRunner {
             }
         }
 
-        // Freeze resolved check commands into the persisted definition snapshot so
-        // restarts never lose per-run overrides or auto-detection.
-        let override_cmd = req
-            .check_command_override
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
+        // Freeze per-step verification commands & skip flags into the persisted definition
+        // snapshot so restarts preserve exact per-stage behavior.
+        let skip_set: HashSet<&str> = req.skip_checks.iter().map(String::as_str).collect();
 
         for step in &mut def.steps {
-            if let WorkflowStepDef::Check { id, command, .. } = step {
-                if let Some(ref ovr) = override_cmd {
-                    *command = ovr.clone();
+            if let WorkflowStepDef::Check {
+                id,
+                command,
+                skipped,
+                ..
+            } = step
+            {
+                if skip_set.contains(id.as_str()) {
+                    *skipped = true;
+                    continue;
+                }
+                if let Some(ovr) = req
+                    .check_commands
+                    .get(id)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    *command = ovr.to_string();
                 } else if command.trim() == "auto" {
                     *command = detect_workspace_check_command(&workspace_root).ok_or_else(|| {
                         WorkflowError::InvalidDefinition(format!(
-                            "Check step '{id}' is set to 'auto', but no Cargo.toml, package.json, pyproject.toml, or go.mod was found in '{}'. Supply a check command.",
+                            "Check step '{id}' is set to 'auto', but no Cargo.toml, package.json, pyproject.toml, go.mod, or .NET project was found in '{}'. Supply a command for '{id}' or mark it skipped.",
                             workspace.root_path
                         ))
                     })?;
@@ -1284,6 +1380,7 @@ impl PipelineRunner {
                         include_diff,
                         provider,
                         model,
+                        verify: _,
                     } => {
                         let attempt = db.count_step_attempts(&run_id, id).unwrap_or(0) + 1;
                         let eff_provider = provider
@@ -1501,8 +1598,48 @@ impl PipelineRunner {
                         timeout_secs,
                         max_auto_fix_attempts,
                         fix_step,
+                        skipped,
                     } => {
                         let attempt = db.count_step_attempts(&run_id, id).unwrap_or(0) + 1;
+                        if *skipped {
+                            let Ok(skip_rec) = db.create_workflow_step_run(
+                                &run_id,
+                                &session_id,
+                                step_idx,
+                                id,
+                                title,
+                                "check",
+                                attempt,
+                                false,
+                                Some(fix_step.as_str()),
+                                "skipped",
+                                Some(command.as_str()),
+                                None,
+                                Some("Skipped by user for this run."),
+                            ) else {
+                                return;
+                            };
+                            let _ = db.finish_workflow_step_check(
+                                &skip_rec.id,
+                                "skipped",
+                                None,
+                                "Skipped by user for this run.",
+                            );
+                            if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
+                                let updated_step = r
+                                    .steps
+                                    .iter()
+                                    .find(|s| s.id == skip_rec.id)
+                                    .cloned()
+                                    .unwrap_or(skip_rec);
+                                sink.on_workflow_event(WorkflowEvent::CheckCompleted {
+                                    run: r,
+                                    step: updated_step,
+                                });
+                            }
+                            step_idx += 1;
+                            continue;
+                        }
                         let Ok(check_rec) = db.create_workflow_step_run(
                             &run_id,
                             &session_id,
@@ -2659,7 +2796,8 @@ prompt = "review"
                 model_id: "gpt-5.3-codex".into(),
                 user_goal: "Add workflow support".into(),
                 reasoning_effort: Some("high".into()),
-                check_command_override: Some("exit 0".into()),
+                check_commands: HashMap::from([("test".into(), "exit 0".into())]),
+                skip_checks: Vec::new(),
             })
             .unwrap();
 
@@ -2770,7 +2908,8 @@ prompt = "review"
                 model_id: "gpt-5.3-codex".into(),
                 user_goal: "Add parser".into(),
                 reasoning_effort: None,
-                check_command_override: Some("exit 0".into()),
+                check_commands: HashMap::from([("test".into(), "exit 0".into())]),
+                skip_checks: Vec::new(),
             })
             .unwrap();
 
@@ -2870,7 +3009,11 @@ prompt = "review"
                 model_id: "gpt-5.3-codex".into(),
                 user_goal: "Trigger failing test".into(),
                 reasoning_effort: None,
-                check_command_override: Some("echo 'assertion failed at line 42' && exit 2".into()),
+                check_commands: HashMap::from([(
+                    "test".into(),
+                    "echo 'assertion failed at line 42' && exit 2".into(),
+                )]),
+                skip_checks: Vec::new(),
             })
             .unwrap();
 
@@ -2951,7 +3094,8 @@ prompt = "review"
                 model_id: "gpt-5.3-codex".into(),
                 user_goal: "Restart test".into(),
                 reasoning_effort: None,
-                check_command_override: None,
+                check_commands: HashMap::new(),
+                skip_checks: Vec::new(),
             })
             .unwrap();
 
@@ -2995,6 +3139,98 @@ prompt = "review"
         let aborted = runner2.abort_run(&run.id, Some("User cancelled")).unwrap();
         assert_eq!(aborted.status, "aborted");
         assert!(!db.has_blocking_workflow_run(&session_id).unwrap());
+
+        let _ = std::fs::remove_dir_all(&tmp_ws);
+    }
+
+    #[tokio::test]
+    async fn inline_verify_per_step_check_overrides_skip_and_dotnet_detection() {
+        let dotnet_dir = std::env::temp_dir().join(format!("cockpit-dotnet-{}", new_id()));
+        std::fs::create_dir_all(&dotnet_dir).unwrap();
+        std::fs::write(dotnet_dir.join("App.csproj"), "<Project />").unwrap();
+        assert_eq!(
+            detect_workspace_check_command(&dotnet_dir).as_deref(),
+            Some("dotnet test")
+        );
+        let _ = std::fs::remove_dir_all(&dotnet_dir);
+
+        let def = WorkflowDefinition::parse_toml(
+            r#"
+id = "multi-check"
+title = "Multi Check"
+
+[[steps]]
+kind = "skill"
+id = "build_step"
+title = "Build"
+sandbox = "workspace_write"
+prompt = "Build feature"
+verify = "auto"
+
+[[steps]]
+kind = "skill"
+id = "test_step"
+title = "Test"
+sandbox = "workspace_write"
+prompt = "Add tests"
+verify = "auto"
+"#,
+        )
+        .unwrap();
+        assert_eq!(def.steps.len(), 4);
+        assert_eq!(def.steps[1].id(), "build_step_verify");
+        assert_eq!(def.steps[3].id(), "test_step_verify");
+
+        let (backend, _requests) = ScriptedBackend::new("codex", |_idx, _req| {
+            Box::pin(async move {
+                let (handle, tx, _cancel) = TurnHandle::channel(8);
+                tokio::spawn(async move {
+                    let _ = tx.send(TurnEvent::TextDelta { text: "ok".into() }).await;
+                    let _ = tx
+                        .send(TurnEvent::TurnComplete {
+                            stop_reason: Some("end_turn".into()),
+                        })
+                        .await;
+                });
+                Ok(handle)
+            })
+        });
+
+        let (db, _turns, runner, sink, tmp_ws, session_id) = setup_harness(backend);
+
+        let run = runner
+            .start_custom_definition(
+                def,
+                StartWorkflowRequest {
+                    session_id,
+                    workflow_id: "multi-check".into(),
+                    provider_id: "codex".into(),
+                    model_id: "gpt-5.3-codex".into(),
+                    user_goal: "Verify per-step controls".into(),
+                    reasoning_effort: None,
+                    check_commands: HashMap::from([(
+                        "build_step_verify".into(),
+                        "echo build-ok".into(),
+                    )]),
+                    skip_checks: vec!["test_step_verify".into()],
+                },
+            )
+            .unwrap();
+
+        let finished = wait_for_run_status(&db, &sink, &run.id, "completed").await;
+        assert_eq!(finished.steps.len(), 4);
+        assert_eq!(finished.steps[1].step_id, "build_step_verify");
+        assert_eq!(finished.steps[1].status, "completed");
+        assert_eq!(finished.steps[1].check_exit_code, Some(0));
+        assert!(finished.steps[1]
+            .check_output
+            .as_deref()
+            .unwrap()
+            .contains("build-ok"));
+
+        assert_eq!(finished.steps[3].step_id, "test_step_verify");
+        assert_eq!(finished.steps[3].status, "skipped");
+        assert_eq!(finished.steps[3].check_exit_code, None);
 
         let _ = std::fs::remove_dir_all(&tmp_ws);
     }

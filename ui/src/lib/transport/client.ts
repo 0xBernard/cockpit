@@ -452,7 +452,8 @@ export class CockpitTransport {
     modelId: string;
     userGoal: string;
     reasoningEffort?: ReasoningEffort | null;
-    checkCommand?: string | null;
+    checkCommands?: Record<string, string>;
+    skipChecks?: string[];
   }): Promise<WorkflowRun> {
     return await invoke<WorkflowRun>('start_workflow_run', {
       args: {
@@ -462,7 +463,8 @@ export class CockpitTransport {
         model_id: params.modelId,
         user_goal: params.userGoal,
         reasoning_effort: params.reasoningEffort ?? null,
-        check_command: params.checkCommand ?? null
+        check_commands: params.checkCommands ?? {},
+        skip_checks: params.skipChecks ?? []
       }
     });
   }

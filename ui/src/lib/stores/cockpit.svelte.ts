@@ -1340,7 +1340,12 @@ class CockpitStore {
     }
   }
 
-  async startWorkflow(workflowId: string, userGoal: string, checkCommand?: string) {
+  async startWorkflow(
+    workflowId: string,
+    userGoal: string,
+    checkCommands?: Record<string, string>,
+    skipChecks?: string[]
+  ) {
     const session = this.activeSession;
     if (!session) return false;
     if (session.mode !== 'work' || !session.workspace_id) {
@@ -1363,6 +1368,14 @@ class CockpitStore {
       return false;
     }
 
+    const cleanedCommands: Record<string, string> = {};
+    if (checkCommands) {
+      for (const [stepId, cmd] of Object.entries(checkCommands)) {
+        const trimmed = cmd.trim();
+        if (trimmed) cleanedCommands[stepId] = trimmed;
+      }
+    }
+
     try {
       const run = await transport.startWorkflowRun({
         sessionId: session.id,
@@ -1371,7 +1384,8 @@ class CockpitStore {
         modelId: model.model_id,
         userGoal: cleanGoal,
         reasoningEffort: session.reasoning_effort,
-        checkCommand: checkCommand?.trim() ? checkCommand.trim() : null
+        checkCommands: cleanedCommands,
+        skipChecks: skipChecks ?? []
       });
       this.upsertWorkflowRun(run);
       this.workflowPickerOpen = false;

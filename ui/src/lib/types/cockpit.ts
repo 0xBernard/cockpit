@@ -280,6 +280,7 @@ export interface WorkflowStepSummary {
   id: string;
   title: string;
   kind: WorkflowStepKind | string;
+  default_command?: string | null;
 }
 
 export interface WorkflowSummary {

@@ -92,7 +92,10 @@ struct StartWorkflowArgs {
     model_id: String,
     user_goal: String,
     reasoning_effort: Option<String>,
-    check_command: Option<String>,
+    #[serde(default)]
+    check_commands: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    skip_checks: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -552,7 +555,8 @@ async fn start_workflow_run(
             model_id: args.model_id,
             user_goal: args.user_goal,
             reasoning_effort: args.reasoning_effort,
-            check_command_override: args.check_command,
+            check_commands: args.check_commands,
+            skip_checks: args.skip_checks,
         })
         .map_err(|e| e.to_string())
 }

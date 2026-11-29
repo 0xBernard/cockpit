@@ -317,10 +317,12 @@ prompt = "Write a concise Markdown PR description. Do not commit or push."
             model_id: active_model.clone(),
             user_goal: task_goal.into(),
             reasoning_effort: Some("low".into()),
-            check_command_override: Some(
+            check_commands: std::collections::HashMap::from([(
+                "test".into(),
                 "python3 test_calc.py && python3 -c \"from calc import clamp; assert clamp(5, 0, 10) == 5; assert clamp(-1, 0, 10) == 0; assert clamp(99, 0, 10) == 10\""
                     .into(),
-            ),
+            )]),
+            skip_checks: Vec::new(),
         })
         .unwrap();
 
