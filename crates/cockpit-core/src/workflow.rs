@@ -1964,7 +1964,7 @@ async fn build_skill_turn_input(
         Some(delta_parts.join("\n\n"))
     };
 
-    let user_text = match feedback {
+    let mut user_text = match feedback {
         StepFeedback::None => {
             format!(
                 "[Workflow: {} · {}]\nGoal: {}",
@@ -1992,6 +1992,9 @@ async fn build_skill_turn_input(
             )
         }
     };
+    if let Some(name) = skill_name.map(str::trim).filter(|s| !s.is_empty()) {
+        user_text.push_str(&format!("\n/{name}"));
+    }
 
     let mut input = TurnInput::new(
         &run.session_id,
