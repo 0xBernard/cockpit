@@ -10,6 +10,7 @@ import type {
   ProviderProfile,
   ProviderQuota,
   ReasoningEffort,
+  SkillSummary,
   TurnEvent,
   WorkflowRun,
   WorkflowStepRun,
@@ -147,6 +148,8 @@ export interface BootstrapPayload {
   quotas: ProviderQuota[];
   workflows: WorkflowSummary[];
   workflow_runs: WorkflowRun[];
+  skill_dirs: string[];
+  skills: SkillSummary[];
 }
 
 export type RustWorkflowEvent =
@@ -422,6 +425,24 @@ export class CockpitTransport {
   async listWorkflows(): Promise<WorkflowSummary[]> {
     if (!this.isDesktop) return [];
     return await invoke<WorkflowSummary[]>('list_workflows');
+  }
+
+  async listSkills(workspaceId?: string | null): Promise<SkillSummary[]> {
+    if (!this.isDesktop) return [];
+    return await invoke<SkillSummary[]>('list_skills', {
+      workspaceId: workspaceId ?? null
+    });
+  }
+
+  async updateSkillDirs(
+    skillDirs: string[],
+    workspaceId?: string | null
+  ): Promise<SkillSummary[]> {
+    if (!this.isDesktop) return [];
+    return await invoke<SkillSummary[]>('update_skill_dirs', {
+      skillDirs,
+      workspaceId: workspaceId ?? null
+    });
   }
 
   async startWorkflowRun(params: {

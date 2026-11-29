@@ -1,5 +1,7 @@
-# Copy to ~/.config/cockpit/config.toml when real adapters are implemented.
-# Phase 0 only defines the loader; the mock desktop does not load this file.
+# Copy to ~/.config/cockpit/config.toml to customize providers and skill directories.
+# Extra read-only directories containing `<skill-name>/SKILL.md` folders:
+# skill_dirs = ["/path/to/skills"]
+
 [providers.gemini]
 enabled = false # On hold until Dec 2
 transport = "agy_acp"

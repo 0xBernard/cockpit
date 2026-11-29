@@ -19,6 +19,7 @@ pub use turn::{
     TurnStartError,
 };
 pub use workflow::{
-    GateDecision, PipelineRunner, StartWorkflowRequest, WorkflowDefinition, WorkflowError,
-    WorkflowEvent, WorkflowEventSink, WorkflowStepDef, WorkflowStepSummary, WorkflowSummary,
+    discover_skills, GateDecision, PipelineRunner, SkillSummary, StartWorkflowRequest,
+    WorkflowDefinition, WorkflowError, WorkflowEvent, WorkflowEventSink, WorkflowStepDef,
+    WorkflowStepSummary, WorkflowSummary,
 };

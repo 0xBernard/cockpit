@@ -175,7 +175,7 @@
               <button
                 type="button"
                 class="inline-flex items-center gap-1.5 rounded-full border border-[var(--accent-blue)]/40 bg-[var(--accent-blue-soft)] px-3 py-1 text-xs font-medium text-[var(--accent-blue)] hover:opacity-90"
-                onclick={() => cockpit.openWorkflowLauncher('feature-delivery')}
+                onclick={() => cockpit.openWorkflowLauncher()}
               >
                 <Icon name="layers" size={12} />
                 <span>Start Supervised Skill Chain</span>

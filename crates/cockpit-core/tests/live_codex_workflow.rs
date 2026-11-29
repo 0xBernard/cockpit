@@ -235,13 +235,77 @@ async fn live_codex_feature_delivery_kill_test_and_baseline() {
         .unwrap();
 
     let sink1 = LiveTestSink::new();
+    let wf_dir = root.join("workflows");
+    std::fs::create_dir_all(&wf_dir).unwrap();
+    std::fs::write(
+        wf_dir.join("feature-delivery.toml"),
+        r#"
+id = "feature-delivery"
+title = "Feature Delivery"
+description = "Live verification pipeline"
+
+[[steps]]
+kind = "skill"
+id = "plan"
+title = "Plan"
+sandbox = "read_only"
+captures_plan = true
+prompt = "Inspect the repo in read-only mode and outline a short implementation plan. Do not edit files."
+
+[[steps]]
+kind = "gate"
+id = "approve_plan"
+title = "Approve Plan"
+revise_to = "plan"
+
+[[steps]]
+kind = "skill"
+id = "implement"
+title = "Implement"
+sandbox = "workspace_write"
+prompt = "Implement the approved plan cleanly in the workspace."
+
+[[steps]]
+kind = "check"
+id = "test"
+title = "Run Verification Check"
+command = "auto"
+fix_step = "implement"
+
+[[steps]]
+kind = "skill"
+id = "review"
+title = "Independent Review"
+sandbox = "read_only"
+fresh_context = true
+include_diff = true
+prompt = "Review the workspace diff against the goal and plan. Do not edit files."
+
+[[steps]]
+kind = "gate"
+id = "approve_ship"
+title = "Approve Ship"
+revise_to = "implement"
+
+[[steps]]
+kind = "skill"
+id = "pr_description"
+title = "PR Description"
+sandbox = "read_only"
+fresh_context = true
+include_diff = true
+prompt = "Write a concise Markdown PR description. Do not commit or push."
+"#,
+    )
+    .unwrap();
+
     let runner1 = PipelineRunner::new(
         db1.clone(),
         turns1.clone(),
         cfg.clone(),
         reg.clone(),
         PathBuf::from(&root),
-        None,
+        Some(wf_dir.clone()),
     )
     .with_event_sink(sink1.clone());
 

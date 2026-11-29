@@ -27,11 +27,6 @@ use tokio::{
     sync::{Notify, watch},
 };
 
-const BUILTIN_FEATURE_DELIVERY_TOML: &str =
-    include_str!("../workflows/feature-delivery.toml");
-const BUILTIN_QUICK_CHANGE_TOML: &str =
-    include_str!("../workflows/quick-change.toml");
-
 const MAX_CHECK_OUTPUT_HEAD_BYTES: usize = 2 * 1024;
 const MAX_CHECK_OUTPUT_TAIL_BYTES: usize = 14 * 1024;
 const MAX_DIFF_PATCH_BYTES: usize = 8 * 1024;
@@ -272,17 +267,17 @@ impl WorkflowDefinition {
     }
 }
 
-/// Loads built-in presets merged with optional user overrides in `~/.config/cockpit/workflows/*.toml`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillSummary {
+    pub name: String,
+    pub description: String,
+    pub source: String,
+    pub path: String,
+}
+
+/// Loads user workflow definitions from `~/.config/cockpit/workflows/*.toml`.
 pub fn load_workflows(workflows_dir: Option<&Path>) -> Vec<(WorkflowDefinition, String)> {
     let mut map: BTreeMap<String, (WorkflowDefinition, String)> = BTreeMap::new();
-
-    for raw in [BUILTIN_FEATURE_DELIVERY_TOML, BUILTIN_QUICK_CHANGE_TOML] {
-        if let Ok(def) = WorkflowDefinition::parse_toml(raw) {
-            if def.validate(None).is_ok() {
-                map.insert(def.id.clone(), (def, "builtin".into()));
-            }
-        }
-    }
 
     if let Some(dir) = workflows_dir {
         if let Ok(entries) = std::fs::read_dir(dir) {
@@ -304,16 +299,101 @@ pub fn load_workflows(workflows_dir: Option<&Path>) -> Vec<(WorkflowDefinition, 
         }
     }
 
-    // Keep feature-delivery first, quick-change second, then alphabetical user workflows.
-    let mut out = Vec::with_capacity(map.len());
-    if let Some(fd) = map.remove("feature-delivery") {
-        out.push(fd);
+    map.into_values().collect()
+}
+
+/// Discovers read-only `SKILL.md` definitions across workspace `.agents/skills`,
+/// `~/.agents/skills`, and user-configured `skill_dirs` (first match wins per skill name).
+pub fn discover_skills(
+    workspace_root: Option<&Path>,
+    home_dir: &Path,
+    skill_dirs: &[PathBuf],
+) -> Vec<SkillSummary> {
+    let mut roots: Vec<(PathBuf, &str)> = Vec::new();
+    if let Some(ws) = workspace_root {
+        roots.push((ws.join(".agents").join("skills"), "workspace"));
     }
-    if let Some(qc) = map.remove("quick-change") {
-        out.push(qc);
+    roots.push((home_dir.join(".agents").join("skills"), "user"));
+    for dir in skill_dirs {
+        roots.push((dir.clone(), "configured"));
+        roots.push((dir.join("skills"), "configured"));
     }
-    out.extend(map.into_values());
-    out
+
+    let mut found: BTreeMap<String, SkillSummary> = BTreeMap::new();
+    for (root, source) in roots {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let dir_path = entry.path();
+            if !dir_path.is_dir() {
+                continue;
+            }
+            let Some(folder_name) = dir_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if folder_name.starts_with('.') {
+                continue;
+            }
+            let skill_file = dir_path.join("SKILL.md");
+            if !skill_file.is_file() {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&skill_file) else {
+                continue;
+            };
+            let (parsed_name, description) = parse_skill_frontmatter(&raw, folder_name);
+            let key = parsed_name.clone();
+            found.entry(key).or_insert_with(|| SkillSummary {
+                name: parsed_name,
+                description,
+                source: source.to_string(),
+                path: skill_file.display().to_string(),
+            });
+        }
+    }
+
+    found.into_values().collect()
+}
+
+fn parse_skill_frontmatter(raw: &str, fallback_name: &str) -> (String, String) {
+    let trimmed = raw.trim_start_matches('\u{feff}');
+    let mut name = fallback_name.to_string();
+    let mut description = String::new();
+
+    if let Some(rest) = trimmed.strip_prefix("---") {
+        let rest = rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix('\n'));
+        if let Some(body) = rest {
+            for line in body.lines() {
+                let line_trimmed = line.trim();
+                if line_trimmed == "---" {
+                    break;
+                }
+                if let Some(val) = line_trimmed.strip_prefix("name:") {
+                    let clean = unquote_yaml_scalar(val);
+                    if !clean.is_empty() {
+                        name = clean;
+                    }
+                } else if let Some(val) = line_trimmed.strip_prefix("description:") {
+                    let clean = unquote_yaml_scalar(val);
+                    if !clean.is_empty() {
+                        description = clean;
+                    }
+                }
+            }
+        }
+    }
+
+    (name, description)
+}
+
+fn unquote_yaml_scalar(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() >= 2 && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\''))) {
+        s[1..s.len() - 1].replace("\\\"", "\"").trim().to_string()
+    } else {
+        s.to_string()
+    }
 }
 
 pub fn default_workflows_dir(home: impl AsRef<Path>) -> PathBuf {
@@ -516,6 +596,11 @@ impl PipelineRunner {
             .collect()
     }
 
+    pub fn list_skills(&self, workspace_root: Option<&Path>) -> Vec<SkillSummary> {
+        let skill_dirs = self.config.read().unwrap().skill_dirs.clone();
+        discover_skills(workspace_root, &self.home_dir, &skill_dirs)
+    }
+
     pub fn find_definition(&self, workflow_id: &str) -> Option<WorkflowDefinition> {
         load_workflows(self.workflows_dir.as_deref())
             .into_iter()
@@ -589,6 +674,25 @@ impl PipelineRunner {
                 "Workspace directory '{}' does not exist on disk.",
                 workspace.root_path
             )));
+        }
+
+        let skill_dirs = self.config.read().unwrap().skill_dirs.clone();
+        for step in &def.steps {
+            if let WorkflowStepDef::Skill {
+                id, skill, prompt, ..
+            } = step
+            {
+                resolve_skill_markdown(
+                    &workspace_root,
+                    &self.home_dir,
+                    &skill_dirs,
+                    skill.as_deref(),
+                    prompt,
+                )
+                .map_err(|msg| {
+                    WorkflowError::InvalidDefinition(format!("Step '{id}': {msg}"))
+                })?;
+            }
         }
 
         // Freeze resolved check commands into the persisted definition snapshot so
@@ -1249,10 +1353,12 @@ impl PipelineRunner {
                         };
 
                         let feedback = std::mem::replace(&mut pending_feedback, StepFeedback::None);
+                        let skill_dirs = config.read().unwrap().skill_dirs.clone();
                         let turn_input = build_skill_turn_input(
                             &db,
                             &home_dir,
                             &workspace_root,
+                            &skill_dirs,
                             &current_run,
                             &def,
                             id,
@@ -1568,6 +1674,7 @@ async fn build_skill_turn_input(
     db: &CockpitDb,
     home_dir: &Path,
     workspace_root: &Path,
+    skill_dirs: &[PathBuf],
     run: &WorkflowRunRecord,
     def: &WorkflowDefinition,
     step_id: &str,
@@ -1585,7 +1692,14 @@ async fn build_skill_turn_input(
     reasoning_effort: Option<String>,
     feedback: &StepFeedback,
 ) -> TurnInput {
-    let skill_body = resolve_skill_markdown(workspace_root, home_dir, skill_name, fallback_prompt);
+    let skill_body = resolve_skill_markdown(
+        workspace_root,
+        home_dir,
+        skill_dirs,
+        skill_name,
+        fallback_prompt,
+    )
+    .unwrap_or_else(|_| fallback_prompt.trim().to_string());
     let repo_doc = read_repo_instructions_fallback(workspace_root);
 
     let mut seed_sections = Vec::new();
@@ -1754,11 +1868,12 @@ async fn build_skill_turn_input(
 fn resolve_skill_markdown(
     workspace_root: &Path,
     home_dir: &Path,
+    skill_dirs: &[PathBuf],
     skill_name: Option<&str>,
     fallback_prompt: &str,
-) -> String {
+) -> Result<String, String> {
     if let Some(name) = skill_name.map(str::trim).filter(|s| !s.is_empty()) {
-        let candidates = [
+        let mut candidates = vec![
             workspace_root
                 .join(".agents")
                 .join("skills")
@@ -1770,19 +1885,31 @@ fn resolve_skill_markdown(
                 .join(name)
                 .join("SKILL.md"),
         ];
+        for dir in skill_dirs {
+            candidates.push(dir.join(name).join("SKILL.md"));
+            candidates.push(dir.join("skills").join(name).join("SKILL.md"));
+        }
         for cand in candidates {
             if let Ok(raw) = std::fs::read_to_string(&cand) {
                 let trimmed = raw.trim();
                 if !trimmed.is_empty() {
-                    if fallback_prompt.trim().is_empty() {
-                        return trimmed.to_string();
-                    }
-                    return format!("{trimmed}\n\n{}", fallback_prompt.trim());
+                    return Ok(trimmed.to_string());
                 }
             }
         }
+        if !fallback_prompt.trim().is_empty() {
+            return Ok(fallback_prompt.trim().to_string());
+        }
+        return Err(format!(
+            "Skill '{name}' not found in workspace .agents/skills, ~/.agents/skills, or configured skill_dirs."
+        ));
     }
-    fallback_prompt.trim().to_string()
+
+    let trimmed = fallback_prompt.trim();
+    if trimmed.is_empty() {
+        return Err("Skill step must specify either `skill` or `prompt`.".into());
+    }
+    Ok(trimmed.to_string())
 }
 
 fn read_repo_instructions_fallback(workspace_root: &Path) -> Option<String> {
@@ -2199,6 +2326,120 @@ mod tests {
         }
     }
 
+    const TEST_FEATURE_DELIVERY_TOML: &str = r#"
+id = "feature-delivery"
+title = "Feature Delivery"
+description = "Test pipeline"
+
+[[steps]]
+kind = "skill"
+id = "plan"
+title = "Plan"
+skill = "plan"
+sandbox = "read_only"
+fresh_context = false
+captures_plan = true
+
+[[steps]]
+kind = "gate"
+id = "approve_plan"
+title = "Approve Plan"
+revise_to = "plan"
+
+[[steps]]
+kind = "skill"
+id = "implement"
+title = "Implement"
+skill = "implement"
+sandbox = "workspace_write"
+fresh_context = false
+
+[[steps]]
+kind = "check"
+id = "test"
+title = "Run Check"
+command = "auto"
+timeout_secs = 300
+max_auto_fix_attempts = 1
+fix_step = "implement"
+
+[[steps]]
+kind = "skill"
+id = "review"
+title = "Review"
+skill = "review"
+sandbox = "read_only"
+fresh_context = true
+include_diff = true
+
+[[steps]]
+kind = "gate"
+id = "approve_ship"
+title = "Approve Ship"
+revise_to = "implement"
+
+[[steps]]
+kind = "skill"
+id = "pr_description"
+title = "PR Description"
+skill = "pr-description"
+sandbox = "read_only"
+fresh_context = true
+include_diff = true
+"#;
+
+    const TEST_QUICK_CHANGE_TOML: &str = r#"
+id = "quick-change"
+title = "Quick Change"
+description = "Short test pipeline"
+
+[[steps]]
+kind = "skill"
+id = "plan"
+title = "Plan"
+skill = "plan"
+sandbox = "read_only"
+fresh_context = false
+captures_plan = true
+
+[[steps]]
+kind = "gate"
+id = "approve_plan"
+title = "Approve Plan"
+revise_to = "plan"
+
+[[steps]]
+kind = "skill"
+id = "implement"
+title = "Implement"
+skill = "implement"
+sandbox = "workspace_write"
+fresh_context = false
+
+[[steps]]
+kind = "gate"
+id = "approve_result"
+title = "Approve Result"
+revise_to = "implement"
+"#;
+
+    fn write_test_skills(dir: &Path) {
+        for (name, desc, body) in [
+            ("plan", "Draft a read-only plan.", "Draft a plan without editing files."),
+            ("implement", "Apply approved edits.", "Implement the approved plan."),
+            ("review", "Audit the diff.", "Review the workspace diff."),
+            ("pr-description", "Write PR summary.", "Draft a PR description only."),
+        ] {
+            let sdir = dir.join(name);
+            std::fs::create_dir_all(&sdir).unwrap();
+            std::fs::write(
+                sdir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: \"{desc}\"\n---\n\n{body}\n"),
+            )
+            .unwrap();
+        }
+    }
+
     fn setup_harness(
         backend: Arc<dyn Backend>,
     ) -> (
@@ -2211,14 +2452,29 @@ mod tests {
     ) {
         let db = Arc::new(CockpitDb::open_in_memory().unwrap());
         let turns = Arc::new(TurnExecutor::new(db.clone()));
-        let cfg = Arc::new(RwLock::new(Config::default_providers()));
         let mut reg = BackendRegistry::new();
         reg.register(backend);
         let reg = Arc::new(RwLock::new(reg));
 
-        let tmp_ws = std::env::temp_dir().join(format!("cockpit-wf-test-{}", new_id()));
+        let tmp_root = std::env::temp_dir().join(format!("cockpit-wf-test-{}", new_id()));
+        let tmp_ws = tmp_root.join("ws");
+        let tmp_wf_dir = tmp_root.join("workflows");
+        let tmp_skill_dir = tmp_root.join("external-skills");
         std::fs::create_dir_all(&tmp_ws).unwrap();
+        std::fs::create_dir_all(&tmp_wf_dir).unwrap();
+        std::fs::create_dir_all(&tmp_skill_dir).unwrap();
         std::fs::write(tmp_ws.join("AGENTS.md"), "Always keep functions small.").unwrap();
+        std::fs::write(
+            tmp_wf_dir.join("feature-delivery.toml"),
+            TEST_FEATURE_DELIVERY_TOML,
+        )
+        .unwrap();
+        std::fs::write(tmp_wf_dir.join("quick-change.toml"), TEST_QUICK_CHANGE_TOML).unwrap();
+        write_test_skills(&tmp_skill_dir);
+
+        let mut base_cfg = Config::default_providers();
+        base_cfg.skill_dirs.push(tmp_skill_dir);
+        let cfg = Arc::new(RwLock::new(base_cfg));
 
         let ws = db
             .upsert_workspace(
@@ -2244,8 +2500,8 @@ mod tests {
             turns.clone(),
             cfg,
             reg,
-            tmp_ws.clone(),
-            None,
+            tmp_root.clone(),
+            Some(tmp_wf_dir),
         )
         .with_event_sink(sink.clone());
 
@@ -2253,35 +2509,64 @@ mod tests {
     }
 
     #[test]
-    fn builtin_presets_parse_validate_and_allow_disk_override() {
-        let loaded = load_workflows(None);
-        assert_eq!(loaded.len(), 2);
-        assert_eq!(loaded[0].0.id, "feature-delivery");
-        assert_eq!(loaded[0].0.steps.len(), 7);
-        assert_eq!(loaded[1].0.id, "quick-change");
-        assert_eq!(loaded[1].0.steps.len(), 4);
+    fn user_workflows_and_skill_discovery_respect_precedence_without_concatenation() {
+        assert!(load_workflows(None).is_empty());
 
-        let override_dir = std::env::temp_dir().join(format!("cockpit-wf-ovr-{}", new_id()));
-        std::fs::create_dir_all(&override_dir).unwrap();
+        let root = std::env::temp_dir().join(format!("cockpit-skill-disc-{}", new_id()));
+        let ws = root.join("ws");
+        let home = root.join("home");
+        let ext = root.join("ext-skills");
+        let wf_dir = root.join("workflows");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::create_dir_all(&wf_dir).unwrap();
+
+        // Configured external skill
+        std::fs::create_dir_all(ext.join("review")).unwrap();
         std::fs::write(
-            override_dir.join("quick-change.toml"),
-            r#"
-id = "quick-change"
-title = "Custom Quick"
-description = "Overridden"
-[[steps]]
-kind = "skill"
-id = "plan"
-title = "Plan"
-sandbox = "read_only"
-prompt = "Plan it"
-"#,
+            ext.join("review/SKILL.md"),
+            "---\nname: review\ndescription: \"External review\"\n---\n\nExternal body",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ext.join("plan")).unwrap();
+        std::fs::write(
+            ext.join("plan/SKILL.md"),
+            "---\nname: plan\ndescription: \"External plan\"\n---\n\nExternal plan body",
         )
         .unwrap();
 
-        let merged = load_workflows(Some(&override_dir));
-        assert_eq!(merged[1].0.title, "Custom Quick");
-        let _ = std::fs::remove_dir_all(&override_dir);
+        // Workspace override for `plan` must beat configured `ext`
+        std::fs::create_dir_all(ws.join(".agents/skills/plan")).unwrap();
+        std::fs::write(
+            ws.join(".agents/skills/plan/SKILL.md"),
+            "---\nname: plan\ndescription: Workspace plan\n---\n\nWorkspace plan body",
+        )
+        .unwrap();
+
+        let discovered = discover_skills(Some(&ws), &home, &[ext.clone()]);
+        assert_eq!(discovered.len(), 2);
+        let plan_skill = discovered.iter().find(|s| s.name == "plan").unwrap();
+        assert_eq!(plan_skill.source, "workspace");
+        assert_eq!(plan_skill.description, "Workspace plan");
+        let review_skill = discovered.iter().find(|s| s.name == "review").unwrap();
+        assert_eq!(review_skill.source, "configured");
+        assert_eq!(review_skill.description, "External review");
+
+        // Resolved SKILL.md replaces fallback prompt completely (no concatenation).
+        let body = resolve_skill_markdown(&ws, &home, &[ext.clone()], Some("plan"), "IGNORED").unwrap();
+        assert!(body.contains("Workspace plan body"));
+        assert!(!body.contains("IGNORED"));
+
+        // Missing skill with no fallback prompt errors cleanly.
+        assert!(resolve_skill_markdown(&ws, &home, &[ext], Some("nonexistent"), "").is_err());
+
+        std::fs::write(wf_dir.join("quick.toml"), TEST_QUICK_CHANGE_TOML).unwrap();
+        let loaded = load_workflows(Some(&wf_dir));
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].0.id, "quick-change");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

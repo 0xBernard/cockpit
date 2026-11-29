@@ -339,3 +339,10 @@ export type GateDecisionPayload =
   | { action: 'approve'; note?: string | null }
   | { action: 'revise'; note: string }
   | { action: 'abort'; note?: string | null };
+
+export interface SkillSummary {
+  name: string;
+  description: string;
+  source: 'workspace' | 'user' | 'configured' | string;
+  path: string;
+}

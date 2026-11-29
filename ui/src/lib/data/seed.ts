@@ -302,39 +302,4 @@ export const INITIAL_QUOTAS: ProviderQuota[] = INITIAL_PROVIDERS.map((p) => ({
   note: p.enabled ? null : 'On hold until Dec 2'
 }));
 
-export const INITIAL_WORKFLOWS: WorkflowSummary[] = [
-  {
-    id: 'feature-delivery',
-    title: 'Feature Delivery',
-    description:
-      'Plan (read-only) → Approve Plan → Implement → Check Tests (≤1 auto-fix) → Fresh-Context Review → Approve Ship → PR Description.',
-    source: 'builtin',
-    step_count: 7,
-    gate_count: 2,
-    has_auto_check: true,
-    steps: [
-      { id: 'plan', title: 'Plan', kind: 'skill' },
-      { id: 'approve_plan', title: 'Approve Plan', kind: 'gate' },
-      { id: 'implement', title: 'Implement', kind: 'skill' },
-      { id: 'test', title: 'Run Verification Check', kind: 'check' },
-      { id: 'review', title: 'Independent Review', kind: 'skill' },
-      { id: 'approve_ship', title: 'Approve Ship', kind: 'gate' },
-      { id: 'pr_description', title: 'PR Description', kind: 'skill' }
-    ]
-  },
-  {
-    id: 'quick-change',
-    title: 'Quick Change',
-    description: 'Plan (read-only) → Approve Plan → Implement & Verify → Approve Result.',
-    source: 'builtin',
-    step_count: 4,
-    gate_count: 2,
-    has_auto_check: false,
-    steps: [
-      { id: 'plan', title: 'Plan', kind: 'skill' },
-      { id: 'approve_plan', title: 'Approve Plan', kind: 'gate' },
-      { id: 'implement', title: 'Implement & Verify', kind: 'skill' },
-      { id: 'approve_result', title: 'Approve Result', kind: 'gate' }
-    ]
-  }
-];
+export const INITIAL_WORKFLOWS: WorkflowSummary[] = [];

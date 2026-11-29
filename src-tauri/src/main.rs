@@ -7,8 +7,8 @@ use cockpit_core::{
     },
     workflow::default_workflows_dir,
     Attachment, BackendHealth, BackendRegistry, CockpitDb, GateDecision, Mode, ModelSpec,
-    PipelineRunner, ProviderQuota, StartWorkflowRequest, TurnEvent, TurnEventEnvelope,
-    TurnExecutor, TurnInput, WorkflowEvent, WorkflowEventSink, WorkflowSummary,
+    PipelineRunner, ProviderQuota, SkillSummary, StartWorkflowRequest, TurnEvent,
+    TurnEventEnvelope, TurnExecutor, TurnInput, WorkflowEvent, WorkflowEventSink, WorkflowSummary,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -62,6 +62,8 @@ struct BootstrapPayload {
     quotas: Vec<ProviderQuota>,
     workflows: Vec<WorkflowSummary>,
     workflow_runs: Vec<WorkflowRunRecord>,
+    skill_dirs: Vec<String>,
+    skills: Vec<SkillSummary>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -175,6 +177,16 @@ async fn bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapPayload,
         .db
         .list_workflow_runs()
         .map_err(|e| e.to_string())?;
+    let skill_dirs: Vec<String> = state
+        .config
+        .read()
+        .unwrap()
+        .skill_dirs
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    let first_ws_root = workspaces.first().map(|w| PathBuf::from(&w.root_path));
+    let skills = state.workflows.list_skills(first_ws_root.as_deref());
 
     Ok(BootstrapPayload {
         workspaces,
@@ -184,6 +196,8 @@ async fn bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapPayload,
         quotas,
         workflows,
         workflow_runs,
+        skill_dirs,
+        skills,
     })
 }
 
@@ -477,6 +491,54 @@ async fn list_workflows(state: State<'_, AppState>) -> Result<Vec<WorkflowSummar
 }
 
 #[tauri::command]
+async fn list_skills(
+    state: State<'_, AppState>,
+    workspace_id: Option<String>,
+) -> Result<Vec<SkillSummary>, String> {
+    let ws_root = match workspace_id {
+        Some(id) => state
+            .db
+            .get_workspace(&id)
+            .map_err(|e| e.to_string())?
+            .map(|w| PathBuf::from(w.root_path)),
+        None => None,
+    };
+    Ok(state.workflows.list_skills(ws_root.as_deref()))
+}
+
+#[tauri::command]
+async fn update_skill_dirs(
+    state: State<'_, AppState>,
+    skill_dirs: Vec<String>,
+    workspace_id: Option<String>,
+) -> Result<Vec<SkillSummary>, String> {
+    let cleaned: Vec<PathBuf> = skill_dirs
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    let updated_cfg = {
+        let mut cfg = state.config.write().unwrap();
+        cfg.skill_dirs = cleaned;
+        cfg.clone()
+    };
+    updated_cfg
+        .save(&state.config_path)
+        .map_err(|e| e.to_string())?;
+
+    let ws_root = match workspace_id {
+        Some(id) => state
+            .db
+            .get_workspace(&id)
+            .map_err(|e| e.to_string())?
+            .map(|w| PathBuf::from(w.root_path)),
+        None => None,
+    };
+    Ok(state.workflows.list_skills(ws_root.as_deref()))
+}
+
+#[tauri::command]
 async fn start_workflow_run(
     state: State<'_, AppState>,
     args: StartWorkflowArgs,
@@ -618,6 +680,8 @@ fn main() {
             update_provider_config,
             check_provider_quotas,
             list_workflows,
+            list_skills,
+            update_skill_dirs,
             start_workflow_run,
             decide_gate,
             abort_workflow_run,

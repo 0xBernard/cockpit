@@ -27,6 +27,7 @@ import type {
   RightDrawerTab,
   Session,
   SessionBinding,
+  SkillSummary,
   ThemePreference,
   ToastNotice,
   ToolInvocation,
@@ -130,6 +131,8 @@ class CockpitStore {
   quotas = $state<ProviderQuota[]>(structuredClone(INITIAL_QUOTAS));
   workflows = $state<WorkflowSummary[]>(structuredClone(INITIAL_WORKFLOWS));
   workflowRuns = $state<WorkflowRun[]>([]);
+  skillDirs = $state<string[]>([]);
+  skills = $state<SkillSummary[]>([]);
 
   activeView = $state<ActiveView>('chat');
   activeSessionId = $state<string>(INITIAL_SESSIONS[0].id);
@@ -422,11 +425,17 @@ class CockpitStore {
         if (data.quotas.length > 0) {
           this.quotas = data.quotas;
         }
-        if (data.workflows && data.workflows.length > 0) {
+        if (data.workflows) {
           this.workflows = data.workflows;
         }
         if (data.workflow_runs) {
           this.workflowRuns = data.workflow_runs;
+        }
+        if (data.skill_dirs) {
+          this.skillDirs = data.skill_dirs;
+        }
+        if (data.skills) {
+          this.skills = data.skills;
         }
 
         // Hydrate persisted SQLite sessions (or create one fresh persisted chat)
@@ -1280,6 +1289,55 @@ class CockpitStore {
     }
     this.modelPickerOpen = false;
     this.workflowPickerOpen = true;
+    void this.refreshWorkflowsAndSkills();
+  }
+
+  async refreshWorkflowsAndSkills() {
+    if (!this.isDesktop) return;
+    try {
+      const [wfs, discovered] = await Promise.all([
+        transport.listWorkflows(),
+        transport.listSkills(this.activeSession?.workspace_id ?? null)
+      ]);
+      this.workflows = wfs;
+      this.skills = discovered;
+    } catch {
+      // Keep existing state on transient error.
+    }
+  }
+
+  async addSkillDir(dirPath: string) {
+    const clean = dirPath.trim();
+    if (!clean) return;
+    if (this.skillDirs.includes(clean)) return;
+    const next = [...this.skillDirs, clean];
+    this.skillDirs = next;
+    if (this.isDesktop) {
+      try {
+        this.skills = await transport.updateSkillDirs(
+          next,
+          this.activeSession?.workspace_id ?? null
+        );
+        this.pushToast(`Added skill directory (${this.skills.length} skills discovered).`, 'success');
+      } catch (error: unknown) {
+        this.pushToast(String(error), 'error');
+      }
+    }
+  }
+
+  async removeSkillDir(dirPath: string) {
+    const next = this.skillDirs.filter((d) => d !== dirPath);
+    this.skillDirs = next;
+    if (this.isDesktop) {
+      try {
+        this.skills = await transport.updateSkillDirs(
+          next,
+          this.activeSession?.workspace_id ?? null
+        );
+      } catch (error: unknown) {
+        this.pushToast(String(error), 'error');
+      }
+    }
   }
 
   async startWorkflow(workflowId: string, userGoal: string, checkCommand?: string) {
