@@ -14,8 +14,6 @@
   let activeTab = $state<'workflows' | 'skills'>('workflows');
   let selectedId = $state(cockpit.preselectedWorkflowId || '');
   let goalText = $state('');
-  let checkOverrides = $state<Record<string, string>>({});
-  let skippedChecks = $state<Record<string, boolean>>({});
   let skillSearch = $state('');
   let starting = $state(false);
 
@@ -39,10 +37,6 @@
     cockpit.workflows.find((w) => w.id === selectedId) ?? cockpit.workflows[0] ?? null
   );
 
-  let checkSteps = $derived(
-    selectedWorkflow ? selectedWorkflow.steps.filter((s) => s.kind === 'check') : []
-  );
-
   let filteredSkills = $derived.by(() => {
     const q = skillSearch.trim().toLowerCase();
     if (!q) return cockpit.skills;
@@ -59,21 +53,7 @@
     if (starting || !selectedWorkflow || !goalText.trim()) return;
     starting = true;
     try {
-      const activeOverrides: Record<string, string> = {};
-      const activeSkips: string[] = [];
-      for (const step of checkSteps) {
-        if (skippedChecks[step.id]) {
-          activeSkips.push(step.id);
-        } else if (checkOverrides[step.id]?.trim()) {
-          activeOverrides[step.id] = checkOverrides[step.id].trim();
-        }
-      }
-      const ok = await cockpit.startWorkflow(
-        selectedWorkflow.id,
-        goalText,
-        activeOverrides,
-        activeSkips
-      );
+      const ok = await cockpit.startWorkflow(selectedWorkflow.id, goalText);
       if (ok) {
         onStarted?.();
       }
@@ -203,63 +183,6 @@
             class="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)] placeholder:text-[var(--text-muted)]"
           ></textarea>
         </div>
-
-        {#if checkSteps.length > 0}
-          <div class="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">
-            <div class="flex items-center justify-between">
-              <span class="text-[0.68rem] font-semibold text-[var(--text-secondary)]">
-                Per-step verification
-              </span>
-              <span class="text-[0.64rem] text-[var(--text-muted)]">
-                Leave blank for default / auto
-              </span>
-            </div>
-
-            {#each checkSteps as step (step.id)}
-              {@const isSkipped = Boolean(skippedChecks[step.id])}
-              <div class="space-y-1">
-                <div class="flex items-center justify-between gap-2">
-                  <label
-                    for="workflow-check-{step.id}"
-                    class="truncate text-[0.68rem] font-medium text-[var(--text-primary)]"
-                  >
-                    {step.title}
-                  </label>
-                  <label class="flex shrink-0 cursor-pointer items-center gap-1 text-[0.66rem] text-[var(--text-muted)] hover:text-[var(--text-primary)]">
-                    <input
-                      type="checkbox"
-                      checked={isSkipped}
-                      onchange={(e) => {
-                        skippedChecks = {
-                          ...skippedChecks,
-                          [step.id]: (e.currentTarget as HTMLInputElement).checked
-                        };
-                      }}
-                      class="h-3 w-3 rounded accent-[var(--accent-blue)]"
-                    />
-                    <span>Skip</span>
-                  </label>
-                </div>
-                <input
-                  id="workflow-check-{step.id}"
-                  type="text"
-                  disabled={isSkipped}
-                  value={checkOverrides[step.id] ?? ''}
-                  oninput={(e) => {
-                    checkOverrides = {
-                      ...checkOverrides,
-                      [step.id]: (e.currentTarget as HTMLInputElement).value
-                    };
-                  }}
-                  placeholder={step.default_command === 'auto'
-                    ? 'auto (Cargo / npm / pytest / Go / .NET)'
-                    : (step.default_command ?? 'auto')}
-                  class="font-mono-code w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 py-1 text-[0.7rem] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)] placeholder:text-[var(--text-muted)] disabled:opacity-45"
-                />
-              </div>
-            {/each}
-          </div>
-        {/if}
 
         <div class="flex items-center justify-between gap-2 pt-1">
           <span class="font-mono-code truncate text-[0.66rem] text-[var(--text-muted)]">
