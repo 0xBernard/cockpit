@@ -49,6 +49,9 @@ pub struct ModelSpec {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode { Chat, Work }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxPolicy { ReadOnly, WorkspaceWrite }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Attachment {
     pub path: PathBuf,
@@ -72,6 +75,8 @@ pub struct TurnRequest {
     pub provider_session_id: Option<String>,
     pub model_id: String,
     pub mode: Mode,
+    #[serde(default)]
+    pub sandbox_policy: Option<SandboxPolicy>,
     pub workspace_root: Option<PathBuf>,
     pub seed_prefix: Option<String>,
     pub context_delta: Option<String>,

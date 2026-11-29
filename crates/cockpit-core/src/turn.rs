@@ -6,8 +6,8 @@
 
 use crate::{
     store::{new_id, MessageRecord},
-    Attachment, Backend, CancelToken, CockpitDb, Mode, SessionId, TurnEvent, TurnRequest,
-    UsageGranularity,
+    Attachment, Backend, CancelToken, CockpitDb, Mode, SandboxPolicy, SessionId, TurnEvent,
+    TurnRequest, UsageGranularity,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -38,6 +38,8 @@ pub struct TurnInput {
     pub transport_kind: String,
     pub model_id: String,
     pub mode: Mode,
+    /// Optional per-turn sandbox override (e.g. `ReadOnly` plan/review steps in `Mode::Work`).
+    pub sandbox_policy: Option<SandboxPolicy>,
     pub user_text: String,
     pub reasoning_effort: Option<String>,
     pub attachments: Vec<Attachment>,
@@ -48,6 +50,9 @@ pub struct TurnInput {
     /// When true (default), resumes and updates the session's active provider binding.
     /// Set to false for isolated fresh-context steps (e.g. independent diff reviews).
     pub resume_binding: bool,
+    /// Optional step-local provider session ID used when `resume_binding == false`
+    /// (e.g. revising a `ReadOnly` plan step without touching `session_bindings`).
+    pub explicit_provider_session_id: Option<String>,
 }
 
 impl TurnInput {
@@ -65,12 +70,14 @@ impl TurnInput {
             transport_kind: transport_kind.into(),
             model_id: model_id.into(),
             mode,
+            sandbox_policy: None,
             user_text: user_text.into(),
             reasoning_effort: None,
             attachments: Vec::new(),
             seed_prefix: None,
             context_delta: None,
             resume_binding: true,
+            explicit_provider_session_id: None,
         }
     }
 }
@@ -305,13 +312,15 @@ impl TurnExecutor {
             .unwrap_or(0);
         let initial_remote_id = existing_binding
             .as_ref()
-            .map(|b| b.provider_session_id.clone());
+            .map(|b| b.provider_session_id.clone())
+            .or_else(|| input.explicit_provider_session_id.clone());
 
         let req = TurnRequest {
             session_id: SessionId(input.session_id.clone()),
             provider_session_id: initial_remote_id.clone(),
             model_id: input.model_id.clone(),
             mode: input.mode,
+            sandbox_policy: input.sandbox_policy,
             workspace_root,
             seed_prefix: input.seed_prefix.clone(),
             context_delta: input.context_delta.clone(),
@@ -1358,5 +1367,70 @@ mod tests {
         assert_eq!(s.status, "idle");
         let recovered_msg = s.messages.iter().find(|m| m.id == dangling.id).unwrap();
         assert_eq!(recovered_msg.stop_reason.as_deref(), Some("interrupted"));
+    }
+
+    #[tokio::test]
+    async fn work_readonly_step_passes_sandbox_and_explicit_remote_id_without_touching_binding() {
+        let db = Arc::new(CockpitDb::open_in_memory().unwrap());
+        let tmp_ws = std::env::temp_dir().join(format!("cockpit-ws-{}", new_id()));
+        std::fs::create_dir_all(&tmp_ws).unwrap();
+        let ws = db
+            .upsert_workspace("demo", &tmp_ws.display().to_string(), Some("codex"), Some("gpt-5.3-codex"))
+            .unwrap();
+        let sess = db
+            .create_session(Some(&ws.id), Mode::Work, "Work", Some("codex"), Some("gpt-5.3-codex"))
+            .unwrap();
+        db.upsert_session_binding(&sess.id, "codex", "codex_cli", "gpt-5.3-codex", "write_sid", 2)
+            .unwrap();
+
+        let executor = TurnExecutor::new(db.clone());
+        let (backend, recorded) = MockBackend::new("codex", |_req| {
+            Box::pin(async move {
+                let (handle, tx, _cancel_rx) = TurnHandle::channel(4);
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(TurnEvent::SessionBound {
+                            provider_session_id: "plan_ro_sid".into(),
+                        })
+                        .await;
+                    let _ = tx
+                        .send(TurnEvent::TurnComplete {
+                            stop_reason: Some("end_turn".into()),
+                        })
+                        .await;
+                });
+                Ok(handle)
+            })
+        });
+
+        let mut input = TurnInput::new(
+            &sess.id,
+            "codex",
+            "codex_cli",
+            "gpt-5.3-codex",
+            Mode::Work,
+            "Revise plan",
+        );
+        input.sandbox_policy = Some(SandboxPolicy::ReadOnly);
+        input.resume_binding = false;
+        input.explicit_provider_session_id = Some("plan_ro_sid".into());
+
+        let started = executor.start_turn(backend, input).unwrap();
+        let outcome = started.completion.await.unwrap();
+        assert_eq!(outcome.status, TurnFinalStatus::Completed);
+        assert_eq!(outcome.provider_session_id.as_deref(), Some("plan_ro_sid"));
+
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs[0].mode, Mode::Work);
+        assert_eq!(reqs[0].sandbox_policy, Some(SandboxPolicy::ReadOnly));
+        assert_eq!(reqs[0].workspace_root.as_ref(), Some(&tmp_ws));
+        assert_eq!(reqs[0].provider_session_id.as_deref(), Some("plan_ro_sid"));
+
+        let binding = db
+            .get_active_binding(&sess.id, "codex", "codex_cli", "gpt-5.3-codex")
+            .unwrap()
+            .unwrap();
+        assert_eq!(binding.provider_session_id, "write_sid");
+        let _ = std::fs::remove_dir_all(&tmp_ws);
     }
 }

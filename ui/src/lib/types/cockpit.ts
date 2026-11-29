@@ -266,3 +266,76 @@ export interface ToastNotice {
   tone: 'info' | 'success' | 'warning' | 'error';
   message: string;
 }
+
+export type WorkflowRunStatus =
+  | 'running'
+  | 'awaiting_decision'
+  | 'completed'
+  | 'aborted'
+  | 'interrupted';
+
+export type WorkflowStepKind = 'skill' | 'gate' | 'check';
+
+export interface WorkflowStepSummary {
+  id: string;
+  title: string;
+  kind: WorkflowStepKind | string;
+}
+
+export interface WorkflowSummary {
+  id: string;
+  title: string;
+  description: string;
+  source: string;
+  step_count: number;
+  gate_count: number;
+  has_auto_check: boolean;
+  steps: WorkflowStepSummary[];
+}
+
+export interface WorkflowStepRun {
+  id: string;
+  run_id: string;
+  session_id: string;
+  step_idx: number;
+  step_id: string;
+  step_title: string;
+  step_kind: WorkflowStepKind;
+  attempt: number;
+  is_escalation: boolean;
+  revise_to_step_id: string | null;
+  status: string;
+  user_message_id: string | null;
+  assistant_message_id: string | null;
+  provider_session_id: string | null;
+  decision: 'approved' | 'revise' | 'aborted' | null;
+  decision_note: string | null;
+  check_command: string | null;
+  check_exit_code: number | null;
+  check_output: string | null;
+  started_at: string;
+  ended_at: string | null;
+}
+
+export interface WorkflowRun {
+  id: string;
+  session_id: string;
+  workspace_id: string;
+  workflow_id: string;
+  workflow_title: string;
+  definition_json: string;
+  definition_sha256: string;
+  user_goal: string;
+  approved_plan_md: string | null;
+  status: WorkflowRunStatus;
+  current_step_idx: number;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+  steps: WorkflowStepRun[];
+}
+
+export type GateDecisionPayload =
+  | { action: 'approve'; note?: string | null }
+  | { action: 'revise'; note: string }
+  | { action: 'abort'; note?: string | null };

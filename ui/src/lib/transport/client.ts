@@ -4,12 +4,16 @@ import { INITIAL_QUOTAS } from '$lib/data/seed';
 import type {
   AttachmentItem,
   BackendHealth,
+  GateDecisionPayload,
   Mode,
   ModelSpec,
   ProviderProfile,
   ProviderQuota,
   ReasoningEffort,
-  TurnEvent
+  TurnEvent,
+  WorkflowRun,
+  WorkflowStepRun,
+  WorkflowSummary
 } from '$lib/types/cockpit';
 
 export interface TurnEventEnvelope {
@@ -141,7 +145,22 @@ export interface BootstrapPayload {
   usage_events: RustUsageEventRecord[];
   providers: RustProviderBootstrap[];
   quotas: ProviderQuota[];
+  workflows: WorkflowSummary[];
+  workflow_runs: WorkflowRun[];
 }
+
+export type RustWorkflowEvent =
+  | {
+      type: 'step_turn_started';
+      run: WorkflowRun;
+      step: WorkflowStepRun;
+      session_title: string;
+      user_message: RustMessageRecord;
+      assistant_message: RustMessageRecord;
+    }
+  | { type: 'run_updated'; run: WorkflowRun }
+  | { type: 'gate_awaiting_decision'; run: WorkflowRun; gate: WorkflowStepRun }
+  | { type: 'check_completed'; run: WorkflowRun; step: WorkflowStepRun };
 
 export interface SendTurnAck {
   session_title: string;
@@ -182,6 +201,17 @@ export class CockpitTransport {
     return await listen<TurnEventEnvelope | TurnEvent>('cockpit://turn-event', ({ payload }) => {
       if ('event' in payload && 'session_id' in payload && 'message_id' in payload) {
         onEnvelope(payload as TurnEventEnvelope);
+      }
+    });
+  }
+
+  async subscribeWorkflowEvents(
+    onEvent: (event: RustWorkflowEvent) => void
+  ): Promise<() => void> {
+    if (!this.isDesktop) return () => {};
+    return await listen<RustWorkflowEvent>('cockpit://workflow-event', ({ payload }) => {
+      if (payload && typeof payload === 'object' && 'type' in payload) {
+        onEvent(payload);
       }
     });
   }
@@ -387,6 +417,48 @@ export class CockpitTransport {
   ): Promise<void> {
     if (!this.isDesktop) return;
     await invoke('update_provider_config', { providerId, patch });
+  }
+
+  async listWorkflows(): Promise<WorkflowSummary[]> {
+    if (!this.isDesktop) return [];
+    return await invoke<WorkflowSummary[]>('list_workflows');
+  }
+
+  async startWorkflowRun(params: {
+    sessionId: string;
+    workflowId: string;
+    providerId: string;
+    modelId: string;
+    userGoal: string;
+    reasoningEffort?: ReasoningEffort | null;
+    checkCommand?: string | null;
+  }): Promise<WorkflowRun> {
+    return await invoke<WorkflowRun>('start_workflow_run', {
+      args: {
+        session_id: params.sessionId,
+        workflow_id: params.workflowId,
+        provider_id: params.providerId,
+        model_id: params.modelId,
+        user_goal: params.userGoal,
+        reasoning_effort: params.reasoningEffort ?? null,
+        check_command: params.checkCommand ?? null
+      }
+    });
+  }
+
+  async decideGate(runId: string, decision: GateDecisionPayload): Promise<WorkflowRun> {
+    return await invoke<WorkflowRun>('decide_gate', { runId, decision });
+  }
+
+  async abortWorkflowRun(runId: string, note?: string | null): Promise<WorkflowRun> {
+    return await invoke<WorkflowRun>('abort_workflow_run', {
+      runId,
+      note: note ?? null
+    });
+  }
+
+  async resumeWorkflowRun(runId: string): Promise<WorkflowRun> {
+    return await invoke<WorkflowRun>('resume_workflow_run', { runId });
   }
 }
 

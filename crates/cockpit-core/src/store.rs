@@ -43,6 +43,89 @@ pub fn new_id() -> String {
     Uuid::now_v7().to_string()
 }
 
+/// Pure-Rust FIPS 180-4 SHA-256 digest formatted as lowercase hex (zero external crate deps).
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    format!(
+        "{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+        h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]
+    )
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkspaceRecord {
     pub id: String,
@@ -151,6 +234,50 @@ pub struct SessionRecord {
     pub updated_at: String,
     pub messages: Vec<MessageRecord>,
     pub bindings: Vec<SessionBindingRecord>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowStepRunRecord {
+    pub id: String,
+    pub run_id: String,
+    pub session_id: String,
+    pub step_idx: usize,
+    pub step_id: String,
+    pub step_title: String,
+    pub step_kind: String,
+    pub attempt: u32,
+    pub is_escalation: bool,
+    pub revise_to_step_id: Option<String>,
+    pub status: String,
+    pub user_message_id: Option<String>,
+    pub assistant_message_id: Option<String>,
+    pub provider_session_id: Option<String>,
+    pub decision: Option<String>,
+    pub decision_note: Option<String>,
+    pub check_command: Option<String>,
+    pub check_exit_code: Option<i32>,
+    pub check_output: Option<String>,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowRunRecord {
+    pub id: String,
+    pub session_id: String,
+    pub workspace_id: String,
+    pub workflow_id: String,
+    pub workflow_title: String,
+    pub definition_json: String,
+    pub definition_sha256: String,
+    pub user_goal: String,
+    pub approved_plan_md: Option<String>,
+    pub status: String,
+    pub current_step_idx: usize,
+    pub created_at: String,
+    pub updated_at: String,
+    pub completed_at: Option<String>,
+    pub steps: Vec<WorkflowStepRunRecord>,
 }
 
 pub struct CockpitDb {
@@ -417,24 +544,34 @@ impl CockpitDb {
     }
 
     pub fn delete_session(&self, session_id: &str) -> SqlResult<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM workflow_step_runs WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        tx.execute(
+            "DELETE FROM workflow_runs WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        tx.execute(
             "DELETE FROM usage_events WHERE session_id = ?1",
             params![session_id],
         )?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM tool_invocations WHERE session_id = ?1",
             params![session_id],
         )?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM messages WHERE session_id = ?1",
             params![session_id],
         )?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM session_bindings WHERE session_id = ?1",
             params![session_id],
         )?;
-        conn.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
+        tx.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -917,6 +1054,488 @@ impl CockpitDb {
 
         Ok(sessions)
     }
+
+    pub fn get_message_content(&self, message_id: &str) -> SqlResult<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT content_md FROM messages WHERE id = ?1",
+            params![message_id],
+            |r| r.get(0),
+        )
+        .optional()
+    }
+
+    /// Marks workflow runs left in `'running'` after an unexpected shutdown as `'interrupted'`,
+    /// while leaving `'awaiting_decision'` gate runs untouched so mid-gate restarts lose nothing.
+    pub fn recover_interrupted_workflow_runs(&self) -> SqlResult<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let now = now_iso();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE workflow_step_runs
+             SET status = 'interrupted', ended_at = ?1
+             WHERE status = 'running'
+               AND run_id IN (SELECT id FROM workflow_runs WHERE status = 'running')",
+            params![&now],
+        )?;
+        let recovered = tx.execute(
+            "UPDATE workflow_runs
+             SET status = 'interrupted', updated_at = ?1
+             WHERE status = 'running'",
+            params![&now],
+        )?;
+        tx.commit()?;
+        Ok(recovered)
+    }
+
+    pub fn has_blocking_workflow_run(&self, session_id: &str) -> SqlResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM workflow_runs
+                 WHERE session_id = ?1 AND status IN ('running', 'awaiting_decision')
+                 LIMIT 1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_workflow_run(
+        &self,
+        session_id: &str,
+        workspace_id: &str,
+        workflow_id: &str,
+        workflow_title: &str,
+        definition_json: &str,
+        definition_sha256: &str,
+        user_goal: &str,
+    ) -> SqlResult<WorkflowRunRecord> {
+        let conn = self.conn.lock().unwrap();
+        let id = new_id();
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO workflow_runs (
+                id, session_id, workspace_id, workflow_id, workflow_title,
+                definition_json, definition_sha256, user_goal, approved_plan_md,
+                status, current_step_idx, created_at, updated_at, completed_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, 'running', 0, ?9, ?9, NULL)",
+            params![
+                &id,
+                session_id,
+                workspace_id,
+                workflow_id,
+                workflow_title,
+                definition_json,
+                definition_sha256,
+                user_goal,
+                &now
+            ],
+        )?;
+        Ok(WorkflowRunRecord {
+            id,
+            session_id: session_id.into(),
+            workspace_id: workspace_id.into(),
+            workflow_id: workflow_id.into(),
+            workflow_title: workflow_title.into(),
+            definition_json: definition_json.into(),
+            definition_sha256: definition_sha256.into(),
+            user_goal: user_goal.into(),
+            approved_plan_md: None,
+            status: "running".into(),
+            current_step_idx: 0,
+            created_at: now.clone(),
+            updated_at: now,
+            completed_at: None,
+            steps: Vec::new(),
+        })
+    }
+
+    pub fn set_workflow_run_state(
+        &self,
+        run_id: &str,
+        status: &str,
+        current_step_idx: usize,
+        approved_plan_md: Option<&str>,
+        completed_at: Option<&str>,
+    ) -> SqlResult<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = now_iso();
+        conn.execute(
+            "UPDATE workflow_runs
+             SET status = ?1,
+                 current_step_idx = ?2,
+                 approved_plan_md = COALESCE(?3, approved_plan_md),
+                 updated_at = ?4,
+                 completed_at = COALESCE(?5, completed_at)
+             WHERE id = ?6",
+            params![
+                status,
+                current_step_idx as i64,
+                approved_plan_md,
+                &now,
+                completed_at,
+                run_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_workflow_step_run(
+        &self,
+        run_id: &str,
+        session_id: &str,
+        step_idx: usize,
+        step_id: &str,
+        step_title: &str,
+        step_kind: &str,
+        attempt: u32,
+        is_escalation: bool,
+        revise_to_step_id: Option<&str>,
+        status: &str,
+        check_command: Option<&str>,
+        check_exit_code: Option<i32>,
+        check_output: Option<&str>,
+    ) -> SqlResult<WorkflowStepRunRecord> {
+        let conn = self.conn.lock().unwrap();
+        let id = new_id();
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO workflow_step_runs (
+                id, run_id, session_id, step_idx, step_id, step_title, step_kind,
+                attempt, is_escalation, revise_to_step_id, status,
+                user_message_id, assistant_message_id, provider_session_id,
+                decision, decision_note, check_command, check_exit_code, check_output,
+                started_at, ended_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10, ?11,
+                NULL, NULL, NULL,
+                NULL, NULL, ?12, ?13, ?14,
+                ?15, NULL
+             )",
+            params![
+                &id,
+                run_id,
+                session_id,
+                step_idx as i64,
+                step_id,
+                step_title,
+                step_kind,
+                attempt as i64,
+                if is_escalation { 1 } else { 0 },
+                revise_to_step_id,
+                status,
+                check_command,
+                check_exit_code,
+                check_output,
+                &now
+            ],
+        )?;
+        conn.execute(
+            "UPDATE workflow_runs SET updated_at = ?1 WHERE id = ?2",
+            params![&now, run_id],
+        )?;
+        Ok(WorkflowStepRunRecord {
+            id,
+            run_id: run_id.into(),
+            session_id: session_id.into(),
+            step_idx,
+            step_id: step_id.into(),
+            step_title: step_title.into(),
+            step_kind: step_kind.into(),
+            attempt,
+            is_escalation,
+            revise_to_step_id: revise_to_step_id.map(String::from),
+            status: status.into(),
+            user_message_id: None,
+            assistant_message_id: None,
+            provider_session_id: None,
+            decision: None,
+            decision_note: None,
+            check_command: check_command.map(String::from),
+            check_exit_code,
+            check_output: check_output.map(String::from),
+            started_at: now,
+            ended_at: None,
+        })
+    }
+
+    pub fn attach_workflow_step_messages(
+        &self,
+        step_run_id: &str,
+        user_message_id: &str,
+        assistant_message_id: &str,
+    ) -> SqlResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE workflow_step_runs
+             SET user_message_id = ?1, assistant_message_id = ?2
+             WHERE id = ?3",
+            params![user_message_id, assistant_message_id, step_run_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn finish_workflow_step_skill(
+        &self,
+        step_run_id: &str,
+        status: &str,
+        provider_session_id: Option<&str>,
+    ) -> SqlResult<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = now_iso();
+        conn.execute(
+            "UPDATE workflow_step_runs
+             SET status = ?1, provider_session_id = ?2, ended_at = ?3
+             WHERE id = ?4",
+            params![status, provider_session_id, &now, step_run_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn finish_workflow_step_check(
+        &self,
+        step_run_id: &str,
+        status: &str,
+        exit_code: Option<i32>,
+        output: &str,
+    ) -> SqlResult<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = now_iso();
+        conn.execute(
+            "UPDATE workflow_step_runs
+             SET status = ?1, check_exit_code = ?2, check_output = ?3, ended_at = ?4
+             WHERE id = ?5",
+            params![status, exit_code, output, &now, step_run_id],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_workflow_gate(
+        &self,
+        run_id: &str,
+        step_run_id: &str,
+        next_run_status: &str,
+        next_step_idx: usize,
+        step_status: &str,
+        decision: &str,
+        note: Option<&str>,
+        approved_plan_md: Option<&str>,
+    ) -> SqlResult<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let now = now_iso();
+        let completed_at = if matches!(next_run_status, "completed" | "aborted") {
+            Some(now.as_str())
+        } else {
+            None
+        };
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE workflow_step_runs
+             SET status = ?1, decision = ?2, decision_note = ?3, ended_at = ?4
+             WHERE id = ?5 AND run_id = ?6",
+            params![step_status, decision, note, &now, step_run_id, run_id],
+        )?;
+        tx.execute(
+            "UPDATE workflow_runs
+             SET status = ?1,
+                 current_step_idx = ?2,
+                 approved_plan_md = COALESCE(?3, approved_plan_md),
+                 updated_at = ?4,
+                 completed_at = COALESCE(?5, completed_at)
+             WHERE id = ?6",
+            params![
+                next_run_status,
+                next_step_idx as i64,
+                approved_plan_md,
+                &now,
+                completed_at,
+                run_id
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn abort_workflow_run_in_db(
+        &self,
+        run_id: &str,
+        note: Option<&str>,
+    ) -> SqlResult<Option<WorkflowRunRecord>> {
+        {
+            let mut conn = self.conn.lock().unwrap();
+            let now = now_iso();
+            let tx = conn.transaction()?;
+            tx.execute(
+                "UPDATE workflow_step_runs
+                 SET status = 'aborted',
+                     decision = CASE WHEN step_kind = 'gate' THEN 'aborted' ELSE decision END,
+                     decision_note = COALESCE(?1, decision_note),
+                     ended_at = ?2
+                 WHERE run_id = ?3 AND status IN ('running', 'awaiting_decision')",
+                params![note, &now, run_id],
+            )?;
+            tx.execute(
+                "UPDATE workflow_runs
+                 SET status = 'aborted', updated_at = ?1, completed_at = COALESCE(completed_at, ?1)
+                 WHERE id = ?2 AND status IN ('running', 'awaiting_decision', 'interrupted')",
+                params![&now, run_id],
+            )?;
+            tx.commit()?;
+        }
+        self.get_workflow_run(run_id)
+    }
+
+    pub fn count_step_attempts(&self, run_id: &str, step_id: &str) -> SqlResult<u32> {
+        let conn = self.conn.lock().unwrap();
+        let cnt: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM workflow_step_runs WHERE run_id = ?1 AND step_id = ?2 AND is_escalation = 0",
+            params![run_id, step_id],
+            |r| r.get(0),
+        )?;
+        Ok(cnt as u32)
+    }
+
+    pub fn latest_step_provider_session_id(
+        &self,
+        run_id: &str,
+        step_id: &str,
+    ) -> SqlResult<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT provider_session_id
+             FROM workflow_step_runs
+             WHERE run_id = ?1 AND step_id = ?2 AND provider_session_id IS NOT NULL
+             ORDER BY started_at DESC, attempt DESC
+             LIMIT 1",
+            params![run_id, step_id],
+            |r| r.get(0),
+        )
+        .optional()
+    }
+
+    pub fn get_workflow_run(&self, run_id: &str) -> SqlResult<Option<WorkflowRunRecord>> {
+        let conn = self.conn.lock().unwrap();
+        Self::query_workflow_run_locked(&conn, "WHERE id = ?1", params![run_id])
+    }
+
+    pub fn get_active_workflow_run_for_session(
+        &self,
+        session_id: &str,
+    ) -> SqlResult<Option<WorkflowRunRecord>> {
+        let conn = self.conn.lock().unwrap();
+        Self::query_workflow_run_locked(
+            &conn,
+            "WHERE session_id = ?1 AND status IN ('running', 'awaiting_decision') LIMIT 1",
+            params![session_id],
+        )
+    }
+
+    pub fn list_workflow_runs(&self) -> SqlResult<Vec<WorkflowRunRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut r_stmt = conn.prepare(
+            "SELECT id, session_id, workspace_id, workflow_id, workflow_title,
+                    definition_json, definition_sha256, user_goal, approved_plan_md,
+                    status, current_step_idx, created_at, updated_at, completed_at
+             FROM workflow_runs
+             ORDER BY updated_at DESC, created_at DESC",
+        )?;
+        let mut runs = r_stmt
+            .query_map([], Self::map_workflow_run_row)?
+            .collect::<SqlResult<Vec<_>>>()?;
+
+        for run in &mut runs {
+            run.steps = Self::load_workflow_steps_locked(&conn, &run.id)?;
+        }
+        Ok(runs)
+    }
+
+    fn query_workflow_run_locked<P: rusqlite::Params>(
+        conn: &Connection,
+        where_clause: &str,
+        params: P,
+    ) -> SqlResult<Option<WorkflowRunRecord>> {
+        let sql = format!(
+            "SELECT id, session_id, workspace_id, workflow_id, workflow_title,
+                    definition_json, definition_sha256, user_goal, approved_plan_md,
+                    status, current_step_idx, created_at, updated_at, completed_at
+             FROM workflow_runs {where_clause}"
+        );
+        let Some(mut run) = conn.query_row(&sql, params, Self::map_workflow_run_row).optional()? else {
+            return Ok(None);
+        };
+        run.steps = Self::load_workflow_steps_locked(conn, &run.id)?;
+        Ok(Some(run))
+    }
+
+    fn map_workflow_run_row(r: &rusqlite::Row<'_>) -> SqlResult<WorkflowRunRecord> {
+        Ok(WorkflowRunRecord {
+            id: r.get(0)?,
+            session_id: r.get(1)?,
+            workspace_id: r.get(2)?,
+            workflow_id: r.get(3)?,
+            workflow_title: r.get(4)?,
+            definition_json: r.get(5)?,
+            definition_sha256: r.get(6)?,
+            user_goal: r.get(7)?,
+            approved_plan_md: r.get(8)?,
+            status: r.get(9)?,
+            current_step_idx: r.get::<_, i64>(10)? as usize,
+            created_at: r.get(11)?,
+            updated_at: r.get(12)?,
+            completed_at: r.get(13)?,
+            steps: Vec::new(),
+        })
+    }
+
+    fn load_workflow_steps_locked(
+        conn: &Connection,
+        run_id: &str,
+    ) -> SqlResult<Vec<WorkflowStepRunRecord>> {
+        let mut s_stmt = conn.prepare(
+            "SELECT id, run_id, session_id, step_idx, step_id, step_title, step_kind,
+                    attempt, is_escalation, revise_to_step_id, status,
+                    user_message_id, assistant_message_id, provider_session_id,
+                    decision, decision_note, check_command, check_exit_code, check_output,
+                    started_at, ended_at
+             FROM workflow_step_runs
+             WHERE run_id = ?1
+             ORDER BY rowid ASC",
+        )?;
+        let rows = s_stmt
+            .query_map(params![run_id], |r| {
+                Ok(WorkflowStepRunRecord {
+                    id: r.get(0)?,
+                    run_id: r.get(1)?,
+                    session_id: r.get(2)?,
+                    step_idx: r.get::<_, i64>(3)? as usize,
+                    step_id: r.get(4)?,
+                    step_title: r.get(5)?,
+                    step_kind: r.get(6)?,
+                    attempt: r.get::<_, i64>(7)? as u32,
+                    is_escalation: r.get::<_, i64>(8)? != 0,
+                    revise_to_step_id: r.get(9)?,
+                    status: r.get(10)?,
+                    user_message_id: r.get(11)?,
+                    assistant_message_id: r.get(12)?,
+                    provider_session_id: r.get(13)?,
+                    decision: r.get(14)?,
+                    decision_note: r.get(15)?,
+                    check_command: r.get(16)?,
+                    check_exit_code: r.get(17)?,
+                    check_output: r.get(18)?,
+                    started_at: r.get(19)?,
+                    ended_at: r.get(20)?,
+                })
+            })?
+            .collect::<SqlResult<Vec<_>>>()?;
+        Ok(rows)
+    }
 }
 
 #[cfg(test)]
@@ -996,5 +1615,98 @@ mod tests {
             .unwrap();
         assert_eq!(binding.provider_session_id, "conv_123");
         assert_eq!(binding.last_synced_msg_seq, 2);
+    }
+
+    #[test]
+    fn sha256_matches_nist_fips_180_4_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn workflow_runs_enforce_single_active_per_session_preserve_gates_on_recovery_and_delete_cleanly() {
+        let db = CockpitDb::open_in_memory().unwrap();
+        let ws = db
+            .upsert_workspace("cockpit", "/tmp/ws", Some("codex"), Some("gpt-5.3-codex"))
+            .unwrap();
+        let s1 = db
+            .create_session(Some(&ws.id), Mode::Work, "S1", Some("codex"), Some("gpt-5.3-codex"))
+            .unwrap();
+        let s2 = db
+            .create_session(Some(&ws.id), Mode::Work, "S2", Some("codex"), Some("gpt-5.3-codex"))
+            .unwrap();
+
+        let r1 = db
+            .create_workflow_run(&s1.id, &ws.id, "quick-change", "Quick Change", "{}", "abc", "Fix bug")
+            .unwrap();
+        assert!(db.has_blocking_workflow_run(&s1.id).unwrap());
+
+        // Second active run on same session must fail unique partial index.
+        assert!(db
+            .create_workflow_run(&s1.id, &ws.id, "quick-change", "Quick Change", "{}", "abc", "Second")
+            .is_err());
+
+        // Park s1 at a human gate; leave s2 actively running.
+        db.set_workflow_run_state(&r1.id, "awaiting_decision", 1, None, None)
+            .unwrap();
+        let g1 = db
+            .create_workflow_step_run(
+                &r1.id,
+                &s1.id,
+                1,
+                "approve_plan",
+                "Approve Plan",
+                "gate",
+                1,
+                false,
+                Some("plan"),
+                "awaiting_decision",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let r2 = db
+            .create_workflow_run(&s2.id, &ws.id, "quick-change", "Quick Change", "{}", "abc", "Crash me")
+            .unwrap();
+        let _step2 = db
+            .create_workflow_step_run(
+                &r2.id,
+                &s2.id,
+                0,
+                "plan",
+                "Plan",
+                "skill",
+                1,
+                false,
+                None,
+                "running",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(db.recover_interrupted_workflow_runs().unwrap(), 1);
+
+        let r1_after = db.get_workflow_run(&r1.id).unwrap().unwrap();
+        assert_eq!(r1_after.status, "awaiting_decision");
+        assert_eq!(r1_after.steps[0].id, g1.id);
+        assert_eq!(r1_after.steps[0].status, "awaiting_decision");
+
+        let r2_after = db.get_workflow_run(&r2.id).unwrap().unwrap();
+        assert_eq!(r2_after.status, "interrupted");
+        assert_eq!(r2_after.steps[0].status, "interrupted");
+
+        // Deleting s1 must delete workflow_step_runs and workflow_runs without FK violation.
+        db.delete_session(&s1.id).unwrap();
+        assert!(db.get_workflow_run(&r1.id).unwrap().is_none());
     }
 }

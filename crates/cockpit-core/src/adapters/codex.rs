@@ -2,9 +2,77 @@ use crate::{
     adapters::{probe_cli_version, resolve_binary, select_cwd, spawn_streaming_cli},
     parsers::Cli,
     Backend, BackendCapabilities, BackendFuture, BackendHealth, Mode, ModelSpec, ProviderId,
-    TurnHandle, TurnRequest, UsageGranularity,
+    SandboxPolicy, TurnHandle, TurnRequest, UsageGranularity,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+pub fn build_codex_args(req: &TurnRequest, cwd: &Path) -> Vec<String> {
+    let effective_sandbox = match req.mode {
+        Mode::Chat => SandboxPolicy::ReadOnly,
+        Mode::Work => req.sandbox_policy.unwrap_or(SandboxPolicy::WorkspaceWrite),
+    };
+    let sandbox_str = match effective_sandbox {
+        SandboxPolicy::ReadOnly => "read-only",
+        SandboxPolicy::WorkspaceWrite => "workspace-write",
+    };
+
+    let mut args: Vec<String> = vec!["exec".into()];
+
+    let explicit_model = (!req.model_id.is_empty() && req.model_id != "default")
+        .then_some(req.model_id.as_str());
+
+    if let Some(thread_id) = &req.provider_session_id {
+        args.push("resume".into());
+        args.push(thread_id.clone());
+        args.push("-".into());
+        args.push("--json".into());
+        args.push("--skip-git-repo-check".into());
+        args.push("-c".into());
+        args.push(format!("sandbox_mode=\"{sandbox_str}\""));
+        args.push("-c".into());
+        args.push("approval_policy=\"never\"".into());
+        if let Some(m) = explicit_model {
+            args.push("-m".into());
+            args.push(m.to_string());
+        }
+    } else {
+        args.push("--json".into());
+        if let Some(m) = explicit_model {
+            args.push("-m".into());
+            args.push(m.to_string());
+        }
+        args.push("-C".into());
+        args.push(cwd.display().to_string());
+        args.push("--skip-git-repo-check".into());
+        args.push("-s".into());
+        args.push(sandbox_str.into());
+        args.push("-c".into());
+        args.push("approval_policy=\"never\"".into());
+        args.push("-".into());
+    }
+
+    args
+}
+
+/// Reads the non-secret top-level `model = "..."` preference from `$CODEX_HOME/config.toml`
+/// or `~/.codex/config.toml` so ChatGPT-account Codex setups surface their active model first.
+fn read_codex_configured_model() -> Option<String> {
+    let codex_home = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|h| PathBuf::from(h).join(".codex"))
+        })?;
+    let raw = std::fs::read_to_string(codex_home.join("config.toml")).ok()?;
+    let parsed: toml::Value = toml::from_str(&raw).ok()?;
+    parsed
+        .get("model")
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
 
 pub struct CodexCliAdapter {
     provider_id: ProviderId,
@@ -58,29 +126,33 @@ impl Backend for CodexCliAdapter {
                     })
                     .collect());
             }
-            Ok(vec![
-                ModelSpec {
+            let mut specs: Vec<ModelSpec> = Vec::new();
+            if let Some(configured) = read_codex_configured_model() {
+                specs.push(ModelSpec {
                     provider_id: self.provider_id.clone(),
-                    model_id: "gpt-5.3-codex".into(),
-                    display_name: "GPT-5.3 Codex".into(),
+                    model_id: configured.clone(),
+                    display_name: format!("{configured} (CLI default)"),
                     context_window: Some(400_000),
                     supports_reasoning: Some(true),
-                },
-                ModelSpec {
-                    provider_id: self.provider_id.clone(),
-                    model_id: "gpt-5.3-codex-spark".into(),
-                    display_name: "GPT-5.3 Codex Spark".into(),
-                    context_window: Some(256_000),
-                    supports_reasoning: Some(true),
-                },
-                ModelSpec {
-                    provider_id: self.provider_id.clone(),
-                    model_id: "gpt-6.1-sol".into(),
-                    display_name: "GPT-6.1 Sol".into(),
-                    context_window: Some(400_000),
-                    supports_reasoning: Some(true),
-                },
-            ])
+                });
+            }
+            for (id, name, ctx) in [
+                ("gpt-6.2-astra", "GPT-6.2 Astra", 400_000),
+                ("gpt-6.1-sol", "GPT-6.1 Sol", 400_000),
+                ("gpt-5.3-codex", "GPT-5.3 Codex", 400_000),
+                ("gpt-5.3-codex-spark", "GPT-5.3 Codex Spark", 256_000),
+            ] {
+                if !specs.iter().any(|m| m.model_id == id) {
+                    specs.push(ModelSpec {
+                        provider_id: self.provider_id.clone(),
+                        model_id: id.into(),
+                        display_name: name.into(),
+                        context_window: Some(ctx),
+                        supports_reasoning: Some(true),
+                    });
+                }
+            }
+            Ok(specs)
         })
     }
 
@@ -105,39 +177,7 @@ impl Backend for CodexCliAdapter {
             prompt.push_str(&req.user_text);
 
             let cwd = select_cwd(req.mode, req.workspace_root.as_ref());
-            let mut args: Vec<String> = vec!["exec".into()];
-
-            if let Some(thread_id) = req.provider_session_id {
-                args.push("resume".into());
-                args.push(thread_id);
-                args.push("-".into());
-                args.push("--json".into());
-                if !req.model_id.is_empty() {
-                    args.push("-m".into());
-                    args.push(req.model_id);
-                }
-            } else {
-                args.push("--json".into());
-                if !req.model_id.is_empty() {
-                    args.push("-m".into());
-                    args.push(req.model_id);
-                }
-                args.push("-C".into());
-                args.push(cwd.display().to_string());
-                match req.mode {
-                    Mode::Chat => {
-                        args.push("--skip-git-repo-check".into());
-                        args.push("-s".into());
-                        args.push("read-only".into());
-                    }
-                    Mode::Work => {
-                        args.push("--skip-git-repo-check".into());
-                        args.push("-s".into());
-                        args.push("workspace-write".into());
-                    }
-                }
-                args.push("-".into());
-            }
+            let args = build_codex_args(&req, &cwd);
 
             Ok(spawn_streaming_cli(
                 Cli::Codex,
@@ -151,5 +191,65 @@ impl Backend for CodexCliAdapter {
 
     fn close_session<'a>(&'a self, _provider_session_id: &'a str) -> BackendFuture<'a, ()> {
         Box::pin(async move { Ok(()) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SessionId;
+
+    fn sample_request(mode: Mode, sandbox_policy: Option<SandboxPolicy>, remote: Option<&str>) -> TurnRequest {
+        TurnRequest {
+            session_id: SessionId("s1".into()),
+            provider_session_id: remote.map(String::from),
+            model_id: "gpt-5.3-codex".into(),
+            mode,
+            sandbox_policy,
+            workspace_root: Some(PathBuf::from("/repo")),
+            seed_prefix: None,
+            context_delta: None,
+            user_text: "hello".into(),
+            attachments: Vec::new(),
+            mcp_binding: None,
+            tools: Vec::new(),
+            reasoning_effort: None,
+        }
+    }
+
+    #[test]
+    fn work_readonly_new_turn_keeps_workspace_cwd_and_enforces_read_only_sandbox() {
+        let req = sample_request(Mode::Work, Some(SandboxPolicy::ReadOnly), None);
+        let args = build_codex_args(&req, Path::new("/repo"));
+        assert_eq!(
+            args,
+            vec![
+                "exec",
+                "--json",
+                "-m",
+                "gpt-5.3-codex",
+                "-C",
+                "/repo",
+                "--skip-git-repo-check",
+                "-s",
+                "read-only",
+                "-c",
+                "approval_policy=\"never\"",
+                "-",
+            ]
+        );
+    }
+
+    #[test]
+    fn resume_turn_passes_explicit_sandbox_and_approval_config_overrides() {
+        let rw_req = sample_request(Mode::Work, Some(SandboxPolicy::WorkspaceWrite), Some("thr_123"));
+        let rw_args = build_codex_args(&rw_req, Path::new("/repo"));
+        assert!(rw_args.starts_with(&["exec".to_string(), "resume".into(), "thr_123".into(), "-".into()]));
+        assert!(rw_args.windows(2).any(|w| w == ["-c", "sandbox_mode=\"workspace-write\""]));
+        assert!(rw_args.windows(2).any(|w| w == ["-c", "approval_policy=\"never\""]));
+
+        let ro_req = sample_request(Mode::Work, Some(SandboxPolicy::ReadOnly), Some("thr_plan"));
+        let ro_args = build_codex_args(&ro_req, Path::new("/repo"));
+        assert!(ro_args.windows(2).any(|w| w == ["-c", "sandbox_mode=\"read-only\""]));
     }
 }

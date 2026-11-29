@@ -2,23 +2,42 @@
 
 use cockpit_core::{
     config::{Config, ProviderConfig},
-    store::{MessageRecord, SessionRecord, UsageEventRecord, WorkspaceRecord},
-    Attachment, BackendHealth, BackendRegistry, CockpitDb, Mode, ModelSpec, ProviderQuota,
-    TurnEvent, TurnExecutor, TurnInput,
+    store::{
+        MessageRecord, SessionRecord, UsageEventRecord, WorkflowRunRecord, WorkspaceRecord,
+    },
+    workflow::default_workflows_dir,
+    Attachment, BackendHealth, BackendRegistry, CockpitDb, GateDecision, Mode, ModelSpec,
+    PipelineRunner, ProviderQuota, StartWorkflowRequest, TurnEvent, TurnEventEnvelope,
+    TurnExecutor, TurnInput, WorkflowEvent, WorkflowEventSink, WorkflowSummary,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,
     sync::{Arc, RwLock},
 };
-use tauri::{Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 struct AppState {
     db: Arc<CockpitDb>,
     config_path: PathBuf,
-    config: RwLock<Config>,
-    registry: RwLock<BackendRegistry>,
+    config: Arc<RwLock<Config>>,
+    registry: Arc<RwLock<BackendRegistry>>,
     turns: Arc<TurnExecutor>,
+    workflows: Arc<PipelineRunner>,
+}
+
+struct TauriWorkflowEventSink {
+    app_handle: AppHandle,
+}
+
+impl WorkflowEventSink for TauriWorkflowEventSink {
+    fn on_workflow_event(&self, event: WorkflowEvent) {
+        let _ = self.app_handle.emit("cockpit://workflow-event", event);
+    }
+
+    fn on_turn_event(&self, envelope: TurnEventEnvelope) {
+        let _ = self.app_handle.emit("cockpit://turn-event", envelope);
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -41,6 +60,8 @@ struct BootstrapPayload {
     usage_events: Vec<UsageEventRecord>,
     providers: Vec<ProviderBootstrap>,
     quotas: Vec<ProviderQuota>,
+    workflows: Vec<WorkflowSummary>,
+    workflow_runs: Vec<WorkflowRunRecord>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -59,6 +80,17 @@ struct SendTurnArgs {
     user_text: String,
     reasoning_effort: Option<String>,
     attachments: Option<Vec<Attachment>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct StartWorkflowArgs {
+    session_id: String,
+    workflow_id: String,
+    provider_id: String,
+    model_id: String,
+    user_goal: String,
+    reasoning_effort: Option<String>,
+    check_command: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -138,6 +170,11 @@ async fn bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapPayload,
     }
 
     let quotas = cockpit_core::quota::check_all_provider_quotas().await;
+    let workflows = state.workflows.list_available();
+    let workflow_runs = state
+        .db
+        .list_workflow_runs()
+        .map_err(|e| e.to_string())?;
 
     Ok(BootstrapPayload {
         workspaces,
@@ -145,6 +182,8 @@ async fn bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapPayload,
         usage_events,
         providers,
         quotas,
+        workflows,
+        workflow_runs,
     })
 }
 
@@ -183,6 +222,7 @@ async fn rename_session(
 
 #[tauri::command]
 async fn delete_session(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
+    state.workflows.stop_session_for_delete(&session_id).await;
     state.turns.cancel_session(&session_id);
     state
         .db
@@ -252,6 +292,17 @@ async fn send_turn(
     state: State<'_, AppState>,
     args: SendTurnArgs,
 ) -> Result<SendTurnAck, String> {
+    if state
+        .db
+        .has_blocking_workflow_run(&args.session_id)
+        .map_err(|e| e.to_string())?
+    {
+        return Err(
+            "Session has an active workflow run or pending decision gate. Resolve or abort the workflow first."
+                .into(),
+        );
+    }
+
     let is_enabled = {
         let cfg = state.config.read().unwrap();
         cfg.providers
@@ -420,6 +471,65 @@ async fn check_provider_quotas() -> Result<Vec<ProviderQuota>, String> {
     Ok(cockpit_core::quota::check_all_provider_quotas().await)
 }
 
+#[tauri::command]
+async fn list_workflows(state: State<'_, AppState>) -> Result<Vec<WorkflowSummary>, String> {
+    Ok(state.workflows.list_available())
+}
+
+#[tauri::command]
+async fn start_workflow_run(
+    state: State<'_, AppState>,
+    args: StartWorkflowArgs,
+) -> Result<WorkflowRunRecord, String> {
+    state
+        .workflows
+        .start_run(StartWorkflowRequest {
+            session_id: args.session_id,
+            workflow_id: args.workflow_id,
+            provider_id: args.provider_id,
+            model_id: args.model_id,
+            user_goal: args.user_goal,
+            reasoning_effort: args.reasoning_effort,
+            check_command_override: args.check_command,
+        })
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn decide_gate(
+    state: State<'_, AppState>,
+    run_id: String,
+    decision: GateDecision,
+) -> Result<WorkflowRunRecord, String> {
+    state
+        .workflows
+        .decide_gate(&run_id, decision)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn abort_workflow_run(
+    state: State<'_, AppState>,
+    run_id: String,
+    note: Option<String>,
+) -> Result<WorkflowRunRecord, String> {
+    state
+        .workflows
+        .abort_run(&run_id, note.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn resume_workflow_run(
+    state: State<'_, AppState>,
+    run_id: String,
+) -> Result<WorkflowRunRecord, String> {
+    state
+        .workflows
+        .resume_interrupted_run(&run_id)
+        .map_err(|e| e.to_string())
+}
+
 /// Phase 0 mock IPC smoke test retained for quick event-channel verification.
 #[tauri::command]
 async fn stream_mock_turn(window: tauri::WebviewWindow) -> Result<(), String> {
@@ -455,22 +565,40 @@ fn main() {
             let db_path = data_dir.join("cockpit.db");
             let db = Arc::new(CockpitDb::open(&db_path)?);
             let _ = db.recover_interrupted_sessions();
+            let _ = db.recover_interrupted_workflow_runs();
 
             let home_dir = app
                 .path()
                 .home_dir()
                 .unwrap_or_else(|_| PathBuf::from("."));
             let config_path = Config::default_path(&home_dir);
-            let config = Config::load_or_default(&config_path);
-            let registry = BackendRegistry::from_config(&config);
+            let config = Arc::new(RwLock::new(Config::load_or_default(&config_path)));
+            let registry = Arc::new(RwLock::new(BackendRegistry::from_config(
+                &config.read().unwrap(),
+            )));
             let turns = Arc::new(TurnExecutor::new(db.clone()));
+            let workflows_dir = default_workflows_dir(&home_dir);
+            let workflows = Arc::new(
+                PipelineRunner::new(
+                    db.clone(),
+                    turns.clone(),
+                    config.clone(),
+                    registry.clone(),
+                    home_dir,
+                    Some(workflows_dir),
+                )
+                .with_event_sink(Arc::new(TauriWorkflowEventSink {
+                    app_handle: app.handle().clone(),
+                })),
+            );
 
             app.manage(AppState {
                 db,
                 config_path,
-                config: RwLock::new(config),
-                registry: RwLock::new(registry),
+                config,
+                registry,
                 turns,
+                workflows,
             });
             Ok(())
         })
@@ -489,6 +617,11 @@ fn main() {
             refresh_provider_models,
             update_provider_config,
             check_provider_quotas,
+            list_workflows,
+            start_workflow_run,
+            decide_gate,
+            abort_workflow_run,
+            resume_workflow_run,
             stream_mock_turn
         ])
         .run(tauri::generate_context!())
