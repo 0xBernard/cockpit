@@ -31,6 +31,10 @@ pub fn build_codex_args(req: &TurnRequest, cwd: &Path) -> Vec<String> {
         args.push(format!("sandbox_mode=\"{sandbox_str}\""));
         args.push("-c".into());
         args.push("approval_policy=\"never\"".into());
+        if effective_sandbox == SandboxPolicy::WorkspaceWrite && req.network_access {
+            args.push("-c".into());
+            args.push("sandbox_workspace_write.network_access=true".into());
+        }
         if let Some(m) = explicit_model {
             args.push("-m".into());
             args.push(m.to_string());
@@ -48,6 +52,10 @@ pub fn build_codex_args(req: &TurnRequest, cwd: &Path) -> Vec<String> {
         args.push(sandbox_str.into());
         args.push("-c".into());
         args.push("approval_policy=\"never\"".into());
+        if effective_sandbox == SandboxPolicy::WorkspaceWrite && req.network_access {
+            args.push("-c".into());
+            args.push("sandbox_workspace_write.network_access=true".into());
+        }
         args.push("-".into());
     }
 
@@ -206,6 +214,7 @@ mod tests {
             model_id: "gpt-5.3-codex".into(),
             mode,
             sandbox_policy,
+            network_access: false,
             workspace_root: Some(PathBuf::from("/repo")),
             seed_prefix: None,
             context_delta: None,

@@ -77,6 +77,8 @@ pub struct TurnRequest {
     pub mode: Mode,
     #[serde(default)]
     pub sandbox_policy: Option<SandboxPolicy>,
+    #[serde(default)]
+    pub network_access: bool,
     pub workspace_root: Option<PathBuf>,
     pub seed_prefix: Option<String>,
     pub context_delta: Option<String>,

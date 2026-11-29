@@ -40,6 +40,8 @@ pub struct TurnInput {
     pub mode: Mode,
     /// Optional per-turn sandbox override (e.g. `ReadOnly` plan/review steps in `Mode::Work`).
     pub sandbox_policy: Option<SandboxPolicy>,
+    /// Opt-in outbound network access for `WorkspaceWrite` steps (e.g. `git push`, `gh pr create`).
+    pub network_access: bool,
     pub user_text: String,
     pub reasoning_effort: Option<String>,
     pub attachments: Vec<Attachment>,
@@ -71,6 +73,7 @@ impl TurnInput {
             model_id: model_id.into(),
             mode,
             sandbox_policy: None,
+            network_access: false,
             user_text: user_text.into(),
             reasoning_effort: None,
             attachments: Vec::new(),
@@ -321,6 +324,7 @@ impl TurnExecutor {
             model_id: input.model_id.clone(),
             mode: input.mode,
             sandbox_policy: input.sandbox_policy,
+            network_access: input.network_access,
             workspace_root,
             seed_prefix: input.seed_prefix.clone(),
             context_delta: input.context_delta.clone(),

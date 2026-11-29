@@ -74,6 +74,9 @@ pub enum WorkflowStepDef {
         /// Expands into a `Check` step immediately following this skill step.
         #[serde(default)]
         verify: Option<String>,
+        /// Opt-in outbound network access for `workspace_write` steps (default `false`).
+        #[serde(default)]
+        network: bool,
     },
     Gate {
         id: String,
@@ -166,6 +169,7 @@ impl WorkflowDefinition {
                     provider,
                     model,
                     verify,
+                    network,
                 } => {
                     let inline_cmd = verify
                         .as_deref()
@@ -184,6 +188,7 @@ impl WorkflowDefinition {
                         provider,
                         model,
                         verify: None,
+                        network,
                     });
                     if let Some(cmd) = inline_cmd {
                         expanded.push(WorkflowStepDef::Check {
@@ -1381,6 +1386,7 @@ impl PipelineRunner {
                         provider,
                         model,
                         verify: _,
+                        network,
                     } => {
                         let attempt = db.count_step_attempts(&run_id, id).unwrap_or(0) + 1;
                         let eff_provider = provider
@@ -1451,7 +1457,7 @@ impl PipelineRunner {
 
                         let feedback = std::mem::replace(&mut pending_feedback, StepFeedback::None);
                         let skill_dirs = config.read().unwrap().skill_dirs.clone();
-                        let turn_input = build_skill_turn_input(
+                        let mut turn_input = build_skill_turn_input(
                             &db,
                             &home_dir,
                             &workspace_root,
@@ -1474,6 +1480,8 @@ impl PipelineRunner {
                             &feedback,
                         )
                         .await;
+                        turn_input.network_access =
+                            *network && *sandbox == SandboxPolicy::WorkspaceWrite;
 
                         let mut started = match turns.start_turn(backend, turn_input) {
                             Ok(s) => s,
