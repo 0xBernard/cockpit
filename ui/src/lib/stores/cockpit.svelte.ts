@@ -565,10 +565,16 @@ class CockpitStore {
       this.providers.find((p) => p.enabled) ??
       this.providers[0];
     const providerId = preferredProv.id;
+    const cliDefaultModel = preferredProv.models.find((m) =>
+      m.display_name.includes('(CLI default)')
+    )?.model_id;
+    const wsModel =
+      ws?.default_provider === providerId &&
+      !(cliDefaultModel && ws.default_model === 'gpt-5.3-codex')
+        ? ws.default_model
+        : undefined;
     const modelId =
-      (ws?.default_provider === providerId ? ws?.default_model : undefined) ??
-      preferredProv.models[0]?.model_id ??
-      'gpt-5.3-codex';
+      wsModel ?? preferredProv.models[0]?.model_id ?? 'default';
     const title = mode === 'work' ? `New ${ws?.name ?? 'work'} session` : 'New chat';
 
     let newSession: Session;
@@ -612,8 +618,6 @@ class CockpitStore {
     if (ws) {
       this.expandedProjects = { ...this.expandedProjects, [ws.id]: true };
     }
-    this.rightDrawerOpen = mode === 'work';
-    this.rightDrawerTab = 'memory';
     this.selectedSubagentId = null;
   }
 
@@ -663,8 +667,6 @@ class CockpitStore {
       session.mode = 'work';
       session.workspace_id = ws.id;
       session.updated_at = new Date().toISOString();
-      this.rightDrawerOpen = true;
-      this.rightDrawerTab = 'memory';
     } catch (error: unknown) {
       this.pushToast(`Failed to attach workspace: ${String(error)}`, 'error');
     }
@@ -1081,13 +1083,20 @@ class CockpitStore {
     if (!cleanName || !cleanPath) return;
     const nowIso = new Date().toISOString();
 
+    const preferredProv =
+      this.providers.find((p) => p.enabled && p.health.reachable) ??
+      this.providers.find((p) => p.enabled) ??
+      this.providers[0];
+    const defaultProviderId = preferredProv?.id ?? 'codex';
+    const defaultModelId = preferredProv?.models[0]?.model_id ?? 'default';
+
     let id = `ws-${Date.now().toString(36)}`;
     if (this.isDesktop) {
       const saved = await transport.upsertWorkspace({
         name: cleanName,
         root_path: cleanPath,
-        default_provider: 'codex',
-        default_model: 'gpt-5.3-codex'
+        default_provider: defaultProviderId,
+        default_model: defaultModelId
       });
       if (saved) id = saved.id;
     }
@@ -1097,8 +1106,8 @@ class CockpitStore {
       name: cleanName,
       root_path: cleanPath,
       branch: 'main',
-      default_provider: 'codex',
-      default_model: 'gpt-5.3-codex',
+      default_provider: defaultProviderId,
+      default_model: defaultModelId,
       project_md: '',
       memory_md: '',
       memory_sha256: quickHashHex(cleanPath),

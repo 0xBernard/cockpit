@@ -923,7 +923,7 @@ impl PipelineRunner {
             .unwrap_or_else(|| "codex".into());
         let base_model = session_record
             .active_model
-            .unwrap_or_else(|| "gpt-5.3-codex".into());
+            .unwrap_or_else(|| "default".into());
 
         match decision {
             GateDecision::Abort { note } => {
@@ -1139,7 +1139,7 @@ impl PipelineRunner {
                 .unwrap_or_else(|| "codex".into()),
             session_record
                 .active_model
-                .unwrap_or_else(|| "gpt-5.3-codex".into()),
+                .unwrap_or_else(|| "default".into()),
             None,
             StepFeedback::None,
         )?;
