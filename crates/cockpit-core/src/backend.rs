@@ -4,7 +4,7 @@ use tokio::sync::{mpsc, watch};
 
 macro_rules! identifier {
     ($name:ident) => {
-        #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
         #[serde(transparent)]
         pub struct $name(pub String);
     };
@@ -49,6 +49,9 @@ pub struct ModelSpec {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode { Chat, Work }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxPolicy { ReadOnly, WorkspaceWrite }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Attachment {
     pub path: PathBuf,
@@ -72,6 +75,10 @@ pub struct TurnRequest {
     pub provider_session_id: Option<String>,
     pub model_id: String,
     pub mode: Mode,
+    #[serde(default)]
+    pub sandbox_policy: Option<SandboxPolicy>,
+    #[serde(default)]
+    pub network_access: bool,
     pub workspace_root: Option<PathBuf>,
     pub seed_prefix: Option<String>,
     pub context_delta: Option<String>,
@@ -97,6 +104,16 @@ pub enum TurnEvent {
     TurnError { code: String, message: String, retryable: bool },
 }
 
+#[derive(Clone)]
+pub struct CancelToken {
+    cancel_tx: watch::Sender<bool>,
+}
+impl CancelToken {
+    pub fn cancel(&self) {
+        self.cancel_tx.send_replace(true);
+    }
+}
+
 /// The cancellation signal is durable even if cancellation precedes polling.
 /// Phase 1 adapters must observe it and own process-group/HTTP abort cleanup.
 pub struct TurnHandle {
@@ -110,6 +127,9 @@ impl TurnHandle {
         (Self { events, cancel_tx }, events_tx, cancel_rx)
     }
     pub fn cancel(&self) { self.cancel_tx.send_replace(true); }
+    pub fn cancel_token(&self) -> CancelToken {
+        CancelToken { cancel_tx: self.cancel_tx.clone() }
+    }
 }
 impl Drop for TurnHandle {
     fn drop(&mut self) { self.cancel(); }

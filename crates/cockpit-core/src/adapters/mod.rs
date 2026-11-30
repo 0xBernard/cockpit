@@ -1,0 +1,462 @@
+pub mod agy;
+pub mod agy_acp;
+pub mod codex;
+pub mod opencode;
+
+use crate::{
+    config::{Config, ProviderConfig},
+    parsers::{Cli, StreamParser},
+    Backend, BackendHealth, Mode, ProviderId, TurnEvent, TurnHandle,
+};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::Command,
+};
+
+pub struct BackendRegistry {
+    backends: BTreeMap<ProviderId, Arc<dyn Backend>>,
+}
+
+impl BackendRegistry {
+    pub fn new() -> Self {
+        Self {
+            backends: BTreeMap::new(),
+        }
+    }
+
+    pub fn from_config(config: &Config) -> Self {
+        let mut reg = Self::new();
+        for (id, cfg) in &config.providers {
+            if !cfg.enabled {
+                continue;
+            }
+            if let Some(backend) = build_backend_for_config(id, cfg) {
+                reg.register(backend);
+            }
+        }
+        reg
+    }
+
+    pub fn register(&mut self, backend: Arc<dyn Backend>) {
+        self.backends.insert(backend.id(), backend);
+    }
+
+    pub fn get(&self, id: &str) -> Option<Arc<dyn Backend>> {
+        self.backends.get(&ProviderId(id.to_string())).cloned()
+    }
+
+    pub fn list(&self) -> Vec<Arc<dyn Backend>> {
+        self.backends.values().cloned().collect()
+    }
+}
+
+impl Default for BackendRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub fn build_backend_for_config(provider_id: &str, cfg: &ProviderConfig) -> Option<Arc<dyn Backend>> {
+    match cfg.transport.as_str() {
+        "agy_acp" => Some(Arc::new(agy_acp::AgyAcpAdapter::new(
+            provider_id.to_string(),
+            cfg.binary.clone().unwrap_or_else(|| PathBuf::from("agy")),
+            cfg.default_effort.clone(),
+        ))),
+        "agy_cli" => Some(Arc::new(agy::AgyCliAdapter::new(
+            provider_id.to_string(),
+            cfg.binary.clone().unwrap_or_else(|| PathBuf::from("agy")),
+            cfg.default_effort.clone(),
+        ))),
+        "codex_cli" => Some(Arc::new(codex::CodexCliAdapter::new(
+            provider_id.to_string(),
+            cfg.binary.clone().unwrap_or_else(|| PathBuf::from("codex")),
+            cfg.model_catalog.clone(),
+        ))),
+        "opencode_cli" => Some(Arc::new(opencode::OpenCodeCliAdapter::new(
+            provider_id.to_string(),
+            cfg.binary.clone().unwrap_or_else(|| PathBuf::from("opencode")),
+        ))),
+        _ => None,
+    }
+}
+
+/// Resolves a CLI binary across explicit paths, PATH (honoring Windows PATHEXT),
+/// and common local user bin directories.
+pub fn resolve_binary(configured: &Path) -> Option<PathBuf> {
+    if configured.is_absolute() || configured.components().count() > 1 {
+        if configured.is_file() {
+            return Some(configured.to_path_buf());
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                let with_ext = configured.with_extension(ext);
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
+            }
+        }
+        return None;
+    }
+
+    let name = configured.to_string_lossy();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(path_var) = std::env::var("PATH") {
+        dirs.extend(std::env::split_paths(&path_var));
+    }
+
+    #[cfg(windows)]
+    {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let p = PathBuf::from(profile);
+            dirs.push(p.join(".local").join("bin"));
+            dirs.push(p.join(".opencode").join("bin"));
+        }
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            dirs.push(PathBuf::from(appdata).join("npm"));
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let l = PathBuf::from(local);
+            dirs.push(l.join("agy").join("bin"));
+            dirs.push(l.join("Programs").join("Antigravity").join("bin"));
+            dirs.push(
+                l.join("Programs")
+                    .join("Antigravity")
+                    .join("resources")
+                    .join("app")
+                    .join("bin"),
+            );
+        }
+        dirs.push(PathBuf::from(r"C:\nvm4w\nodejs"));
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let h = PathBuf::from(home);
+            dirs.push(h.join(".local").join("bin"));
+            dirs.push(h.join(".opencode").join("bin"));
+        }
+        dirs.push(PathBuf::from("/opt/node-v22/bin"));
+    }
+
+    #[cfg(windows)]
+    let candidates: Vec<String> = {
+        let lower = name.to_lowercase();
+        if lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat") {
+            vec![name.to_string()]
+        } else {
+            vec![
+                format!("{name}.exe"),
+                format!("{name}.cmd"),
+                format!("{name}.bat"),
+                name.to_string(),
+            ]
+        }
+    };
+    #[cfg(not(windows))]
+    let candidates: Vec<String> = vec![name.to_string()];
+
+    for dir in dirs {
+        for cand in &candidates {
+            let full = dir.join(cand);
+            if full.is_file() {
+                return Some(full);
+            }
+        }
+    }
+    None
+}
+
+pub fn build_command(binary: &Path, args: &[String]) -> Command {
+    #[cfg(windows)]
+    let mut cmd = {
+        let ext = binary
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        let mut c = if matches!(ext.as_deref(), Some("cmd" | "bat")) {
+            let mut cmd_exe = Command::new("cmd.exe");
+            cmd_exe.arg("/D").arg("/S").arg("/C").arg(binary);
+            cmd_exe.args(args);
+            cmd_exe
+        } else {
+            let mut direct = Command::new(binary);
+            direct.args(args);
+            direct
+        };
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        c.creation_flags(CREATE_NO_WINDOW);
+        c
+    };
+
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = Command::new(binary);
+        c.args(args);
+        c
+    };
+
+    cmd.kill_on_drop(true);
+    cmd
+}
+
+pub fn chat_scratch_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join("cockpit-chat-scratch");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn select_cwd(mode: Mode, workspace_root: Option<&PathBuf>) -> PathBuf {
+    match mode {
+        Mode::Work => workspace_root
+            .filter(|p| p.is_dir())
+            .cloned()
+            .unwrap_or_else(chat_scratch_dir),
+        Mode::Chat => chat_scratch_dir(),
+    }
+}
+
+pub async fn probe_cli_version(configured: &Path, version_args: &[&str]) -> BackendHealth {
+    let Some(resolved) = resolve_binary(configured) else {
+        return BackendHealth {
+            reachable: false,
+            authenticated: None,
+            version: None,
+            message: Some(format!("Binary not found: {}", configured.display())),
+        };
+    };
+
+    let args: Vec<String> = version_args.iter().map(|s| s.to_string()).collect();
+    let mut cmd = build_command(&resolved, &args);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    match tokio::time::timeout(Duration::from_secs(6), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let version = stdout
+                .lines()
+                .chain(stderr.lines())
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(String::from);
+            BackendHealth {
+                reachable: true,
+                authenticated: None,
+                version,
+                message: Some(resolved.display().to_string()),
+            }
+        }
+        Ok(Ok(out)) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            BackendHealth {
+                reachable: false,
+                authenticated: None,
+                version: None,
+                message: Some(if stderr.is_empty() {
+                    format!("Exit {}", out.status)
+                } else {
+                    stderr
+                }),
+            }
+        }
+        Ok(Err(e)) => BackendHealth {
+            reachable: false,
+            authenticated: None,
+            version: None,
+            message: Some(e.to_string()),
+        },
+        Err(_) => BackendHealth {
+            reachable: false,
+            authenticated: None,
+            version: None,
+            message: Some("Version probe timed out".into()),
+        },
+    }
+}
+
+/// Spawns a CLI subprocess, pipes optional stdin, streams JSONL stdout through `StreamParser`,
+/// and enforces cancellation + clean process termination.
+pub fn spawn_streaming_cli(
+    cli: Cli,
+    resolved_binary: PathBuf,
+    args: Vec<String>,
+    cwd: PathBuf,
+    stdin_payload: Option<String>,
+) -> TurnHandle {
+    let (handle, events_tx, mut cancel_rx) = TurnHandle::channel(128);
+
+    tokio::spawn(async move {
+        let mut cmd = build_command(&resolved_binary, &args);
+        cmd.current_dir(&cwd)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdin(if stdin_payload.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = events_tx
+                    .send(TurnEvent::TurnError {
+                        code: "spawn_failed".into(),
+                        message: format!("Failed to start {}: {err}", resolved_binary.display()),
+                        retryable: false,
+                    })
+                    .await;
+                return;
+            }
+        };
+
+        if let Some(payload) = stdin_payload {
+            if let Some(mut stdin) = child.stdin.take() {
+                tokio::spawn(async move {
+                    let _ = stdin.write_all(payload.as_bytes()).await;
+                    let _ = stdin.shutdown().await;
+                });
+            }
+        }
+
+        let Some(stdout) = child.stdout.take() else {
+            let _ = events_tx
+                .send(TurnEvent::TurnError {
+                    code: "pipe_error".into(),
+                    message: "Missing child stdout".into(),
+                    retryable: false,
+                })
+                .await;
+            return;
+        };
+
+        let stderr_handle = child.stderr.take().map(|mut err_pipe| {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let _ = err_pipe.read_to_end(&mut buf).await;
+                String::from_utf8_lossy(&buf).into_owned()
+            })
+        });
+
+        let mut lines = BufReader::new(stdout).lines();
+        let mut parser = StreamParser::new(cli);
+        let mut saw_terminal = false;
+
+        loop {
+            if *cancel_rx.borrow() {
+                let _ = child.kill().await;
+                let _ = events_tx
+                    .send(TurnEvent::TurnComplete {
+                        stop_reason: Some("cancelled".into()),
+                    })
+                    .await;
+                return;
+            }
+
+            tokio::select! {
+                changed = cancel_rx.changed() => {
+                    if changed.is_ok() && *cancel_rx.borrow() {
+                        let _ = child.kill().await;
+                        let _ = events_tx.send(TurnEvent::TurnComplete {
+                            stop_reason: Some("cancelled".into()),
+                        }).await;
+                        return;
+                    }
+                }
+                next_line = lines.next_line() => {
+                    match next_line {
+                        Ok(Some(line)) => {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            match parser.feed_line(trimmed) {
+                                Ok(parsed) => {
+                                    for ev in parsed {
+                                        if matches!(ev, TurnEvent::TurnComplete { .. } | TurnEvent::TurnError { .. }) {
+                                            saw_terminal = true;
+                                        }
+                                        if events_tx.send(ev).await.is_err() {
+                                            let _ = child.kill().await;
+                                            return;
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    // Non-JSON diagnostic line on stdout — ignore silently unless process fails.
+                                }
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            let _ = events_tx.send(TurnEvent::TurnError {
+                                code: "read_error".into(),
+                                message: err.to_string(),
+                                retryable: false,
+                            }).await;
+                            saw_terminal = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let status = child.wait().await;
+        let stderr_text = match stderr_handle {
+            Some(h) => h.await.unwrap_or_default(),
+            None => String::new(),
+        };
+
+        if !saw_terminal {
+            match status {
+                Ok(s) if s.success() => {
+                    let _ = events_tx
+                        .send(TurnEvent::TurnComplete {
+                            stop_reason: Some("completed".into()),
+                        })
+                        .await;
+                }
+                Ok(s) => {
+                    let code = s
+                        .code()
+                        .map(|c| format!("process_exit_{c}"))
+                        .unwrap_or_else(|| "process_terminated".into());
+                    let msg = if stderr_text.trim().is_empty() {
+                        format!("{} exited with {s}", resolved_binary.display())
+                    } else {
+                        stderr_text.trim().to_string()
+                    };
+                    let _ = events_tx
+                        .send(TurnEvent::TurnError {
+                            code,
+                            message: msg,
+                            retryable: false,
+                        })
+                        .await;
+                }
+                Err(err) => {
+                    let _ = events_tx
+                        .send(TurnEvent::TurnError {
+                            code: "wait_error".into(),
+                            message: err.to_string(),
+                            retryable: false,
+                        })
+                        .await;
+                }
+            }
+        }
+    });
+
+    handle
+}

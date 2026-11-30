@@ -3,6 +3,7 @@ import type {
   ProviderQuota,
   Session,
   UsageEvent,
+  WorkflowSummary,
   Workspace
 } from '$lib/types/cockpit';
 
@@ -12,10 +13,12 @@ export const INITIAL_PROVIDERS: ProviderProfile[] = [
   {
     id: 'gemini',
     name: 'Gemini',
+    enabled: false,
     accent: 'gemini',
-    transport: 'agy_cli',
+    transport: 'agy_acp',
     available_transports: [
-      { id: 'agy_cli', label: 'agy CLI', note: 'Active' },
+      { id: 'agy_acp', label: 'agy ACP (stdio)', note: 'On hold' },
+      { id: 'agy_cli', label: 'agy CLI (headless)', note: 'On hold' },
       { id: 'gemini_direct', label: 'Direct Gemini API', note: 'Deferred', deferred: true },
       { id: 'openai_compat', label: 'OpenAI-Compatible', note: 'Deferred', deferred: true }
     ],
@@ -31,16 +34,16 @@ export const INITIAL_PROVIDERS: ProviderProfile[] = [
       usage_granularity: 'exact_tokens'
     },
     health: {
-      reachable: true,
-      authenticated: true,
-      version: 'agy 1.5.17',
-      message: null,
+      reachable: false,
+      authenticated: null,
+      version: null,
+      message: 'On hold until Dec 2',
       checked_at: nowIso
     },
     models: [
       {
         provider_id: 'gemini',
-        model_id: 'gemini-4-neon-high',
+        model_id: 'gemini-4-neon',
         display_name: 'Gemini 4 Neon',
         context_window: 1_000_000,
         supports_reasoning: true,
@@ -49,7 +52,7 @@ export const INITIAL_PROVIDERS: ProviderProfile[] = [
       },
       {
         provider_id: 'gemini',
-        model_id: 'gemini-4-carbon-high',
+        model_id: 'gemini-4-carbon',
         display_name: 'Gemini 4 Carbon',
         context_window: 1_000_000,
         supports_reasoning: true,
@@ -58,7 +61,7 @@ export const INITIAL_PROVIDERS: ProviderProfile[] = [
       },
       {
         provider_id: 'gemini',
-        model_id: 'gemini-4-argon-high',
+        model_id: 'gemini-4-argon',
         display_name: 'Gemini 4 Argon',
         context_window: 1_000_000,
         supports_reasoning: true,
@@ -67,7 +70,7 @@ export const INITIAL_PROVIDERS: ProviderProfile[] = [
       },
       {
         provider_id: 'gemini',
-        model_id: 'gemini-3.8-flash-high',
+        model_id: 'gemini-3.8-flash',
         display_name: 'Gemini 3.8 Flash',
         context_window: 1_000_000,
         supports_reasoning: true,
@@ -79,6 +82,7 @@ export const INITIAL_PROVIDERS: ProviderProfile[] = [
   {
     id: 'codex',
     name: 'Codex',
+    enabled: true,
     accent: 'codex',
     transport: 'codex_cli',
     binary: 'codex',
@@ -132,6 +136,7 @@ export const INITIAL_PROVIDERS: ProviderProfile[] = [
   {
     id: 'opencode',
     name: 'opencode Go',
+    enabled: true,
     accent: 'opencode',
     transport: 'opencode_cli',
     binary: 'opencode',
@@ -185,6 +190,7 @@ export const INITIAL_PROVIDERS: ProviderProfile[] = [
   {
     id: 'ollama',
     name: 'Ollama',
+    enabled: true,
     accent: 'ollama',
     transport: 'openai_compat',
     base_url: 'http://localhost:11434/v1',
@@ -240,8 +246,8 @@ export const INITIAL_WORKSPACES: Workspace[] = [
     name: 'cockpit',
     root_path: 'C:\\Users\\natha\\Documents\\Codex\\2026-11-25\\i\\cockpit',
     branch: 'main',
-    default_provider: 'gemini',
-    default_model: 'gemini-4-neon-high',
+    default_provider: 'codex',
+    default_model: 'gpt-5.3-codex',
     project_md: '',
     memory_md: '',
     memory_sha256: '00000000',
@@ -268,8 +274,8 @@ export const INITIAL_SESSIONS: Session[] = [
     mode: 'chat',
     approval_policy: 'manual',
     title: 'New chat',
-    active_provider: 'gemini',
-    active_model: 'gemini-4-neon-high',
+    active_provider: 'codex',
+    active_model: 'gpt-5.3-codex',
     reasoning_effort: 'high',
     status: 'idle',
     created_at: nowIso,
@@ -286,12 +292,14 @@ export const INITIAL_QUOTAS: ProviderQuota[] = INITIAL_PROVIDERS.map((p) => ({
   provider_id: p.id,
   provider_name: p.name,
   status: 'unavailable',
-  source: p.transport,
+  source: p.enabled ? p.transport : 'on_hold',
   windows: [
     { kind: 'five_hour', label: '5h', used_percent: null, used_label: null, limit_label: null, resets_at: null, resets_in: null },
     { kind: 'weekly', label: 'Weekly', used_percent: null, used_label: null, limit_label: null, resets_at: null, resets_in: null },
     { kind: 'monthly', label: 'Monthly', used_percent: null, used_label: null, limit_label: null, resets_at: null, resets_in: null }
   ],
   checked_at: nowIso,
-  note: null
+  note: p.enabled ? null : 'On hold until Dec 2'
 }));
+
+export const INITIAL_WORKFLOWS: WorkflowSummary[] = [];

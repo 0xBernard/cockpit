@@ -15,7 +15,10 @@
 
   onMount(() => {
     cockpit.initTheme();
-    void cockpit.refreshQuotas();
+    let cleanupDesktop: (() => void) | undefined;
+    void cockpit.initDesktop().then((fn) => {
+      cleanupDesktop = fn;
+    });
 
     const onKeydown = (e: KeyboardEvent) => {
       const mod = e.ctrlKey || e.metaKey;
@@ -58,6 +61,8 @@
           cockpit.settingsOpen = false;
         } else if (cockpit.modelPickerOpen) {
           cockpit.modelPickerOpen = false;
+        } else if (cockpit.workflowPickerOpen) {
+          cockpit.workflowPickerOpen = false;
         } else if (cockpit.activeSession.status === 'streaming') {
           cockpit.cancelTurn();
         }
@@ -65,7 +70,10 @@
     };
 
     window.addEventListener('keydown', onKeydown);
-    return () => window.removeEventListener('keydown', onKeydown);
+    return () => {
+      window.removeEventListener('keydown', onKeydown);
+      cleanupDesktop?.();
+    };
   });
 </script>
 

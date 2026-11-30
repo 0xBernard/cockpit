@@ -287,10 +287,10 @@ pub async fn check_all_provider_quotas() -> Vec<ProviderQuota> {
             provider_id: "gemini".into(),
             provider_name: "Gemini".into(),
             status: QuotaStatus::Unavailable,
-            source: "agy_cli".into(),
+            source: "on_hold".into(),
             windows: default_windows(),
             checked_at: checked_at.clone(),
-            note: Some("Captured from active session headers/events".into()),
+            note: Some("On hold until Dec 2".into()),
         },
         ProviderQuota {
             provider_id: "codex".into(),

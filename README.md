@@ -61,24 +61,46 @@ memory and a shared working tree.
 ## Status
 
 Architecture ratified 2026-11-25: [design 001](docs/design/001-architecture.md).
-Phase 0 adds a typed Rust core, fixture parsers, SQLite migrations, and a Tauri/Svelte
-mock streaming shell. Real backend adapters are deferred to later phases.
+
+Currently implemented:
+- **Core & persistence (`cockpit-core`):** SQLite-backed workspaces, sessions, messages, usage tracking, and `TurnExecutor` with persistent provider session resume.
+- **Live adapters:** Codex CLI (`codex_cli`, default active backend), OpenCode CLI (`opencode_cli`), and Antigravity (`agy_acp` — currently disabled by default until Dec 2).
+- **Desktop shell (`cockpit-desktop` + `ui/`):** Tauri v2 + SvelteKit 5 desktop app with workspace/session management, Chat vs Work mode, model switcher, usage/quota panels, and embedded production bundle (`custom-protocol`).
+- **Supervised Skill Chains (`workflow.rs`):** Multi-step `skill`, `check`, and human `gate` workflows persisted in SQLite (`002_workflows.sql`) with crash recovery, per-step sandbox policies (`read_only` / `workspace_write` + opt-in `network = true`), automated test/build checks (`auto` detection for Rust, Node, Python, Go, and .NET, or custom commands), and generic `SKILL.md` discovery.
+
+## Configuration, Skills & Workflows
+
+Copy [`config.example.toml`](config.example.toml) to `~/.config/cockpit/config.toml` to configure providers and extra read-only skill directories:
+
+- **Skills:** Discovered from `<dir>/<skill-name>/SKILL.md` across configured `skill_dirs` and `~/.agents/skills/` (the latter overrides identically named skills).
+- **Workflows:** Defined locally as TOML files in `~/.config/cockpit/workflows/*.toml` (no personal presets are bundled in the repo) and launched from Work mode in the desktop app.
 
 ## Development
 
 ```sh
-cargo test
-cargo check -p cockpit-core
+# Rust core tests (offline suite)
+cargo test --workspace
+
+# Live Codex skill-chain E2E test (requires authenticated `codex` CLI)
+cargo test -p cockpit-core --test live_codex_workflow -- --ignored --nocapture
+
+# Frontend typecheck & static build (embedded into cockpit-desktop)
 cd ui
 npm ci
+npm run check
 npm run build
+cd ..
+
+# Build and run the desktop shell
+cargo build --release -p cockpit-desktop
+./target/release/cockpit-desktop
 ```
 
-The workspace defaults to `cockpit-core` so its tests do not require desktop WebView
-libraries. Check the desktop shell explicitly with `cargo check -p cockpit-desktop`;
-Linux requires the Tauri v2 GTK/WebKitGTK development libraries and `pkg-config`.
-The shell's only command streams mock events; it does not invoke any AI backend.
+The workspace defaults to `cockpit-core` so `cargo test` does not require desktop WebView
+libraries. Build or check the desktop shell explicitly with `-p cockpit-desktop` (Linux
+requires the Tauri v2 GTK/WebKitGTK development libraries and `pkg-config`).
 
-See [CLI probes](docs/research/phase0-cli-probes.md) and the
-[Phase 0 report](docs/research/phase0-report.md) for captured evidence, commands,
-and verification limits.
+See [CLI probes](docs/research/phase0-cli-probes.md), the
+[Phase 0 report](docs/research/phase0-report.md), and the
+[Step 0 skill-chains probe](docs/research/step0-skill-chains-probe.md) for captured
+evidence, commands, and verification notes.

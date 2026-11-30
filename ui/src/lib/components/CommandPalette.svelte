@@ -62,6 +62,17 @@
       }
     ];
 
+    for (const wf of cockpit.workflows) {
+      items.push({
+        id: `wf-${wf.id}`,
+        group: 'Workflows',
+        label: `Start Chain: ${wf.title}`,
+        hint: `${wf.step_count} steps · ${wf.gate_count} gates`,
+        icon: 'layers',
+        run: () => cockpit.openWorkflowLauncher(wf.id)
+      });
+    }
+
     for (const s of cockpit.sessions) {
       items.push({
         id: `sess-${s.id}`,

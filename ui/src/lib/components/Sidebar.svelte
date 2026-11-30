@@ -228,6 +228,7 @@
                     {@const isActive =
                       cockpit.activeView === 'chat' && cockpit.activeSessionId === session.id}
                     {@const provider = cockpit.getProvider(session.active_provider)}
+                    {@const wfRun = cockpit.getSessionBlockingWorkflowRun(session.id)}
                     <div
                       role="button"
                       tabindex="0"
@@ -266,7 +267,22 @@
                           ></span>
                           <span class="truncate text-xs">{session.title}</span>
                         </div>
-                        <div class="flex shrink-0 items-center gap-0.5">
+                        <div class="flex shrink-0 items-center gap-1">
+                          {#if wfRun?.status === 'awaiting_decision'}
+                            <span
+                              class="rounded border border-[var(--accent-amber)]/40 bg-[var(--accent-amber-soft)] px-1.5 py-[1px] text-[0.6rem] font-semibold text-[var(--accent-amber)]"
+                              title="Awaiting human gate decision"
+                            >
+                              Gate
+                            </span>
+                          {:else if wfRun?.status === 'running'}
+                            <span
+                              class="rounded border border-[var(--accent-blue)]/40 bg-[var(--accent-blue-soft)] px-1.5 py-[1px] text-[0.6rem] font-semibold text-[var(--accent-blue)]"
+                              title="Workflow running"
+                            >
+                              Chain
+                            </span>
+                          {/if}
                           <span class="tabular-nums text-[0.64rem] text-[var(--text-muted)] group-hover:hidden group-focus-within:hidden">
                             {formatRelativeTime(session.updated_at)}
                           </span>

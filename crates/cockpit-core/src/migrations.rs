@@ -1,6 +1,9 @@
 use rusqlite::{Connection, Result};
 
-const MIGRATIONS: &[(u32, &str)] = &[(1, include_str!("../migrations/001_initial.sql"))];
+const MIGRATIONS: &[(u32, &str)] = &[
+    (1, include_str!("../migrations/001_initial.sql")),
+    (2, include_str!("../migrations/002_workflows.sql")),
+];
 
 /// Applies each version atomically. Application storage location is owned by Tauri.
 pub fn migrate(connection: &mut Connection) -> Result<()> {
@@ -27,7 +30,7 @@ mod tests {
         let mut db = Connection::open_in_memory().unwrap();
         migrate(&mut db).unwrap();
         migrate(&mut db).unwrap();
-        assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0)).unwrap(), 1);
+        assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0)).unwrap(), 2);
         assert_eq!(db.pragma_query_value(None, "foreign_keys", |r| r.get::<_, i32>(0)).unwrap(), 1);
         db.execute_batch("INSERT INTO sessions VALUES ('s',NULL,'chat','Title','agy','model','idle','now','now');
             INSERT INTO usage_events(id,session_id,provider_id,model_id,role_kind,mode,usage_source,created_at)
