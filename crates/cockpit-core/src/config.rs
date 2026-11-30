@@ -8,6 +8,8 @@ use std::{
 pub struct Config {
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderConfig>,
+    #[serde(default)]
+    pub skill_dirs: Vec<PathBuf>,
 }
 
 fn default_enabled() -> bool {
@@ -89,7 +91,10 @@ impl Config {
                 model_catalog: Vec::new(),
             },
         );
-        Self { providers }
+        Self {
+            providers,
+            skill_dirs: Vec::new(),
+        }
     }
 
     /// Explicit opt-in disk access; callers decide when to load user configuration.
@@ -104,6 +109,7 @@ impl Config {
             for (k, v) in loaded.providers {
                 base.providers.insert(k, v);
             }
+            base.skill_dirs = loaded.skill_dirs;
         }
         base
     }

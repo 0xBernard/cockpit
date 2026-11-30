@@ -8,6 +8,7 @@ pub mod parsers;
 pub mod quota;
 pub mod store;
 pub mod turn;
+pub mod workflow;
 
 pub use adapters::BackendRegistry;
 pub use backend::*;
@@ -16,4 +17,9 @@ pub use store::CockpitDb;
 pub use turn::{
     StartedTurn, TurnEventEnvelope, TurnExecutor, TurnFinalStatus, TurnInput, TurnOutcome,
     TurnStartError,
+};
+pub use workflow::{
+    discover_skills, GateDecision, PipelineRunner, SkillSummary, StartWorkflowRequest,
+    WorkflowDefinition, WorkflowError, WorkflowEvent, WorkflowEventSink, WorkflowStepDef,
+    WorkflowStepSummary, WorkflowSummary,
 };

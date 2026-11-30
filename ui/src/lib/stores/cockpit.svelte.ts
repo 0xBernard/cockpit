@@ -3,18 +3,21 @@ import {
   INITIAL_QUOTAS,
   INITIAL_SESSIONS,
   INITIAL_USAGE_EVENTS,
+  INITIAL_WORKFLOWS,
   INITIAL_WORKSPACES
 } from '$lib/data/seed';
 import {
   transport,
   type RustMessageRecord,
   type RustSessionRecord,
+  type RustWorkflowEvent,
   type StreamController
 } from '$lib/transport/client';
 import type {
   ActiveView,
   ApprovalPolicy,
   AttachmentItem,
+  GateDecisionPayload,
   Message,
   Mode,
   ModelSpec,
@@ -24,11 +27,15 @@ import type {
   RightDrawerTab,
   Session,
   SessionBinding,
+  SkillSummary,
   ThemePreference,
   ToastNotice,
   ToolInvocation,
   TurnEvent,
   UsageEvent,
+  WorkflowRun,
+  WorkflowStepRun,
+  WorkflowSummary,
   Workspace
 } from '$lib/types/cockpit';
 import { computeCacheHitRate, quickHashHex } from '$lib/utils/format';
@@ -122,6 +129,10 @@ class CockpitStore {
   sessions = $state<Session[]>(structuredClone(INITIAL_SESSIONS));
   usageEvents = $state<UsageEvent[]>(structuredClone(INITIAL_USAGE_EVENTS));
   quotas = $state<ProviderQuota[]>(structuredClone(INITIAL_QUOTAS));
+  workflows = $state<WorkflowSummary[]>(structuredClone(INITIAL_WORKFLOWS));
+  workflowRuns = $state<WorkflowRun[]>([]);
+  skillDirs = $state<string[]>([]);
+  skills = $state<SkillSummary[]>([]);
 
   activeView = $state<ActiveView>('chat');
   activeSessionId = $state<string>(INITIAL_SESSIONS[0].id);
@@ -137,6 +148,9 @@ class CockpitStore {
   selectedSubagentId = $state<string | null>(null);
 
   modelPickerOpen = $state(false);
+  workflowPickerOpen = $state(false);
+  preselectedWorkflowId = $state<string>('feature-delivery');
+  submittingGateRunId = $state<string | null>(null);
   settingsOpen = $state(false);
   commandPaletteOpen = $state(false);
 
@@ -151,7 +165,9 @@ class CockpitStore {
 
   private activeControllers = new Map<string, StreamController>();
   private turnStartTimes = new Map<string, number>();
+  private isolatedTurnMessageIds = new Set<string>();
   private unlistenTurns: (() => void) | null = null;
+  private unlistenWorkflows: (() => void) | null = null;
 
   get activeSession(): Session {
     return this.sessions.find((s) => s.id === this.activeSessionId) ?? this.sessions[0];
@@ -321,6 +337,10 @@ class CockpitStore {
       return () => {};
     }
 
+    this.unlistenWorkflows = await transport.subscribeWorkflowEvents((ev) => {
+      this.applyWorkflowEvent(ev);
+    });
+
     this.unlistenTurns = await transport.subscribeTurnEvents((env) => {
       const session = this.sessions.find((s) => s.id === env.session_id);
       if (!session) return;
@@ -362,27 +382,25 @@ class CockpitStore {
           }
         }
 
-        // Hydrate workspaces
-        if (data.workspaces.length > 0) {
-          this.workspaces = data.workspaces.map((w) => ({
-            id: w.id,
-            name: w.name,
-            root_path: w.root_path,
-            branch: 'main',
-            default_provider: w.default_provider ?? 'gemini',
-            default_model: w.default_model ?? 'gemini-4-neon-high',
-            project_md: '',
-            memory_md: '',
-            memory_sha256: '00000000',
-            git_changes: [],
-            sample_files: [],
-            created_at: w.created_at,
-            last_opened_at: w.last_opened_at ?? w.created_at
-          }));
-          const expanded: Record<string, boolean> = {};
-          for (const w of this.workspaces) expanded[w.id] = true;
-          this.expandedProjects = expanded;
-        }
+        // Always hydrate workspaces from SQLite in desktop mode (never retain fake seed workspaces).
+        this.workspaces = data.workspaces.map((w) => ({
+          id: w.id,
+          name: w.name,
+          root_path: w.root_path,
+          branch: 'main',
+          default_provider: w.default_provider ?? 'codex',
+          default_model: w.default_model ?? 'gpt-6.2-astra',
+          project_md: '',
+          memory_md: '',
+          memory_sha256: '00000000',
+          git_changes: [],
+          sample_files: [],
+          created_at: w.created_at,
+          last_opened_at: w.last_opened_at ?? w.created_at
+        }));
+        const expanded: Record<string, boolean> = {};
+        for (const w of this.workspaces) expanded[w.id] = true;
+        this.expandedProjects = expanded;
 
         // Hydrate usage ledger & quotas
         this.usageEvents = data.usage_events.map((u) => ({
@@ -404,6 +422,18 @@ class CockpitStore {
         }));
         if (data.quotas.length > 0) {
           this.quotas = data.quotas;
+        }
+        if (data.workflows) {
+          this.workflows = data.workflows;
+        }
+        if (data.workflow_runs) {
+          this.workflowRuns = data.workflow_runs;
+        }
+        if (data.skill_dirs) {
+          this.skillDirs = data.skill_dirs;
+        }
+        if (data.skills) {
+          this.skills = data.skills;
         }
 
         // Hydrate persisted SQLite sessions (or create one fresh persisted chat)
@@ -447,6 +477,8 @@ class CockpitStore {
     return () => {
       this.unlistenTurns?.();
       this.unlistenTurns = null;
+      this.unlistenWorkflows?.();
+      this.unlistenWorkflows = null;
     };
   }
 
@@ -533,10 +565,16 @@ class CockpitStore {
       this.providers.find((p) => p.enabled) ??
       this.providers[0];
     const providerId = preferredProv.id;
+    const cliDefaultModel = preferredProv.models.find((m) =>
+      m.display_name.includes('(CLI default)')
+    )?.model_id;
+    const wsModel =
+      ws?.default_provider === providerId &&
+      !(cliDefaultModel && ws.default_model === 'gpt-5.3-codex')
+        ? ws.default_model
+        : undefined;
     const modelId =
-      (ws?.default_provider === providerId ? ws?.default_model : undefined) ??
-      preferredProv.models[0]?.model_id ??
-      'gpt-5.3-codex';
+      wsModel ?? preferredProv.models[0]?.model_id ?? 'default';
     const title = mode === 'work' ? `New ${ws?.name ?? 'work'} session` : 'New chat';
 
     let newSession: Session;
@@ -580,8 +618,6 @@ class CockpitStore {
     if (ws) {
       this.expandedProjects = { ...this.expandedProjects, [ws.id]: true };
     }
-    this.rightDrawerOpen = mode === 'work';
-    this.rightDrawerTab = 'memory';
     this.selectedSubagentId = null;
   }
 
@@ -598,6 +634,7 @@ class CockpitStore {
 
   deleteSession(sessionId: string) {
     this.cancelTurn(sessionId);
+    this.workflowRuns = this.workflowRuns.filter((r) => r.session_id !== sessionId);
     void transport.deleteSession(sessionId);
     const remaining = this.sessions.filter((s) => s.id !== sessionId);
     if (remaining.length === 0) {
@@ -611,7 +648,7 @@ class CockpitStore {
     }
   }
 
-  switchMode(targetMode: Mode, workspaceId?: string) {
+  async switchMode(targetMode: Mode, workspaceId?: string) {
     const session = this.activeSession;
     if (!session || session.mode === targetMode) return;
 
@@ -621,13 +658,18 @@ class CockpitStore {
     }
 
     const ws = this.getWorkspace(workspaceId ?? this.workspaces[0]?.id ?? null);
-    if (!ws) return;
-    session.mode = 'work';
-    session.workspace_id = ws.id;
-    session.updated_at = new Date().toISOString();
-    void transport.updateSessionMode(session.id, 'work', ws.id);
-    this.rightDrawerOpen = true;
-    this.rightDrawerTab = 'memory';
+    if (!ws) {
+      this.pushToast('Add a project folder using "+" under Projects first.', 'warning');
+      return;
+    }
+    try {
+      await transport.updateSessionMode(session.id, 'work', ws.id);
+      session.mode = 'work';
+      session.workspace_id = ws.id;
+      session.updated_at = new Date().toISOString();
+    } catch (error: unknown) {
+      this.pushToast(`Failed to attach workspace: ${String(error)}`, 'error');
+    }
   }
 
   setApprovalPolicy(policy: ApprovalPolicy) {
@@ -708,6 +750,13 @@ class CockpitStore {
   async sendUserMessage(text: string, attachments: AttachmentItem[] = []) {
     const session = this.activeSession;
     if (!session || session.status === 'streaming') return;
+    if (this.getSessionBlockingWorkflowRun(session.id)) {
+      this.pushToast(
+        'Session has an active workflow or pending decision gate. Resolve or abort it first.',
+        'warning'
+      );
+      return;
+    }
     const clean = text.trim();
     if (!clean && attachments.length === 0) return;
 
@@ -821,6 +870,9 @@ class CockpitStore {
 
     switch (event.type) {
       case 'session_bound': {
+        if (this.isolatedTurnMessageIds.has(msg.id)) {
+          break;
+        }
         const existing = session.bindings.find(
           (b) =>
             b.invalidated_at === null &&
@@ -948,16 +1000,19 @@ class CockpitStore {
         session.status = 'idle';
         session.updated_at = nowIso;
         this.turnStartTimes.delete(msg.id);
-        const binding = session.bindings.find(
-          (b) =>
-            b.invalidated_at === null &&
-            b.provider_id === provider.id &&
-            b.transport_kind === provider.transport &&
-            b.model_id === model.model_id
-        );
-        if (binding) {
-          binding.last_synced_msg_seq = msg.seq;
-          binding.last_used_at = nowIso;
+        const isIsolated = this.isolatedTurnMessageIds.delete(msg.id);
+        if (!isIsolated) {
+          const binding = session.bindings.find(
+            (b) =>
+              b.invalidated_at === null &&
+              b.provider_id === provider.id &&
+              b.transport_kind === provider.transport &&
+              b.model_id === model.model_id
+          );
+          if (binding) {
+            binding.last_synced_msg_seq = msg.seq;
+            binding.last_used_at = nowIso;
+          }
         }
         this.activeControllers.delete(session.id);
         break;
@@ -969,6 +1024,7 @@ class CockpitStore {
         session.status = 'error';
         session.updated_at = nowIso;
         this.turnStartTimes.delete(msg.id);
+        this.isolatedTurnMessageIds.delete(msg.id);
         this.activeControllers.delete(session.id);
         this.pushToast(event.message, 'error');
         break;
@@ -1027,13 +1083,20 @@ class CockpitStore {
     if (!cleanName || !cleanPath) return;
     const nowIso = new Date().toISOString();
 
+    const preferredProv =
+      this.providers.find((p) => p.enabled && p.health.reachable) ??
+      this.providers.find((p) => p.enabled) ??
+      this.providers[0];
+    const defaultProviderId = preferredProv?.id ?? 'codex';
+    const defaultModelId = preferredProv?.models[0]?.model_id ?? 'default';
+
     let id = `ws-${Date.now().toString(36)}`;
     if (this.isDesktop) {
       const saved = await transport.upsertWorkspace({
         name: cleanName,
         root_path: cleanPath,
-        default_provider: 'codex',
-        default_model: 'gpt-5.3-codex'
+        default_provider: defaultProviderId,
+        default_model: defaultModelId
       });
       if (saved) id = saved.id;
     }
@@ -1043,8 +1106,8 @@ class CockpitStore {
       name: cleanName,
       root_path: cleanPath,
       branch: 'main',
-      default_provider: 'codex',
-      default_model: 'gpt-5.3-codex',
+      default_provider: defaultProviderId,
+      default_model: defaultModelId,
       project_md: '',
       memory_md: '',
       memory_sha256: quickHashHex(cleanPath),
@@ -1097,6 +1160,285 @@ class CockpitStore {
     await transport.updateProviderConfig(providerId, patch);
     if (this.isDesktop) {
       await this.checkProviderHealth(providerId);
+    }
+  }
+
+  // --- Supervised Skill Chains (Workflows) ---
+
+  getSessionBlockingWorkflowRun(sessionId: string): WorkflowRun | null {
+    return (
+      this.workflowRuns.find(
+        (r) =>
+          r.session_id === sessionId &&
+          (r.status === 'running' || r.status === 'awaiting_decision')
+      ) ?? null
+    );
+  }
+
+  getSessionLatestWorkflowRun(sessionId: string): WorkflowRun | null {
+    const blocking = this.getSessionBlockingWorkflowRun(sessionId);
+    if (blocking) return blocking;
+    const runs = this.workflowRuns
+      .filter((r) => r.session_id === sessionId)
+      .sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime());
+    return runs[0] ?? null;
+  }
+
+  get activeWorkflowRun(): WorkflowRun | null {
+    const s = this.activeSession;
+    if (!s) return null;
+    return this.getSessionLatestWorkflowRun(s.id);
+  }
+
+  get activeAwaitingGate(): WorkflowStepRun | null {
+    const run = this.activeWorkflowRun;
+    if (!run || run.status !== 'awaiting_decision') return null;
+    for (let i = run.steps.length - 1; i >= 0; i--) {
+      const step = run.steps[i];
+      if (step.step_kind === 'gate' && step.status === 'awaiting_decision') {
+        return step;
+      }
+    }
+    return null;
+  }
+
+  private upsertWorkflowRun(run: WorkflowRun) {
+    const idx = this.workflowRuns.findIndex((r) => r.id === run.id);
+    if (idx >= 0) {
+      this.workflowRuns[idx] = run;
+    } else {
+      this.workflowRuns = [run, ...this.workflowRuns];
+    }
+  }
+
+  private isStepIsolatedFromDriverBinding(run: WorkflowRun, stepId: string): boolean {
+    try {
+      const parsed = JSON.parse(run.definition_json) as {
+        steps?: Array<{ id?: string; sandbox?: string; fresh_context?: boolean }>;
+      };
+      const defStep = parsed.steps?.find((s) => s.id === stepId);
+      if (!defStep) return false;
+      return defStep.sandbox === 'read_only' || Boolean(defStep.fresh_context);
+    } catch {
+      return false;
+    }
+  }
+
+  private applyWorkflowEvent(ev: RustWorkflowEvent) {
+    switch (ev.type) {
+      case 'step_turn_started': {
+        this.upsertWorkflowRun(ev.run);
+        const session = this.sessions.find((s) => s.id === ev.run.session_id);
+        if (!session) return;
+
+        session.title = ev.session_title;
+        session.status = 'streaming';
+        session.updated_at = ev.user_message.created_at;
+
+        const userMsg = mapRustMessage(ev.user_message);
+        const assistantMsg = mapRustMessage(ev.assistant_message);
+        const prov = this.getProvider(assistantMsg.provider_id);
+        if (prov) assistantMsg.transport_kind = prov.transport;
+
+        if (this.isStepIsolatedFromDriverBinding(ev.run, ev.step.step_id)) {
+          this.isolatedTurnMessageIds.add(assistantMsg.id);
+        }
+
+        if (!session.messages.some((m) => m.id === userMsg.id)) {
+          session.messages.push(userMsg);
+        }
+        if (!session.messages.some((m) => m.id === assistantMsg.id)) {
+          this.turnStartTimes.set(assistantMsg.id, Date.now());
+          session.messages.push(assistantMsg);
+        }
+        break;
+      }
+
+      case 'gate_awaiting_decision': {
+        this.upsertWorkflowRun(ev.run);
+        const session = this.sessions.find((s) => s.id === ev.run.session_id);
+        if (session && session.status === 'streaming') {
+          session.status = 'idle';
+        }
+        break;
+      }
+
+      case 'check_completed': {
+        this.upsertWorkflowRun(ev.run);
+        break;
+      }
+
+      case 'run_updated': {
+        const prev = this.workflowRuns.find((r) => r.id === ev.run.id)?.status;
+        this.upsertWorkflowRun(ev.run);
+        const session = this.sessions.find((s) => s.id === ev.run.session_id);
+        if (
+          session &&
+          (ev.run.status === 'completed' ||
+            ev.run.status === 'aborted' ||
+            ev.run.status === 'interrupted')
+        ) {
+          if (session.status === 'streaming') session.status = 'idle';
+        }
+        if (prev !== 'completed' && ev.run.status === 'completed') {
+          this.pushToast(`Workflow "${ev.run.workflow_title}" completed.`, 'success');
+        }
+        break;
+      }
+    }
+  }
+
+  openWorkflowLauncher(workflowId?: string) {
+    this.activeView = 'chat';
+    if (this.activeSession.mode !== 'work') {
+      if (this.workspaces.length > 0) {
+        this.switchMode('work', this.workspaces[0].id);
+      } else {
+        this.pushToast('Add and select a project folder in the sidebar first.', 'warning');
+        return;
+      }
+    }
+    if (workflowId) {
+      this.preselectedWorkflowId = workflowId;
+    }
+    this.modelPickerOpen = false;
+    this.workflowPickerOpen = true;
+    void this.refreshWorkflowsAndSkills();
+  }
+
+  async refreshWorkflowsAndSkills() {
+    if (!this.isDesktop) return;
+    try {
+      const [wfs, discovered] = await Promise.all([
+        transport.listWorkflows(),
+        transport.listSkills(this.activeSession?.workspace_id ?? null)
+      ]);
+      this.workflows = wfs;
+      this.skills = discovered;
+    } catch {
+      // Keep existing state on transient error.
+    }
+  }
+
+  async addSkillDir(dirPath: string) {
+    const clean = dirPath.trim();
+    if (!clean) return;
+    if (this.skillDirs.includes(clean)) return;
+    const next = [...this.skillDirs, clean];
+    this.skillDirs = next;
+    if (this.isDesktop) {
+      try {
+        this.skills = await transport.updateSkillDirs(
+          next,
+          this.activeSession?.workspace_id ?? null
+        );
+        this.pushToast(`Added skill directory (${this.skills.length} skills discovered).`, 'success');
+      } catch (error: unknown) {
+        this.pushToast(String(error), 'error');
+      }
+    }
+  }
+
+  async removeSkillDir(dirPath: string) {
+    const next = this.skillDirs.filter((d) => d !== dirPath);
+    this.skillDirs = next;
+    if (this.isDesktop) {
+      try {
+        this.skills = await transport.updateSkillDirs(
+          next,
+          this.activeSession?.workspace_id ?? null
+        );
+      } catch (error: unknown) {
+        this.pushToast(String(error), 'error');
+      }
+    }
+  }
+
+  async startWorkflow(
+    workflowId: string,
+    userGoal: string,
+    checkCommands?: Record<string, string>,
+    skipChecks?: string[]
+  ) {
+    const session = this.activeSession;
+    if (!session) return false;
+    if (session.mode !== 'work' || !session.workspace_id) {
+      this.pushToast('Switch to a Work project session before starting a workflow.', 'warning');
+      return false;
+    }
+    const cleanGoal = userGoal.trim();
+    if (!cleanGoal) {
+      this.pushToast('Enter a task goal to start the workflow.', 'warning');
+      return false;
+    }
+    const provider = this.activeProvider;
+    const model = this.activeModel;
+    if (!provider.enabled) {
+      this.pushToast(`${provider.name} is on hold until Dec 2.`, 'warning');
+      return false;
+    }
+    if (!this.isDesktop) {
+      this.pushToast('Launch the Cockpit desktop app to run live workflows.', 'warning');
+      return false;
+    }
+
+    const cleanedCommands: Record<string, string> = {};
+    if (checkCommands) {
+      for (const [stepId, cmd] of Object.entries(checkCommands)) {
+        const trimmed = cmd.trim();
+        if (trimmed) cleanedCommands[stepId] = trimmed;
+      }
+    }
+
+    try {
+      const run = await transport.startWorkflowRun({
+        sessionId: session.id,
+        workflowId,
+        providerId: provider.id,
+        modelId: model.model_id,
+        userGoal: cleanGoal,
+        reasoningEffort: session.reasoning_effort,
+        checkCommands: cleanedCommands,
+        skipChecks: skipChecks ?? []
+      });
+      this.upsertWorkflowRun(run);
+      this.workflowPickerOpen = false;
+      return true;
+    } catch (error: unknown) {
+      this.pushToast(String(error), 'error');
+      return false;
+    }
+  }
+
+  async decideWorkflowGate(runId: string, decision: GateDecisionPayload) {
+    if (this.submittingGateRunId) return;
+    this.submittingGateRunId = runId;
+    try {
+      const updated = await transport.decideGate(runId, decision);
+      this.upsertWorkflowRun(updated);
+    } catch (error: unknown) {
+      this.pushToast(String(error), 'error');
+    } finally {
+      this.submittingGateRunId = null;
+    }
+  }
+
+  async abortWorkflow(runId: string, note?: string) {
+    try {
+      const aborted = await transport.abortWorkflowRun(runId, note ?? null);
+      this.upsertWorkflowRun(aborted);
+      this.pushToast('Workflow aborted.', 'info');
+    } catch (error: unknown) {
+      this.pushToast(String(error), 'error');
+    }
+  }
+
+  async resumeWorkflow(runId: string) {
+    try {
+      const resumed = await transport.resumeWorkflowRun(runId);
+      this.upsertWorkflowRun(resumed);
+    } catch (error: unknown) {
+      this.pushToast(String(error), 'error');
     }
   }
 }

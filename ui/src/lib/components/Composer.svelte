@@ -4,6 +4,7 @@
   import { formatCacheRate, formatTokens } from '$lib/utils/format';
   import Icon from './Icon.svelte';
   import ModelSelector from './ModelSelector.svelte';
+  import WorkflowLauncher from './WorkflowLauncher.svelte';
 
   let {
     draft = $bindable('')
@@ -18,6 +19,9 @@
   let mentionIndex = $state(0);
 
   let isStreaming = $derived(cockpit.activeSession.status === 'streaming');
+  let blockingWorkflow = $derived(
+    cockpit.getSessionBlockingWorkflowRun(cockpit.activeSession.id)
+  );
   let stats = $derived(cockpit.activeSessionStats);
   let activeBinding = $derived(cockpit.activeBinding);
 
@@ -90,7 +94,7 @@
   }
 
   function submit() {
-    if (isStreaming || unsupportedAttachmentWarning) return;
+    if (isStreaming || blockingWorkflow || unsupportedAttachmentWarning) return;
     if (!draft.trim() && attachments.length === 0) return;
     const text = draft;
     const attached = [...attachments];
@@ -215,12 +219,17 @@
         bind:this={textareaEl}
         bind:value={draft}
         onkeydown={handleKeydown}
+        disabled={Boolean(blockingWorkflow)}
         rows="1"
-        placeholder="Message…"
-        class="block max-h-[220px] w-full resize-none bg-transparent px-4 pt-3 pb-2 text-[0.92rem] leading-relaxed text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+        placeholder={blockingWorkflow
+          ? blockingWorkflow.status === 'awaiting_decision'
+            ? 'Workflow paused at decision gate above — Approve, Revise, or Abort to continue…'
+            : `Workflow "${blockingWorkflow.workflow_title}" is running…`
+          : 'Message…'}
+        class="block max-h-[220px] w-full resize-none bg-transparent px-4 pt-3 pb-2 text-[0.92rem] leading-relaxed text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)] disabled:cursor-not-allowed disabled:opacity-60"
       ></textarea>
 
-      <!-- Bottom toolbar: Model Switcher + Attach + @File + Send/Stop -->
+      <!-- Bottom toolbar: Model Switcher + Attach + @File + Workflow + Send/Stop -->
       <div class="flex items-center justify-between gap-2 px-3 pb-2.5 pt-0.5">
         <div class="flex items-center gap-1.5">
           <!-- Model Switcher at bottom -->
@@ -228,7 +237,10 @@
             <button
               type="button"
               class="flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-xs transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
-              onclick={() => (cockpit.modelPickerOpen = !cockpit.modelPickerOpen)}
+              onclick={() => {
+                cockpit.workflowPickerOpen = false;
+                cockpit.modelPickerOpen = !cockpit.modelPickerOpen;
+              }}
               title="Switch model (Ctrl+M)"
             >
               <span class="h-2 w-2 shrink-0 rounded-full prov-dot-{cockpit.activeProvider.accent}"></span>
@@ -282,6 +294,33 @@
             >
               <span class="font-mono-code font-semibold">@</span>
             </button>
+
+            <div class="relative">
+              <button
+                type="button"
+                disabled={Boolean(blockingWorkflow)}
+                class="flex items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-xs font-medium transition {cockpit.workflowPickerOpen
+                  ? 'border-[var(--accent-blue)] bg-[var(--accent-blue-soft)] text-[var(--accent-blue)]'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'} disabled:opacity-45"
+                onclick={() => {
+                  cockpit.modelPickerOpen = false;
+                  cockpit.workflowPickerOpen = !cockpit.workflowPickerOpen;
+                }}
+                title="Start Supervised Skill Chain"
+              >
+                <Icon name="layers" size={12} />
+                <span>Chain</span>
+              </button>
+
+              {#if cockpit.workflowPickerOpen}
+                <WorkflowLauncher
+                  initialGoal={draft}
+                  onStarted={() => {
+                    draft = '';
+                  }}
+                />
+              {/if}
+            </div>
           {/if}
         </div>
 
@@ -290,7 +329,10 @@
             <button
               type="button"
               class="flex items-center gap-1.5 rounded-lg bg-[var(--accent-red)] px-3 py-1.5 text-xs font-medium text-white transition hover:opacity-90"
-              onclick={() => cockpit.cancelTurn()}
+              onclick={() =>
+                blockingWorkflow
+                  ? cockpit.abortWorkflow(blockingWorkflow.id)
+                  : cockpit.cancelTurn()}
               title="Stop (Esc)"
             >
               <Icon name="square" size={11} />
@@ -299,8 +341,9 @@
           {:else}
             <button
               type="button"
-              class="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--accent-primary)] text-[var(--text-inverse)] transition hover:bg-[var(--accent-primary-hover)]"
-              disabled={(!draft.trim() && attachments.length === 0) ||
+              class="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--accent-primary)] text-[var(--text-inverse)] transition hover:bg-[var(--accent-primary-hover)] disabled:opacity-40"
+              disabled={Boolean(blockingWorkflow) ||
+                (!draft.trim() && attachments.length === 0) ||
                 Boolean(unsupportedAttachmentWarning)}
               onclick={submit}
               title="Send"

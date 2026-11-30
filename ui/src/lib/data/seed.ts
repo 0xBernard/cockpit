@@ -3,6 +3,7 @@ import type {
   ProviderQuota,
   Session,
   UsageEvent,
+  WorkflowSummary,
   Workspace
 } from '$lib/types/cockpit';
 
@@ -300,3 +301,5 @@ export const INITIAL_QUOTAS: ProviderQuota[] = INITIAL_PROVIDERS.map((p) => ({
   checked_at: nowIso,
   note: p.enabled ? null : 'On hold until Dec 2'
 }));
+
+export const INITIAL_WORKFLOWS: WorkflowSummary[] = [];

@@ -61,6 +61,8 @@
           cockpit.settingsOpen = false;
         } else if (cockpit.modelPickerOpen) {
           cockpit.modelPickerOpen = false;
+        } else if (cockpit.workflowPickerOpen) {
+          cockpit.workflowPickerOpen = false;
         } else if (cockpit.activeSession.status === 'streaming') {
           cockpit.cancelTurn();
         }

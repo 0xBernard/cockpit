@@ -4,18 +4,30 @@
   import Icon from './Icon.svelte';
 
   let copiedConfig = $state(false);
+  let newSkillDir = $state('');
+
+  function submitSkillDir(e: SubmitEvent) {
+    e.preventDefault();
+    if (!newSkillDir.trim()) return;
+    void cockpit.addSkillDir(newSkillDir);
+    newSkillDir = '';
+  }
 
   let configTomlPreview = $derived.by(() => {
-    return cockpit.providers
-      .map((p) => {
-        const lines = [`[providers.${p.id}]`, `transport = "${p.transport}"`];
-        if (p.binary) lines.push(`binary = "${p.binary}"`);
-        if (p.base_url) lines.push(`base_url = "${p.base_url}"`);
-        if (p.api_key_env) lines.push(`api_key_env = "${p.api_key_env}"`);
-        if (p.default_effort) lines.push(`default_effort = "${p.default_effort}"`);
-        return lines.join('\n');
-      })
-      .join('\n\n');
+    const blocks: string[] = [];
+    if (cockpit.skillDirs.length > 0) {
+      const dirs = cockpit.skillDirs.map((d) => `"${d.replace(/\\/g, '\\\\')}"`).join(', ');
+      blocks.push(`skill_dirs = [${dirs}]`);
+    }
+    for (const p of cockpit.providers) {
+      const lines = [`[providers.${p.id}]`, `transport = "${p.transport}"`];
+      if (p.binary) lines.push(`binary = "${p.binary}"`);
+      if (p.base_url) lines.push(`base_url = "${p.base_url}"`);
+      if (p.api_key_env) lines.push(`api_key_env = "${p.api_key_env}"`);
+      if (p.default_effort) lines.push(`default_effort = "${p.default_effort}"`);
+      blocks.push(lines.join('\n'));
+    }
+    return blocks.join('\n\n');
   });
 
   async function copyConfig() {
@@ -106,6 +118,58 @@
             </button>
           {/each}
         </div>
+      </section>
+
+      <section class="border-t border-[var(--border-subtle)] pt-4">
+        <div class="mb-2 flex items-center justify-between">
+          <h3 class="font-semibold text-[var(--text-primary)]">Skill Directories</h3>
+          <span class="text-[0.68rem] text-[var(--text-muted)]">
+            {cockpit.skills.length} discovered
+          </span>
+        </div>
+        <p class="mb-2 text-[0.7rem] text-[var(--text-secondary)]">
+          Read-only folders containing <code class="font-mono-code">&lt;name&gt;/SKILL.md</code>.
+          Workspace <code class="font-mono-code">.agents/skills</code> and
+          <code class="font-mono-code">~/.agents/skills</code> are always included first.
+        </p>
+
+        {#if cockpit.skillDirs.length > 0}
+          <div class="mb-2 space-y-1">
+            {#each cockpit.skillDirs as dir (dir)}
+              <div class="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5">
+                <span class="font-mono-code truncate text-[0.7rem] text-[var(--text-primary)]">
+                  {dir}
+                </span>
+                <button
+                  type="button"
+                  class="shrink-0 rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent-red)]"
+                  title="Remove skill directory"
+                  aria-label="Remove {dir}"
+                  onclick={() => cockpit.removeSkillDir(dir)}
+                >
+                  <Icon name="x" size={12} />
+                </button>
+              </div>
+            {/each}
+          </div>
+        {/if}
+
+        <form onsubmit={submitSkillDir} class="flex items-center gap-1.5">
+          <input
+            type="text"
+            bind:value={newSkillDir}
+            placeholder="/path/to/skills"
+            aria-label="Add skill directory path"
+            class="font-mono-code w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[0.72rem] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)] placeholder:text-[var(--text-muted)]"
+          />
+          <button
+            type="submit"
+            disabled={!newSkillDir.trim()}
+            class="shrink-0 rounded-lg bg-[var(--accent-blue)] px-3 py-1.5 text-xs font-medium text-white transition hover:opacity-90 disabled:opacity-45"
+          >
+            Add
+          </button>
+        </form>
       </section>
 
       <section class="border-t border-[var(--border-subtle)] pt-4">
