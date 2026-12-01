@@ -24,6 +24,7 @@ pub struct ProviderConfig {
     pub binary: Option<PathBuf>,
     pub base_url: Option<String>,
     pub api_key_env: Option<String>,
+    pub api_key_file: Option<String>,
     pub auth_source: Option<String>,
     pub default_effort: Option<String>,
     #[serde(default)]
@@ -48,6 +49,7 @@ impl Config {
                 binary: Some(PathBuf::from("agy")),
                 base_url: None,
                 api_key_env: None,
+                api_key_file: None,
                 auth_source: None,
                 default_effort: Some("high".into()),
                 model_catalog: Vec::new(),
@@ -61,6 +63,7 @@ impl Config {
                 binary: Some(PathBuf::from("codex")),
                 base_url: None,
                 api_key_env: None,
+                api_key_file: None,
                 auth_source: None,
                 default_effort: Some("high".into()),
                 model_catalog: Vec::new(),
@@ -74,6 +77,7 @@ impl Config {
                 binary: Some(PathBuf::from("opencode")),
                 base_url: None,
                 api_key_env: None,
+                api_key_file: None,
                 auth_source: None,
                 default_effort: Some("medium".into()),
                 model_catalog: Vec::new(),
@@ -86,7 +90,8 @@ impl Config {
                 transport: "openai_compat".into(),
                 binary: None,
                 base_url: Some("http://localhost:11434/v1".into()),
-                api_key_env: Some("OLLAMA_API_KEY".into()),
+                api_key_env: None,
+                api_key_file: None,
                 auth_source: None,
                 default_effort: None,
                 model_catalog: Vec::new(),
@@ -115,7 +120,10 @@ impl Config {
         base
     }
 
-    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    pub fn save(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -155,5 +163,6 @@ mod tests {
         assert!(reg.get("gemini").is_some());
         assert!(reg.get("codex").is_some());
         assert!(reg.get("opencode").is_some());
+        assert!(reg.get("ollama").is_some());
     }
 }

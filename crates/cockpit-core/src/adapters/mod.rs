@@ -1,6 +1,7 @@
 pub mod agy;
 pub mod agy_acp;
 pub mod codex;
+pub mod openai_compat;
 pub mod opencode;
 
 use crate::{
@@ -63,7 +64,10 @@ impl Default for BackendRegistry {
     }
 }
 
-pub fn build_backend_for_config(provider_id: &str, cfg: &ProviderConfig) -> Option<Arc<dyn Backend>> {
+pub fn build_backend_for_config(
+    provider_id: &str,
+    cfg: &ProviderConfig,
+) -> Option<Arc<dyn Backend>> {
     match cfg.transport.as_str() {
         "agy_acp" => Some(Arc::new(agy_acp::AgyAcpAdapter::new(
             provider_id.to_string(),
@@ -82,7 +86,13 @@ pub fn build_backend_for_config(provider_id: &str, cfg: &ProviderConfig) -> Opti
         ))),
         "opencode_cli" => Some(Arc::new(opencode::OpenCodeCliAdapter::new(
             provider_id.to_string(),
-            cfg.binary.clone().unwrap_or_else(|| PathBuf::from("opencode")),
+            cfg.binary
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("opencode")),
+        ))),
+        "openai_compat" => Some(Arc::new(openai_compat::OpenAiCompatAdapter::new(
+            provider_id.to_string(),
+            cfg,
         ))),
         _ => None,
     }

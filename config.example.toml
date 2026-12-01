@@ -21,4 +21,14 @@ binary = "opencode"
 [providers.ollama]
 transport = "openai_compat"
 base_url = "http://localhost:11434/v1"
+# Local Ollama needs no API key.
 # api_key_env = "OLLAMA_API_KEY"
+
+# [providers.openrouter]
+# transport = "openai_compat"
+# base_url = "https://openrouter.ai/api/v1"
+# api_key_env = "OPENROUTER_API_KEY"
+# GUI-launched apps may not inherit shell environment variables. Use an absolute
+# path to a key file as an alternative. The file takes precedence when both are set.
+# api_key_file = "/absolute/path/to/openrouter-api-key"
+# Keychain integration is future work.

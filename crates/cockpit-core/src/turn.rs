@@ -6,8 +6,8 @@
 
 use crate::{
     store::{new_id, MessageRecord},
-    Attachment, Backend, CancelToken, CockpitDb, Mode, SandboxPolicy, SessionId, TurnEvent,
-    TurnRequest, UsageGranularity,
+    Attachment, Backend, CancelToken, CockpitDb, HistoryMessage, HistoryRole, Mode, SandboxPolicy,
+    SessionId, TurnEvent, TurnRequest, UsageGranularity,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -21,6 +21,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 128;
 const DEFAULT_CANCEL_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_HISTORY_MESSAGES: usize = 40;
+const MAX_HISTORY_CHARS: usize = 100_000;
 
 /// Wire envelope pushed to UI/event consumers for each turn event.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -318,6 +320,45 @@ impl TurnExecutor {
             .map(|b| b.provider_session_id.clone())
             .or_else(|| input.explicit_provider_session_id.clone());
 
+        let mut history = Vec::new();
+        if input.transport_kind == "openai_compat" {
+            let messages = self
+                .db
+                .list_session_messages(&input.session_id)
+                .map_err(|e| {
+                    let _ = self.db.update_assistant_message(
+                        &assistant_message.id,
+                        "",
+                        None,
+                        Some("error"),
+                    );
+                    let _ = self.db.set_session_status(&input.session_id, "error");
+                    TurnStartError::Storage(e.to_string())
+                })?;
+            let mut remaining_chars = MAX_HISTORY_CHARS;
+            for (role, content, seq) in messages.into_iter().rev() {
+                // The current prompt is sent separately with its attachments.
+                if seq >= user_message.seq || content.is_empty() {
+                    continue;
+                }
+                let role = match role.as_str() {
+                    "user" => HistoryRole::User,
+                    "assistant" => HistoryRole::Assistant,
+                    _ => continue,
+                };
+                let count = content.chars().take(remaining_chars + 1).count();
+                if count > remaining_chars {
+                    break;
+                }
+                remaining_chars -= count;
+                history.push(HistoryMessage { role, content });
+                if history.len() == MAX_HISTORY_MESSAGES {
+                    break;
+                }
+            }
+            history.reverse();
+        }
+
         let req = TurnRequest {
             session_id: SessionId(input.session_id.clone()),
             provider_session_id: initial_remote_id.clone(),
@@ -328,6 +369,7 @@ impl TurnExecutor {
             workspace_root,
             seed_prefix: input.seed_prefix.clone(),
             context_delta: input.context_delta.clone(),
+            history,
             user_text: input.user_text.clone(),
             attachments: input.attachments.clone(),
             mcp_binding: None,
@@ -422,7 +464,8 @@ impl TurnExecutor {
                                     }
                                 }
                             } else {
-                                let deadline = cancel_deadline.unwrap_or_else(tokio::time::Instant::now);
+                                let deadline =
+                                    cancel_deadline.unwrap_or_else(tokio::time::Instant::now);
                                 tokio::select! {
                                     ev = handle.events.recv() => Some(ev),
                                     _ = tokio::time::sleep_until(deadline) => {
@@ -741,13 +784,13 @@ async fn wait_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BackendCapabilities, BackendFuture, BackendHealth, ModelSpec, ProviderId, TurnHandle};
+    use crate::{
+        BackendCapabilities, BackendFuture, BackendHealth, ModelSpec, ProviderId, TurnHandle,
+    };
     use serde_json::json;
     use tokio::sync::Notify;
 
-    type TurnScript = Box<
-        dyn Fn(TurnRequest) -> BackendFuture<'static, TurnHandle> + Send + Sync,
-    >;
+    type TurnScript = Box<dyn Fn(TurnRequest) -> BackendFuture<'static, TurnHandle> + Send + Sync>;
 
     struct MockBackend {
         id: ProviderId,
@@ -815,9 +858,92 @@ mod tests {
     fn setup_db_and_session() -> (Arc<CockpitDb>, String) {
         let db = Arc::new(CockpitDb::open_in_memory().unwrap());
         let sess = db
-            .create_session(None, Mode::Chat, "New chat", Some("gemini"), Some("gemini-4-neon"))
+            .create_session(
+                None,
+                Mode::Chat,
+                "New chat",
+                Some("gemini"),
+                Some("gemini-4-neon"),
+            )
             .unwrap();
         (db, sess.id)
+    }
+
+    #[tokio::test]
+    async fn openai_compat_replays_bounded_history_without_a_session_binding() {
+        let (db, session_id) = setup_db_and_session();
+        let executor = TurnExecutor::new(db.clone());
+        let (backend, recorded) = MockBackend::new("ollama", |_req| {
+            Box::pin(async move {
+                let (handle, tx, _cancel_rx) = TurnHandle::channel(4);
+                tx.send(TurnEvent::TurnComplete { stop_reason: None })
+                    .await
+                    .unwrap();
+                Ok(handle)
+            })
+        });
+        let start_turn = |prompt| {
+            executor
+                .start_turn(
+                    backend.clone(),
+                    TurnInput::new(
+                        &session_id,
+                        "ollama",
+                        "openai_compat",
+                        "model",
+                        Mode::Chat,
+                        prompt,
+                    ),
+                )
+                .unwrap()
+        };
+
+        for index in 0..=MAX_HISTORY_MESSAGES {
+            let role = if index % 2 == 0 { "user" } else { "assistant" };
+            db.append_message(&session_id, role, None, None, &index.to_string(), "[]")
+                .unwrap();
+        }
+        let outcome = start_turn("first prompt in test").completion.await.unwrap();
+        assert_eq!(outcome.status, TurnFinalStatus::Completed);
+        assert_eq!(outcome.provider_session_id, None);
+
+        let long_message = "é".repeat(MAX_HISTORY_CHARS);
+        for (role, content) in [
+            ("assistant", long_message.as_str()),
+            ("user", "previous prompt"),
+            ("assistant", "previous reply"),
+            ("assistant", ""),
+            ("handoff", "handoff summary"),
+        ] {
+            db.append_message(&session_id, role, None, None, content, "[]")
+                .unwrap();
+        }
+        let outcome = start_turn("new prompt").completion.await.unwrap();
+        assert_eq!(outcome.status, TurnFinalStatus::Completed);
+        assert_eq!(outcome.provider_session_id, None);
+
+        let reqs = recorded.lock().unwrap();
+        let count_bounded = &reqs[0].history;
+        assert_eq!(count_bounded.len(), MAX_HISTORY_MESSAGES);
+        assert_eq!(count_bounded[0].content, "1");
+        assert_eq!(
+            count_bounded.last().unwrap().content,
+            MAX_HISTORY_MESSAGES.to_string()
+        );
+        assert_eq!(reqs[1].user_text, "new prompt");
+        assert_eq!(
+            reqs[1].history,
+            [
+                HistoryMessage {
+                    role: HistoryRole::User,
+                    content: "previous prompt".into()
+                },
+                HistoryMessage {
+                    role: HistoryRole::Assistant,
+                    content: "previous reply".into()
+                },
+            ]
+        );
     }
 
     #[tokio::test]
@@ -855,8 +981,16 @@ mod tests {
                             duration_ms: Some(12),
                         })
                         .await;
-                    let _ = tx.send(TurnEvent::TextDelta { text: "Hello ".into() }).await;
-                    let _ = tx.send(TurnEvent::TextDelta { text: "world!".into() }).await;
+                    let _ = tx
+                        .send(TurnEvent::TextDelta {
+                            text: "Hello ".into(),
+                        })
+                        .await;
+                    let _ = tx
+                        .send(TurnEvent::TextDelta {
+                            text: "world!".into(),
+                        })
+                        .await;
                     let _ = tx
                         .send(TurnEvent::UsageReport {
                             input: Some(100),
@@ -880,7 +1014,14 @@ mod tests {
         let mut started = executor
             .start_turn(
                 backend,
-                TurnInput::new(&session_id, "gemini", "agy_acp", "gemini-4-neon", Mode::Chat, "Say hi"),
+                TurnInput::new(
+                    &session_id,
+                    "gemini",
+                    "agy_acp",
+                    "gemini-4-neon",
+                    Mode::Chat,
+                    "Say hi",
+                ),
             )
             .unwrap();
 
@@ -904,7 +1045,10 @@ mod tests {
                 assert_eq!(assistant.reasoning_md.as_deref(), Some("Thinking..."));
                 assert_eq!(assistant.stop_reason.as_deref(), Some("end_turn"));
                 assert_eq!(assistant.tool_invocations.len(), 1);
-                assert_eq!(assistant.tool_invocations[0].result_text.as_deref(), Some("hello"));
+                assert_eq!(
+                    assistant.tool_invocations[0].result_text.as_deref(),
+                    Some("hello")
+                );
                 assert_eq!(assistant.usage.as_ref().unwrap().input_tokens, Some(100));
 
                 let binding = db
@@ -933,7 +1077,11 @@ mod tests {
             Box::pin(async move {
                 let (handle, tx, _cancel_rx) = TurnHandle::channel(8);
                 tokio::spawn(async move {
-                    let _ = tx.send(TurnEvent::TextDelta { text: "Unsaved reply".into() }).await;
+                    let _ = tx
+                        .send(TurnEvent::TextDelta {
+                            text: "Unsaved reply".into(),
+                        })
+                        .await;
                     let _ = tx
                         .send(TurnEvent::TurnComplete {
                             stop_reason: Some("end_turn".into()),
@@ -954,7 +1102,14 @@ mod tests {
         let mut started = executor
             .start_turn(
                 backend,
-                TurnInput::new(&session_id, "gemini", "agy_acp", "gemini-4-neon", Mode::Chat, "Hi"),
+                TurnInput::new(
+                    &session_id,
+                    "gemini",
+                    "agy_acp",
+                    "gemini-4-neon",
+                    Mode::Chat,
+                    "Hi",
+                ),
             )
             .unwrap();
 
@@ -977,7 +1132,10 @@ mod tests {
 
         let outcome = started.completion.await.unwrap();
         assert_eq!(outcome.status, TurnFinalStatus::Failed);
-        assert_eq!(db.get_session_meta(&session_id).unwrap().unwrap().status, "error");
+        assert_eq!(
+            db.get_session_meta(&session_id).unwrap().unwrap().status,
+            "error"
+        );
     }
 
     #[tokio::test]
@@ -1003,7 +1161,14 @@ mod tests {
         let mut started = executor
             .start_turn(
                 backend,
-                TurnInput::new(&session_id, "gemini", "agy_acp", "gemini-4-neon", Mode::Chat, "Wait"),
+                TurnInput::new(
+                    &session_id,
+                    "gemini",
+                    "agy_acp",
+                    "gemini-4-neon",
+                    Mode::Chat,
+                    "Wait",
+                ),
             )
             .unwrap();
 
@@ -1012,7 +1177,10 @@ mod tests {
 
         let mut terminal = None;
         while let Some(env) = started.events.recv().await {
-            if matches!(env.event, TurnEvent::TurnComplete { .. } | TurnEvent::TurnError { .. }) {
+            if matches!(
+                env.event,
+                TurnEvent::TurnComplete { .. } | TurnEvent::TurnError { .. }
+            ) {
                 terminal = Some(env.event);
             }
         }
@@ -1025,7 +1193,10 @@ mod tests {
 
         let outcome = started.completion.await.unwrap();
         assert_eq!(outcome.status, TurnFinalStatus::Cancelled);
-        assert_eq!(db.get_session_meta(&session_id).unwrap().unwrap().status, "idle");
+        assert_eq!(
+            db.get_session_meta(&session_id).unwrap().unwrap().status,
+            "idle"
+        );
         assert!(executor.active_turn_id(&session_id).is_none());
     }
 
@@ -1041,7 +1212,11 @@ mod tests {
             Box::pin(async move {
                 let (handle, tx, mut cancel_rx) = TurnHandle::channel(8);
                 tokio::spawn(async move {
-                    let _ = tx.send(TurnEvent::TextDelta { text: "working".into() }).await;
+                    let _ = tx
+                        .send(TurnEvent::TextDelta {
+                            text: "working".into(),
+                        })
+                        .await;
                     ready.notify_one();
                     while cancel_rx.changed().await.is_ok() {
                         if *cancel_rx.borrow() {
@@ -1061,7 +1236,14 @@ mod tests {
         let started1 = executor
             .start_turn(
                 backend.clone(),
-                TurnInput::new(&session_id, "codex", "codex_cli", "gpt-5.3-codex", Mode::Work, "One"),
+                TurnInput::new(
+                    &session_id,
+                    "codex",
+                    "codex_cli",
+                    "gpt-5.3-codex",
+                    Mode::Work,
+                    "One",
+                ),
             )
             .unwrap();
         turn_ready.notified().await;
@@ -1082,7 +1264,14 @@ mod tests {
         let started2 = executor
             .start_turn(
                 backend,
-                TurnInput::new(&session_id, "codex", "codex_cli", "gpt-5.3-codex", Mode::Work, "Two"),
+                TurnInput::new(
+                    &session_id,
+                    "codex",
+                    "codex_cli",
+                    "gpt-5.3-codex",
+                    Mode::Work,
+                    "Two",
+                ),
             )
             .unwrap();
         turn_ready.notified().await;
@@ -1129,24 +1318,47 @@ mod tests {
         let started = executor
             .start_turn(
                 backend.clone(),
-                TurnInput::new(&session_id, "gemini", "agy_acp", "gemini-4-neon", Mode::Chat, "First"),
+                TurnInput::new(
+                    &session_id,
+                    "gemini",
+                    "agy_acp",
+                    "gemini-4-neon",
+                    Mode::Chat,
+                    "First",
+                ),
             )
             .unwrap();
 
         let err = executor
             .start_turn(
                 backend,
-                TurnInput::new(&session_id, "gemini", "agy_acp", "gemini-4-neon", Mode::Chat, "Second"),
+                TurnInput::new(
+                    &session_id,
+                    "gemini",
+                    "agy_acp",
+                    "gemini-4-neon",
+                    Mode::Chat,
+                    "Second",
+                ),
             )
             .err()
             .expect("second concurrent turn must fail");
         assert_eq!(err, TurnStartError::SessionBusy(session_id.clone()));
 
         // Ensure no stray messages were created for the rejected second turn.
-        assert_eq!(db.get_session_meta(&session_id).unwrap().unwrap().message_count, 2);
+        assert_eq!(
+            db.get_session_meta(&session_id)
+                .unwrap()
+                .unwrap()
+                .message_count,
+            2
+        );
 
         gate.notify_one();
-        assert_eq!(started.completion.await.unwrap().status, TurnFinalStatus::Completed);
+        assert_eq!(
+            started.completion.await.unwrap().status,
+            TurnFinalStatus::Completed
+        );
     }
 
     #[tokio::test]
@@ -1163,7 +1375,11 @@ mod tests {
                             provider_session_id: "thread_1".into(),
                         })
                         .await;
-                    let _ = tx.send(TurnEvent::TextDelta { text: "Done".into() }).await;
+                    let _ = tx
+                        .send(TurnEvent::TextDelta {
+                            text: "Done".into(),
+                        })
+                        .await;
                     let _ = tx
                         .send(TurnEvent::TurnComplete {
                             stop_reason: Some("completed".into()),
@@ -1177,10 +1393,20 @@ mod tests {
         let t1 = executor
             .start_turn(
                 ok_backend,
-                TurnInput::new(&session_id, "codex", "codex_cli", "gpt-5.3-codex", Mode::Chat, "T1"),
+                TurnInput::new(
+                    &session_id,
+                    "codex",
+                    "codex_cli",
+                    "gpt-5.3-codex",
+                    Mode::Chat,
+                    "T1",
+                ),
             )
             .unwrap();
-        assert_eq!(t1.completion.await.unwrap().status, TurnFinalStatus::Completed);
+        assert_eq!(
+            t1.completion.await.unwrap().status,
+            TurnFinalStatus::Completed
+        );
         assert_eq!(t1.assistant_message.seq, 2);
 
         let (fail_backend, _) = MockBackend::new("codex", |_req| {
@@ -1207,14 +1433,24 @@ mod tests {
         let t2 = executor
             .start_turn(
                 fail_backend,
-                TurnInput::new(&session_id, "codex", "codex_cli", "gpt-5.3-codex", Mode::Chat, "T2"),
+                TurnInput::new(
+                    &session_id,
+                    "codex",
+                    "codex_cli",
+                    "gpt-5.3-codex",
+                    Mode::Chat,
+                    "T2",
+                ),
             )
             .unwrap();
         let outcome2 = t2.completion.await.unwrap();
         assert_eq!(outcome2.status, TurnFinalStatus::Failed);
         assert_eq!(outcome2.stop_reason.as_deref(), Some("error"));
 
-        assert_eq!(db.get_session_meta(&session_id).unwrap().unwrap().status, "error");
+        assert_eq!(
+            db.get_session_meta(&session_id).unwrap().unwrap().status,
+            "error"
+        );
         let binding = db
             .get_active_binding(&session_id, "codex", "codex_cli", "gpt-5.3-codex")
             .unwrap()
@@ -1234,7 +1470,11 @@ mod tests {
             Box::pin(async move {
                 let (handle, tx, _cancel_rx) = TurnHandle::channel(4);
                 tokio::spawn(async move {
-                    let _ = tx.send(TurnEvent::TextDelta { text: "partial".into() }).await;
+                    let _ = tx
+                        .send(TurnEvent::TextDelta {
+                            text: "partial".into(),
+                        })
+                        .await;
                     drop(tx);
                 });
                 Ok(handle)
@@ -1244,7 +1484,14 @@ mod tests {
         let mut started = executor
             .start_turn(
                 backend,
-                TurnInput::new(&session_id, "opencode", "opencode_cli", "glm-5p3", Mode::Chat, "Go"),
+                TurnInput::new(
+                    &session_id,
+                    "opencode",
+                    "opencode_cli",
+                    "glm-5p3",
+                    Mode::Chat,
+                    "Go",
+                ),
             )
             .unwrap();
 
@@ -1260,7 +1507,10 @@ mod tests {
         let outcome = started.completion.await.unwrap();
         assert_eq!(outcome.status, TurnFinalStatus::Failed);
         assert_eq!(outcome.content_md, "partial");
-        assert_eq!(db.get_session_meta(&session_id).unwrap().unwrap().status, "error");
+        assert_eq!(
+            db.get_session_meta(&session_id).unwrap().unwrap().status,
+            "error"
+        );
     }
 
     #[tokio::test]
@@ -1286,7 +1536,11 @@ mod tests {
                             provider_session_id: "ephemeral_review_sid".into(),
                         })
                         .await;
-                    let _ = tx.send(TurnEvent::TextDelta { text: "LGTM".into() }).await;
+                    let _ = tx
+                        .send(TurnEvent::TextDelta {
+                            text: "LGTM".into(),
+                        })
+                        .await;
                     let _ = tx
                         .send(TurnEvent::TurnComplete {
                             stop_reason: Some("end_turn".into()),
@@ -1311,7 +1565,10 @@ mod tests {
         let started = executor.start_turn(backend, input).unwrap();
         let outcome = started.completion.await.unwrap();
         assert_eq!(outcome.status, TurnFinalStatus::Completed);
-        assert_eq!(outcome.provider_session_id.as_deref(), Some("ephemeral_review_sid"));
+        assert_eq!(
+            outcome.provider_session_id.as_deref(),
+            Some("ephemeral_review_sid")
+        );
 
         let reqs = recorded.lock().unwrap();
         assert_eq!(reqs.len(), 1);
@@ -1353,7 +1610,14 @@ mod tests {
         let started = executor
             .start_turn(
                 backend,
-                TurnInput::new(&session_id, "gemini", "agy_acp", "gemini-4-neon", Mode::Chat, long_prompt),
+                TurnInput::new(
+                    &session_id,
+                    "gemini",
+                    "agy_acp",
+                    "gemini-4-neon",
+                    Mode::Chat,
+                    long_prompt,
+                ),
             )
             .unwrap();
         assert_eq!(started.session_title, format!("{}…", "é".repeat(54)));
@@ -1362,7 +1626,14 @@ mod tests {
         // Simulate an app crash leaving a session stuck in streaming with an unfinished reply.
         db.set_session_status(&session_id, "streaming").unwrap();
         let dangling = db
-            .append_message(&session_id, "assistant", Some("gemini"), Some("gemini-4-neon"), "half", "[]")
+            .append_message(
+                &session_id,
+                "assistant",
+                Some("gemini"),
+                Some("gemini-4-neon"),
+                "half",
+                "[]",
+            )
             .unwrap();
         assert_eq!(db.recover_interrupted_sessions().unwrap(), 1);
 
@@ -1379,13 +1650,31 @@ mod tests {
         let tmp_ws = std::env::temp_dir().join(format!("cockpit-ws-{}", new_id()));
         std::fs::create_dir_all(&tmp_ws).unwrap();
         let ws = db
-            .upsert_workspace("demo", &tmp_ws.display().to_string(), Some("codex"), Some("gpt-5.3-codex"))
+            .upsert_workspace(
+                "demo",
+                &tmp_ws.display().to_string(),
+                Some("codex"),
+                Some("gpt-5.3-codex"),
+            )
             .unwrap();
         let sess = db
-            .create_session(Some(&ws.id), Mode::Work, "Work", Some("codex"), Some("gpt-5.3-codex"))
+            .create_session(
+                Some(&ws.id),
+                Mode::Work,
+                "Work",
+                Some("codex"),
+                Some("gpt-5.3-codex"),
+            )
             .unwrap();
-        db.upsert_session_binding(&sess.id, "codex", "codex_cli", "gpt-5.3-codex", "write_sid", 2)
-            .unwrap();
+        db.upsert_session_binding(
+            &sess.id,
+            "codex",
+            "codex_cli",
+            "gpt-5.3-codex",
+            "write_sid",
+            2,
+        )
+        .unwrap();
 
         let executor = TurnExecutor::new(db.clone());
         let (backend, recorded) = MockBackend::new("codex", |_req| {

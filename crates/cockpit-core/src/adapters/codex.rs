@@ -18,8 +18,8 @@ pub fn build_codex_args(req: &TurnRequest, cwd: &Path) -> Vec<String> {
 
     let mut args: Vec<String> = vec!["exec".into()];
 
-    let explicit_model = (!req.model_id.is_empty() && req.model_id != "default")
-        .then_some(req.model_id.as_str());
+    let explicit_model =
+        (!req.model_id.is_empty() && req.model_id != "default").then_some(req.model_id.as_str());
 
     if let Some(thread_id) = &req.provider_session_id {
         args.push("resume".into());
@@ -207,7 +207,11 @@ mod tests {
     use super::*;
     use crate::SessionId;
 
-    fn sample_request(mode: Mode, sandbox_policy: Option<SandboxPolicy>, remote: Option<&str>) -> TurnRequest {
+    fn sample_request(
+        mode: Mode,
+        sandbox_policy: Option<SandboxPolicy>,
+        remote: Option<&str>,
+    ) -> TurnRequest {
         TurnRequest {
             session_id: SessionId("s1".into()),
             provider_session_id: remote.map(String::from),
@@ -218,6 +222,7 @@ mod tests {
             workspace_root: Some(PathBuf::from("/repo")),
             seed_prefix: None,
             context_delta: None,
+            history: Vec::new(),
             user_text: "hello".into(),
             attachments: Vec::new(),
             mcp_binding: None,
@@ -251,14 +256,29 @@ mod tests {
 
     #[test]
     fn resume_turn_passes_explicit_sandbox_and_approval_config_overrides() {
-        let rw_req = sample_request(Mode::Work, Some(SandboxPolicy::WorkspaceWrite), Some("thr_123"));
+        let rw_req = sample_request(
+            Mode::Work,
+            Some(SandboxPolicy::WorkspaceWrite),
+            Some("thr_123"),
+        );
         let rw_args = build_codex_args(&rw_req, Path::new("/repo"));
-        assert!(rw_args.starts_with(&["exec".to_string(), "resume".into(), "thr_123".into(), "-".into()]));
-        assert!(rw_args.windows(2).any(|w| w == ["-c", "sandbox_mode=\"workspace-write\""]));
-        assert!(rw_args.windows(2).any(|w| w == ["-c", "approval_policy=\"never\""]));
+        assert!(rw_args.starts_with(&[
+            "exec".to_string(),
+            "resume".into(),
+            "thr_123".into(),
+            "-".into()
+        ]));
+        assert!(rw_args
+            .windows(2)
+            .any(|w| w == ["-c", "sandbox_mode=\"workspace-write\""]));
+        assert!(rw_args
+            .windows(2)
+            .any(|w| w == ["-c", "approval_policy=\"never\""]));
 
         let ro_req = sample_request(Mode::Work, Some(SandboxPolicy::ReadOnly), Some("thr_plan"));
         let ro_args = build_codex_args(&ro_req, Path::new("/repo"));
-        assert!(ro_args.windows(2).any(|w| w == ["-c", "sandbox_mode=\"read-only\""]));
+        assert!(ro_args
+            .windows(2)
+            .any(|w| w == ["-c", "sandbox_mode=\"read-only\""]));
     }
 }

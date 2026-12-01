@@ -2,9 +2,7 @@
 
 use cockpit_core::{
     config::{Config, ProviderConfig},
-    store::{
-        MessageRecord, SessionRecord, UsageEventRecord, WorkflowRunRecord, WorkspaceRecord,
-    },
+    store::{MessageRecord, SessionRecord, UsageEventRecord, WorkflowRunRecord, WorkspaceRecord},
     workflow::default_workflows_dir,
     Attachment, BackendHealth, BackendRegistry, CockpitDb, GateDecision, Mode, ModelSpec,
     PipelineRunner, ProviderQuota, SkillSummary, StartWorkflowRequest, TurnEvent,
@@ -115,7 +113,11 @@ async fn bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapPayload,
     let usage_events = state.db.list_usage_events().map_err(|e| e.to_string())?;
 
     let cfg = state.config.read().unwrap().clone();
-    let backends: Vec<(String, ProviderConfig, Option<Arc<dyn cockpit_core::Backend>>)> = {
+    let backends: Vec<(
+        String,
+        ProviderConfig,
+        Option<Arc<dyn cockpit_core::Backend>>,
+    )> = {
         let reg = state.registry.read().unwrap();
         cfg.providers
             .into_iter()
@@ -176,10 +178,7 @@ async fn bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapPayload,
 
     let quotas = cockpit_core::quota::check_all_provider_quotas().await;
     let workflows = state.workflows.list_available();
-    let workflow_runs = state
-        .db
-        .list_workflow_runs()
-        .map_err(|e| e.to_string())?;
+    let workflow_runs = state.db.list_workflow_runs().map_err(|e| e.to_string())?;
     let skill_dirs: Vec<String> = state
         .config
         .read()
@@ -293,10 +292,7 @@ async fn upsert_workspace(
 }
 
 #[tauri::command]
-async fn invalidate_binding(
-    state: State<'_, AppState>,
-    binding_id: String,
-) -> Result<(), String> {
+async fn invalidate_binding(state: State<'_, AppState>, binding_id: String) -> Result<(), String> {
     state
         .db
         .invalidate_binding(&binding_id)
@@ -448,6 +444,7 @@ async fn update_provider_config(
                 binary: None,
                 base_url: None,
                 api_key_env: None,
+                api_key_file: None,
                 auth_source: None,
                 default_effort: None,
                 model_catalog: Vec::new(),
@@ -600,7 +597,15 @@ async fn resume_workflow_run(
 #[tauri::command]
 async fn stream_mock_turn(window: tauri::WebviewWindow) -> Result<(), String> {
     for text in [
-        "Hello", " from", " Cockpit.", " This", " text", " arrived", " over", " the", " event",
+        "Hello",
+        " from",
+        " Cockpit.",
+        " This",
+        " text",
+        " arrived",
+        " over",
+        " the",
+        " event",
         " channel.",
     ] {
         window
@@ -633,10 +638,7 @@ fn main() {
             let _ = db.recover_interrupted_sessions();
             let _ = db.recover_interrupted_workflow_runs();
 
-            let home_dir = app
-                .path()
-                .home_dir()
-                .unwrap_or_else(|_| PathBuf::from("."));
+            let home_dir = app.path().home_dir().unwrap_or_else(|_| PathBuf::from("."));
             let config_path = Config::default_path(&home_dir);
             let config = Arc::new(RwLock::new(Config::load_or_default(&config_path)));
             let registry = Arc::new(RwLock::new(BackendRegistry::from_config(

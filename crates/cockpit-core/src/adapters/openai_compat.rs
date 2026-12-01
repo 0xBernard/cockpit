@@ -1,0 +1,571 @@
+use crate::{
+    config::ProviderConfig, Backend, BackendCapabilities, BackendFuture, BackendHealth,
+    BackendResult, HistoryRole, ModelSpec, ProviderId, TurnEvent, TurnHandle, TurnRequest,
+    UsageGranularity,
+};
+use futures_util::StreamExt;
+use reqwest::{
+    header::{HeaderValue, AUTHORIZATION},
+    Client, Method, RequestBuilder, Response, StatusCode,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{path::PathBuf, time::Duration};
+use tokio::sync::mpsc;
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub struct OpenAiCompatAdapter {
+    provider_id: ProviderId,
+    base_url: Option<String>,
+    key_source: Option<KeySource>,
+    model_catalog: Vec<String>,
+    client: Result<Client, &'static str>,
+}
+
+enum KeySource {
+    File(PathBuf),
+    Env(String),
+}
+
+impl KeySource {
+    async fn read(&self) -> BackendResult<Credential> {
+        let (source, key) = match self {
+            Self::File(path) => {
+                let source = path.display().to_string();
+                if !path.is_absolute() {
+                    return Err(format!("api_key_file must be an absolute path: {source}").into());
+                }
+                let path = path.clone();
+                let key = tokio::task::spawn_blocking(move || std::fs::read_to_string(path))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .ok_or_else(|| format!("Could not read API key file {source}"))?;
+                (source, key.trim().to_owned())
+            }
+            Self::Env(name) => (name.clone(), std::env::var(name).unwrap_or_default()),
+        };
+        if key.trim().is_empty() {
+            return Err(format!("API key is missing or empty (check {source})").into());
+        }
+        Ok(Credential { source, key })
+    }
+}
+
+struct Credential {
+    source: String,
+    key: String,
+}
+
+impl Credential {
+    fn header(&self) -> BackendResult<HeaderValue> {
+        let mut bytes = b"Bearer ".to_vec();
+        bytes.extend_from_slice(self.key.as_bytes());
+        let mut header = HeaderValue::from_bytes(&bytes).map_err(|_| {
+            format!(
+                "API key cannot be used in an HTTP header (check {})",
+                redact(&self.source, Some(self))
+            )
+        })?;
+        header.set_sensitive(true);
+        Ok(header)
+    }
+}
+
+#[derive(Deserialize)]
+struct ListedModels {
+    data: Vec<ListedModel>,
+}
+
+#[derive(Deserialize)]
+struct ListedModel {
+    id: String,
+}
+
+impl OpenAiCompatAdapter {
+    pub fn new(provider_id: String, cfg: &ProviderConfig) -> Self {
+        let key_source = cfg
+            .api_key_file
+            .as_ref()
+            .map(|path| KeySource::File(PathBuf::from(path)))
+            .or_else(|| cfg.api_key_env.clone().map(KeySource::Env));
+        Self {
+            provider_id: ProviderId(provider_id),
+            base_url: cfg
+                .base_url
+                .as_ref()
+                .map(|url| url.trim_end_matches('/').to_owned()),
+            key_source,
+            model_catalog: cfg.model_catalog.clone(),
+            client: Client::builder()
+                .connect_timeout(PROBE_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|_| "Could not initialize the OpenAI-compatible HTTP client"),
+        }
+    }
+
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+    ) -> BackendResult<(RequestBuilder, Option<Credential>)> {
+        let base_url = self
+            .base_url
+            .as_deref()
+            .filter(|base_url| !base_url.is_empty())
+            .ok_or("openai_compat requires base_url")?;
+        let client = self.client.as_ref().map_err(|message| *message)?;
+        let mut request = client.request(method, format!("{base_url}/{path}"));
+        let credential = match &self.key_source {
+            Some(source) => {
+                let credential = source.read().await?;
+                request = request.header(AUTHORIZATION, credential.header()?);
+                Some(credential)
+            }
+            None => None,
+        };
+        Ok((request, credential))
+    }
+
+    async fn fetch_models(&self) -> BackendResult<Vec<String>> {
+        let (request, credential) = self.request(Method::GET, "models").await?;
+        let response = request
+            .timeout(PROBE_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| transport_message(&error))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(status_message(status, credential.as_ref()).into());
+        }
+        let models = response
+            .json::<ListedModels>()
+            .await
+            .map_err(|_| "Could not read the model list response")?;
+        Ok(models.data.into_iter().map(|model| model.id).collect())
+    }
+}
+
+impl Backend for OpenAiCompatAdapter {
+    fn id(&self) -> ProviderId {
+        self.provider_id.clone()
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            supports_resume: false,
+            supports_streaming: true,
+            supports_native_tools: false,
+            supports_mcp_injection: false,
+            supports_attachments: true,
+            supports_tool_disable: true,
+            usage_granularity: UsageGranularity::ExactTokens,
+        }
+    }
+
+    fn health_check(&self) -> BackendFuture<'_, BackendHealth> {
+        Box::pin(async move {
+            let unreachable = |message| BackendHealth {
+                reachable: false,
+                authenticated: None,
+                version: None,
+                message: Some(message),
+            };
+            let (request, credential) = match self.request(Method::GET, "models").await {
+                Ok(prepared) => prepared,
+                Err(error) => return Ok(unreachable(error.to_string())),
+            };
+            let response = match request.timeout(PROBE_TIMEOUT).send().await {
+                Ok(response) => response,
+                Err(error) => return Ok(unreachable(transport_message(&error).into())),
+            };
+            let status = response.status();
+            if status.is_success() {
+                Ok(BackendHealth {
+                    reachable: true,
+                    authenticated: credential.as_ref().map(|_| true),
+                    version: None,
+                    message: None,
+                })
+            } else if auth_rejected(status) {
+                Ok(BackendHealth {
+                    reachable: true,
+                    authenticated: Some(false),
+                    version: None,
+                    message: Some(status_message(status, credential.as_ref())),
+                })
+            } else {
+                Ok(unreachable(status_message(status, credential.as_ref())))
+            }
+        })
+    }
+
+    fn list_models(&self) -> BackendFuture<'_, Vec<ModelSpec>> {
+        Box::pin(async move {
+            let models = match self.fetch_models().await {
+                Ok(models) => models,
+                Err(_) if !self.model_catalog.is_empty() => self.model_catalog.clone(),
+                Err(error) => return Err(error),
+            };
+            Ok(models
+                .into_iter()
+                .map(|id| ModelSpec {
+                    provider_id: self.id(),
+                    display_name: id.clone(),
+                    model_id: id,
+                    context_window: None,
+                    supports_reasoning: None,
+                })
+                .collect())
+        })
+    }
+
+    fn send_turn(&self, req: TurnRequest) -> BackendFuture<'_, TurnHandle> {
+        Box::pin(async move {
+            let (request, credential) = self.request(Method::POST, "chat/completions").await?;
+            let (handle, events, mut cancel) = TurnHandle::channel(128);
+            tokio::spawn(async move {
+                let terminal = tokio::select! {
+                    biased;
+                    _ = cancel.wait_for(|cancelled| *cancelled) => TurnEvent::TurnComplete {
+                        stop_reason: Some("cancelled".into()),
+                    },
+                    _ = events.closed() => return,
+                    result = stream_turn(request, req, credential.as_ref(), &events) => match result {
+                        Ok(stop_reason) => TurnEvent::TurnComplete { stop_reason },
+                        Err(error) => error,
+                    },
+                };
+                let _ = events.send(terminal).await;
+            });
+            Ok(handle)
+        })
+    }
+
+    fn close_session<'a>(&'a self, _provider_session_id: &'a str) -> BackendFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn transport_message(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "OpenAI-compatible HTTP request timed out"
+    } else {
+        "OpenAI-compatible HTTP request failed"
+    }
+}
+
+fn auth_rejected(status: StatusCode) -> bool {
+    matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+}
+
+fn status_message(status: StatusCode, credential: Option<&Credential>) -> String {
+    if auth_rejected(status) {
+        if let Some(credential) = credential {
+            format!(
+                "auth rejected (check {})",
+                redact(&credential.source, Some(credential))
+            )
+        } else {
+            "auth rejected (no API key configured)".into()
+        }
+    } else {
+        format!("Upstream returned HTTP {}", status.as_u16())
+    }
+}
+
+fn redact(text: &str, credential: Option<&Credential>) -> String {
+    match credential {
+        Some(credential) => text.replace(&credential.key, "[redacted]"),
+        None => text.to_owned(),
+    }
+}
+
+fn redact_json(value: Value, credential: &Credential) -> Value {
+    match value {
+        Value::String(text) => Value::String(redact(&text, Some(credential))),
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| redact_json(item, credential))
+                .collect(),
+        ),
+        Value::Object(entries) => Value::Object(
+            entries
+                .into_iter()
+                .map(|(key, item)| {
+                    (
+                        redact(&key, Some(credential)),
+                        redact_json(item, credential),
+                    )
+                })
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn turn_error(code: &str, message: impl Into<String>, retryable: bool) -> TurnEvent {
+    TurnEvent::TurnError {
+        code: code.into(),
+        message: message.into(),
+        retryable,
+    }
+}
+
+async fn http_error(response: Response, credential: Option<&Credential>) -> TurnEvent {
+    let status = response.status();
+    let mut message = status_message(status, credential);
+    if auth_rejected(status) {
+        return turn_error("auth", message, false);
+    }
+    let (code, retryable) = match status {
+        StatusCode::NOT_FOUND => ("model_not_found".into(), false),
+        StatusCode::TOO_MANY_REQUESTS => ("rate_limited".into(), true),
+        _ if status.as_u16() >= 500 => ("upstream".into(), true),
+        _ => (format!("http_{}", status.as_u16()), false),
+    };
+    if let Ok(body) = tokio::time::timeout(PROBE_TIMEOUT, error_body(response)).await {
+        let parsed = serde_json::from_str::<Value>(&body).ok();
+        let detail = parsed
+            .as_ref()
+            .and_then(|value| {
+                value["error"]["message"]
+                    .as_str()
+                    .or_else(|| value["error"].as_str())
+                    .or_else(|| value["message"].as_str())
+            })
+            .unwrap_or(&body);
+        let snippet = redact(detail.trim(), credential)
+            .chars()
+            .take(300)
+            .collect::<String>();
+        if !snippet.is_empty() {
+            message.push_str(": ");
+            message.push_str(&snippet);
+        }
+    }
+    turn_error(&code, message, retryable)
+}
+
+async fn error_body(response: Response) -> String {
+    const MAX_BODY_BYTES: usize = 16 * 1024;
+    let mut bytes = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(Ok(chunk)) = stream.next().await {
+        let remaining = MAX_BODY_BYTES - bytes.len();
+        bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        if bytes.len() == MAX_BODY_BYTES {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+async fn stream_turn(
+    request: RequestBuilder,
+    req: TurnRequest,
+    credential: Option<&Credential>,
+    events: &mpsc::Sender<TurnEvent>,
+) -> Result<Option<String>, TurnEvent> {
+    let body = request_body(req, events).await?;
+    let response = request.json(&body).send().await.map_err(|error| {
+        turn_error(
+            "request_failed",
+            transport_message(&error),
+            error.is_connect() || error.is_timeout(),
+        )
+    })?;
+    if !response.status().is_success() {
+        return Err(http_error(response, credential).await);
+    }
+
+    let mut stream = response.bytes_stream();
+    let mut pending = Vec::new();
+    let mut stop_reason = None;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk
+            .map_err(|_| turn_error("stream_error", "Could not read the response stream", true))?;
+        for line in chunk.split_inclusive(|byte| *byte == b'\n') {
+            pending.extend_from_slice(line);
+            if line.ends_with(b"\n") {
+                if process_line(&pending, credential, &mut stop_reason, events).await? {
+                    return Ok(stop_reason);
+                }
+                pending.clear();
+            }
+        }
+    }
+    if !pending.is_empty() {
+        process_line(&pending, credential, &mut stop_reason, events).await?;
+    }
+    Ok(stop_reason)
+}
+
+async fn process_line(
+    line: &[u8],
+    credential: Option<&Credential>,
+    stop_reason: &mut Option<String>,
+    events: &mpsc::Sender<TurnEvent>,
+) -> Result<bool, TurnEvent> {
+    let Some(data) = line.strip_prefix(b"data:") else {
+        return Ok(false);
+    };
+    let data = std::str::from_utf8(data)
+        .map_err(|_| {
+            turn_error(
+                "stream_error",
+                "Invalid UTF-8 in the response stream",
+                false,
+            )
+        })?
+        .trim();
+    if data == "[DONE]" {
+        return Ok(true);
+    }
+    if data.is_empty() {
+        return Ok(false);
+    }
+    let mut chunk: Value = serde_json::from_str(data)
+        .map_err(|_| turn_error("stream_error", "Invalid JSON in the response stream", false))?;
+    if !chunk["error"].is_null() {
+        return Err(turn_error(
+            "stream_error",
+            "The provider returned an error in the response stream",
+            false,
+        ));
+    }
+    let choice = &chunk["choices"][0];
+    let delta = &choice["delta"];
+    if let Some(text) = delta["content"].as_str() {
+        let _ = events
+            .send(TurnEvent::TextDelta {
+                text: redact(text, credential),
+            })
+            .await;
+    }
+    if let Some(text) = delta["reasoning_content"]
+        .as_str()
+        .or_else(|| delta["reasoning"].as_str())
+    {
+        let _ = events
+            .send(TurnEvent::ReasoningDelta {
+                text: redact(text, credential),
+            })
+            .await;
+    }
+    if let Some(reason) = choice["finish_reason"].as_str() {
+        *stop_reason = Some(redact(reason, credential));
+    }
+    if let Some(usage) = chunk.get_mut("usage").filter(|usage| usage.is_object()) {
+        let input = usage["prompt_tokens"].as_u64();
+        let output = usage["completion_tokens"].as_u64();
+        let cache_read = usage["prompt_tokens_details"]["cached_tokens"].as_u64();
+        let reasoning = usage["completion_tokens_details"]["reasoning_tokens"].as_u64();
+        let raw_json = usage.take();
+        let raw_json = match credential {
+            Some(credential) => redact_json(raw_json, credential),
+            None => raw_json,
+        };
+        let _ = events
+            .send(TurnEvent::UsageReport {
+                input,
+                output,
+                cache_read,
+                cache_write: None,
+                reasoning,
+                raw_json: Some(raw_json),
+            })
+            .await;
+    }
+    Ok(false)
+}
+
+async fn request_body(
+    req: TurnRequest,
+    events: &mpsc::Sender<TurnEvent>,
+) -> Result<Value, TurnEvent> {
+    let mut messages = Vec::new();
+    for content in [req.seed_prefix, req.context_delta].into_iter().flatten() {
+        messages.push(json!({"role": "system", "content": content}));
+    }
+    for message in req.history {
+        let role = match message.role {
+            HistoryRole::User => "user",
+            HistoryRole::Assistant => "assistant",
+        };
+        messages.push(json!({"role": role, "content": message.content}));
+    }
+    let mut images = Vec::new();
+    for attachment in req.attachments {
+        let Some(mime) = attachment
+            .media_type
+            .filter(|mime| mime.starts_with("image/"))
+        else {
+            let _ = events
+                .send(TurnEvent::Warning {
+                    code: "attachment_skipped".into(),
+                    message: "This provider accepts only image attachments".into(),
+                })
+                .await;
+            continue;
+        };
+        let encoded = tokio::task::spawn_blocking(move || {
+            std::fs::read(attachment.path).map(|bytes| base64(&bytes))
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| {
+            turn_error(
+                "attachment_read_error",
+                "Could not read an image attachment",
+                false,
+            )
+        })?;
+        images.push(json!({"type": "image_url", "image_url": {"url": format!("data:{mime};base64,{encoded}")}}));
+    }
+    let content = if images.is_empty() {
+        Value::String(req.user_text)
+    } else {
+        let mut parts = vec![json!({"type": "text", "text": req.user_text})];
+        parts.append(&mut images);
+        Value::Array(parts)
+    };
+    messages.push(json!({"role": "user", "content": content}));
+    Ok(json!({
+        "model": req.model_id,
+        "messages": messages,
+        "stream": true,
+        "stream_options": {"include_usage": true},
+    }))
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for group in bytes.chunks(3) {
+        let first = group[0];
+        let second = group.get(1).copied().unwrap_or(0);
+        let third = group.get(2).copied().unwrap_or(0);
+        encoded.push(ALPHABET[usize::from(first >> 2)] as char);
+        encoded.push(ALPHABET[usize::from(((first & 0b11) << 4) | (second >> 4))] as char);
+        if group.len() > 1 {
+            encoded.push(ALPHABET[usize::from(((second & 0b1111) << 2) | (third >> 6))] as char);
+        } else {
+            encoded.push('=');
+        }
+        if group.len() > 2 {
+            encoded.push(ALPHABET[usize::from(third & 0b111111)] as char);
+        } else {
+            encoded.push('=');
+        }
+    }
+    encoded
+}
+
+#[cfg(test)]
+#[path = "openai_compat_tests.rs"]
+mod tests;

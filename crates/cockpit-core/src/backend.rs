@@ -19,7 +19,11 @@ pub type BackendFuture<'a, T> = Pin<Box<dyn Future<Output = BackendResult<T>> + 
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum UsageGranularity { ExactTokens, EstimatedOnly, None }
+pub enum UsageGranularity {
+    ExactTokens,
+    EstimatedOnly,
+    None,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BackendCapabilities {
     pub supports_resume: bool,
@@ -48,10 +52,16 @@ pub struct ModelSpec {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Mode { Chat, Work }
+pub enum Mode {
+    Chat,
+    Work,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SandboxPolicy { ReadOnly, WorkspaceWrite }
+pub enum SandboxPolicy {
+    ReadOnly,
+    WorkspaceWrite,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Attachment {
     pub path: PathBuf,
@@ -69,6 +79,17 @@ pub struct ToolSpec {
     pub description: Option<String>,
     pub parameters: serde_json::Value,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryRole {
+    User,
+    Assistant,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryMessage {
+    pub role: HistoryRole,
+    pub content: String,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TurnRequest {
     pub session_id: SessionId,
@@ -82,6 +103,8 @@ pub struct TurnRequest {
     pub workspace_root: Option<PathBuf>,
     pub seed_prefix: Option<String>,
     pub context_delta: Option<String>,
+    #[serde(default)]
+    pub history: Vec<HistoryMessage>,
     pub user_text: String,
     pub attachments: Vec<Attachment>,
     pub mcp_binding: Option<McpBinding>,
@@ -93,15 +116,47 @@ pub struct TurnRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TurnEvent {
-    SessionBound { provider_session_id: String },
-    TextDelta { text: String },
-    ReasoningDelta { text: String },
-    ToolCallStart { call_id: String, name: String, args_json: serde_json::Value, is_subagent: bool },
-    ToolCallResult { call_id: String, output: String, is_error: bool, duration_ms: Option<u64> },
-    UsageReport { input: Option<u64>, output: Option<u64>, cache_read: Option<u64>, cache_write: Option<u64>, reasoning: Option<u64>, raw_json: Option<serde_json::Value> },
-    Warning { code: String, message: String },
-    TurnComplete { stop_reason: Option<String> },
-    TurnError { code: String, message: String, retryable: bool },
+    SessionBound {
+        provider_session_id: String,
+    },
+    TextDelta {
+        text: String,
+    },
+    ReasoningDelta {
+        text: String,
+    },
+    ToolCallStart {
+        call_id: String,
+        name: String,
+        args_json: serde_json::Value,
+        is_subagent: bool,
+    },
+    ToolCallResult {
+        call_id: String,
+        output: String,
+        is_error: bool,
+        duration_ms: Option<u64>,
+    },
+    UsageReport {
+        input: Option<u64>,
+        output: Option<u64>,
+        cache_read: Option<u64>,
+        cache_write: Option<u64>,
+        reasoning: Option<u64>,
+        raw_json: Option<serde_json::Value>,
+    },
+    Warning {
+        code: String,
+        message: String,
+    },
+    TurnComplete {
+        stop_reason: Option<String>,
+    },
+    TurnError {
+        code: String,
+        message: String,
+        retryable: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -126,13 +181,19 @@ impl TurnHandle {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         (Self { events, cancel_tx }, events_tx, cancel_rx)
     }
-    pub fn cancel(&self) { self.cancel_tx.send_replace(true); }
+    pub fn cancel(&self) {
+        self.cancel_tx.send_replace(true);
+    }
     pub fn cancel_token(&self) -> CancelToken {
-        CancelToken { cancel_tx: self.cancel_tx.clone() }
+        CancelToken {
+            cancel_tx: self.cancel_tx.clone(),
+        }
     }
 }
 impl Drop for TurnHandle {
-    fn drop(&mut self) { self.cancel(); }
+    fn drop(&mut self) {
+        self.cancel();
+    }
 }
 
 /// Object-safe asynchronous contract; implementations are intentionally Phase 1+.
