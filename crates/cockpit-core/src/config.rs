@@ -42,7 +42,8 @@ impl Config {
         providers.insert(
             "gemini".into(),
             ProviderConfig {
-                enabled: false,
+                // Gemini rides the official Antigravity harness over ACP (ToS-sanctioned).
+                enabled: true,
                 transport: "agy_acp".into(),
                 binary: Some(PathBuf::from("agy")),
                 base_url: None,
@@ -143,14 +144,15 @@ mod tests {
     }
 
     #[test]
-    fn default_providers_hold_gemini_and_enable_other_backends() {
+    fn default_providers_enable_gemini_via_agy_acp() {
         let defaults = Config::default_providers();
-        assert!(!defaults.providers["gemini"].enabled);
+        assert!(defaults.providers["gemini"].enabled);
+        assert_eq!(defaults.providers["gemini"].transport, "agy_acp");
         assert!(defaults.providers["codex"].enabled);
         assert!(defaults.providers["opencode"].enabled);
         assert!(defaults.providers["ollama"].enabled);
         let reg = crate::BackendRegistry::from_config(&defaults);
-        assert!(reg.get("gemini").is_none());
+        assert!(reg.get("gemini").is_some());
         assert!(reg.get("codex").is_some());
         assert!(reg.get("opencode").is_some());
     }

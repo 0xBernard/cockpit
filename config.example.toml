@@ -3,7 +3,9 @@
 # skill_dirs = ["/path/to/skills"]
 
 [providers.gemini]
-enabled = false # On hold until Dec 2
+# Antigravity's ToS (§6) permits wrapping the unmodified harness via ACP,
+# so agy ACP is the sanctioned Gemini path. No Google-side approval needed.
+enabled = true
 transport = "agy_acp"
 binary = "agy"
 default_effort = "high"

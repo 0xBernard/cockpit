@@ -130,7 +130,7 @@
                   : 'text-[var(--accent-amber)]'}"
             >
               {!group.provider.enabled
-                ? 'on hold'
+                ? 'disabled'
                 : group.provider.health.reachable
                   ? 'online'
                   : 'offline'}

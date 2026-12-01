@@ -687,7 +687,7 @@ class CockpitStore {
     const targetProvider = this.getProvider(providerId);
     if (!targetProvider) return;
     if (!targetProvider.enabled) {
-      this.pushToast(`${targetProvider.name} is on hold until Dec 2.`, 'warning');
+      this.pushToast(`${targetProvider.name} is disabled.`, 'warning');
       return;
     }
 
@@ -764,7 +764,7 @@ class CockpitStore {
     const model = this.activeModel;
 
     if (!provider.enabled) {
-      this.pushToast(`${provider.name} is on hold until Dec 2.`, 'warning');
+      this.pushToast(`${provider.name} is disabled.`, 'warning');
       return;
     }
 
@@ -810,7 +810,7 @@ class CockpitStore {
     const model = this.activeModel;
 
     if (!provider.enabled) {
-      this.pushToast(`${provider.name} is on hold until Dec 2.`, 'warning');
+      this.pushToast(`${provider.name} is disabled.`, 'warning');
       return;
     }
 
@@ -1374,7 +1374,7 @@ class CockpitStore {
     const provider = this.activeProvider;
     const model = this.activeModel;
     if (!provider.enabled) {
-      this.pushToast(`${provider.name} is on hold until Dec 2.`, 'warning');
+      this.pushToast(`${provider.name} is disabled.`, 'warning');
       return false;
     }
     if (!this.isDesktop) {

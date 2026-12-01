@@ -13,12 +13,12 @@ export const INITIAL_PROVIDERS: ProviderProfile[] = [
   {
     id: 'gemini',
     name: 'Gemini',
-    enabled: false,
+    enabled: true,
     accent: 'gemini',
     transport: 'agy_acp',
     available_transports: [
-      { id: 'agy_acp', label: 'agy ACP (stdio)', note: 'On hold' },
-      { id: 'agy_cli', label: 'agy CLI (headless)', note: 'On hold' },
+      { id: 'agy_acp', label: 'agy ACP (stdio)', note: 'Default' },
+      { id: 'agy_cli', label: 'agy CLI (headless)', note: 'Fallback' },
       { id: 'gemini_direct', label: 'Direct Gemini API', note: 'Deferred', deferred: true },
       { id: 'openai_compat', label: 'OpenAI-Compatible', note: 'Deferred', deferred: true }
     ],
@@ -37,7 +37,7 @@ export const INITIAL_PROVIDERS: ProviderProfile[] = [
       reachable: false,
       authenticated: null,
       version: null,
-      message: 'On hold until Dec 2',
+      message: null,
       checked_at: nowIso
     },
     models: [
@@ -292,14 +292,14 @@ export const INITIAL_QUOTAS: ProviderQuota[] = INITIAL_PROVIDERS.map((p) => ({
   provider_id: p.id,
   provider_name: p.name,
   status: 'unavailable',
-  source: p.enabled ? p.transport : 'on_hold',
+  source: p.enabled ? p.transport : 'disabled',
   windows: [
     { kind: 'five_hour', label: '5h', used_percent: null, used_label: null, limit_label: null, resets_at: null, resets_in: null },
     { kind: 'weekly', label: 'Weekly', used_percent: null, used_label: null, limit_label: null, resets_at: null, resets_in: null },
     { kind: 'monthly', label: 'Monthly', used_percent: null, used_label: null, limit_label: null, resets_at: null, resets_in: null }
   ],
   checked_at: nowIso,
-  note: p.enabled ? null : 'On hold until Dec 2'
+  note: p.enabled ? null : 'Disabled'
 }));
 
 export const INITIAL_WORKFLOWS: WorkflowSummary[] = [];

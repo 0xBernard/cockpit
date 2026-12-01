@@ -65,7 +65,7 @@
                     ? 'bg-[var(--accent-green-soft)] text-[var(--accent-green)]'
                     : 'bg-[var(--accent-amber-soft)] text-[var(--accent-amber)]'}"
               >
-                {!provider.enabled ? 'On hold' : provider.health.reachable ? 'Online' : 'Offline'}
+                {!provider.enabled ? 'Disabled' : provider.health.reachable ? 'Online' : 'Offline'}
               </span>
             </div>
 

@@ -134,7 +134,7 @@ async fn bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapPayload,
                     reachable: false,
                     authenticated: None,
                     version: None,
-                    message: Some("On hold until Dec 2".into()),
+                    message: Some("Provider disabled".into()),
                 },
                 Vec::new(),
             )
@@ -328,7 +328,7 @@ async fn send_turn(
             .unwrap_or(true)
     };
     if !is_enabled {
-        return Err(format!("Provider '{}' is on hold until Dec 2.", args.provider_id));
+        return Err(format!("Provider '{}' is disabled.", args.provider_id));
     }
 
     let backend = {
@@ -404,7 +404,7 @@ async fn check_provider_health(
             reachable: false,
             authenticated: None,
             version: None,
-            message: Some("On hold until Dec 2".into()),
+            message: Some("Provider disabled".into()),
         });
     }
     let backend = state.registry.read().unwrap().get(&provider_id);

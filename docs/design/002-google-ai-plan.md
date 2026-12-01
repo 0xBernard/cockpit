@@ -154,3 +154,15 @@ No public application process exists yet; everything below is inference from pub
 - **Google's current official line** (discuss.ai.google.dev, Oct 2026): consumer plan quota in third-party harnesses is not a supported self-serve flow; supported paths are AI Studio API key or Gemini Enterprise.
 
 **Implications for cockpit:** a personal/tool client with no org behind it is unlikely to be approved today. Realistic paths after Dec 2: (a) official self-serve/partner program announced; (b) ride Hermes/Nous Portal's approved path from cockpit (Nathan is changing Hermes on/around Dec 2 anyway); (c) keep `agy` as the Gemini route. Registering our own client now is still useful as a probe (add Nathan as test user, attempt consent; success/failure is information) but expect `access_denied`/`disabled_client` until Google opens the program.
+
+---
+
+## 9. Addendum — Antigravity ACP is the sanctioned Gemini path (2026-12-01)
+
+Nathan called the ACP route the clean path and the Google AI Plan / per-user-quota route (§1–§8) is no longer the intended way in for cockpit.
+
+- **ToS basis.** Google Antigravity Additional Terms of Service (https://antigravity.google/terms/, §6): "running the unmodified Antigravity harness through its supported interfaces—such as wrapping it with a third-party UI (e.g., via agent client protocol), calling it as a tool or subagent from another harness, using the Antigravity CLI in headless mode … is permitted." What remains prohibited: lifting Antigravity OAuth tokens into third-party software, repurposing the harness as a raw model proxy, or sharing/pooling entitlements. Cockpit's `agy_acp` transport wraps the unmodified `agy` binary over `agy acp --stdio`, so it sits squarely in the permitted lane. No Google-side approval is required.
+- **What changed in code (2026-12-01):** `gemini` provider (`agy_acp`, binary `agy`, effort `high`) flipped to `enabled = true` by default (`config.rs`, `config.example.toml`, UI seed); the "hold until Dec 2" gates removed. `~/.config/cockpit/config.toml` on the agent box enables it explicitly. ACP `initialize` handshake verified against agy 1.5.20 (returns protocolVersion 1, agentInfo "Antigravity ACP Server", authMethods incl. `oauth-personal`).
+- **What did NOT change:** §1–§8 remain the reference for the per-user-quota route. It is unimplemented and stays optional/blocked on Google approval; if it ever ships it would be an additional transport, not a replacement, and would need its own review against these terms.
+- **Usage/quota:** ACP turns ride Nathan's Antigravity entitlement; cockpit neither meters nor can enforce plan limits. Quota surfacing stays "not reported by agy" until Google exposes it.
+- **Residual risks:** unauthenticated `agy` (no `agy` Google login on the machine) fails at turn time, not at health-check time — health currently proves the binary/ACP handshake, not Google auth. UI surfaces this as turn errors. A real end-to-end turn through the desktop app has not been run yet.
