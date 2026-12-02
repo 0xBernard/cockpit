@@ -157,7 +157,7 @@
             ? 'border-[var(--accent-amber-border)] border-l-[var(--accent-amber)] text-[var(--text-primary)]'
             : toast.tone === 'error'
               ? 'border-[var(--accent-red-border)] border-l-[var(--accent-red)] text-[var(--text-primary)]'
-              : 'border-[var(--border-strong)] border-l-[var(--accent-cyan)] text-[var(--text-primary)]'}"
+              : 'border-[var(--border-strong)] border-l-[var(--accent-paper)] text-[var(--text-primary)]'}"
         style="box-shadow: var(--shadow-popover);"
       >
         <Icon
@@ -173,7 +173,7 @@
               ? 'text-[var(--accent-amber-badge)]'
               : toast.tone === 'error'
                 ? 'text-[var(--accent-red)]'
-                : 'text-[var(--accent-cyan)]'}
+                : 'text-[var(--accent-paper)]'}
         />
         <span
           class="mc-label {toast.tone === 'success'
@@ -182,7 +182,7 @@
               ? 'text-[var(--accent-amber-badge)]'
               : toast.tone === 'error'
                 ? 'text-[var(--accent-red)]'
-                : 'text-[var(--accent-cyan)]'}"
+                : 'text-[var(--accent-paper)]'}"
         >
           {toast.tone === 'success'
             ? 'OK'

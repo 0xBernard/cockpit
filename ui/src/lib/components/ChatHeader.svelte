@@ -134,7 +134,7 @@
           ? 'bg-[var(--accent-amber)]'
           : cockpit.activeSession.status === 'streaming'
             ? 'mc-lamp-live animate-pulse-dot'
-            : 'bg-[var(--accent-cyan)]'}"
+            : 'bg-[var(--accent-paper)]'}"
       ></span>
       <span class="mc-mono max-w-[190px] truncate text-[10.5px] uppercase tracking-[0.04em] text-[var(--text-primary)]">
         <span class="text-[var(--text-muted)]">{cockpit.activeProvider.name}</span>
@@ -153,7 +153,7 @@
         class="mc-lamp {sessionState.tone === 'live'
           ? 'mc-lamp-live animate-pulse-dot'
           : sessionState.tone === 'cyan'
-            ? 'bg-[var(--accent-cyan)]'
+            ? 'bg-[var(--accent-paper)]'
             : sessionState.tone === 'amber'
               ? 'bg-[var(--accent-amber)]'
               : sessionState.tone === 'red'
@@ -162,7 +162,7 @@
       ></span>
       <span
         class="mc-label {sessionState.tone === 'live' || sessionState.tone === 'cyan'
-          ? 'text-[var(--accent-cyan)]'
+          ? 'text-[var(--accent-paper)]'
           : sessionState.tone === 'amber'
             ? 'text-[var(--accent-amber-badge)]'
             : sessionState.tone === 'red'
@@ -249,7 +249,7 @@
       >
         <Icon name="bot" size={13} />
         {#if cockpit.activeSessionSubagents.length > 0}
-          <span class="mc-mono text-[10.5px] font-semibold text-[var(--accent-cyan)]">
+          <span class="mc-mono text-[10.5px] font-semibold text-[var(--accent-paper)]">
             {cockpit.activeSessionSubagents.length}
           </span>
         {/if}

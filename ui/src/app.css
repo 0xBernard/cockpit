@@ -17,75 +17,75 @@
   --bg-input: #0E1116;
   --bg-code: #0D1015;
   --bg-code-header: #12161D;
-  --bg-hover: rgba(232, 237, 240, 0.045);
+  --bg-hover: rgba(237, 230, 216, 0.045);
   --bg-active: #1A1F27;
-  --track-bg: #242B34;
+  --track-bg: #27261F;
 
   /* Rules, structural lines & engineering sheet drafting furniture */
-  --line: #242B34;
-  --line-muted: #1D232C;
-  --border-subtle: #242B34;
-  --border-strong: #34404B;
-  --border-interactive: #526273;
-  --rule-major: #3A4652;
-  --border-focus: #22C7E8;
-  --grid-minor: rgba(232, 237, 240, 0.042);
-  --grid-major: rgba(232, 237, 240, 0.09);
-  --reg-tick: rgba(232, 237, 240, 0.28);
+  --line: #27261F;
+  --line-muted: #201F1A;
+  --border-subtle: #27261F;
+  --border-strong: #38372F;
+  --border-interactive: #55544B;
+  --rule-major: #3E3D36;
+  --border-focus: #EDE6D8;
+  --grid-minor: rgba(237, 230, 216, 0.042);
+  --grid-major: rgba(237, 230, 216, 0.09);
+  --reg-tick: rgba(237, 230, 216, 0.28);
 
   /* Text */
   --text-primary: #E8EDF0;
-  --text-secondary: #9AA7B2;
-  --text-muted: #6C7886;
+  --text-secondary: #A8A69C;
+  --text-muted: #75736B;
   --text-inverse: #0B0D10;
 
   /* NASA Red — strictly rationed: top band, worm wordmark, critical/destructive only */
-  --nasa-red: #FC3D21;
-  --accent-nasa-red: #FC3D21;
+  --nasa-red: #E03A1F;
+  --accent-nasa-red: #E03A1F;
 
-  /* Operational accents — cyan active, amber caution, green nominal, red critical */
-  --accent-cyan: #22C7E8;
-  --accent-cyan-hover: #5FD4F0;
-  --accent-cyan-soft: rgba(34, 199, 232, 0.11);
-  --accent-cyan-border: rgba(34, 199, 232, 0.42);
+  /* Operational accents — paper-white active, amber caution, green nominal, red critical */
+  --accent-paper: #EDE6D8;
+  --accent-paper-hover: #FAF6EA;
+  --accent-paper-soft: rgba(237, 230, 216, 0.10);
+  --accent-paper-border: rgba(237, 230, 216, 0.38);
 
   --accent-amber: #D88A32;
   --accent-amber-badge: #F0B55D;
   --accent-amber-soft: rgba(216, 138, 50, 0.12);
   --accent-amber-border: rgba(216, 138, 50, 0.44);
 
-  --accent-red: #FC3D21;
-  --accent-red-soft: rgba(252, 61, 33, 0.12);
-  --accent-red-border: rgba(252, 61, 33, 0.48);
+  --accent-red: #E03A1F;
+  --accent-red-soft: rgba(224, 58, 31, 0.12);
+  --accent-red-border: rgba(224, 58, 31, 0.48);
 
   --accent-green: #65C18C;
   --accent-green-soft: rgba(101, 193, 140, 0.12);
   --accent-green-border: rgba(101, 193, 140, 0.4);
 
   /* Action fills & high-contrast ink pairings */
-  --btn-primary-bg: #22C7E8;
-  --btn-primary-hover: #5FD4F0;
+  --btn-primary-bg: #EDE6D8;
+  --btn-primary-hover: #FAF6EA;
   --btn-primary-text: #0B0D10;
   --btn-success-bg: #65C18C;
   --btn-success-text: #0B0D10;
-  --btn-danger-bg: #FC3D21;
+  --btn-danger-bg: #E03A1F;
   --btn-danger-text: #FFFFFF;
-  --active-rail: #22C7E8;
+  --active-rail: #EDE6D8;
 
   /* Provider instrument markers */
-  --prov-gemini: #22C7E8;
+  --prov-gemini: #EDE6D8;
   --prov-codex: #65C18C;
   --prov-opencode: #D88A32;
-  --prov-ollama: #9AA7B2;
+  --prov-ollama: #A8A69C;
 
   /* Syntax highlighting */
-  --tok-kw: #5FD4F0;
+  --tok-kw: #E8E4D8;
   --tok-type: #F0B55D;
   --tok-string: #65C18C;
   --tok-num: #D88A32;
-  --tok-comment: #6C7886;
+  --tok-comment: #75736B;
   --tok-add: #65C18C;
-  --tok-del: #FC3D21;
+  --tok-del: #E03A1F;
 
   /* Helvetica-first typography (never Inter / Poppins / startup sans) */
   --font-display: 'Helvetica Now Display', 'Helvetica Neue', Helvetica, Arial, 'IBM Plex Sans', sans-serif;
@@ -138,10 +138,10 @@
   --nasa-red: #FC3D21;
   --accent-nasa-red: #FC3D21;
 
-  --accent-cyan: #0B7285;
-  --accent-cyan-hover: #085A69;
-  --accent-cyan-soft: rgba(11, 114, 133, 0.07);
-  --accent-cyan-border: #0B7285;
+  --accent-paper: #0B7285;
+  --accent-paper-hover: #085A69;
+  --accent-paper-soft: rgba(11, 114, 133, 0.07);
+  --accent-paper-border: #0B7285;
 
   --accent-amber: #8A5A00;
   --accent-amber-badge: #8A5A00;
@@ -327,7 +327,7 @@ body {
 }
 
 .mc-lamp-live {
-  background: var(--accent-cyan);
+  background: var(--accent-paper);
   box-shadow: var(--glow-live);
 }
 
@@ -447,7 +447,7 @@ select:focus-visible,
 }
 
 .md-prose a {
-  color: var(--accent-cyan);
+  color: var(--accent-paper);
   text-decoration: underline;
   text-underline-offset: 2px;
 }

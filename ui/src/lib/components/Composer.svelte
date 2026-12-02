@@ -190,7 +190,7 @@
               : 'border-l-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'}"
             onclick={() => pickMention(file)}
           >
-            <Icon name="file-code" size={12} class="text-[var(--accent-cyan)]" />
+            <Icon name="file-code" size={12} class="text-[var(--accent-paper)]" />
             <span class="mc-mono truncate text-[11.5px]">{file}</span>
           </button>
         {/each}
@@ -219,7 +219,7 @@
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
       class="relative rounded-[var(--radius-panel)] border transition-colors duration-100 ease-out {isDragging
-        ? 'border-[var(--accent-cyan)] bg-[var(--accent-cyan-soft)]'
+        ? 'border-[var(--accent-paper)] bg-[var(--accent-paper-soft)]'
         : 'border-[var(--border-strong)] bg-[var(--bg-input)] focus-within:border-[var(--border-focus)]'}"
       ondragover={(e) => {
         e.preventDefault();
@@ -230,7 +230,7 @@
     >
       {#if isDragging}
         <div
-          class="mc-label pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-[var(--bg-elevated)]/95 text-[var(--accent-cyan)]"
+          class="mc-label pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-[var(--bg-elevated)]/95 text-[var(--accent-paper)]"
         >
           DROP TO ATTACH
         </div>
@@ -245,7 +245,7 @@
               <Icon
                 name={att.kind === 'image' ? 'image' : 'file-code'}
                 size={11}
-                class="text-[var(--accent-cyan)]"
+                class="text-[var(--accent-paper)]"
               />
               <span class="max-w-[180px] truncate">{att.name}</span>
               <button
@@ -350,7 +350,7 @@
                 type="button"
                 disabled={Boolean(blockingWorkflow)}
                 class="mc-label flex items-center gap-1 whitespace-nowrap rounded-[var(--radius-ctrl)] border px-2 py-1 text-[10px] transition-colors duration-100 ease-out {cockpit.workflowPickerOpen
-                  ? 'border-[var(--accent-cyan-border)] bg-[var(--accent-cyan-soft)] text-[var(--accent-cyan)]'
+                  ? 'border-[var(--accent-paper-border)] bg-[var(--accent-paper-soft)] text-[var(--accent-paper)]'
                   : 'border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'} disabled:opacity-45"
                 onclick={() => {
                   cockpit.modelPickerOpen = false;
@@ -453,7 +453,7 @@
         <span
           class="flex items-center gap-1 font-semibold {composerState.tone === 'live' ||
           composerState.tone === 'cyan'
-            ? 'text-[var(--accent-cyan)]'
+            ? 'text-[var(--accent-paper)]'
             : composerState.tone === 'amber'
               ? 'text-[var(--accent-amber-badge)]'
               : composerState.tone === 'red'
@@ -464,7 +464,7 @@
             class="mc-lamp {composerState.tone === 'live'
               ? 'mc-lamp-live animate-pulse-dot'
               : composerState.tone === 'cyan'
-                ? 'bg-[var(--accent-cyan)]'
+                ? 'bg-[var(--accent-paper)]'
                 : composerState.tone === 'amber'
                   ? 'bg-[var(--accent-amber)]'
                   : composerState.tone === 'red'

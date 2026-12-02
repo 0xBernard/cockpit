@@ -110,7 +110,7 @@
             'awaiting_decision'
               ? 'border-[var(--accent-amber-border)] bg-[var(--accent-amber-soft)] text-[var(--accent-amber-badge)]'
               : activeRun.status === 'running'
-                ? 'border-[var(--accent-cyan-border)] bg-[var(--accent-cyan-soft)] text-[var(--accent-cyan)]'
+                ? 'border-[var(--accent-paper-border)] bg-[var(--accent-paper-soft)] text-[var(--accent-paper)]'
                 : activeRun.status === 'completed'
                   ? 'border-[var(--accent-green-border)] bg-[var(--accent-green-soft)] text-[var(--accent-green)]'
                   : activeRun.status === 'interrupted'
@@ -144,7 +144,7 @@
                   activeRun.status === 'completed' || idx < activeRun.current_step_idx}
                 <span
                   class="mc-mono rounded-[var(--radius-ctrl)] border px-1.5 py-0.5 text-[10px] {isCurrent
-                    ? 'border-[var(--accent-cyan-border)] bg-[var(--bg-elevated)] font-semibold text-[var(--text-primary)]'
+                    ? 'border-[var(--accent-paper-border)] bg-[var(--bg-elevated)] font-semibold text-[var(--text-primary)]'
                     : isDone
                       ? 'border-transparent text-[var(--accent-green)]'
                       : 'border-transparent text-[var(--text-muted)]'}"
@@ -218,7 +218,7 @@
               {#if cockpit.activeSession.mode === 'work' && cockpit.activeWorkspace}
                 <button
                   type="button"
-                  class="mc-label inline-flex items-center gap-1.5 rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[10px] text-[var(--text-primary)] transition-colors duration-100 ease-out hover:border-[var(--accent-cyan)] hover:text-[var(--accent-cyan)]"
+                  class="mc-label inline-flex items-center gap-1.5 rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[10px] text-[var(--text-primary)] transition-colors duration-100 ease-out hover:border-[var(--accent-paper)] hover:text-[var(--accent-paper)]"
                   onclick={() => cockpit.openWorkflowLauncher()}
                 >
                   <Icon name="layers" size={11} />
@@ -263,7 +263,7 @@
   {#if !stickToBottom && messages.length > 0}
     <button
       type="button"
-      class="mc-label absolute bottom-3 left-1/2 z-20 flex -translate-x-1/2 items-center gap-1.5 rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1 text-[10.5px] text-[var(--text-primary)] transition-colors duration-100 ease-out hover:border-[var(--accent-cyan)] hover:text-[var(--accent-cyan)]"
+      class="mc-label absolute bottom-3 left-1/2 z-20 flex -translate-x-1/2 items-center gap-1.5 rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1 text-[10.5px] text-[var(--text-primary)] transition-colors duration-100 ease-out hover:border-[var(--accent-paper)] hover:text-[var(--accent-paper)]"
       style="box-shadow: var(--shadow-popover);"
       onclick={jumpToLatest}
     >

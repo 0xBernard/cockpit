@@ -242,7 +242,7 @@
           </span>
           <button
             type="button"
-            class="mc-label flex items-center gap-1 rounded-[var(--radius-ctrl)] border border-[var(--line)] px-2 py-1 text-[10px] text-[var(--accent-cyan)] transition-colors duration-100 ease-out hover:border-[var(--accent-cyan-border)] hover:bg-[var(--bg-hover)]"
+            class="mc-label flex items-center gap-1 rounded-[var(--radius-ctrl)] border border-[var(--line)] px-2 py-1 text-[10px] text-[var(--accent-paper)] transition-colors duration-100 ease-out hover:border-[var(--accent-paper-border)] hover:bg-[var(--bg-hover)]"
             onclick={() => {
               cockpit.workflowPickerOpen = false;
               cockpit.settingsOpen = true;

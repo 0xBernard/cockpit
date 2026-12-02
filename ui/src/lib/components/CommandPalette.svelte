@@ -166,7 +166,7 @@
     </div>
 
     <div class="flex items-center gap-2.5 border-t border-b border-[var(--border-strong)] bg-[var(--bg-input)] px-3.5 py-2.5">
-      <Icon name="terminal" size={14} class="text-[var(--accent-cyan)]" />
+      <Icon name="terminal" size={14} class="text-[var(--accent-paper)]" />
       <!-- svelte-ignore a11y_autofocus -->
       <input
         type="text"
@@ -204,7 +204,7 @@
               <Icon
                 name={item.icon}
                 size={13}
-                class={idx === selectedIdx ? 'text-[var(--accent-cyan)]' : 'text-[var(--text-muted)]'}
+                class={idx === selectedIdx ? 'text-[var(--accent-paper)]' : 'text-[var(--text-muted)]'}
               />
               <span class="nasa-title truncate text-[13px] text-[var(--text-primary)]">
                 {item.label}

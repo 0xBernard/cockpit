@@ -120,7 +120,7 @@
         class="flex items-center justify-between gap-2 border-b border-[var(--line)] px-3.5 py-1.5"
       >
         <div class="flex min-w-0 flex-wrap items-center gap-2">
-          <span class="mc-label text-[var(--accent-cyan)]">
+          <span class="mc-label text-[var(--accent-paper)]">
             OPR · SEQ {String(message.seq).padStart(3, '0')}
           </span>
           {#if message.attachments.length > 0}
@@ -133,7 +133,7 @@
                   <Icon
                     name={att.kind === 'image' ? 'image' : 'file-code'}
                     size={11}
-                    class="text-[var(--accent-cyan)]"
+                    class="text-[var(--accent-paper)]"
                   />
                   <span>{att.name}</span>
                 </span>
@@ -262,7 +262,7 @@
             >
               <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
                 <div class="flex min-w-0 flex-wrap items-center gap-2 text-xs">
-                  <Icon name="bot" size={13} class="text-[var(--accent-cyan)]" />
+                  <Icon name="bot" size={13} class="text-[var(--accent-paper)]" />
                   <span class="mc-lamp prov-dot-{subProv?.accent ?? 'opencode'}"></span>
                   <span class="mc-mono text-[11px] font-medium uppercase tracking-[0.04em] text-[var(--text-primary)]">
                     {subagentSummary(inv)}
@@ -274,7 +274,7 @@
                   </span>
                   <span
                     class="mc-mono rounded-[var(--radius-ctrl)] border px-1.5 py-0 text-[10px] font-semibold uppercase {inv.status === 'running'
-                      ? 'border-[var(--accent-cyan-border)] bg-[var(--accent-cyan-soft)] text-[var(--accent-cyan)]'
+                      ? 'border-[var(--accent-paper-border)] bg-[var(--accent-paper-soft)] text-[var(--accent-paper)]'
                       : inv.status === 'ok'
                         ? 'border-[var(--accent-green-border)] bg-[var(--accent-green-soft)] text-[var(--accent-green)]'
                         : 'border-[var(--accent-red-border)] bg-[var(--accent-red-soft)] text-[var(--accent-red)]'}"
@@ -303,7 +303,7 @@
                   </button>
                   <button
                     type="button"
-                    class="mc-label rounded-[var(--radius-ctrl)] border border-[var(--accent-cyan-border)] bg-[var(--accent-cyan-soft)] px-2 py-0.5 text-[10px] text-[var(--accent-cyan)] transition-colors duration-100 ease-out hover:bg-[var(--bg-elevated)]"
+                    class="mc-label rounded-[var(--radius-ctrl)] border border-[var(--accent-paper-border)] bg-[var(--accent-paper-soft)] px-2 py-0.5 text-[10px] text-[var(--accent-paper)] transition-colors duration-100 ease-out hover:bg-[var(--bg-elevated)]"
                     onclick={() => cockpit.inspectSubagent(inv.id)}
                   >
                     INSPECT →
@@ -353,7 +353,7 @@
                     class="uppercase font-semibold {inv.status === 'ok'
                       ? 'text-[var(--accent-green)]'
                       : inv.status === 'running'
-                        ? 'text-[var(--accent-cyan)]'
+                        ? 'text-[var(--accent-paper)]'
                         : 'text-[var(--accent-red)]'}"
                   >
                     {inv.status}
@@ -401,7 +401,7 @@
     {:else if isStreaming}
       <div class="flex items-center gap-2 py-1">
         <span class="mc-lamp mc-lamp-live animate-pulse-dot"></span>
-        <span class="mc-label text-[var(--accent-cyan)]">STREAMING</span>
+        <span class="mc-label text-[var(--accent-paper)]">STREAMING</span>
       </div>
     {/if}
 

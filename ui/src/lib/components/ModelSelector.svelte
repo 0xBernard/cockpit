@@ -201,7 +201,7 @@
                       {formatContextWindow(model.context_window)}
                     </span>
                   {/if}
-                  <span class="w-4 text-right text-[var(--accent-cyan)]">
+                  <span class="w-4 text-right text-[var(--accent-paper)]">
                     {#if isSelected}
                       <Icon name="check" size={13} />
                     {/if}

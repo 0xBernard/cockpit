@@ -79,7 +79,7 @@
         <Icon name="bot" size={12} />
         <span>SUBAGENTS</span>
         {#if subagents.length > 0}
-          <span class="mc-mono text-[10px] text-[var(--accent-cyan)]">{subagents.length}</span>
+          <span class="mc-mono text-[10px] text-[var(--accent-paper)]">{subagents.length}</span>
         {/if}
       </button>
 
@@ -149,7 +149,7 @@
                   class="mc-mono rounded-[var(--radius-ctrl)] border px-1.5 py-0 text-[9.5px] font-semibold uppercase {sub.status === 'ok'
                     ? 'border-[var(--accent-green-border)] bg-[var(--accent-green-soft)] text-[var(--accent-green)]'
                     : sub.status === 'running'
-                      ? 'border-[var(--accent-cyan-border)] bg-[var(--accent-cyan-soft)] text-[var(--accent-cyan)]'
+                      ? 'border-[var(--accent-paper-border)] bg-[var(--accent-paper-soft)] text-[var(--accent-paper)]'
                       : 'border-[var(--accent-red-border)] bg-[var(--accent-red-soft)] text-[var(--accent-red)]'}"
                 >
                   {sub.status}
@@ -236,7 +236,7 @@
             </p>
             <button
               type="button"
-              class="mc-label mt-3 rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[10px] text-[var(--text-primary)] transition-colors duration-100 ease-out hover:border-[var(--accent-cyan)] hover:text-[var(--accent-cyan)]"
+              class="mc-label mt-3 rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[10px] text-[var(--text-primary)] transition-colors duration-100 ease-out hover:border-[var(--accent-paper)] hover:text-[var(--accent-paper)]"
               onclick={() => cockpit.switchMode('work')}
             >
               ATTACH PROJECT
@@ -257,7 +257,7 @@
             <div class="rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3">
               <div class="flex items-center justify-between gap-2">
                 <span class="nasa-title flex items-center gap-1.5 text-[13.5px] text-[var(--text-primary)]">
-                  <Icon name="folder" size={12} class="text-[var(--accent-cyan)]" />
+                  <Icon name="folder" size={12} class="text-[var(--accent-paper)]" />
                   <span>{workspace.name}</span>
                 </span>
                 <span

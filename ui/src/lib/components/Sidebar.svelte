@@ -208,7 +208,7 @@
                     size={11}
                     class="text-[var(--text-muted)]"
                   />
-                  <Icon name="folder" size={12} class="text-[var(--accent-cyan)]" />
+                  <Icon name="folder" size={12} class="text-[var(--accent-paper)]" />
                   <span class="nasa-title truncate text-[12.5px] text-[var(--text-primary)]">{ws.name}</span>
                   {#if projSessions.length > 0}
                     <span class="mc-mono text-[10px] text-[var(--text-muted)]">
@@ -274,9 +274,9 @@
                                 : wfRun?.status === 'awaiting_decision'
                                   ? 'bg-[var(--accent-amber)]'
                                   : wfRun?.status === 'running'
-                                    ? 'bg-[var(--accent-cyan)]'
+                                    ? 'bg-[var(--accent-paper)]'
                                     : isActive
-                                      ? 'bg-[var(--accent-cyan)]'
+                                      ? 'bg-[var(--accent-paper)]'
                                       : `prov-dot-${provider?.accent ?? 'gemini'} opacity-60`}"
                           ></span>
                           <span class="truncate text-[12.5px] {isActive ? 'font-medium' : ''}">
@@ -293,7 +293,7 @@
                             </span>
                           {:else if wfRun?.status === 'running'}
                             <span
-                              class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--accent-cyan-border)] bg-[var(--accent-cyan-soft)] px-1 py-0 text-[9.5px] font-semibold uppercase tracking-[0.06em] text-[var(--accent-cyan)]"
+                              class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--accent-paper-border)] bg-[var(--accent-paper-soft)] px-1 py-0 text-[9.5px] font-semibold uppercase tracking-[0.06em] text-[var(--accent-paper)]"
                               title="Workflow running"
                             >
                               CHAIN
@@ -409,7 +409,7 @@
                       : session.status === 'error'
                         ? 'bg-[var(--accent-red)]'
                         : isActive
-                          ? 'bg-[var(--accent-cyan)]'
+                          ? 'bg-[var(--accent-paper)]'
                           : `prov-dot-${provider?.accent ?? 'gemini'} opacity-60`}"
                   ></span>
                   <span class="truncate text-[12.5px] {isActive ? 'font-medium' : ''}">
