@@ -1,7 +1,8 @@
 <script lang="ts">
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import type { AttachmentItem } from '$lib/types/cockpit';
-  import { formatCacheRate, formatTokens } from '$lib/utils/format';
+  import { formatCacheRate, formatTokens, quickHashHex } from '$lib/utils/format';
+  import FigurePlate from './FigurePlate.svelte';
   import Icon from './Icon.svelte';
   import ModelSelector from './ModelSelector.svelte';
   import WorkflowLauncher from './WorkflowLauncher.svelte';
@@ -24,6 +25,34 @@
   );
   let stats = $derived(cockpit.activeSessionStats);
   let activeBinding = $derived(cockpit.activeBinding);
+
+  let sessionChecksum = $derived(
+    quickHashHex(
+      `${cockpit.activeSession.id}:${cockpit.activeSession.active_provider}:${cockpit.activeSession.active_model}:${cockpit.activeSession.messages.length}`
+    )
+      .slice(0, 4)
+      .toUpperCase()
+  );
+
+  let sessionFolio = $derived(
+    String(
+      Math.max(
+        1,
+        cockpit.sessions.findIndex((s) => s.id === cockpit.activeSession.id) + 1
+      )
+    ).padStart(3, '0')
+  );
+
+  let composerMeta = $derived.by(() => {
+    const parts = [cockpit.activeSession.mode === 'work' ? 'WORK' : 'CHAT'];
+    if (cockpit.activeSession.mode === 'work' && cockpit.activeWorkspace) {
+      parts.push(cockpit.activeWorkspace.name.toUpperCase());
+    }
+    if (cockpit.activeModel.supports_reasoning) {
+      parts.push(cockpit.activeSession.reasoning_effort.toUpperCase());
+    }
+    return parts.join(' · ');
+  });
 
   let composerState = $derived.by(() => {
     if (cockpit.activeSession.status === 'error') return { label: 'FAULT', tone: 'red' as const };
@@ -144,7 +173,7 @@
 </script>
 
 <footer
-  class="shrink-0 border-t border-[var(--border-strong)] bg-[var(--bg-canvas)] px-4 pt-3 pb-2.5 sm:px-7"
+  class="shrink-0 border-t border-[var(--border-strong)] bg-[var(--bg-canvas)] px-5 pt-2.5 pb-2 sm:px-8 nasa-manual-pad"
 >
   <div class="relative mx-auto w-full max-w-[820px]">
     {#if mentionCandidates.length > 0}
@@ -176,6 +205,15 @@
         <span class="mc-mono text-[11px]">{unsupportedAttachmentWarning}</span>
       </div>
     {/if}
+
+    <!-- FIG. 02 — COMMAND INPUT -->
+    <FigurePlate
+      fig="FIG. 02"
+      title="COMMAND INPUT"
+      meta={composerMeta}
+      code="CKPT-001/02"
+      class="mb-2"
+    />
 
     <!-- Single hairline-bordered composer well -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -255,7 +293,7 @@
               title="Switch model (Ctrl+M)"
             >
               <span class="mc-lamp prov-dot-{cockpit.activeProvider.accent}"></span>
-              <span class="mc-mono text-[11.5px] font-medium text-[var(--text-primary)]">
+              <span class="mc-mono text-[11px] font-medium uppercase tracking-[0.03em] text-[var(--text-primary)]">
                 {cockpit.activeModel.display_name}
               </span>
               {#if cockpit.activeModel.supports_reasoning}
@@ -369,16 +407,16 @@
       </div>
     </div>
 
-    <!-- Annunciator-style status row beneath well (model · tokens · state) -->
+    <!-- Bottom spec-callout telemetry bar + Checksum / Folio footer -->
     <div
-      class="mc-mono mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-[var(--line)] pt-1.5 text-[10.5px] text-[var(--text-muted)]"
+      class="mc-mono mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-[var(--line)] pt-1.5 text-[10px] uppercase tracking-[0.06em] text-[var(--text-muted)]"
       role="status"
     >
-      <div class="flex flex-wrap items-center gap-2">
+      <div class="flex flex-wrap items-center gap-1.5">
         <span class="text-[var(--text-secondary)]">
-          {cockpit.activeProvider.name.toUpperCase()} / {cockpit.activeModel.display_name}
+          {cockpit.activeProvider.name} · {cockpit.activeModel.display_name}
         </span>
-        <span class="text-[var(--border-strong)]">|</span>
+        <span>·</span>
         {#if activeBinding}
           <span class="flex items-center gap-1 text-[var(--accent-green)]">
             <span class="mc-lamp bg-[var(--accent-green)]"></span>
@@ -387,25 +425,21 @@
         {:else}
           <span>UNBOUND</span>
         {/if}
-      </div>
-
-      <div class="flex flex-wrap items-center gap-2">
+        <span>·</span>
         {#if stats.turns > 0}
-          <span>{stats.turns}T</span>
-          <span class="text-[var(--border-strong)]">|</span>
           <span>
-            {formatTokens(stats.input)} IN / {formatTokens(stats.output)} OUT
+            {stats.turns}T · {formatTokens(stats.input)} IN · {formatTokens(stats.output)} OUT
             {#if stats.cacheRead !== null}
-              / {formatTokens(stats.cacheRead)} CACHE
+              · {formatTokens(stats.cacheRead)} CACHE
             {/if}
             {#if stats.source === 'estimated'}
               <span class="ml-0.5 text-[var(--accent-amber-badge)]">~EST</span>
             {/if}
           </span>
-          <span class="text-[var(--border-strong)]">|</span>
+          <span>·</span>
           <span
             class={stats.cacheRate !== null && stats.cacheRate >= 50
-              ? 'font-medium text-[var(--accent-green)]'
+              ? 'font-semibold text-[var(--accent-green)]'
               : ''}
           >
             {formatCacheRate(stats.cacheRate)}
@@ -413,7 +447,9 @@
         {:else}
           <span>0T · 0 TOK</span>
         {/if}
-        <span class="text-[var(--border-strong)]">|</span>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2">
         <span
           class="flex items-center gap-1 font-semibold {composerState.tone === 'live' ||
           composerState.tone === 'cyan'
@@ -436,6 +472,10 @@
                     : 'bg-[var(--accent-green)]'}"
           ></span>
           <span>{composerState.label}</span>
+        </span>
+        <span>·</span>
+        <span class="text-[var(--text-secondary)]">
+          FOLIO {sessionFolio} · CKSM {sessionChecksum}
         </span>
       </div>
     </div>

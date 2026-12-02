@@ -1,5 +1,6 @@
 <script lang="ts">
   import { cockpit } from '$lib/stores/cockpit.svelte';
+  import FigurePlate from './FigurePlate.svelte';
   import Icon, { type IconName } from './Icon.svelte';
 
   interface CommandItem {
@@ -89,7 +90,7 @@
         items.push({
           id: `model-${p.id}-${m.model_id}`,
           group: 'Models',
-          label: `${p.name} / ${m.display_name}`,
+          label: `${p.name} · ${m.display_name}`,
           hint: p.transport,
           icon: 'sparkles',
           run: () => {
@@ -160,7 +161,11 @@
     class="relative z-10 w-full max-w-[540px] overflow-hidden rounded-[var(--radius-dialog)] border border-[var(--border-strong)] bg-[var(--bg-elevated)]"
     style="box-shadow: var(--shadow-popover);"
   >
-    <div class="flex items-center gap-2.5 border-b border-[var(--border-strong)] bg-[var(--bg-input)] px-3.5 py-2.5">
+    <div class="bg-[var(--bg-surface)] px-3.5 py-1">
+      <FigurePlate fig="FIG. 00" title="COMMAND INDEX" code="CKPT-000/K" class="border-t-0 border-b-0" />
+    </div>
+
+    <div class="flex items-center gap-2.5 border-t border-b border-[var(--border-strong)] bg-[var(--bg-input)] px-3.5 py-2.5">
       <Icon name="terminal" size={14} class="text-[var(--accent-cyan)]" />
       <!-- svelte-ignore a11y_autofocus -->
       <input
@@ -179,10 +184,10 @@
       </kbd>
     </div>
 
-    <div class="max-h-[360px] divide-y divide-[var(--line)] overflow-y-auto">
+    <div class="max-h-[360px] divide-y divide-[var(--line-muted)] overflow-y-auto">
       {#if commands.length === 0}
-        <div class="mc-mono py-6 text-center text-[11px] uppercase tracking-[0.06em] text-[var(--text-muted)]">
-          NO MATCHES
+        <div class="mc-mono py-6 text-center text-[10.5px] uppercase tracking-[0.08em] text-[var(--text-muted)]">
+          FIG. 00 — NO SIGNAL · NO MATCHES
         </div>
       {:else}
         {#each commands as item, idx (item.id)}
@@ -201,7 +206,7 @@
                 size={13}
                 class={idx === selectedIdx ? 'text-[var(--accent-cyan)]' : 'text-[var(--text-muted)]'}
               />
-              <span class="truncate text-[12.5px] font-medium text-[var(--text-primary)]">
+              <span class="nasa-title truncate text-[13px] text-[var(--text-primary)]">
                 {item.label}
               </span>
               <span
@@ -211,7 +216,7 @@
               </span>
             </span>
             {#if item.hint}
-              <span class="mc-mono shrink-0 text-[10.5px] text-[var(--text-muted)]">
+              <span class="mc-mono shrink-0 text-[10px] uppercase text-[var(--text-muted)]">
                 {item.hint}
               </span>
             {/if}

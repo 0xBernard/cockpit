@@ -1,15 +1,15 @@
 @import 'tailwindcss';
 
 /* ============================================================================
-   Cockpit Design System — Mission Control (15) / Moody Futurism (20) / NASA GSM (04)
-   Dark console default · Light NASA printout mode · Local printout register
+   Cockpit Design System — 1976 NASA Graphics Standards Manual (NHB 1430.2)
+   Dark Flight Ops Console (default) · Light Literal NASA Manual Page
    ============================================================================ */
 
 :root,
 :root[data-theme='dark'] {
   color-scheme: dark;
 
-  /* Surfaces (20 deepened toward 15) */
+  /* Surfaces (Moody Corporate Futurism 20 deepened toward Mission Control 15) */
   --bg-canvas: #0B0D10;
   --bg-sidebar: #101318;
   --bg-surface: #14181E;
@@ -19,22 +19,31 @@
   --bg-code-header: #12161D;
   --bg-hover: rgba(232, 237, 240, 0.045);
   --bg-active: #1A1F27;
+  --track-bg: #242B34;
 
-  /* Rules & structural lines */
+  /* Rules, structural lines & engineering sheet drafting furniture */
   --line: #242B34;
+  --line-muted: #1D232C;
   --border-subtle: #242B34;
   --border-strong: #34404B;
   --border-interactive: #526273;
-  --rule-major: #34404B;
+  --rule-major: #3A4652;
   --border-focus: #22C7E8;
+  --grid-minor: rgba(232, 237, 240, 0.042);
+  --grid-major: rgba(232, 237, 240, 0.09);
+  --reg-tick: rgba(232, 237, 240, 0.28);
 
   /* Text */
   --text-primary: #E8EDF0;
   --text-secondary: #9AA7B2;
-  --text-muted: #66727F;
+  --text-muted: #6C7886;
   --text-inverse: #0B0D10;
 
-  /* Accents — cyan is the ONLY brand accent; semantic states strictly rationed */
+  /* NASA Red — strictly rationed: top band, worm wordmark, critical/destructive only */
+  --nasa-red: #FC3D21;
+  --accent-nasa-red: #FC3D21;
+
+  /* Operational accents — cyan active, amber caution, green nominal, red critical */
   --accent-cyan: #22C7E8;
   --accent-cyan-hover: #5FD4F0;
   --accent-cyan-soft: rgba(34, 199, 232, 0.11);
@@ -45,15 +54,13 @@
   --accent-amber-soft: rgba(216, 138, 50, 0.12);
   --accent-amber-border: rgba(216, 138, 50, 0.44);
 
-  --accent-red: #E07A68;
-  --accent-red-soft: rgba(224, 122, 104, 0.12);
-  --accent-red-border: rgba(224, 122, 104, 0.44);
+  --accent-red: #FC3D21;
+  --accent-red-soft: rgba(252, 61, 33, 0.12);
+  --accent-red-border: rgba(252, 61, 33, 0.48);
 
   --accent-green: #65C18C;
   --accent-green-soft: rgba(101, 193, 140, 0.12);
   --accent-green-border: rgba(101, 193, 140, 0.4);
-
-  --accent-nasa-red: #C92618;
 
   /* Action fills & high-contrast ink pairings */
   --btn-primary-bg: #22C7E8;
@@ -61,11 +68,11 @@
   --btn-primary-text: #0B0D10;
   --btn-success-bg: #65C18C;
   --btn-success-text: #0B0D10;
-  --btn-danger-bg: #C92618;
+  --btn-danger-bg: #FC3D21;
   --btn-danger-text: #FFFFFF;
   --active-rail: #22C7E8;
 
-  /* Provider instrument markers (restrained, no decorative rainbow) */
+  /* Provider instrument markers */
   --prov-gemini: #22C7E8;
   --prov-codex: #65C18C;
   --prov-opencode: #D88A32;
@@ -76,94 +83,103 @@
   --tok-type: #F0B55D;
   --tok-string: #65C18C;
   --tok-num: #D88A32;
-  --tok-comment: #66727F;
+  --tok-comment: #6C7886;
   --tok-add: #65C18C;
-  --tok-del: #E07A68;
+  --tok-del: #FC3D21;
 
-  /* Typography */
-  --font-sans: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+  /* Helvetica-first typography (never Inter / Poppins / startup sans) */
+  --font-display: 'Helvetica Now Display', 'Helvetica Neue', Helvetica, Arial, 'IBM Plex Sans', sans-serif;
+  --font-sans: 'Helvetica Neue', Helvetica, Arial, 'IBM Plex Sans', sans-serif;
   --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-  /* Geometry & elevation */
+  /* Geometry & elevation (0–2px strict radii; zero decorative shadows) */
   --radius-ctrl: 2px;
   --radius-panel: 2px;
-  --radius-dialog: 4px;
-  --glow-live: 0 0 8px rgba(34, 199, 232, 0.72);
-  --shadow-popover: 0 16px 48px rgba(0, 0, 0, 0.62);
-  --backdrop-overlay: rgba(5, 7, 10, 0.72);
+  --radius-dialog: 2px;
+  --glow-live: 0 0 8px rgba(34, 199, 232, 0.65);
+  --shadow-popover: 0 16px 40px rgba(0, 0, 0, 0.65);
+  --backdrop-overlay: rgba(5, 7, 10, 0.76);
 }
 
 :root[data-theme='light'],
 .surface-printout {
   color-scheme: light;
 
-  /* NASA GSM 04 printout register: flat ink on matte paper, zero shadows */
+  /* Literal 1976 NASA Graphics Standards Manual page (NHB 1430.2) */
   --bg-canvas: #FFFFFF;
-  --bg-sidebar: #F5F4F1;
-  --bg-surface: #F5F4F1;
+  --bg-sidebar: #FFFFFF;
+  --bg-surface: #FFFFFF;
   --bg-elevated: #FFFFFF;
   --bg-input: #FFFFFF;
-  --bg-code: #F5F4F1;
-  --bg-code-header: #EAE8E2;
-  --bg-hover: #ECEAE3;
-  --bg-active: #E5E2DA;
+  --bg-code: #F6F5F1;
+  --bg-code-header: #EEEDE8;
+  --bg-hover: #F3F2EE;
+  --bg-active: #EAE8E2;
+  --track-bg: #DFDDD7;
 
-  --line: #C9C6C0;
-  --border-subtle: #C9C6C0;
-  --border-strong: #8B8580;
+  /* Crisp 1px black rules everywhere */
+  --line: #111111;
+  --line-muted: #C6C2BA;
+  --border-subtle: #111111;
+  --border-strong: #111111;
   --border-interactive: #111111;
   --rule-major: #111111;
   --border-focus: #111111;
+  --grid-minor: rgba(17, 17, 17, 0.045);
+  --grid-major: rgba(17, 17, 17, 0.11);
+  --reg-tick: rgba(17, 17, 17, 0.5);
 
+  /* Black Helvetica + NASA warm gray secondary */
   --text-primary: #111111;
-  --text-secondary: #3F3D39;
-  --text-muted: #63605B;
+  --text-secondary: #58544E;
+  --text-muted: #706B64;
   --text-inverse: #FFFFFF;
 
-  /* Deep instrument cyan for telemetry; #C92618 reserved for single alert band & destructive actions */
+  --nasa-red: #FC3D21;
+  --accent-nasa-red: #FC3D21;
+
   --accent-cyan: #0B7285;
   --accent-cyan-hover: #085A69;
-  --accent-cyan-soft: rgba(11, 114, 133, 0.08);
-  --accent-cyan-border: rgba(11, 114, 133, 0.45);
+  --accent-cyan-soft: rgba(11, 114, 133, 0.07);
+  --accent-cyan-border: #0B7285;
 
   --accent-amber: #8A5A00;
   --accent-amber-badge: #8A5A00;
-  --accent-amber-soft: rgba(138, 90, 0, 0.08);
-  --accent-amber-border: rgba(138, 90, 0, 0.45);
+  --accent-amber-soft: rgba(138, 90, 0, 0.07);
+  --accent-amber-border: #8A5A00;
 
-  --accent-red: #C92618;
-  --accent-red-soft: rgba(201, 38, 24, 0.08);
-  --accent-red-border: rgba(201, 38, 24, 0.48);
+  --accent-red: #FC3D21;
+  --accent-red-soft: rgba(252, 61, 33, 0.08);
+  --accent-red-border: #FC3D21;
 
   --accent-green: #176B4D;
-  --accent-green-soft: rgba(23, 107, 77, 0.08);
-  --accent-green-border: rgba(23, 107, 77, 0.45);
-
-  --accent-nasa-red: #C92618;
+  --accent-green-soft: rgba(23, 107, 77, 0.07);
+  --accent-green-border: #176B4D;
 
   --btn-primary-bg: #111111;
-  --btn-primary-hover: #2E2C29;
+  --btn-primary-hover: #2C2A27;
   --btn-primary-text: #FFFFFF;
   --btn-success-bg: #176B4D;
   --btn-success-text: #FFFFFF;
-  --btn-danger-bg: #C92618;
+  --btn-danger-bg: #FC3D21;
   --btn-danger-text: #FFFFFF;
   --active-rail: #111111;
 
   --prov-gemini: #0B7285;
   --prov-codex: #176B4D;
   --prov-opencode: #8A5A00;
-  --prov-ollama: #63605B;
+  --prov-ollama: #706B64;
 
   --tok-kw: #0B7285;
   --tok-type: #111111;
   --tok-string: #176B4D;
   --tok-num: #8A5A00;
-  --tok-comment: #63605B;
+  --tok-comment: #706B64;
   --tok-add: #176B4D;
-  --tok-del: #C92618;
+  --tok-del: #FC3D21;
 
-  --font-sans: 'Helvetica Neue', Helvetica, 'IBM Plex Sans', Arial, system-ui, sans-serif;
+  --font-display: 'Helvetica Now Display', 'Helvetica Neue', Helvetica, Arial, 'IBM Plex Sans', sans-serif;
+  --font-sans: 'Helvetica Neue', Helvetica, Arial, 'IBM Plex Sans', sans-serif;
   --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
   --radius-ctrl: 0px;
@@ -171,7 +187,7 @@
   --radius-dialog: 0px;
   --glow-live: none;
   --shadow-popover: none;
-  --backdrop-overlay: rgba(17, 17, 17, 0.35);
+  --backdrop-overlay: rgba(17, 17, 17, 0.42);
 }
 
 :root {
@@ -187,17 +203,63 @@
   color: var(--text-primary);
 }
 
-/* Single NASA red alert/index band visible in light printout mode */
-.printout-top-band {
-  display: none;
-}
-
-:root[data-theme='light'] .printout-top-band {
+/* Signature Move 2: Full-width continuous NASA-red band (4px) at very top of window */
+.nasa-top-band {
   display: block;
-  height: 2px;
+  height: 4px;
   width: 100%;
   flex-shrink: 0;
-  background: var(--accent-nasa-red);
+  background: var(--nasa-red);
+}
+
+/* Signature Move 5: Faint construction grid (24px minor cells + 120px major lines) */
+.nasa-grid-canvas {
+  background-color: var(--bg-canvas);
+  background-image:
+    linear-gradient(to right, var(--grid-major) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-major) 1px, transparent 1px),
+    linear-gradient(to right, var(--grid-minor) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-minor) 1px, transparent 1px);
+  background-size: 120px 120px, 120px 120px, 24px 24px, 24px 24px;
+  background-position: -1px -1px;
+}
+
+/* Signature Move 4: Hard Helvetica display & panel heading discipline */
+.nasa-title {
+  font-family: var(--font-display);
+  letter-spacing: -0.02em;
+  font-weight: 500;
+  text-align: left;
+}
+
+/* Signature Move 3: Figure-plate panel header (hairline rule above and below) */
+.nasa-fig-plate {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-top: 1px solid var(--rule-major);
+  border-bottom: 1px solid var(--line);
+  padding: 5px 0;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 15px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Vertical engineering title-block typography */
+.nasa-vertical-text {
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+  white-space: nowrap;
+}
+
+/* Generous manual page margins in light mode */
+:root[data-theme='light'] .nasa-manual-pad {
+  padding-left: 2.75rem;
+  padding-right: 2.75rem;
 }
 
 * {
@@ -226,11 +288,11 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-/* Structural console utilities (04 + 15 + 20) */
+/* Structural console utilities */
 .mc-label {
   font-family: var(--font-mono);
-  font-size: 11px;
-  line-height: 16px;
+  font-size: 10.5px;
+  line-height: 15px;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.08em;
@@ -239,11 +301,12 @@ body {
 
 .mc-section-bar {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding-bottom: 6px;
-  border-bottom: 1px solid var(--rule-major);
+  padding: 5px 0;
+  border-top: 1px solid var(--rule-major);
+  border-bottom: 1px solid var(--line);
 }
 
 .mc-metric {
@@ -317,7 +380,7 @@ select:focus-visible,
 .prov-dot-opencode { background: var(--prov-opencode); }
 .prov-dot-ollama { background: var(--prov-ollama); }
 
-/* User message inline code override (markdown.ts emits .font-mono-code inside user blocks) */
+/* User message inline code override */
 .mc-user-body code {
   font-family: var(--font-mono);
   font-size: 0.85em;
@@ -327,8 +390,9 @@ select:focus-visible,
   padding: 0.08em 0.36em;
 }
 
-/* Markdown prose styling (console / technical document register) */
+/* Markdown prose styling (Helvetica technical manual register) */
 .md-prose {
+  font-family: var(--font-sans);
   font-size: 14px;
   line-height: 22px;
   color: var(--text-primary);
@@ -346,25 +410,27 @@ select:focus-visible,
 .md-prose h2,
 .md-prose h3,
 .md-prose h4 {
+  font-family: var(--font-display);
   margin: 1.15em 0 0.45em;
-  font-weight: 600;
-  letter-spacing: -0.01em;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  text-align: left;
   color: var(--text-primary);
 }
 
 .md-prose h1 {
   font-size: 1.25rem;
-  line-height: 1.3;
+  line-height: 1.25;
   padding-bottom: 4px;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--rule-major);
 }
 .md-prose h2 {
-  font-size: 1.05rem;
-  line-height: 1.35;
+  font-size: 1.08rem;
+  line-height: 1.3;
 }
 .md-prose h3 {
-  font-size: 0.94rem;
-  line-height: 1.4;
+  font-size: 0.96rem;
+  line-height: 1.35;
 }
 
 .md-prose ul,
@@ -389,7 +455,7 @@ select:focus-visible,
 .md-prose blockquote {
   margin: 0.75em 0;
   padding: 0.4rem 0.85rem;
-  border-left: 2px solid var(--accent-cyan);
+  border-left: 2px solid var(--rule-major);
   color: var(--text-secondary);
   background: var(--bg-surface);
   border-radius: 0;
@@ -404,15 +470,15 @@ select:focus-visible,
 .md-prose code {
   font-family: var(--font-mono);
   font-size: 0.85em;
-  background: var(--bg-surface);
-  border: 1px solid var(--line);
+  background: var(--bg-code);
+  border: 1px solid var(--line-muted);
   border-radius: var(--radius-ctrl);
   padding: 0.08em 0.35em;
 }
 
 .md-prose .md-code-block {
   margin: 0.85em 0;
-  border: 1px solid var(--line);
+  border: 1px solid var(--border-strong);
   border-radius: var(--radius-panel);
   overflow: hidden;
   background: var(--bg-code);
@@ -426,7 +492,7 @@ select:focus-visible,
   background: var(--bg-code-header);
   border-bottom: 1px solid var(--line);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 10.5px;
   line-height: 16px;
 }
 
@@ -478,8 +544,9 @@ select:focus-visible,
 .md-prose .md-table-wrap {
   margin: 0.85em 0;
   overflow-x: auto;
-  border: 1px solid var(--line);
+  border: 1px solid var(--border-strong);
   border-radius: var(--radius-panel);
+  background: var(--bg-surface);
 }
 
 .md-prose table {
@@ -493,17 +560,18 @@ select:focus-visible,
 .md-prose td {
   text-align: left;
   padding: 0.45rem 0.75rem;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--line-muted);
 }
 
 .md-prose th {
   background: var(--bg-code-header);
+  border-bottom: 1px solid var(--border-strong);
   font-family: var(--font-mono);
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 10.5px;
 }
 
 .md-prose tr:last-child td {

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import Icon from './Icon.svelte';
+  import WormWordmark from './WormWordmark.svelte';
 
   let editingTitle = $state(false);
   let draftTitle = $state('');
@@ -44,8 +45,8 @@
 <header
   class="@container flex h-11 shrink-0 items-stretch justify-between border-b border-[var(--border-strong)] bg-[var(--bg-sidebar)]"
 >
-  <!-- Left: Sidebar toggle + mono caps breadcrumb & editable session title -->
-  <div class="flex min-w-0 flex-1 items-center">
+  <!-- Left: Sidebar toggle + small Worm wordmark in annunciator + breadcrumb & Helvetica session title -->
+  <div class="flex min-w-0 flex-1 items-stretch">
     {#if cockpit.sidebarCollapsed}
       <button
         type="button"
@@ -58,22 +59,29 @@
       </button>
     {/if}
 
-    <div class="flex min-w-0 flex-1 items-center gap-1.5 px-3">
+    <!-- Small worm wordmark cell in annunciator strip -->
+    <div
+      class="hidden h-full shrink-0 items-center border-r border-[var(--line)] px-2.5 @[700px]:flex"
+    >
+      <WormWordmark width={68} class="text-[var(--nasa-red)]" />
+    </div>
+
+    <div class="flex min-w-0 flex-1 items-center gap-1.5 px-2.5">
       <span class="mc-label shrink-0 text-[var(--text-muted)]">
         {cockpit.activeSession.mode === 'work' ? 'WORK' : 'CHAT'}
       </span>
 
       {#if cockpit.activeSession.mode === 'work' && cockpit.activeWorkspace}
-        <span class="mc-mono hidden shrink-0 text-[11px] text-[var(--text-muted)] @[760px]:inline">/</span>
+        <span class="mc-mono hidden shrink-0 text-[11px] text-[var(--text-muted)] @[880px]:inline">·</span>
         <span
-          class="mc-mono hidden max-w-[110px] shrink-0 truncate text-[11px] font-medium uppercase tracking-[0.04em] text-[var(--text-secondary)] @[760px]:inline"
+          class="mc-mono hidden max-w-[100px] shrink-0 truncate text-[10.5px] font-medium uppercase tracking-[0.06em] text-[var(--text-secondary)] @[880px]:inline"
           title={cockpit.activeWorkspace.root_path}
         >
           {cockpit.activeWorkspace.name}
         </span>
       {/if}
 
-      <span class="mc-mono shrink-0 text-[11px] text-[var(--text-muted)]">/</span>
+      <span class="mc-mono shrink-0 text-[11px] text-[var(--text-muted)]">·</span>
 
       {#if editingTitle}
         <!-- svelte-ignore a11y_autofocus -->
@@ -87,7 +95,7 @@
             if (e.key === 'Escape') editingTitle = false;
           }}
           aria-label="Session title"
-          class="w-full max-w-[340px] rounded-[var(--radius-ctrl)] border border-[var(--border-focus)] bg-[var(--bg-input)] px-2 py-0.5 text-[13px] font-semibold text-[var(--text-primary)] outline-none"
+          class="nasa-title w-full max-w-[340px] rounded-[var(--radius-ctrl)] border border-[var(--border-focus)] bg-[var(--bg-input)] px-2 py-0.5 text-[14px] text-[var(--text-primary)] outline-none"
         />
       {:else}
         <button
@@ -96,7 +104,7 @@
           onclick={beginTitleEdit}
           title="Rename session"
         >
-          <h1 class="truncate text-[13px] font-semibold tracking-[-0.01em] text-[var(--text-primary)]">
+          <h1 class="nasa-title truncate text-[14px] text-[var(--text-primary)]">
             {cockpit.activeSession.title}
           </h1>
           <Icon
@@ -111,7 +119,7 @@
 
   <!-- Right: Annunciator telemetry cells separated by 1px vertical rules -->
   <div class="flex shrink-0 items-stretch">
-    <!-- Cell 1: Provider / Model -->
+    <!-- Cell 1: Provider · Model (spec callout) -->
     <button
       type="button"
       class="hidden h-full items-center gap-2 border-l border-[var(--line)] px-2.5 text-left transition-colors duration-100 ease-out hover:bg-[var(--bg-hover)] @[700px]:flex"
@@ -128,10 +136,10 @@
             ? 'mc-lamp-live animate-pulse-dot'
             : 'bg-[var(--accent-cyan)]'}"
       ></span>
-      <span class="mc-mono max-w-[170px] truncate text-[11px] font-medium text-[var(--text-primary)]">
-        <span class="uppercase text-[var(--text-muted)]">{cockpit.activeProvider.name}</span>
-        <span class="mx-1 text-[var(--text-muted)]">/</span>
-        <span>{cockpit.activeModel.display_name}</span>
+      <span class="mc-mono max-w-[190px] truncate text-[10.5px] uppercase tracking-[0.04em] text-[var(--text-primary)]">
+        <span class="text-[var(--text-muted)]">{cockpit.activeProvider.name}</span>
+        <span class="mx-1 text-[var(--text-muted)]">·</span>
+        <span class="font-medium">{cockpit.activeModel.display_name}</span>
       </span>
     </button>
 
@@ -175,9 +183,8 @@
           ? 'bg-[var(--accent-green)]'
           : 'bg-[var(--accent-amber)]'}"
       ></span>
-      <span class="mc-mono text-[11px] text-[var(--text-secondary)]">
-        {cockpit.isDesktop ? 'IPC' : 'WEB'}
-        {cockpit.healthyProviderCount}/{cockpit.providers.length}
+      <span class="mc-mono text-[10.5px] uppercase tracking-[0.04em] text-[var(--text-secondary)]">
+        {cockpit.isDesktop ? 'IPC' : 'WEB'} · {cockpit.healthyProviderCount}/{cockpit.providers.length}
       </span>
     </div>
 
@@ -191,7 +198,7 @@
         <button
           type="button"
           class="mc-label whitespace-nowrap px-2 py-1 text-[10px] transition-colors duration-100 ease-out {cockpit.activeSession.mode === 'chat'
-            ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+            ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)]'
             : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'}"
           onclick={() => cockpit.switchMode('chat')}
         >
@@ -200,7 +207,7 @@
         <button
           type="button"
           class="mc-label flex items-center gap-1 whitespace-nowrap px-2 py-1 text-[10px] transition-colors duration-100 ease-out {cockpit.activeSession.mode === 'work'
-            ? 'bg-[var(--accent-cyan-soft)] text-[var(--accent-cyan)]'
+            ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)]'
             : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'}"
           onclick={() => cockpit.switchMode('work')}
         >
@@ -234,7 +241,7 @@
         type="button"
         class="flex h-full items-center gap-1.5 border-r border-[var(--line)] border-b-2 px-2.5 transition-colors duration-100 ease-out {cockpit.rightDrawerOpen &&
         cockpit.rightDrawerTab === 'subagents'
-          ? 'border-b-[var(--active-rail)] bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+          ? 'border-b-[var(--active-rail)] bg-[var(--bg-active)] text-[var(--text-primary)]'
           : 'border-b-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'}"
         onclick={() => cockpit.toggleRightDrawer('subagents')}
         title="Subagents (Ctrl+\)"
@@ -252,7 +259,7 @@
         type="button"
         class="flex h-full items-center border-b-2 px-2.5 transition-colors duration-100 ease-out {cockpit.rightDrawerOpen &&
         cockpit.rightDrawerTab === 'memory'
-          ? 'border-b-[var(--active-rail)] bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+          ? 'border-b-[var(--active-rail)] bg-[var(--bg-active)] text-[var(--text-primary)]'
           : 'border-b-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'}"
         onclick={() => cockpit.toggleRightDrawer('memory')}
         title="Memory (Ctrl+\)"

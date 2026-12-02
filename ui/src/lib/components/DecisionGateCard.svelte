@@ -104,7 +104,7 @@
   aria-label="Decision gate: {gate.step_title}"
   onkeydown={handleCardKeydown}
 >
-  <!-- Alert metadata header band -->
+  <!-- Alert figure-plate header band -->
   <div
     class="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 {gate.is_escalation
       ? 'border-[var(--accent-red-border)] bg-[var(--accent-red-soft)]'
@@ -121,19 +121,20 @@
           ? 'text-[var(--accent-red)]'
           : 'text-[var(--accent-amber-badge)]'}"
       >
-        {gate.is_escalation ? 'ESCALATION GATE' : 'HOLD GATE'}
+        FIG. G{gate.step_idx + 1} — {gate.is_escalation ? 'ESCALATION GATE' : 'HOLD GATE'}
       </span>
-      <span class="mc-mono text-[11px] text-[var(--text-muted)]">/</span>
-      <h3 class="text-[13px] font-semibold text-[var(--text-primary)]">
+      <span class="mc-mono text-[11px] text-[var(--text-muted)]">·</span>
+      <h3 class="nasa-title text-[13.5px] text-[var(--text-primary)]">
         {gate.step_title}
       </h3>
     </div>
 
-    {#if totalSteps > 0}
-      <span class="mc-mono text-[11px] text-[var(--text-secondary)]">
-        {run.workflow_title.toUpperCase()} · STEP {gate.step_idx + 1}/{totalSteps}
-      </span>
-    {/if}
+    <span class="mc-mono text-[10px] uppercase tracking-[0.06em] text-[var(--text-secondary)]">
+      {#if totalSteps > 0}
+        {run.workflow_title} · STEP {gate.step_idx + 1}/{totalSteps} ·
+      {/if}
+      CKPT-001/G{gate.step_idx + 1}
+    </span>
   </div>
 
   <div class="p-4">
@@ -143,7 +144,7 @@
 
     {#if latestCheckStep && latestCheckStep.check_command}
       <div
-        class="mt-3 rounded-[var(--radius-panel)] border border-[var(--line)] bg-[var(--bg-code)]"
+        class="mt-3 rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-code)]"
       >
         <div
           class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--bg-code-header)] px-3 py-1.5"

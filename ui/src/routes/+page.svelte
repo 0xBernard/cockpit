@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { cockpit } from '$lib/stores/cockpit.svelte';
+  import { quickHashHex } from '$lib/utils/format';
   import Sidebar from '$lib/components/Sidebar.svelte';
   import ChatHeader from '$lib/components/ChatHeader.svelte';
   import MessageStream from '$lib/components/MessageStream.svelte';
@@ -10,9 +11,26 @@
   import ProvidersView from '$lib/components/ProvidersView.svelte';
   import SettingsModal from '$lib/components/SettingsModal.svelte';
   import CommandPalette from '$lib/components/CommandPalette.svelte';
+  import TitleBlockRail from '$lib/components/TitleBlockRail.svelte';
   import Icon from '$lib/components/Icon.svelte';
 
   let composerDraft = $state('');
+
+  let drawingNo = $derived(
+    cockpit.activeView === 'usage'
+      ? 'CKPT-002'
+      : cockpit.activeView === 'providers'
+        ? 'CKPT-003'
+        : 'CKPT-001'
+  );
+
+  let drawingSerial = $derived(
+    cockpit.activeView === 'chat'
+      ? `SN ${quickHashHex(cockpit.activeSession.id).slice(0, 4).toUpperCase()}`
+      : cockpit.activeView === 'usage'
+        ? `EVT ${String(cockpit.usageEvents.length).padStart(4, '0')}`
+        : `PRV ${String(cockpit.providers.length).padStart(2, '0')}`
+  );
 
   onMount(() => {
     cockpit.initTheme();
@@ -83,8 +101,8 @@
 </svelte:head>
 
 <div class="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-  <!-- Light printout mode single NASA red structural band -->
-  <div class="printout-top-band" aria-hidden="true"></div>
+  <!-- Signature Move 2: Full-width continuous NASA-red 4px structural band -->
+  <div class="nasa-top-band" aria-hidden="true"></div>
 
   <div class="flex min-h-0 flex-1 overflow-hidden">
     {#if !cockpit.sidebarCollapsed}
@@ -106,6 +124,15 @@
     {#if cockpit.activeView === 'chat' && cockpit.rightDrawerOpen}
       <RightDrawer />
     {/if}
+
+    <!-- Signature Move 3: Persistent engineering drawing-sheet vertical title block -->
+    <TitleBlockRail
+      dwgNo={drawingNo}
+      rev="REV C"
+      sheet="SHEET 1 OF 1"
+      scale="SCALE —"
+      serial={drawingSerial}
+    />
   </div>
 </div>
 
@@ -119,7 +146,7 @@
 
 {#if cockpit.toasts.length > 0}
   <div
-    class="pointer-events-none fixed right-4 bottom-4 z-50 flex flex-col gap-1.5"
+    class="pointer-events-none fixed right-12 bottom-4 z-50 flex flex-col gap-1.5"
     aria-live="polite"
   >
     {#each cockpit.toasts as toast (toast.id)}

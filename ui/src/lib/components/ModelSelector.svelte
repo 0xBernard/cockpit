@@ -2,6 +2,7 @@
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import type { ModelSpec, ProviderProfile, ReasoningEffort } from '$lib/types/cockpit';
   import { formatContextWindow } from '$lib/utils/format';
+  import FigurePlate from './FigurePlate.svelte';
   import Icon from './Icon.svelte';
 
   const EFFORTS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh'];
@@ -75,12 +76,16 @@
 
 <!-- Popover opening upward from bottom composer -->
 <div
-  class="absolute bottom-full left-0 z-40 mb-2 w-[390px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-[var(--radius-dialog)] border border-[var(--border-strong)] bg-[var(--bg-elevated)]"
+  class="absolute bottom-full left-0 z-40 mb-2 w-[396px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-[var(--radius-dialog)] border border-[var(--border-strong)] bg-[var(--bg-elevated)]"
   style="box-shadow: var(--shadow-popover);"
   role="dialog"
   aria-label="Model selector"
 >
-  <div class="flex items-center gap-2 border-b border-[var(--border-strong)] bg-[var(--bg-input)] px-3 py-2">
+  <div class="bg-[var(--bg-surface)] px-3 py-1">
+    <FigurePlate fig="FIG. 00" title="MODEL REGISTRY" code="CKPT-001/M" class="border-t-0 border-b-0" />
+  </div>
+
+  <div class="flex items-center gap-2 border-t border-b border-[var(--border-strong)] bg-[var(--bg-input)] px-3 py-2">
     <Icon name="search" size={13} class="text-[var(--text-muted)]" />
     <!-- svelte-ignore a11y_autofocus -->
     <input
@@ -106,15 +111,15 @@
 
   <div class="max-h-[340px] overflow-y-auto divide-y divide-[var(--line)]">
     {#if filteredGroups.length === 0}
-      <div class="mc-mono py-6 text-center text-[11px] uppercase tracking-[0.06em] text-[var(--text-muted)]">
-        NO MODELS
+      <div class="mc-mono py-6 text-center text-[10.5px] uppercase tracking-[0.08em] text-[var(--text-muted)]">
+        FIG. 00 — NO SIGNAL · NO MODELS
       </div>
     {:else}
       {#each filteredGroups as group (group.provider.id)}
         <div>
-          <!-- Provider metadata bar -->
+          <!-- Provider spec metadata bar -->
           <div class="flex items-center justify-between border-b border-[var(--line)] bg-[var(--bg-surface)] px-3 py-1.5">
-            <div class="flex items-center gap-2">
+            <div class="flex items-center gap-1.5">
               <span
                 class="mc-lamp {group.provider.health.reachable
                   ? `prov-dot-${group.provider.accent}`
@@ -123,7 +128,8 @@
               <span class="mc-label text-[var(--text-secondary)]">
                 {group.provider.name}
               </span>
-              <span class="mc-mono text-[10px] text-[var(--text-muted)]">
+              <span class="mc-mono text-[10px] text-[var(--text-muted)]">·</span>
+              <span class="mc-mono text-[10px] uppercase text-[var(--text-muted)]">
                 {group.provider.transport}
               </span>
             </div>
@@ -173,7 +179,7 @@
               >
                 <div class="min-w-0">
                   <div class="flex items-center gap-1.5">
-                    <span class="truncate text-[12.5px] font-medium text-[var(--text-primary)]">
+                    <span class="nasa-title truncate text-[13px] text-[var(--text-primary)]">
                       {model.display_name}
                     </span>
                     {#if warm}
@@ -184,14 +190,14 @@
                       </span>
                     {/if}
                   </div>
-                  <div class="mc-mono truncate text-[10.5px] text-[var(--text-muted)]">
+                  <div class="mc-mono truncate text-[10px] text-[var(--text-muted)]">
                     {model.model_id}
                   </div>
                 </div>
 
                 <div class="flex shrink-0 items-center gap-2">
                   {#if model.context_window}
-                    <span class="mc-mono text-[10.5px] text-[var(--text-muted)]">
+                    <span class="mc-mono text-[10px] uppercase text-[var(--text-muted)]">
                       {formatContextWindow(model.context_window)}
                     </span>
                   {/if}

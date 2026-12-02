@@ -78,9 +78,9 @@
   function subagentSummary(inv: ToolInvocation): string {
     const prov = cockpit.getProvider(inv.target_provider ?? null);
     const mod = cockpit.getModel(inv.target_provider ?? null, inv.target_model ?? null);
-    return `${prov?.name ?? inv.target_provider ?? 'Subagent'} / ${
+    return `${(prov?.name ?? inv.target_provider ?? 'SUBAGENT').toUpperCase()} · ${(
       mod?.display_name ?? shortModelLabel(inv.target_model ?? null)
-    }`;
+    ).toUpperCase()}`;
   }
 </script>
 
@@ -90,12 +90,12 @@
     <div class="flex items-center gap-3">
       <div class="h-px flex-1 bg-[var(--line)]"></div>
       <div
-        class="mc-mono flex flex-wrap items-center gap-2 rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)]"
+        class="mc-mono flex flex-wrap items-center gap-2 rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[10.5px] uppercase tracking-[0.06em] text-[var(--text-secondary)]"
       >
         <span class="mc-lamp prov-dot-{provider?.accent ?? 'gemini'}"></span>
         <span class="font-medium text-[var(--text-primary)]">{message.content_md}</span>
         {#if message.handoff_meta}
-          <span class="text-[var(--text-muted)]">|</span>
+          <span class="text-[var(--text-muted)]">·</span>
           <span
             class={message.handoff_meta.reused_binding
               ? 'text-[var(--accent-green)]'
@@ -111,7 +111,7 @@
     </div>
   </div>
 {:else if message.role === 'user'}
-  <!-- User message: hairline-bordered block (no bubble) -->
+  <!-- User message: hairline-bordered block sitting ON the grid -->
   <div class="group py-3.5">
     <div
       class="rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-surface)]"
@@ -120,7 +120,9 @@
         class="flex items-center justify-between gap-2 border-b border-[var(--line)] px-3.5 py-1.5"
       >
         <div class="flex min-w-0 flex-wrap items-center gap-2">
-          <span class="mc-label text-[var(--accent-cyan)]">OPR</span>
+          <span class="mc-label text-[var(--accent-cyan)]">
+            OPR · SEQ {String(message.seq).padStart(3, '0')}
+          </span>
           {#if message.attachments.length > 0}
             <div class="flex flex-wrap items-center gap-1.5">
               {#each message.attachments as att (att.id)}
@@ -156,32 +158,32 @@
     </div>
   </div>
 {:else}
-  <!-- Assistant message: plain on canvas -->
+  <!-- Assistant message: clean technical manual prose block -->
   <article class="group py-4">
-    <!-- Provenance metadata bar -->
-    <div class="mb-2.5 flex items-center justify-between gap-2 border-b border-[var(--line)] pb-1.5">
-      <div class="flex min-w-0 flex-wrap items-center gap-2">
+    <!-- Spec-callout provenance metadata bar -->
+    <div class="mb-2.5 flex items-center justify-between gap-2 border-b border-[var(--rule-major)] pb-1.5">
+      <div class="mc-mono flex min-w-0 flex-wrap items-center gap-1.5 text-[10.5px] uppercase tracking-[0.06em]">
         <span
           class="mc-lamp {isStreaming
             ? 'mc-lamp-live animate-pulse-dot'
             : `prov-dot-${provider?.accent ?? 'gemini'}`}"
         ></span>
-        <span class="mc-label text-[var(--text-primary)]">
+        <span class="font-semibold text-[var(--text-primary)]">
           {provider?.name ?? message.provider_id ?? 'ASSISTANT'}
         </span>
-        <span class="mc-mono text-[11px] text-[var(--text-muted)]">/</span>
-        <span class="mc-mono text-[11.5px] font-medium text-[var(--text-secondary)]">
+        <span class="text-[var(--text-muted)]">·</span>
+        <span class="font-medium text-[var(--text-secondary)]">
           {model?.display_name ?? shortModelLabel(message.model_id)}
         </span>
         {#if message.reasoning_effort}
-          <span
-            class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-surface)] px-1.5 py-0 text-[10px] uppercase tracking-[0.06em] text-[var(--text-muted)]"
-          >
+          <span class="text-[var(--text-muted)]">·</span>
+          <span class="text-[var(--text-muted)]">
             {message.reasoning_effort}
           </span>
         {/if}
         {#if message.transport_kind}
-          <span class="mc-mono text-[10.5px] text-[var(--text-muted)]">
+          <span class="text-[var(--text-muted)]">·</span>
+          <span class="text-[var(--text-muted)]">
             {message.transport_kind}
           </span>
         {/if}
@@ -190,9 +192,9 @@
       <time
         datetime={message.created_at}
         title={message.created_at}
-        class="mc-mono shrink-0 text-[10.5px] text-[var(--text-muted)] opacity-0 transition-opacity duration-100 ease-out group-hover:opacity-100 group-focus-within:opacity-100"
+        class="mc-mono shrink-0 text-[10px] text-[var(--text-muted)] opacity-0 transition-opacity duration-100 ease-out group-hover:opacity-100 group-focus-within:opacity-100"
       >
-        {formatClock(message.created_at)}
+        SEQ {String(message.seq).padStart(3, '0')} · {formatClock(message.created_at)}
       </time>
     </div>
 
@@ -215,7 +217,7 @@
 
     <!-- Collapsible Reasoning Block -->
     {#if message.reasoning_md}
-      <div class="mb-3 rounded-[var(--radius-panel)] border border-[var(--line)] bg-[var(--bg-surface)]">
+      <div class="mb-3 rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-surface)]">
         <button
           type="button"
           class="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left transition-colors duration-100 ease-out hover:bg-[var(--bg-hover)]"
@@ -227,8 +229,8 @@
               {isStreaming && !message.content_md ? 'THINKING' : 'REASONING'}
             </span>
             {#if message.reasoning_duration_ms}
-              <span class="mc-mono text-[11px] text-[var(--text-muted)]">
-                {formatDuration(message.reasoning_duration_ms)}
+              <span class="mc-mono text-[10.5px] text-[var(--text-muted)]">
+                · {formatDuration(message.reasoning_duration_ms)}
               </span>
             {/if}
           </span>
@@ -262,7 +264,7 @@
                 <div class="flex min-w-0 flex-wrap items-center gap-2 text-xs">
                   <Icon name="bot" size={13} class="text-[var(--accent-cyan)]" />
                   <span class="mc-lamp prov-dot-{subProv?.accent ?? 'opencode'}"></span>
-                  <span class="mc-mono text-[11.5px] font-medium text-[var(--text-primary)]">
+                  <span class="mc-mono text-[11px] font-medium uppercase tracking-[0.04em] text-[var(--text-primary)]">
                     {subagentSummary(inv)}
                   </span>
                   <span
@@ -280,13 +282,13 @@
                     {inv.status}
                   </span>
                   {#if inv.duration_ms !== null}
-                    <span class="mc-mono text-[11px] text-[var(--text-muted)]">
-                      {formatDuration(inv.duration_ms)}
+                    <span class="mc-mono text-[10.5px] text-[var(--text-muted)]">
+                      · {formatDuration(inv.duration_ms)}
                     </span>
                   {/if}
                   {#if inv.usage}
-                    <span class="mc-mono hidden text-[11px] text-[var(--text-muted)] sm:inline">
-                      {formatTokens(inv.usage.input_tokens)} IN / {formatTokens(inv.usage.output_tokens)} OUT
+                    <span class="mc-mono hidden text-[10.5px] text-[var(--text-muted)] sm:inline">
+                      · {formatTokens(inv.usage.input_tokens)} IN · {formatTokens(inv.usage.output_tokens)} OUT
                     </span>
                   {/if}
                 </div>
@@ -329,7 +331,7 @@
             </div>
           {:else}
             <!-- Standard CLI tool invocation -->
-            <div class="rounded-[var(--radius-panel)] border border-[var(--line)] bg-[var(--bg-surface)]">
+            <div class="rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-surface)]">
               <button
                 type="button"
                 class="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs transition-colors duration-100 ease-out hover:bg-[var(--bg-hover)]"
@@ -342,7 +344,7 @@
                   </span>
                   {#if typeof inv.args_json.path === 'string'}
                     <span class="mc-mono truncate text-[11px] text-[var(--text-muted)]">
-                      {inv.args_json.path}
+                      · {inv.args_json.path}
                     </span>
                   {/if}
                 </span>
@@ -358,7 +360,7 @@
                   </span>
                   {#if inv.duration_ms !== null}
                     <span class="text-[var(--text-muted)]">
-                      {formatDuration(inv.duration_ms)}
+                      · {formatDuration(inv.duration_ms)}
                     </span>
                   {/if}
                   <Icon
@@ -403,25 +405,25 @@
       </div>
     {/if}
 
-    <!-- Telemetry micro-footer -->
+    <!-- Spec-callout telemetry micro-footer -->
     {#if !isStreaming && (message.usage || message.content_md)}
       <div
-        class="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]"
+        class="mt-3 flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-[var(--text-muted)]"
       >
         <div
-          class="mc-mono flex flex-wrap items-center gap-2"
+          class="mc-mono flex flex-wrap items-center gap-1.5 uppercase tracking-[0.04em]"
           title={message.usage ? summarizeUsageTooltip(message.usage) : undefined}
         >
           {#if message.usage}
             {#if message.usage.latency_ms !== null}
               <span>{formatDuration(message.usage.latency_ms)}</span>
-              <span class="text-[var(--border-strong)]">|</span>
+              <span>·</span>
             {/if}
             <span>
-              {formatTokens(message.usage.input_tokens)} IN / {formatTokens(message.usage.output_tokens)} OUT
+              {formatTokens(message.usage.input_tokens)} IN · {formatTokens(message.usage.output_tokens)} OUT
             </span>
             {#if cacheRate !== null}
-              <span class="text-[var(--border-strong)]">|</span>
+              <span>·</span>
               <span class="text-[var(--accent-green)]">{cacheRate}% CACHED</span>
             {/if}
             {#if message.usage.usage_source !== 'exact'}

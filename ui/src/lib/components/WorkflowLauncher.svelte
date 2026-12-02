@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { cockpit } from '$lib/stores/cockpit.svelte';
+  import FigurePlate from './FigurePlate.svelte';
   import Icon from './Icon.svelte';
 
   let {
@@ -76,27 +77,27 @@
         type="button"
         role="tab"
         aria-selected={activeTab === 'workflows'}
-        class="mc-label flex items-center gap-1.5 border-b-2 px-3 py-2 text-[10.5px] transition-colors duration-100 ease-out {activeTab === 'workflows'
+        class="mc-label flex items-center gap-1.5 border-b-2 px-3 py-2 text-[10px] transition-colors duration-100 ease-out {activeTab === 'workflows'
           ? 'border-b-[var(--active-rail)] bg-[var(--bg-elevated)] text-[var(--text-primary)]'
           : 'border-b-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]'}"
         onclick={() => (activeTab = 'workflows')}
       >
         <Icon name="layers" size={11} />
         <span>WORKFLOWS</span>
-        <span class="text-[var(--text-muted)]">{cockpit.workflows.length}</span>
+        <span class="text-[var(--text-muted)]">· {cockpit.workflows.length}</span>
       </button>
       <button
         type="button"
         role="tab"
         aria-selected={activeTab === 'skills'}
-        class="mc-label flex items-center gap-1.5 border-b-2 px-3 py-2 text-[10.5px] transition-colors duration-100 ease-out {activeTab === 'skills'
+        class="mc-label flex items-center gap-1.5 border-b-2 px-3 py-2 text-[10px] transition-colors duration-100 ease-out {activeTab === 'skills'
           ? 'border-b-[var(--active-rail)] bg-[var(--bg-elevated)] text-[var(--text-primary)]'
           : 'border-b-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]'}"
         onclick={() => (activeTab = 'skills')}
       >
         <Icon name="sparkles" size={11} />
         <span>SKILLS</span>
-        <span class="text-[var(--text-muted)]">{cockpit.skills.length}</span>
+        <span class="text-[var(--text-muted)]">· {cockpit.skills.length}</span>
       </button>
     </div>
 
@@ -125,13 +126,16 @@
     {#if activeTab === 'workflows'}
       {#if cockpit.workflows.length === 0}
         <div
-          class="mc-mono rounded-[var(--radius-panel)] border border-[var(--line)] bg-[var(--bg-surface)] px-3 py-5 text-center text-[11px] text-[var(--text-muted)]"
+          class="rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-3"
         >
-          NO WORKFLOWS · ~/.config/cockpit/workflows/
+          <FigurePlate fig="FIG. 00" title="NO SIGNAL" code="CKPT-001/W" />
+          <p class="mc-mono mt-2 text-[10.5px] uppercase tracking-[0.06em] text-[var(--text-muted)]">
+            NO WORKFLOWS · ~/.config/cockpit/workflows/
+          </p>
         </div>
       {:else}
         <form onsubmit={handleStart} class="space-y-3">
-          <div class="max-h-[190px] divide-y divide-[var(--line)] overflow-y-auto rounded-[var(--radius-panel)] border border-[var(--line)]">
+          <div class="max-h-[190px] divide-y divide-[var(--line-muted)] overflow-y-auto rounded-[var(--radius-panel)] border border-[var(--border-strong)]">
             {#each cockpit.workflows as wf (wf.id)}
               {@const active = wf.id === selectedId}
               <button
@@ -142,8 +146,8 @@
                 onclick={() => (selectedId = wf.id)}
               >
                 <div class="flex items-center justify-between gap-2">
-                  <span class="text-[12.5px] font-semibold text-[var(--text-primary)]">{wf.title}</span>
-                  <span class="mc-mono shrink-0 text-[10.5px] text-[var(--text-muted)]">
+                  <span class="nasa-title text-[13px] text-[var(--text-primary)]">{wf.title}</span>
+                  <span class="mc-mono shrink-0 text-[10px] uppercase text-[var(--text-muted)]">
                     {wf.step_count}S · {wf.gate_count}G
                   </span>
                 </div>
@@ -175,13 +179,13 @@
           </div>
 
           <div class="flex items-center justify-between gap-2 border-t border-[var(--line)] pt-2.5">
-            <span class="mc-mono truncate text-[10.5px] text-[var(--text-muted)]">
-              {cockpit.activeProvider.name.toUpperCase()} / {cockpit.activeModel.display_name}
+            <span class="mc-mono truncate text-[10px] uppercase tracking-[0.04em] text-[var(--text-muted)]">
+              {cockpit.activeProvider.name} · {cockpit.activeModel.display_name}
             </span>
             <button
               type="submit"
               disabled={starting || !goalText.trim()}
-              class="mc-label flex shrink-0 items-center gap-1.5 rounded-[var(--radius-ctrl)] bg-[var(--btn-primary-bg)] px-3 py-1.5 text-[10.5px] text-[var(--btn-primary-text)] transition-colors duration-100 ease-out hover:bg-[var(--btn-primary-hover)] disabled:opacity-45"
+              class="mc-label flex shrink-0 items-center gap-1.5 rounded-[var(--radius-ctrl)] bg-[var(--btn-primary-bg)] px-3 py-1.5 text-[10px] text-[var(--btn-primary-text)] transition-colors duration-100 ease-out hover:bg-[var(--btn-primary-hover)] disabled:opacity-45"
             >
               <Icon name="zap" size={11} />
               <span>{starting ? 'STARTING…' : 'START CHAIN'}</span>
@@ -204,10 +208,10 @@
           />
         </div>
 
-        <div class="max-h-[250px] divide-y divide-[var(--line)] overflow-y-auto rounded-[var(--radius-panel)] border border-[var(--line)]">
+        <div class="max-h-[250px] divide-y divide-[var(--line-muted)] overflow-y-auto rounded-[var(--radius-panel)] border border-[var(--border-strong)]">
           {#if filteredSkills.length === 0}
-            <div class="mc-mono bg-[var(--bg-surface)] px-3 py-5 text-center text-[11px] text-[var(--text-muted)]">
-              NO SKILLS
+            <div class="mc-mono bg-[var(--bg-surface)] px-3 py-5 text-center text-[10.5px] uppercase tracking-[0.08em] text-[var(--text-muted)]">
+              FIG. 00 — NO SIGNAL · NO SKILLS
             </div>
           {:else}
             {#each filteredSkills as skill (skill.name)}
@@ -233,7 +237,7 @@
         </div>
 
         <div class="flex items-center justify-between border-t border-[var(--line)] pt-2">
-          <span class="mc-mono text-[10.5px] uppercase text-[var(--text-muted)]">
+          <span class="mc-mono text-[10px] uppercase tracking-[0.06em] text-[var(--text-muted)]">
             {cockpit.skillDirs.length} {cockpit.skillDirs.length === 1 ? 'DIR' : 'DIRS'}
           </span>
           <button
