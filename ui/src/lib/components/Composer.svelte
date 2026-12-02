@@ -25,6 +25,14 @@
   let stats = $derived(cockpit.activeSessionStats);
   let activeBinding = $derived(cockpit.activeBinding);
 
+  let composerState = $derived.by(() => {
+    if (cockpit.activeSession.status === 'error') return { label: 'FAULT', tone: 'red' as const };
+    if (blockingWorkflow?.status === 'awaiting_decision') return { label: 'GATE', tone: 'amber' as const };
+    if (isStreaming) return { label: 'ACTIVE', tone: 'live' as const };
+    if (blockingWorkflow?.status === 'running') return { label: 'CHAIN', tone: 'cyan' as const };
+    return { label: 'READY', tone: 'nominal' as const };
+  });
+
   let mentionMatch = $derived.by(() => {
     if (cockpit.activeSession.mode !== 'work' || !cockpit.activeWorkspace) return null;
     const match = draft.match(/(?:^|\s)@([^\s@]*)$/);
@@ -136,25 +144,25 @@
 </script>
 
 <footer
-  class="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-4 pt-3 pb-2.5 sm:px-7"
+  class="shrink-0 border-t border-[var(--border-strong)] bg-[var(--bg-canvas)] px-4 pt-3 pb-2.5 sm:px-7"
 >
-  <div class="relative mx-auto w-full max-w-[780px]">
+  <div class="relative mx-auto w-full max-w-[820px]">
     {#if mentionCandidates.length > 0}
       <div
-        class="absolute bottom-full left-0 z-20 mb-2 w-full max-w-md overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1"
+        class="absolute bottom-full left-0 z-20 mb-1.5 w-full max-w-md overflow-hidden rounded-[var(--radius-dialog)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1"
         style="box-shadow: var(--shadow-popover);"
       >
         {#each mentionCandidates as file, idx (file)}
           <button
             type="button"
-            class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition {idx ===
+            class="flex w-full items-center gap-2 border-l-2 px-2.5 py-1.5 text-left text-xs transition-colors duration-100 ease-out {idx ===
             mentionIndex
-              ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
-              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'}"
+              ? 'border-l-[var(--active-rail)] bg-[var(--bg-active)] text-[var(--text-primary)]'
+              : 'border-l-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'}"
             onclick={() => pickMention(file)}
           >
-            <Icon name="file-code" size={13} class="text-[var(--accent-blue)]" />
-            <span class="font-mono-code truncate">{file}</span>
+            <Icon name="file-code" size={12} class="text-[var(--accent-cyan)]" />
+            <span class="mc-mono truncate text-[11.5px]">{file}</span>
           </button>
         {/each}
       </div>
@@ -162,19 +170,19 @@
 
     {#if unsupportedAttachmentWarning}
       <div
-        class="mb-2 flex items-center gap-2 rounded-lg border border-[var(--accent-amber)]/40 bg-[var(--accent-amber-soft)] px-3 py-1.5 text-xs text-[var(--accent-amber)]"
+        class="mb-2 flex items-center gap-2 rounded-[var(--radius-ctrl)] border border-[var(--accent-amber-border)] border-l-2 border-l-[var(--accent-amber)] bg-[var(--accent-amber-soft)] px-3 py-1.5 text-xs text-[var(--accent-amber-badge)]"
       >
         <Icon name="alert" size={13} />
-        <span>{unsupportedAttachmentWarning}</span>
+        <span class="mc-mono text-[11px]">{unsupportedAttachmentWarning}</span>
       </div>
     {/if}
 
-    <!-- Composer surface -->
+    <!-- Single hairline-bordered composer well -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
-      class="relative rounded-2xl border transition {isDragging
-        ? 'border-[var(--accent-blue)] bg-[var(--accent-blue-soft)]'
-        : 'border-[var(--border-strong)] bg-[var(--bg-surface)] focus-within:border-[var(--border-focus)]'}"
+      class="relative rounded-[var(--radius-panel)] border transition-colors duration-100 ease-out {isDragging
+        ? 'border-[var(--accent-cyan)] bg-[var(--accent-cyan-soft)]'
+        : 'border-[var(--border-strong)] bg-[var(--bg-input)] focus-within:border-[var(--border-focus)]'}"
       ondragover={(e) => {
         e.preventDefault();
         isDragging = true;
@@ -184,24 +192,24 @@
     >
       {#if isDragging}
         <div
-          class="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-2xl bg-[var(--bg-elevated)]/90 text-xs font-medium text-[var(--accent-blue)]"
+          class="mc-label pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-[var(--bg-elevated)]/95 text-[var(--accent-cyan)]"
         >
-          Drop to attach
+          DROP TO ATTACH
         </div>
       {/if}
 
       {#if attachments.length > 0}
-        <div class="flex flex-wrap gap-1.5 px-3.5 pt-2.5">
+        <div class="flex flex-wrap gap-1.5 border-b border-[var(--line)] px-3 py-2">
           {#each attachments as att (att.id)}
             <span
-              class="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-[0.72rem] text-[var(--text-primary)]"
+              class="mc-mono inline-flex items-center gap-1.5 rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-primary)]"
             >
               <Icon
                 name={att.kind === 'image' ? 'image' : 'file-code'}
-                size={12}
-                class="text-[var(--accent-blue)]"
+                size={11}
+                class="text-[var(--accent-cyan)]"
               />
-              <span class="font-mono-code max-w-[180px] truncate">{att.name}</span>
+              <span class="max-w-[180px] truncate">{att.name}</span>
               <button
                 type="button"
                 class="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
@@ -223,38 +231,41 @@
         rows="1"
         placeholder={blockingWorkflow
           ? blockingWorkflow.status === 'awaiting_decision'
-            ? 'Workflow paused at decision gate above — Approve, Revise, or Abort to continue…'
-            : `Workflow "${blockingWorkflow.workflow_title}" is running…`
-          : 'Message…'}
-        class="block max-h-[220px] w-full resize-none bg-transparent px-4 pt-3 pb-2 text-[0.92rem] leading-relaxed text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)] disabled:cursor-not-allowed disabled:opacity-60"
+            ? 'GATE HOLD'
+            : `CHAIN ACTIVE · ${blockingWorkflow.workflow_title}`
+          : 'INPUT…'}
+        aria-label="Message input"
+        class="mc-well-input block max-h-[220px] w-full resize-none bg-transparent px-3.5 pt-2.5 pb-2 text-[14px] leading-[20px] text-[var(--text-primary)] outline-none placeholder:font-mono placeholder:text-[12px] placeholder:tracking-[0.06em] placeholder:text-[var(--text-muted)] disabled:cursor-not-allowed disabled:opacity-55"
       ></textarea>
 
-      <!-- Bottom toolbar: Model Switcher + Attach + @File + Workflow + Send/Stop -->
-      <div class="flex items-center justify-between gap-2 px-3 pb-2.5 pt-0.5">
+      <!-- Well action strip -->
+      <div
+        class="flex items-center justify-between gap-2 border-t border-[var(--line)] bg-[var(--bg-surface)] px-2.5 py-1.5"
+      >
         <div class="flex items-center gap-1.5">
-          <!-- Model Switcher at bottom -->
+          <!-- Model selector trigger -->
           <div class="relative">
             <button
               type="button"
-              class="flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-xs transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+              class="flex items-center gap-1.5 whitespace-nowrap rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-xs transition-colors duration-100 ease-out hover:border-[var(--border-interactive)]"
               onclick={() => {
                 cockpit.workflowPickerOpen = false;
                 cockpit.modelPickerOpen = !cockpit.modelPickerOpen;
               }}
               title="Switch model (Ctrl+M)"
             >
-              <span class="h-2 w-2 shrink-0 rounded-full prov-dot-{cockpit.activeProvider.accent}"></span>
-              <span class="font-medium text-[var(--text-primary)]">
+              <span class="mc-lamp prov-dot-{cockpit.activeProvider.accent}"></span>
+              <span class="mc-mono text-[11.5px] font-medium text-[var(--text-primary)]">
                 {cockpit.activeModel.display_name}
               </span>
               {#if cockpit.activeModel.supports_reasoning}
                 <span
-                  class="rounded bg-[var(--bg-hover)] px-1.5 py-[1px] text-[0.64rem] capitalize text-[var(--text-secondary)]"
+                  class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-input)] px-1 py-0 text-[9.5px] uppercase text-[var(--text-secondary)]"
                 >
                   {cockpit.activeSession.reasoning_effort}
                 </span>
               {/if}
-              <Icon name="chevron-down" size={12} class="text-[var(--text-muted)]" />
+              <Icon name="chevron-down" size={11} class="text-[var(--text-muted)]" />
             </button>
 
             {#if cockpit.modelPickerOpen}
@@ -274,42 +285,43 @@
           />
           <button
             type="button"
-            class="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            class="rounded-[var(--radius-ctrl)] border border-transparent p-1.5 text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:border-[var(--line)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             onclick={() => fileInputEl?.click()}
             title="Attach"
             aria-label="Attach"
           >
-            <Icon name="paperclip" size={14} />
+            <Icon name="paperclip" size={13} />
           </button>
 
           {#if cockpit.activeSession.mode === 'work' && cockpit.activeWorkspace}
             <button
               type="button"
-              class="rounded-lg px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              class="mc-mono rounded-[var(--radius-ctrl)] border border-transparent px-1.5 py-1 text-xs font-semibold text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:border-[var(--line)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               onclick={() => {
                 draft = draft ? `${draft} @` : '@';
                 textareaEl?.focus();
               }}
               title="Attach workspace file"
+              aria-label="Attach workspace file"
             >
-              <span class="font-mono-code font-semibold">@</span>
+              @
             </button>
 
             <div class="relative">
               <button
                 type="button"
                 disabled={Boolean(blockingWorkflow)}
-                class="flex items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-xs font-medium transition {cockpit.workflowPickerOpen
-                  ? 'border-[var(--accent-blue)] bg-[var(--accent-blue-soft)] text-[var(--accent-blue)]'
-                  : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'} disabled:opacity-45"
+                class="mc-label flex items-center gap-1 whitespace-nowrap rounded-[var(--radius-ctrl)] border px-2 py-1 text-[10px] transition-colors duration-100 ease-out {cockpit.workflowPickerOpen
+                  ? 'border-[var(--accent-cyan-border)] bg-[var(--accent-cyan-soft)] text-[var(--accent-cyan)]'
+                  : 'border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'} disabled:opacity-45"
                 onclick={() => {
                   cockpit.modelPickerOpen = false;
                   cockpit.workflowPickerOpen = !cockpit.workflowPickerOpen;
                 }}
                 title="Start Supervised Skill Chain"
               >
-                <Icon name="layers" size={12} />
-                <span>Chain</span>
+                <Icon name="layers" size={11} />
+                <span>CHAIN</span>
               </button>
 
               {#if cockpit.workflowPickerOpen}
@@ -328,20 +340,20 @@
           {#if isStreaming}
             <button
               type="button"
-              class="flex items-center gap-1.5 rounded-lg bg-[var(--accent-red)] px-3 py-1.5 text-xs font-medium text-white transition hover:opacity-90"
+              class="mc-label flex items-center gap-1.5 rounded-[var(--radius-ctrl)] bg-[var(--btn-danger-bg)] px-3 py-1.5 text-[10.5px] text-[var(--btn-danger-text)] transition-opacity duration-100 ease-out hover:opacity-90"
               onclick={() =>
                 blockingWorkflow
                   ? cockpit.abortWorkflow(blockingWorkflow.id)
                   : cockpit.cancelTurn()}
               title="Stop (Esc)"
             >
-              <Icon name="square" size={11} />
-              <span>Stop</span>
+              <Icon name="square" size={10} />
+              <span>STOP</span>
             </button>
           {:else}
             <button
               type="button"
-              class="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--accent-primary)] text-[var(--text-inverse)] transition hover:bg-[var(--accent-primary-hover)] disabled:opacity-40"
+              class="mc-label flex items-center gap-1.5 rounded-[var(--radius-ctrl)] bg-[var(--btn-primary-bg)] px-3 py-1.5 text-[10.5px] text-[var(--btn-primary-text)] transition-colors duration-100 ease-out hover:bg-[var(--btn-primary-hover)] disabled:opacity-35"
               disabled={Boolean(blockingWorkflow) ||
                 (!draft.trim() && attachments.length === 0) ||
                 Boolean(unsupportedAttachmentWarning)}
@@ -349,41 +361,48 @@
               title="Send"
               aria-label="Send"
             >
-              <Icon name="send" size={15} />
+              <Icon name="send" size={12} />
+              <span>SEND</span>
             </button>
           {/if}
         </div>
       </div>
     </div>
 
-    <!-- Compact numeric status strip (shown once session has turns or warm binding) -->
-    {#if stats.turns > 0 || activeBinding}
-      <div
-        class="tabular-nums mt-2 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-1 text-[0.68rem] text-[var(--text-muted)]"
-        role="status"
-      >
-        <div class="flex items-center gap-2">
-          {#if activeBinding}
-            <span class="flex items-center gap-1.5">
-              <span class="h-1.5 w-1.5 rounded-full bg-[var(--accent-green)]"></span>
-              <span>#{activeBinding.last_synced_msg_seq}</span>
-            </span>
-            <span>·</span>
-          {/if}
-          <span>{stats.turns} {stats.turns === 1 ? 'turn' : 'turns'}</span>
-        </div>
+    <!-- Annunciator-style status row beneath well (model · tokens · state) -->
+    <div
+      class="mc-mono mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-[var(--line)] pt-1.5 text-[10.5px] text-[var(--text-muted)]"
+      role="status"
+    >
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="text-[var(--text-secondary)]">
+          {cockpit.activeProvider.name.toUpperCase()} / {cockpit.activeModel.display_name}
+        </span>
+        <span class="text-[var(--border-strong)]">|</span>
+        {#if activeBinding}
+          <span class="flex items-center gap-1 text-[var(--accent-green)]">
+            <span class="mc-lamp bg-[var(--accent-green)]"></span>
+            <span>SYNC #{activeBinding.last_synced_msg_seq}</span>
+          </span>
+        {:else}
+          <span>UNBOUND</span>
+        {/if}
+      </div>
 
-        <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
+        {#if stats.turns > 0}
+          <span>{stats.turns}T</span>
+          <span class="text-[var(--border-strong)]">|</span>
           <span>
-            {formatTokens(stats.input)} in / {formatTokens(stats.output)} out
+            {formatTokens(stats.input)} IN / {formatTokens(stats.output)} OUT
             {#if stats.cacheRead !== null}
-              / {formatTokens(stats.cacheRead)} cached
+              / {formatTokens(stats.cacheRead)} CACHE
             {/if}
             {#if stats.source === 'estimated'}
-              <span class="ml-0.5 text-[var(--accent-amber)]">~est</span>
+              <span class="ml-0.5 text-[var(--accent-amber-badge)]">~EST</span>
             {/if}
           </span>
-          <span>·</span>
+          <span class="text-[var(--border-strong)]">|</span>
           <span
             class={stats.cacheRate !== null && stats.cacheRate >= 50
               ? 'font-medium text-[var(--accent-green)]'
@@ -391,8 +410,34 @@
           >
             {formatCacheRate(stats.cacheRate)}
           </span>
-        </div>
+        {:else}
+          <span>0T · 0 TOK</span>
+        {/if}
+        <span class="text-[var(--border-strong)]">|</span>
+        <span
+          class="flex items-center gap-1 font-semibold {composerState.tone === 'live' ||
+          composerState.tone === 'cyan'
+            ? 'text-[var(--accent-cyan)]'
+            : composerState.tone === 'amber'
+              ? 'text-[var(--accent-amber-badge)]'
+              : composerState.tone === 'red'
+                ? 'text-[var(--accent-red)]'
+                : 'text-[var(--text-secondary)]'}"
+        >
+          <span
+            class="mc-lamp {composerState.tone === 'live'
+              ? 'mc-lamp-live animate-pulse-dot'
+              : composerState.tone === 'cyan'
+                ? 'bg-[var(--accent-cyan)]'
+                : composerState.tone === 'amber'
+                  ? 'bg-[var(--accent-amber)]'
+                  : composerState.tone === 'red'
+                    ? 'bg-[var(--accent-red)]'
+                    : 'bg-[var(--accent-green)]'}"
+          ></span>
+          <span>{composerState.label}</span>
+        </span>
       </div>
-    {/if}
+    </div>
   </div>
 </footer>

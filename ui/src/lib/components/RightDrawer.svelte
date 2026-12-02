@@ -60,91 +60,96 @@
 </script>
 
 <aside
-  class="flex h-full w-[330px] shrink-0 flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-sidebar)] max-lg:fixed max-lg:right-0 max-lg:top-0 max-lg:z-30 max-lg:shadow-2xl"
+  class="flex h-full w-[340px] shrink-0 flex-col border-l border-[var(--border-strong)] bg-[var(--bg-sidebar)] max-lg:fixed max-lg:right-0 max-lg:top-0 max-lg:z-30"
+  style="box-shadow: var(--shadow-popover);"
   aria-label="Inspector"
 >
-  <div class="flex h-[50px] shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3">
-    <div class="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5">
+  <!-- 44px flush top header bar aligned with Annunciator Strip -->
+  <div class="flex h-11 shrink-0 items-stretch justify-between border-b border-[var(--border-strong)]">
+    <div class="flex flex-1 items-stretch divide-x divide-[var(--line)]">
       <button
         type="button"
-        class="flex items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium transition {cockpit.rightDrawerTab ===
+        class="mc-label flex flex-1 items-center justify-center gap-1.5 border-b-2 text-[10.5px] transition-colors duration-100 ease-out {cockpit.rightDrawerTab ===
         'subagents'
-          ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
-          : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'}"
+          ? 'border-b-[var(--active-rail)] bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+          : 'border-b-transparent text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'}"
         onclick={() => (cockpit.rightDrawerTab = 'subagents')}
       >
-        <Icon name="bot" size={13} />
-        <span>Subagents</span>
+        <Icon name="bot" size={12} />
+        <span>SUBAGENTS</span>
         {#if subagents.length > 0}
-          <span class="tabular-nums text-[0.66rem] text-[var(--accent-blue)]">{subagents.length}</span>
+          <span class="mc-mono text-[10px] text-[var(--accent-cyan)]">{subagents.length}</span>
         {/if}
       </button>
 
       <button
         type="button"
-        class="flex items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium transition {cockpit.rightDrawerTab ===
+        class="mc-label flex flex-1 items-center justify-center gap-1.5 border-b-2 text-[10.5px] transition-colors duration-100 ease-out {cockpit.rightDrawerTab ===
         'memory'
-          ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
-          : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'}"
+          ? 'border-b-[var(--active-rail)] bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+          : 'border-b-transparent text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'}"
         onclick={() => (cockpit.rightDrawerTab = 'memory')}
       >
-        <Icon name="layers" size={13} />
-        <span>Memory</span>
+        <Icon name="layers" size={12} />
+        <span>MEMORY</span>
       </button>
     </div>
 
     <button
       type="button"
-      class="shrink-0 rounded-md p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+      class="flex h-full w-10 shrink-0 items-center justify-center border-l border-[var(--line)] text-[var(--text-muted)] transition-colors duration-100 ease-out hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
       onclick={() => (cockpit.rightDrawerOpen = false)}
       title="Close"
+      aria-label="Close inspector"
     >
-      <Icon name="x" size={15} />
+      <Icon name="x" size={14} />
     </button>
   </div>
 
   <div class="flex-1 overflow-y-auto p-3.5">
     {#if cockpit.rightDrawerTab === 'subagents'}
       {#if subagents.length === 0}
-        <div class="flex h-full items-center justify-center text-xs text-[var(--text-muted)]">
-          No subagents
+        <div
+          class="mc-mono flex h-full items-center justify-center text-[11px] uppercase tracking-[0.06em] text-[var(--text-muted)]"
+        >
+          NO SUBAGENTS
         </div>
       {:else}
-        <div class="mb-3 space-y-1">
+        <div class="mb-3 divide-y divide-[var(--line)] rounded-[var(--radius-panel)] border border-[var(--line)]">
           {#each subagents as sub (sub.id)}
             {@const prov = cockpit.getProvider(sub.target_provider ?? null)}
             {@const mod = cockpit.getModel(sub.target_provider ?? null, sub.target_model ?? null)}
             <button
               type="button"
-              class="flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-left text-xs transition {selectedSub?.id ===
+              class="flex w-full items-center justify-between gap-2 border-l-2 px-2.5 py-2 text-left text-xs transition-colors duration-100 ease-out {selectedSub?.id ===
               sub.id
-                ? 'border-[var(--accent-blue)]/50 bg-[var(--bg-active)]'
-                : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]'}"
+                ? 'border-l-[var(--active-rail)] bg-[var(--bg-elevated)]'
+                : 'border-l-transparent bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]'}"
               onclick={() => (cockpit.selectedSubagentId = sub.id)}
             >
               <div class="min-w-0">
                 <div class="flex items-center gap-1.5">
-                  <span class="h-1.5 w-1.5 rounded-full prov-dot-{prov?.accent ?? 'opencode'}"></span>
-                  <span class="truncate font-medium text-[var(--text-primary)]">
+                  <span class="mc-lamp prov-dot-{prov?.accent ?? 'opencode'}"></span>
+                  <span class="mc-mono truncate text-[11.5px] font-medium text-[var(--text-primary)]">
                     {mod?.display_name ?? shortModelLabel(sub.target_model ?? null)}
                   </span>
                 </div>
-                <div class="mt-0.5 text-[0.66rem] text-[var(--text-muted)]">
+                <div class="mc-mono mt-0.5 text-[10px] uppercase text-[var(--text-muted)]">
                   {sub.target_mode ?? 'readonly'}
                 </div>
               </div>
               <div class="shrink-0 text-right">
                 <span
-                  class="rounded px-1.5 py-[1px] text-[0.62rem] font-medium {sub.status === 'ok'
-                    ? 'bg-[var(--accent-green-soft)] text-[var(--accent-green)]'
+                  class="mc-mono rounded-[var(--radius-ctrl)] border px-1.5 py-0 text-[9.5px] font-semibold uppercase {sub.status === 'ok'
+                    ? 'border-[var(--accent-green-border)] bg-[var(--accent-green-soft)] text-[var(--accent-green)]'
                     : sub.status === 'running'
-                      ? 'bg-[var(--accent-blue-soft)] text-[var(--accent-blue)]'
-                      : 'bg-[var(--accent-red-soft)] text-[var(--accent-red)]'}"
+                      ? 'border-[var(--accent-cyan-border)] bg-[var(--accent-cyan-soft)] text-[var(--accent-cyan)]'
+                      : 'border-[var(--accent-red-border)] bg-[var(--accent-red-soft)] text-[var(--accent-red)]'}"
                 >
                   {sub.status}
                 </span>
                 {#if sub.duration_ms !== null}
-                  <div class="tabular-nums mt-0.5 text-[0.65rem] text-[var(--text-muted)]">
+                  <div class="mc-mono mt-0.5 text-[10px] text-[var(--text-muted)]">
                     {formatDuration(sub.duration_ms)}
                   </div>
                 {/if}
@@ -155,46 +160,66 @@
 
         {#if selectedSub}
           {@const prov = cockpit.getProvider(selectedSub.target_provider ?? null)}
-          <div class="space-y-3 border-t border-[var(--border-subtle)] pt-3">
-            <div class="grid grid-cols-2 gap-1.5 text-[0.7rem]">
-              <div class="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2">
-                <div class="text-[0.62rem] uppercase text-[var(--text-muted)]">Provider</div>
-                <div class="mt-0.5 font-medium text-[var(--text-primary)]">
+          <div class="space-y-3.5 pt-1">
+            <div class="mc-section-bar">
+              <span class="mc-label text-[var(--text-secondary)]">TELEMETRY</span>
+              <span class="mc-mono text-[10.5px] uppercase text-[var(--text-muted)]">
+                {selectedSub.status}
+              </span>
+            </div>
+
+            <!-- 1px hairline-ruled metadata grid -->
+            <div class="grid grid-cols-2 gap-px border border-[var(--line)] bg-[var(--line)] text-[11px]">
+              <div class="bg-[var(--bg-surface)] p-2">
+                <div class="mc-label text-[9.5px] text-[var(--text-muted)]">PROVIDER</div>
+                <div class="mc-mono mt-0.5 font-medium text-[var(--text-primary)]">
                   {prov?.name ?? selectedSub.target_provider ?? '—'}
                 </div>
               </div>
-              <div class="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2">
-                <div class="text-[0.62rem] uppercase text-[var(--text-muted)]">Mode</div>
-                <div class="mt-0.5 font-medium text-[var(--text-primary)]">
+              <div class="bg-[var(--bg-surface)] p-2">
+                <div class="mc-label text-[9.5px] text-[var(--text-muted)]">MODE</div>
+                <div class="mc-mono mt-0.5 uppercase font-medium text-[var(--text-primary)]">
                   {selectedSub.target_mode ?? 'readonly'}
                 </div>
               </div>
               {#if selectedSub.usage}
-                <div class="col-span-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2">
-                  <div class="text-[0.62rem] uppercase text-[var(--text-muted)]">Tokens</div>
-                  <div class="tabular-nums mt-0.5 text-[var(--text-secondary)]">
-                    {formatTokens(selectedSub.usage.input_tokens)} in ·
-                    {formatTokens(selectedSub.usage.output_tokens)} out ·
-                    {formatTokens(selectedSub.usage.cache_read_tokens)} cached
+                <div class="col-span-2 bg-[var(--bg-surface)] p-2">
+                  <div class="mc-label text-[9.5px] text-[var(--text-muted)]">TOKENS</div>
+                  <div class="mc-mono mt-0.5 text-[var(--text-secondary)]">
+                    {formatTokens(selectedSub.usage.input_tokens)} IN ·
+                    {formatTokens(selectedSub.usage.output_tokens)} OUT ·
+                    {formatTokens(selectedSub.usage.cache_read_tokens)} CACHE
                   </div>
                 </div>
               {/if}
             </div>
 
             {#if selectedSub.prompt_text}
-              <div
-                class="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 text-xs leading-relaxed text-[var(--text-secondary)]"
-              >
-                {selectedSub.prompt_text}
+              <div>
+                <div class="mc-section-bar mb-2">
+                  <span class="mc-label text-[var(--text-secondary)]">PROMPT</span>
+                </div>
+                <div
+                  class="rounded-[var(--radius-panel)] border border-[var(--line)] bg-[var(--bg-surface)] p-2.5 text-xs leading-relaxed text-[var(--text-secondary)]"
+                >
+                  {selectedSub.prompt_text}
+                </div>
               </div>
             {/if}
 
-            <div class="md-prose rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 text-xs">
-              {#if selectedSub.result_text}
-                {@html renderMarkdown(selectedSub.result_text)}
-              {:else}
-                <span class="text-[var(--text-muted)]">…</span>
-              {/if}
+            <div>
+              <div class="mc-section-bar mb-2">
+                <span class="mc-label text-[var(--text-secondary)]">OUTPUT</span>
+              </div>
+              <div
+                class="md-prose rounded-[var(--radius-panel)] border border-[var(--line)] bg-[var(--bg-surface)] p-3 text-xs"
+              >
+                {#if selectedSub.result_text}
+                  {@html renderMarkdown(selectedSub.result_text)}
+                {:else}
+                  <span class="mc-mono text-[11px] text-[var(--text-muted)]">…</span>
+                {/if}
+              </div>
             </div>
           </div>
         {/if}
@@ -202,52 +227,57 @@
     {:else}
       {#if cockpit.activeSession.mode === 'chat' || !workspace}
         <div class="flex h-full flex-col items-center justify-center gap-3">
-          <span class="text-xs text-[var(--text-muted)]">Chat mode</span>
+          <span class="mc-mono text-[11px] uppercase tracking-[0.06em] text-[var(--text-muted)]">
+            CHAT MODE — NO WORKSPACE
+          </span>
           <button
             type="button"
-            class="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+            class="mc-label rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[10.5px] text-[var(--text-primary)] transition-colors duration-100 ease-out hover:border-[var(--accent-cyan)] hover:text-[var(--accent-cyan)]"
             onclick={() => cockpit.switchMode('work')}
           >
-            Attach project
+            ATTACH PROJECT
           </button>
         </div>
       {:else}
         <div class="space-y-4">
-          <div class="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
+          <!-- Workspace metadata bay -->
+          <div class="rounded-[var(--radius-panel)] border border-[var(--line)] bg-[var(--bg-surface)] p-3">
             <div class="flex items-center justify-between gap-2">
-              <span class="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
-                <Icon name="folder" size={13} class="text-[var(--accent-blue)]" />
-                {workspace.name}
+              <span class="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--text-primary)]">
+                <Icon name="folder" size={12} class="text-[var(--accent-cyan)]" />
+                <span>{workspace.name}</span>
               </span>
               <span
-                class="flex items-center gap-1 rounded bg-[var(--bg-hover)] px-1.5 py-0.5 text-[0.66rem] text-[var(--text-secondary)]"
+                class="mc-mono flex items-center gap-1 rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-input)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)]"
               >
-                <Icon name="git-branch" size={11} />
-                <span class="font-mono-code">{workspace.branch}</span>
+                <Icon name="git-branch" size={10} />
+                <span>{workspace.branch}</span>
               </span>
             </div>
-            <p class="font-mono-code mt-1.5 break-all text-[0.65rem] leading-snug text-[var(--text-muted)]">
+            <p class="mc-mono mt-1.5 break-all text-[10.5px] leading-snug text-[var(--text-muted)]">
               {workspace.root_path}
             </p>
           </div>
 
-          <div>
-            <div class="mb-2 flex items-center justify-between">
-              <div class="flex items-center gap-1">
+          <!-- NASA 04 printout register for editable workspace docs (memory.md / project.md) -->
+          <div class="surface-printout border border-[#111111]">
+            <div class="h-[2px] w-full bg-[#C92618]" aria-hidden="true"></div>
+            <div class="flex items-stretch justify-between border-b border-[#111111] bg-[var(--bg-surface)]">
+              <div class="flex items-stretch divide-x divide-[var(--line)]">
                 <button
                   type="button"
-                  class="rounded-md px-2 py-1 text-xs font-medium transition {memoryDocTab === 'memory'
-                    ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
-                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'}"
+                  class="mc-mono px-2.5 py-1.5 text-[11px] font-semibold transition-colors duration-100 ease-out {memoryDocTab === 'memory'
+                    ? 'bg-[#111111] text-white'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'}"
                   onclick={() => (memoryDocTab = 'memory')}
                 >
                   memory.md
                 </button>
                 <button
                   type="button"
-                  class="rounded-md px-2 py-1 text-xs font-medium transition {memoryDocTab === 'project'
-                    ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
-                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'}"
+                  class="mc-mono px-2.5 py-1.5 text-[11px] font-semibold transition-colors duration-100 ease-out {memoryDocTab === 'project'
+                    ? 'bg-[#111111] text-white'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'}"
                   onclick={() => (memoryDocTab = 'project')}
                 >
                   project.md
@@ -257,10 +287,10 @@
               {#if isMemoryDirty}
                 <button
                   type="button"
-                  class="rounded-md bg-[var(--accent-blue)] px-2.5 py-1 text-[0.7rem] font-medium text-white hover:opacity-90"
+                  class="mc-label bg-[#C92618] px-2.5 py-1 text-[10px] text-white transition-opacity duration-100 ease-out hover:opacity-90"
                   onclick={saveMemory}
                 >
-                  Save
+                  SAVE
                 </button>
               {/if}
             </div>
@@ -270,17 +300,19 @@
                 bind:value={draftMemory}
                 rows="8"
                 aria-label="memory.md"
-                class="font-mono-code w-full resize-y rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] p-2.5 text-[0.73rem] leading-relaxed text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                class="mc-mono block w-full resize-y bg-white p-2.5 text-[11.5px] leading-relaxed text-[#111111] outline-none"
               ></textarea>
-              <div class="mt-1.5 flex items-center justify-between text-[0.66rem] text-[var(--text-muted)]">
-                <span class="tabular-nums">{formatBytes(memoryBytes)} / 16 KB ({memoryUsagePct}%)</span>
+              <div
+                class="mc-mono flex items-center justify-between border-t border-[var(--line)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[10px] text-[var(--text-muted)]"
+              >
+                <span>{formatBytes(memoryBytes)} / 16 KB ({memoryUsagePct}%)</span>
                 {#if memoryBytes > 0}
                   <button
                     type="button"
-                    class="text-[var(--accent-blue)] hover:underline"
+                    class="font-semibold uppercase text-[#111111] underline underline-offset-2 hover:text-[#C92618]"
                     onclick={compactMemory}
                   >
-                    Compact
+                    COMPACT
                   </button>
                 {/if}
               </div>
@@ -289,25 +321,28 @@
                 bind:value={draftProject}
                 rows="8"
                 aria-label="project.md"
-                class="font-mono-code w-full resize-y rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] p-2.5 text-[0.73rem] leading-relaxed text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                class="mc-mono block w-full resize-y bg-white p-2.5 text-[11.5px] leading-relaxed text-[#111111] outline-none"
               ></textarea>
             {/if}
           </div>
 
           {#if workspace.git_changes.length > 0}
             <div>
-              <div class="mb-1.5 text-[0.65rem] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                Git ({workspace.git_changes.length})
+              <div class="mc-section-bar mb-2">
+                <span class="mc-label text-[var(--text-secondary)]">GIT CHANGES</span>
+                <span class="mc-mono text-[10.5px] text-[var(--text-muted)]">
+                  {workspace.git_changes.length}
+                </span>
               </div>
-              <div class="space-y-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2">
+              <div class="divide-y divide-[var(--line)] rounded-[var(--radius-panel)] border border-[var(--line)] bg-[var(--bg-surface)]">
                 {#each workspace.git_changes as change (change.path)}
-                  <div class="font-mono-code flex items-center gap-2 text-[0.7rem]">
+                  <div class="mc-mono flex items-center gap-2 px-2.5 py-1.5 text-[11px]">
                     <span
                       class="w-4 text-center font-semibold {change.status === 'A'
                         ? 'text-[var(--accent-green)]'
                         : change.status === 'D'
                           ? 'text-[var(--accent-red)]'
-                          : 'text-[var(--accent-amber)]'}"
+                          : 'text-[var(--accent-amber-badge)]'}"
                     >
                       {change.status}
                     </span>
@@ -320,34 +355,35 @@
 
           {#if activeBindings.length > 0}
             <div>
-              <div class="mb-1.5 text-[0.65rem] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                Bindings ({activeBindings.length})
+              <div class="mc-section-bar mb-2">
+                <span class="mc-label text-[var(--text-secondary)]">ACTIVE BINDINGS</span>
+                <span class="mc-mono text-[10.5px] text-[var(--text-muted)]">
+                  {activeBindings.length}
+                </span>
               </div>
-              <div class="space-y-1.5">
+              <div class="divide-y divide-[var(--line)] rounded-[var(--radius-panel)] border border-[var(--line)] bg-[var(--bg-surface)]">
                 {#each activeBindings as binding (binding.id)}
                   {@const prov = cockpit.getProvider(binding.provider_id)}
-                  <div
-                    class="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 text-xs"
-                  >
+                  <div class="p-2.5 text-xs">
                     <div class="flex items-center justify-between gap-2">
                       <div class="flex min-w-0 items-center gap-1.5">
-                        <span class="h-1.5 w-1.5 rounded-full prov-dot-{prov?.accent ?? 'gemini'}"></span>
-                        <span class="truncate font-medium text-[var(--text-primary)]">
+                        <span class="mc-lamp prov-dot-{prov?.accent ?? 'gemini'}"></span>
+                        <span class="mc-mono truncate text-[11.5px] font-medium text-[var(--text-primary)]">
                           {shortModelLabel(binding.model_id)}
                         </span>
                       </div>
                       <button
                         type="button"
-                        class="shrink-0 rounded px-1.5 py-0.5 text-[0.66rem] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent-amber)]"
+                        class="mc-label shrink-0 rounded-[var(--radius-ctrl)] border border-[var(--line)] px-1.5 py-0.5 text-[9.5px] text-[var(--text-muted)] transition-colors duration-100 ease-out hover:border-[var(--accent-amber-border)] hover:text-[var(--accent-amber-badge)]"
                         onclick={() => cockpit.invalidateBinding(binding.id)}
                       >
-                        Reset
+                        RESET
                       </button>
                     </div>
-                    <div class="font-mono-code mt-1 truncate text-[0.65rem] text-[var(--text-muted)]">
+                    <div class="mc-mono mt-1 truncate text-[10.5px] text-[var(--text-muted)]">
                       {binding.provider_session_id}
                     </div>
-                    <div class="tabular-nums mt-1 flex items-center justify-between text-[0.65rem] text-[var(--text-muted)]">
+                    <div class="mc-mono mt-1 flex items-center justify-between text-[10px] text-[var(--text-muted)]">
                       <span>#{binding.last_synced_msg_seq}</span>
                       <span>{formatRelativeTime(binding.last_used_at)}</span>
                     </div>

@@ -10,6 +10,7 @@
   import ProvidersView from '$lib/components/ProvidersView.svelte';
   import SettingsModal from '$lib/components/SettingsModal.svelte';
   import CommandPalette from '$lib/components/CommandPalette.svelte';
+  import Icon from '$lib/components/Icon.svelte';
 
   let composerDraft = $state('');
 
@@ -81,26 +82,31 @@
   <title>Cockpit</title>
 </svelte:head>
 
-<div class="flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-  {#if !cockpit.sidebarCollapsed}
-    <Sidebar />
-  {/if}
+<div class="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+  <!-- Light printout mode single NASA red structural band -->
+  <div class="printout-top-band" aria-hidden="true"></div>
 
-  <main class="flex min-w-0 flex-1 flex-col overflow-hidden">
-    {#if cockpit.activeView === 'chat'}
-      <ChatHeader />
-      <MessageStream />
-      <Composer bind:draft={composerDraft} />
-    {:else if cockpit.activeView === 'usage'}
-      <UsageDashboard />
-    {:else if cockpit.activeView === 'providers'}
-      <ProvidersView />
+  <div class="flex min-h-0 flex-1 overflow-hidden">
+    {#if !cockpit.sidebarCollapsed}
+      <Sidebar />
     {/if}
-  </main>
 
-  {#if cockpit.activeView === 'chat' && cockpit.rightDrawerOpen}
-    <RightDrawer />
-  {/if}
+    <main class="flex min-w-0 flex-1 flex-col overflow-hidden">
+      {#if cockpit.activeView === 'chat'}
+        <ChatHeader />
+        <MessageStream />
+        <Composer bind:draft={composerDraft} />
+      {:else if cockpit.activeView === 'usage'}
+        <UsageDashboard />
+      {:else if cockpit.activeView === 'providers'}
+        <ProvidersView />
+      {/if}
+    </main>
+
+    {#if cockpit.activeView === 'chat' && cockpit.rightDrawerOpen}
+      <RightDrawer />
+    {/if}
+  </div>
 </div>
 
 {#if cockpit.settingsOpen}
@@ -113,20 +119,53 @@
 
 {#if cockpit.toasts.length > 0}
   <div
-    class="pointer-events-none fixed right-4 bottom-4 z-50 flex flex-col gap-2"
+    class="pointer-events-none fixed right-4 bottom-4 z-50 flex flex-col gap-1.5"
     aria-live="polite"
   >
     {#each cockpit.toasts as toast (toast.id)}
       <div
-        class="pointer-events-auto rounded-lg border px-3.5 py-2 text-xs font-medium shadow-lg {toast.tone === 'success'
-          ? 'border-[var(--accent-green)]/40 bg-[var(--bg-elevated)] text-[var(--accent-green)]'
+        class="pointer-events-auto flex items-center gap-2 rounded-[var(--radius-ctrl)] border border-l-2 bg-[var(--bg-elevated)] px-3 py-2 text-xs {toast.tone === 'success'
+          ? 'border-[var(--accent-green-border)] border-l-[var(--accent-green)] text-[var(--text-primary)]'
           : toast.tone === 'warning'
-            ? 'border-[var(--accent-amber)]/40 bg-[var(--bg-elevated)] text-[var(--accent-amber)]'
+            ? 'border-[var(--accent-amber-border)] border-l-[var(--accent-amber)] text-[var(--text-primary)]'
             : toast.tone === 'error'
-              ? 'border-[var(--accent-red)]/40 bg-[var(--bg-elevated)] text-[var(--accent-red)]'
-              : 'border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)]'}"
+              ? 'border-[var(--accent-red-border)] border-l-[var(--accent-red)] text-[var(--text-primary)]'
+              : 'border-[var(--border-strong)] border-l-[var(--accent-cyan)] text-[var(--text-primary)]'}"
+        style="box-shadow: var(--shadow-popover);"
       >
-        {toast.message}
+        <Icon
+          name={toast.tone === 'success'
+            ? 'check'
+            : toast.tone === 'warning' || toast.tone === 'error'
+              ? 'alert'
+              : 'terminal'}
+          size={13}
+          class={toast.tone === 'success'
+            ? 'text-[var(--accent-green)]'
+            : toast.tone === 'warning'
+              ? 'text-[var(--accent-amber-badge)]'
+              : toast.tone === 'error'
+                ? 'text-[var(--accent-red)]'
+                : 'text-[var(--accent-cyan)]'}
+        />
+        <span
+          class="mc-label {toast.tone === 'success'
+            ? 'text-[var(--accent-green)]'
+            : toast.tone === 'warning'
+              ? 'text-[var(--accent-amber-badge)]'
+              : toast.tone === 'error'
+                ? 'text-[var(--accent-red)]'
+                : 'text-[var(--accent-cyan)]'}"
+        >
+          {toast.tone === 'success'
+            ? 'OK'
+            : toast.tone === 'warning'
+              ? 'WARN'
+              : toast.tone === 'error'
+                ? 'FAULT'
+                : 'SYS'}
+        </span>
+        <span class="mc-mono text-[12px] text-[var(--text-primary)]">{toast.message}</span>
       </div>
     {/each}
   </div>

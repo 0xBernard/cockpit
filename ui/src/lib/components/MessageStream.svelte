@@ -59,28 +59,28 @@
 </script>
 
 <section
-  class="relative flex min-h-0 flex-1 flex-col"
+  class="relative flex min-h-0 flex-1 flex-col bg-[var(--bg-canvas)]"
   aria-label="Message stream"
 >
   {#if activeRun}
     <div
-      class="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/85 px-4 py-2 sm:px-7"
+      class="shrink-0 border-b border-[var(--border-strong)] bg-[var(--bg-surface)] px-4 py-1.5 sm:px-7"
       role="region"
       aria-label="Workflow status"
     >
-      <div class="mx-auto flex w-full max-w-[780px] flex-wrap items-center justify-between gap-2">
-        <div class="flex min-w-0 flex-wrap items-center gap-2">
+      <div class="mx-auto flex w-full max-w-[820px] flex-wrap items-center justify-between gap-2">
+        <div class="flex min-w-0 flex-wrap items-center gap-2.5">
           <span
-            class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[0.68rem] font-semibold {activeRun.status ===
+            class="mc-mono inline-flex items-center gap-1.5 rounded-[var(--radius-ctrl)] border px-2 py-0.5 text-[10.5px] font-semibold uppercase tracking-[0.06em] {activeRun.status ===
             'awaiting_decision'
-              ? 'border-[var(--accent-amber)]/40 bg-[var(--accent-amber-soft)] text-[var(--accent-amber)]'
+              ? 'border-[var(--accent-amber-border)] bg-[var(--accent-amber-soft)] text-[var(--accent-amber-badge)]'
               : activeRun.status === 'running'
-                ? 'border-[var(--accent-blue)]/40 bg-[var(--accent-blue-soft)] text-[var(--accent-blue)]'
+                ? 'border-[var(--accent-cyan-border)] bg-[var(--accent-cyan-soft)] text-[var(--accent-cyan)]'
                 : activeRun.status === 'completed'
-                  ? 'border-[var(--accent-green)]/40 bg-[var(--accent-green)]/10 text-[var(--accent-green)]'
+                  ? 'border-[var(--accent-green-border)] bg-[var(--accent-green-soft)] text-[var(--accent-green)]'
                   : activeRun.status === 'interrupted'
-                    ? 'border-[var(--accent-amber)]/40 bg-[var(--bg-elevated)] text-[var(--accent-amber)]'
-                    : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-muted)]'}"
+                    ? 'border-[var(--accent-amber-border)] bg-[var(--bg-elevated)] text-[var(--accent-amber-badge)]'
+                    : 'border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--text-muted)]'}"
           >
             <Icon
               name={activeRun.status === 'awaiting_decision'
@@ -93,8 +93,8 @@
               size={11}
             />
             <span>{activeRun.workflow_title}</span>
-            <span>·</span>
-            <span class="capitalize">{activeRun.status.replace('_', ' ')}</span>
+            <span class="opacity-60">/</span>
+            <span>{activeRun.status.replace('_', ' ')}</span>
           </span>
 
           {#if parsedDefSteps.length > 0}
@@ -108,13 +108,13 @@
                 {@const isDone =
                   activeRun.status === 'completed' || idx < activeRun.current_step_idx}
                 <span
-                  class="rounded px-1.5 py-0.5 text-[0.64rem] font-medium {isCurrent
-                    ? 'bg-[var(--bg-active)] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
+                  class="mc-mono rounded-[var(--radius-ctrl)] border px-1.5 py-0.5 text-[10px] {isCurrent
+                    ? 'border-[var(--accent-cyan-border)] bg-[var(--bg-elevated)] font-semibold text-[var(--text-primary)]'
                     : isDone
-                      ? 'text-[var(--accent-green)]'
-                      : 'text-[var(--text-muted)]'}"
+                      ? 'border-transparent text-[var(--accent-green)]'
+                      : 'border-transparent text-[var(--text-muted)]'}"
                 >
-                  {idx + 1}. {defStep.title}
+                  {String(idx + 1).padStart(2, '0')} {defStep.title}
                 </span>
               {/each}
             </div>
@@ -125,26 +125,26 @@
           {#if activeRun.status === 'interrupted'}
             <button
               type="button"
-              class="flex items-center gap-1 rounded-md bg-[var(--accent-blue)] px-2.5 py-1 text-[0.68rem] font-semibold text-white hover:opacity-90"
+              class="mc-label flex items-center gap-1 rounded-[var(--radius-ctrl)] bg-[var(--btn-primary-bg)] px-2.5 py-1 text-[10px] text-[var(--btn-primary-text)] transition-colors duration-100 ease-out hover:bg-[var(--btn-primary-hover)]"
               onclick={() => cockpit.resumeWorkflow(activeRun.id)}
             >
               <Icon name="refresh" size={11} />
-              <span>Resume</span>
+              <span>RESUME</span>
             </button>
             <button
               type="button"
-              class="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-[0.68rem] text-[var(--text-secondary)] hover:text-[var(--accent-red)]"
+              class="mc-label rounded-[var(--radius-ctrl)] border border-[var(--accent-red-border)] bg-[var(--bg-elevated)] px-2 py-1 text-[10px] text-[var(--accent-red)] transition-colors duration-100 ease-out hover:bg-[var(--accent-red-soft)]"
               onclick={() => cockpit.abortWorkflow(activeRun.id)}
             >
-              Abort
+              ABORT
             </button>
           {:else if activeRun.status === 'running' || activeRun.status === 'awaiting_decision'}
             <button
               type="button"
-              class="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-[0.68rem] font-medium text-[var(--text-secondary)] hover:border-[var(--accent-red)]/40 hover:text-[var(--accent-red)]"
+              class="mc-label rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-elevated)] px-2 py-1 text-[10px] text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:border-[var(--accent-red-border)] hover:text-[var(--accent-red)]"
               onclick={() => cockpit.abortWorkflow(activeRun.id)}
             >
-              Abort
+              ABORT
             </button>
           {/if}
         </div>
@@ -160,46 +160,47 @@
     {#if messages.length === 0 && !awaitingGate}
       <div class="flex h-full items-center justify-center">
         <div class="flex flex-col items-center gap-3 text-center">
-          <div class="inline-flex items-center gap-2 text-sm font-medium text-[var(--text-secondary)]">
-            <span class="h-2 w-2 rounded-full prov-dot-{cockpit.activeProvider.accent}"></span>
-            <span>{cockpit.activeModel.display_name}</span>
-          </div>
-          {#if cockpit.activeSession.mode === 'work' && cockpit.activeWorkspace}
-            <p class="text-[0.78rem] text-[var(--text-secondary)]">
-              {cockpit.activeWorkspace.name}
-            </p>
-          {/if}
-          <p class="text-[0.68rem] text-[var(--text-muted)]">
-            Ctrl K — commands · @ — files (Work) · Ctrl N — new chat
-          </p>
-          <div class="flex flex-wrap items-center justify-center gap-2">
+          <div class="mc-mono flex items-center gap-2 text-[12px] tracking-[0.04em] text-[var(--text-muted)]">
+            <span class="mc-lamp prov-dot-{cockpit.activeProvider.accent}"></span>
+            <span class="uppercase text-[var(--text-secondary)]">{cockpit.activeModel.display_name}</span>
             {#if cockpit.activeSession.mode === 'work' && cockpit.activeWorkspace}
-              <button
-                type="button"
-                class="inline-flex items-center gap-1.5 rounded-full border border-[var(--accent-blue)]/40 bg-[var(--accent-blue-soft)] px-3 py-1 text-xs font-medium text-[var(--accent-blue)] hover:opacity-90"
-                onclick={() => cockpit.openWorkflowLauncher()}
-              >
-                <Icon name="layers" size={12} />
-                <span>Start Supervised Skill Chain</span>
-              </button>
+              <span>·</span>
+              <span class="uppercase">{cockpit.activeWorkspace.name}</span>
             {/if}
-            {#if cockpit.isDesktop}
-              <button
-                type="button"
-                class="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-xs text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-                disabled={cockpit.activeSession.status === 'streaming'}
-                onclick={() => cockpit.runDesktopIpcSmokeTest()}
-              >
-                <Icon name="terminal" size={12} class="text-[var(--accent-green)]" />
-                <span>stream_mock_turn</span>
-              </button>
-            {/if}
+            <span>·</span>
+            <span>STANDBY</span>
           </div>
+
+          {#if (cockpit.activeSession.mode === 'work' && cockpit.activeWorkspace) || cockpit.isDesktop}
+            <div class="flex flex-wrap items-center justify-center gap-2">
+              {#if cockpit.activeSession.mode === 'work' && cockpit.activeWorkspace}
+                <button
+                  type="button"
+                  class="mc-label inline-flex items-center gap-1.5 rounded-[var(--radius-ctrl)] border border-[var(--accent-cyan-border)] bg-[var(--accent-cyan-soft)] px-2.5 py-1 text-[10.5px] text-[var(--accent-cyan)] transition-colors duration-100 ease-out hover:bg-[var(--bg-elevated)]"
+                  onclick={() => cockpit.openWorkflowLauncher()}
+                >
+                  <Icon name="layers" size={11} />
+                  <span>START CHAIN</span>
+                </button>
+              {/if}
+              {#if cockpit.isDesktop}
+                <button
+                  type="button"
+                  class="mc-label inline-flex items-center gap-1.5 rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-surface)] px-2.5 py-1 text-[10.5px] text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                  disabled={cockpit.activeSession.status === 'streaming'}
+                  onclick={() => cockpit.runDesktopIpcSmokeTest()}
+                >
+                  <Icon name="terminal" size={11} class="text-[var(--accent-green)]" />
+                  <span>STREAM_MOCK_TURN</span>
+                </button>
+              {/if}
+            </div>
+          {/if}
         </div>
       </div>
     {:else}
-      <div class="mx-auto w-full max-w-[780px]">
-        <div class="divide-y divide-[var(--border-subtle)]/50">
+      <div class="mx-auto w-full max-w-[820px]">
+        <div class="divide-y divide-[var(--line)]">
           {#each messages as msg, idx (msg.id)}
             <MessageItem
               message={msg}
@@ -220,11 +221,12 @@
   {#if !stickToBottom && messages.length > 0}
     <button
       type="button"
-      class="absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1 text-xs font-medium text-[var(--text-primary)] shadow-lg transition hover:bg-[var(--bg-active)]"
+      class="mc-label absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1 text-[10.5px] text-[var(--text-primary)] transition-colors duration-100 ease-out hover:border-[var(--accent-cyan)] hover:text-[var(--accent-cyan)]"
+      style="box-shadow: var(--shadow-popover);"
       onclick={jumpToLatest}
     >
-      <Icon name="arrow-down" size={12} />
-      <span>Latest</span>
+      <Icon name="arrow-down" size={11} />
+      <span>LATEST</span>
     </button>
   {/if}
 </section>

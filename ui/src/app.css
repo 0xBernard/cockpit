@@ -1,109 +1,203 @@
 @import 'tailwindcss';
 
+/* ============================================================================
+   Cockpit Design System — Mission Control (15) / Moody Futurism (20) / NASA GSM (04)
+   Dark console default · Light NASA printout mode · Local printout register
+   ============================================================================ */
+
 :root,
 :root[data-theme='dark'] {
   color-scheme: dark;
-  --bg-canvas: #0b0d11;
-  --bg-sidebar: #101319;
-  --bg-surface: #141820;
-  --bg-elevated: #191e28;
-  --bg-hover: rgba(255, 255, 255, 0.055);
-  --bg-active: rgba(255, 255, 255, 0.09);
-  --bg-input: #0e1117;
-  --bg-code: #0d1016;
-  --bg-code-header: #141922;
-  --bg-user-bubble: #18202c;
 
-  --border-subtle: rgba(255, 255, 255, 0.075);
-  --border-strong: rgba(255, 255, 255, 0.14);
-  --border-focus: #60a5fa;
+  /* Surfaces (20 deepened toward 15) */
+  --bg-canvas: #0B0D10;
+  --bg-sidebar: #101318;
+  --bg-surface: #14181E;
+  --bg-elevated: #1A1F27;
+  --bg-input: #0E1116;
+  --bg-code: #0D1015;
+  --bg-code-header: #12161D;
+  --bg-hover: rgba(232, 237, 240, 0.045);
+  --bg-active: #1A1F27;
 
-  --text-primary: #eceff4;
-  --text-secondary: #9aa4b4;
-  --text-muted: #687385;
-  --text-inverse: #090b0f;
+  /* Rules & structural lines */
+  --line: #242B34;
+  --border-subtle: #242B34;
+  --border-strong: #34404B;
+  --border-interactive: #526273;
+  --rule-major: #34404B;
+  --border-focus: #22C7E8;
 
-  --accent-primary: #e5e9f0;
-  --accent-primary-hover: #ffffff;
-  --accent-blue: #60a5fa;
-  --accent-blue-soft: rgba(96, 165, 250, 0.14);
-  --accent-green: #34d399;
-  --accent-green-soft: rgba(52, 211, 153, 0.14);
-  --accent-amber: #fbbf24;
-  --accent-amber-soft: rgba(251, 191, 36, 0.14);
-  --accent-red: #f87171;
-  --accent-red-soft: rgba(248, 113, 113, 0.14);
+  /* Text */
+  --text-primary: #E8EDF0;
+  --text-secondary: #9AA7B2;
+  --text-muted: #66727F;
+  --text-inverse: #0B0D10;
 
-  --prov-gemini: #60a5fa;
-  --prov-codex: #34d399;
-  --prov-opencode: #f59e0b;
-  --prov-ollama: #a78bfa;
+  /* Accents — cyan is the ONLY brand accent; semantic states strictly rationed */
+  --accent-cyan: #22C7E8;
+  --accent-cyan-hover: #5FD4F0;
+  --accent-cyan-soft: rgba(34, 199, 232, 0.11);
+  --accent-cyan-border: rgba(34, 199, 232, 0.42);
 
-  --tok-kw: #c084fc;
-  --tok-type: #38bdf8;
-  --tok-string: #86efac;
-  --tok-num: #fbbf24;
-  --tok-comment: #64748b;
-  --tok-add: #4ade80;
-  --tok-del: #f87171;
+  --accent-amber: #D88A32;
+  --accent-amber-badge: #F0B55D;
+  --accent-amber-soft: rgba(216, 138, 50, 0.12);
+  --accent-amber-border: rgba(216, 138, 50, 0.44);
 
-  --shadow-popover: 0 18px 46px -12px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --accent-red: #E07A68;
+  --accent-red-soft: rgba(224, 122, 104, 0.12);
+  --accent-red-border: rgba(224, 122, 104, 0.44);
+
+  --accent-green: #65C18C;
+  --accent-green-soft: rgba(101, 193, 140, 0.12);
+  --accent-green-border: rgba(101, 193, 140, 0.4);
+
+  --accent-nasa-red: #C92618;
+
+  /* Action fills & high-contrast ink pairings */
+  --btn-primary-bg: #22C7E8;
+  --btn-primary-hover: #5FD4F0;
+  --btn-primary-text: #0B0D10;
+  --btn-success-bg: #65C18C;
+  --btn-success-text: #0B0D10;
+  --btn-danger-bg: #C92618;
+  --btn-danger-text: #FFFFFF;
+  --active-rail: #22C7E8;
+
+  /* Provider instrument markers (restrained, no decorative rainbow) */
+  --prov-gemini: #22C7E8;
+  --prov-codex: #65C18C;
+  --prov-opencode: #D88A32;
+  --prov-ollama: #9AA7B2;
+
+  /* Syntax highlighting */
+  --tok-kw: #5FD4F0;
+  --tok-type: #F0B55D;
+  --tok-string: #65C18C;
+  --tok-num: #D88A32;
+  --tok-comment: #66727F;
+  --tok-add: #65C18C;
+  --tok-del: #E07A68;
+
+  /* Typography */
+  --font-sans: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Geometry & elevation */
+  --radius-ctrl: 2px;
+  --radius-panel: 2px;
+  --radius-dialog: 4px;
+  --glow-live: 0 0 8px rgba(34, 199, 232, 0.72);
+  --shadow-popover: 0 16px 48px rgba(0, 0, 0, 0.62);
+  --backdrop-overlay: rgba(5, 7, 10, 0.72);
 }
 
-:root[data-theme='light'] {
+:root[data-theme='light'],
+.surface-printout {
   color-scheme: light;
-  --bg-canvas: #f7f8fa;
-  --bg-sidebar: #eff1f5;
-  --bg-surface: #ffffff;
-  --bg-elevated: #ffffff;
-  --bg-hover: rgba(15, 23, 42, 0.045);
-  --bg-active: rgba(15, 23, 42, 0.085);
-  --bg-input: #ffffff;
-  --bg-code: #f3f5f8;
-  --bg-code-header: #e9edf3;
-  --bg-user-bubble: #e9eff8;
 
-  --border-subtle: rgba(15, 23, 42, 0.085);
-  --border-strong: rgba(15, 23, 42, 0.16);
-  --border-focus: #2563eb;
+  /* NASA GSM 04 printout register: flat ink on matte paper, zero shadows */
+  --bg-canvas: #FFFFFF;
+  --bg-sidebar: #F5F4F1;
+  --bg-surface: #F5F4F1;
+  --bg-elevated: #FFFFFF;
+  --bg-input: #FFFFFF;
+  --bg-code: #F5F4F1;
+  --bg-code-header: #EAE8E2;
+  --bg-hover: #ECEAE3;
+  --bg-active: #E5E2DA;
 
-  --text-primary: #111827;
-  --text-secondary: #4b5563;
-  --text-muted: #6b7280;
-  --text-inverse: #ffffff;
+  --line: #C9C6C0;
+  --border-subtle: #C9C6C0;
+  --border-strong: #8B8580;
+  --border-interactive: #111111;
+  --rule-major: #111111;
+  --border-focus: #111111;
 
-  --accent-primary: #111827;
-  --accent-primary-hover: #1f2937;
-  --accent-blue: #2563eb;
-  --accent-blue-soft: rgba(37, 99, 235, 0.11);
-  --accent-green: #059669;
-  --accent-green-soft: rgba(5, 150, 105, 0.12);
-  --accent-amber: #d97706;
-  --accent-amber-soft: rgba(217, 119, 6, 0.12);
-  --accent-red: #dc2626;
-  --accent-red-soft: rgba(220, 38, 38, 0.12);
+  --text-primary: #111111;
+  --text-secondary: #3F3D39;
+  --text-muted: #63605B;
+  --text-inverse: #FFFFFF;
 
-  --prov-gemini: #2563eb;
-  --prov-codex: #059669;
-  --prov-opencode: #d97706;
-  --prov-ollama: #7c3aed;
+  /* Deep instrument cyan for telemetry; #C92618 reserved for single alert band & destructive actions */
+  --accent-cyan: #0B7285;
+  --accent-cyan-hover: #085A69;
+  --accent-cyan-soft: rgba(11, 114, 133, 0.08);
+  --accent-cyan-border: rgba(11, 114, 133, 0.45);
 
-  --tok-kw: #7c3aed;
-  --tok-type: #0284c7;
-  --tok-string: #15803d;
-  --tok-num: #b45309;
-  --tok-comment: #6b7280;
-  --tok-add: #15803d;
-  --tok-del: #dc2626;
+  --accent-amber: #8A5A00;
+  --accent-amber-badge: #8A5A00;
+  --accent-amber-soft: rgba(138, 90, 0, 0.08);
+  --accent-amber-border: rgba(138, 90, 0, 0.45);
 
-  --shadow-popover: 0 18px 42px -12px rgba(15, 23, 42, 0.18), 0 0 0 1px rgba(15, 23, 42, 0.08);
+  --accent-red: #C92618;
+  --accent-red-soft: rgba(201, 38, 24, 0.08);
+  --accent-red-border: rgba(201, 38, 24, 0.48);
+
+  --accent-green: #176B4D;
+  --accent-green-soft: rgba(23, 107, 77, 0.08);
+  --accent-green-border: rgba(23, 107, 77, 0.45);
+
+  --accent-nasa-red: #C92618;
+
+  --btn-primary-bg: #111111;
+  --btn-primary-hover: #2E2C29;
+  --btn-primary-text: #FFFFFF;
+  --btn-success-bg: #176B4D;
+  --btn-success-text: #FFFFFF;
+  --btn-danger-bg: #C92618;
+  --btn-danger-text: #FFFFFF;
+  --active-rail: #111111;
+
+  --prov-gemini: #0B7285;
+  --prov-codex: #176B4D;
+  --prov-opencode: #8A5A00;
+  --prov-ollama: #63605B;
+
+  --tok-kw: #0B7285;
+  --tok-type: #111111;
+  --tok-string: #176B4D;
+  --tok-num: #8A5A00;
+  --tok-comment: #63605B;
+  --tok-add: #176B4D;
+  --tok-del: #C92618;
+
+  --font-sans: 'Helvetica Neue', Helvetica, 'IBM Plex Sans', Arial, system-ui, sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --radius-ctrl: 0px;
+  --radius-panel: 0px;
+  --radius-dialog: 0px;
+  --glow-live: none;
+  --shadow-popover: none;
+  --backdrop-overlay: rgba(17, 17, 17, 0.35);
 }
 
 :root {
-  font-family: 'Segoe UI Variable', 'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, ui-sans-serif, system-ui, sans-serif;
+  font-family: var(--font-sans);
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
+}
+
+.surface-printout {
+  font-family: var(--font-sans);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+}
+
+/* Single NASA red alert/index band visible in light printout mode */
+.printout-top-band {
+  display: none;
+}
+
+:root[data-theme='light'] .printout-top-band {
+  display: block;
+  height: 2px;
+  width: 100%;
+  flex-shrink: 0;
+  background: var(--accent-nasa-red);
 }
 
 * {
@@ -118,14 +212,60 @@ body {
   overflow: hidden;
   background: var(--bg-canvas);
   color: var(--text-primary);
+  font-size: 14px;
+  line-height: 20px;
 }
 
-.font-mono-code {
-  font-family: 'Cascadia Code', 'JetBrains Mono', Consolas, ui-monospace, SFMono-Regular, Menlo, monospace;
+.font-mono-code,
+.mc-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+/* Structural console utilities (04 + 15 + 20) */
+.mc-label {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  font-variant-numeric: tabular-nums;
+}
+
+.mc-section-bar {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--rule-major);
+}
+
+.mc-metric {
+  font-family: var(--font-mono);
+  font-size: 1.875rem;
+  line-height: 1.1;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+.mc-lamp {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.mc-lamp-live {
+  background: var(--accent-cyan);
+  box-shadow: var(--glow-live);
 }
 
 button {
@@ -135,21 +275,27 @@ button {
 
 button:disabled {
   cursor: default;
-  opacity: 0.45;
+  opacity: 0.42;
 }
 
 button:focus-visible,
 input:focus-visible,
 textarea:focus-visible,
-select:focus-visible {
+select:focus-visible,
+[role='button']:focus-visible {
   outline: 2px solid var(--border-focus);
-  outline-offset: 1px;
+  outline-offset: -1px;
 }
 
-/* Crisp custom scrollbars */
+/* Inputs embedded inside a focus-within bordered well rely on the well's focus border */
+.mc-well-input:focus-visible {
+  outline: none;
+}
+
+/* Rectilinear instrument scrollbars */
 ::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
 }
 
 ::-webkit-scrollbar-track {
@@ -158,23 +304,33 @@ select:focus-visible {
 
 ::-webkit-scrollbar-thumb {
   background: var(--border-strong);
-  border-radius: 999px;
+  border-radius: 0px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
   background: var(--text-muted);
 }
 
-/* Provider accent dots */
+/* Provider indicator dots */
 .prov-dot-gemini { background: var(--prov-gemini); }
 .prov-dot-codex { background: var(--prov-codex); }
 .prov-dot-opencode { background: var(--prov-opencode); }
 .prov-dot-ollama { background: var(--prov-ollama); }
 
-/* Markdown prose styling */
+/* User message inline code override (markdown.ts emits .font-mono-code inside user blocks) */
+.mc-user-body code {
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  border-radius: var(--radius-ctrl);
+  border: 1px solid var(--line);
+  background: var(--bg-code);
+  padding: 0.08em 0.36em;
+}
+
+/* Markdown prose styling (console / technical document register) */
 .md-prose {
-  font-size: 0.925rem;
-  line-height: 1.65;
+  font-size: 14px;
+  line-height: 22px;
   color: var(--text-primary);
   word-break: break-word;
 }
@@ -183,22 +339,33 @@ select:focus-visible {
 .md-prose > :last-child { margin-bottom: 0; }
 
 .md-prose p {
-  margin: 0.65em 0;
+  margin: 0.6em 0;
 }
 
 .md-prose h1,
 .md-prose h2,
 .md-prose h3,
 .md-prose h4 {
-  margin: 1.1em 0 0.45em;
+  margin: 1.15em 0 0.45em;
   font-weight: 600;
-  letter-spacing: -0.015em;
+  letter-spacing: -0.01em;
   color: var(--text-primary);
 }
 
-.md-prose h1 { font-size: 1.25rem; }
-.md-prose h2 { font-size: 1.1rem; }
-.md-prose h3 { font-size: 0.98rem; }
+.md-prose h1 {
+  font-size: 1.25rem;
+  line-height: 1.3;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--line);
+}
+.md-prose h2 {
+  font-size: 1.05rem;
+  line-height: 1.35;
+}
+.md-prose h3 {
+  font-size: 0.94rem;
+  line-height: 1.4;
+}
 
 .md-prose ul,
 .md-prose ol {
@@ -206,7 +373,7 @@ select:focus-visible {
   padding-left: 1.35rem;
 }
 
-.md-prose ul { list-style-type: disc; }
+.md-prose ul { list-style-type: square; }
 .md-prose ol { list-style-type: decimal; }
 
 .md-prose li {
@@ -214,39 +381,39 @@ select:focus-visible {
 }
 
 .md-prose a {
-  color: var(--accent-blue);
+  color: var(--accent-cyan);
   text-decoration: underline;
   text-underline-offset: 2px;
 }
 
 .md-prose blockquote {
   margin: 0.75em 0;
-  padding: 0.35rem 0.85rem;
-  border-left: 2.5px solid var(--border-strong);
+  padding: 0.4rem 0.85rem;
+  border-left: 2px solid var(--accent-cyan);
   color: var(--text-secondary);
-  background: var(--bg-hover);
-  border-radius: 0 6px 6px 0;
+  background: var(--bg-surface);
+  border-radius: 0;
 }
 
 .md-prose hr {
   border: 0;
-  border-top: 1px solid var(--border-subtle);
+  border-top: 1px solid var(--line);
   margin: 1rem 0;
 }
 
 .md-prose code {
-  font-family: 'Cascadia Code', 'JetBrains Mono', Consolas, ui-monospace, monospace;
-  font-size: 0.84em;
-  background: var(--bg-hover);
-  border: 1px solid var(--border-subtle);
-  border-radius: 5px;
-  padding: 0.1em 0.38em;
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  background: var(--bg-surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-ctrl);
+  padding: 0.08em 0.35em;
 }
 
 .md-prose .md-code-block {
   margin: 0.85em 0;
-  border: 1px solid var(--border-subtle);
-  border-radius: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-panel);
   overflow: hidden;
   background: var(--bg-code);
 }
@@ -255,39 +422,50 @@ select:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0.4rem 0.75rem;
+  padding: 0.32rem 0.7rem;
   background: var(--bg-code-header);
-  border-bottom: 1px solid var(--border-subtle);
-  font-size: 0.72rem;
+  border-bottom: 1px solid var(--line);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
 }
 
 .md-prose .md-code-lang {
-  font-family: 'Cascadia Code', 'JetBrains Mono', Consolas, ui-monospace, monospace;
+  font-family: var(--font-mono);
   color: var(--text-muted);
-  text-transform: lowercase;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  font-weight: 600;
 }
 
 .md-prose .md-copy-btn {
-  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  border: 1px solid var(--border-strong);
   background: transparent;
   color: var(--text-secondary);
-  border-radius: 5px;
-  padding: 0.14rem 0.5rem;
-  font-size: 0.7rem;
-  transition: background 0.15s ease, color 0.15s ease;
+  border-radius: var(--radius-ctrl);
+  padding: 0.1rem 0.45rem;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  transition: background 90ms ease-out, color 90ms ease-out, border-color 90ms ease-out;
 }
 
 .md-prose .md-copy-btn:hover {
   background: var(--bg-hover);
+  border-color: var(--border-interactive);
   color: var(--text-primary);
 }
 
 .md-prose pre {
   margin: 0;
-  padding: 0.8rem 0.95rem;
+  padding: 0.75rem 0.9rem;
   overflow-x: auto;
-  font-size: 0.82rem;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
   line-height: 1.55;
+  font-variant-numeric: tabular-nums;
 }
 
 .md-prose pre code {
@@ -300,28 +478,32 @@ select:focus-visible {
 .md-prose .md-table-wrap {
   margin: 0.85em 0;
   overflow-x: auto;
-  border: 1px solid var(--border-subtle);
-  border-radius: 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-panel);
 }
 
 .md-prose table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 0.84rem;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
 }
 
 .md-prose th,
 .md-prose td {
   text-align: left;
-  padding: 0.5rem 0.75rem;
-  border-bottom: 1px solid var(--border-subtle);
+  padding: 0.45rem 0.75rem;
+  border-bottom: 1px solid var(--line);
 }
 
 .md-prose th {
   background: var(--bg-code-header);
+  font-family: var(--font-mono);
   font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
   color: var(--text-secondary);
-  font-size: 0.76rem;
+  font-size: 11px;
 }
 
 .md-prose tr:last-child td {
@@ -336,11 +518,18 @@ select:focus-visible {
 .tok-add { color: var(--tok-add); }
 .tok-del { color: var(--tok-del); }
 
+/* Minimal functional live-lamp cadence; disabled under reduced-motion */
 @keyframes pulse-dot {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.35; transform: scale(0.85); }
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
 }
 
 .animate-pulse-dot {
-  animation: pulse-dot 1.2s ease-in-out infinite;
+  animation: pulse-dot 1.4s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-pulse-dot {
+    animation: none;
+  }
 }

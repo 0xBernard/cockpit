@@ -32,6 +32,17 @@
       : null
   );
 
+  function formatClock(iso: string): string {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.toLocaleTimeString(undefined, {
+      hour12: false,
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit'
+    });
+  }
+
   function toggleTool(id: string) {
     expandedTools = { ...expandedTools, [id]: !expandedTools[id] };
   }
@@ -55,7 +66,7 @@
     try {
       await navigator.clipboard.writeText(decodeURIComponent(raw));
       const original = btn.textContent;
-      btn.textContent = 'Copied';
+      btn.textContent = 'COPIED';
       setTimeout(() => {
         btn.textContent = original ?? 'Copy';
       }, 1400);
@@ -67,107 +78,135 @@
   function subagentSummary(inv: ToolInvocation): string {
     const prov = cockpit.getProvider(inv.target_provider ?? null);
     const mod = cockpit.getModel(inv.target_provider ?? null, inv.target_model ?? null);
-    return `${prov?.name ?? inv.target_provider ?? 'Subagent'} · ${
+    return `${prov?.name ?? inv.target_provider ?? 'Subagent'} / ${
       mod?.display_name ?? shortModelLabel(inv.target_model ?? null)
     }`;
   }
 </script>
 
 {#if message.role === 'handoff'}
-  <!-- Mid-conversation model switch divider (§3 & §11.5) -->
-  <div class="my-5 flex items-center gap-3">
-    <div class="h-px flex-1 bg-[var(--border-subtle)]"></div>
-    <div
-      class="flex flex-wrap items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-[0.7rem] text-[var(--text-secondary)]"
-    >
-      <span class="h-1.5 w-1.5 rounded-full prov-dot-{provider?.accent ?? 'gemini'}"></span>
-      <span class="font-medium text-[var(--text-primary)]">{message.content_md}</span>
-      {#if message.handoff_meta}
-        <span class="text-[var(--text-muted)]">·</span>
-        <span
-          class={message.handoff_meta.reused_binding
-            ? 'text-[var(--accent-green)]'
-            : 'text-[var(--text-muted)]'}
-        >
-          {message.handoff_meta.reused_binding
-            ? `Resumed warm binding (delta from #${message.handoff_meta.synced_from_seq})`
-            : `Fresh binding seeded from #1..#${message.handoff_meta.synced_from_seq}`}
-        </span>
-      {/if}
+  <!-- Mid-conversation model switch hairline rule -->
+  <div class="group py-4">
+    <div class="flex items-center gap-3">
+      <div class="h-px flex-1 bg-[var(--line)]"></div>
+      <div
+        class="mc-mono flex flex-wrap items-center gap-2 rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)]"
+      >
+        <span class="mc-lamp prov-dot-{provider?.accent ?? 'gemini'}"></span>
+        <span class="font-medium text-[var(--text-primary)]">{message.content_md}</span>
+        {#if message.handoff_meta}
+          <span class="text-[var(--text-muted)]">|</span>
+          <span
+            class={message.handoff_meta.reused_binding
+              ? 'text-[var(--accent-green)]'
+              : 'text-[var(--text-muted)]'}
+          >
+            {message.handoff_meta.reused_binding
+              ? `WARM Δ #${message.handoff_meta.synced_from_seq}`
+              : `FRESH #1..#${message.handoff_meta.synced_from_seq}`}
+          </span>
+        {/if}
+      </div>
+      <div class="h-px flex-1 bg-[var(--line)]"></div>
     </div>
-    <div class="h-px flex-1 bg-[var(--border-subtle)]"></div>
   </div>
 {:else if message.role === 'user'}
-  <!-- User message -->
-  <div class="group flex justify-end py-2">
-    <div class="max-w-[82%] space-y-2">
-      {#if message.attachments.length > 0}
-        <div class="flex flex-wrap justify-end gap-1.5">
-          {#each message.attachments as att (att.id)}
-            <span
-              class="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-[0.72rem] text-[var(--text-secondary)]"
-              title={att.path}
-            >
-              <Icon
-                name={att.kind === 'image' ? 'image' : 'file-code'}
-                size={12}
-                class="text-[var(--accent-blue)]"
-              />
-              <span class="font-mono-code">{att.name}</span>
-            </span>
-          {/each}
+  <!-- User message: hairline-bordered block (no bubble) -->
+  <div class="group py-3.5">
+    <div
+      class="rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-surface)]"
+    >
+      <div
+        class="flex items-center justify-between gap-2 border-b border-[var(--line)] px-3.5 py-1.5"
+      >
+        <div class="flex min-w-0 flex-wrap items-center gap-2">
+          <span class="mc-label text-[var(--accent-cyan)]">OPR</span>
+          {#if message.attachments.length > 0}
+            <div class="flex flex-wrap items-center gap-1.5">
+              {#each message.attachments as att (att.id)}
+                <span
+                  class="mc-mono inline-flex items-center gap-1 rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)]"
+                  title={att.path}
+                >
+                  <Icon
+                    name={att.kind === 'image' ? 'image' : 'file-code'}
+                    size={11}
+                    class="text-[var(--accent-cyan)]"
+                  />
+                  <span>{att.name}</span>
+                </span>
+              {/each}
+            </div>
+          {/if}
         </div>
-      {/if}
+        <time
+          datetime={message.created_at}
+          title={message.created_at}
+          class="mc-mono shrink-0 text-[10.5px] text-[var(--text-muted)] opacity-0 transition-opacity duration-100 ease-out group-hover:opacity-100 group-focus-within:opacity-100"
+        >
+          {formatClock(message.created_at)}
+        </time>
+      </div>
 
       <div
-        class="rounded-2xl rounded-tr-sm border border-[var(--border-subtle)] bg-[var(--bg-user-bubble)] px-4 py-2.5 text-[0.92rem] leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap"
+        class="mc-user-body px-3.5 py-2.5 text-[14px] leading-[21px] text-[var(--text-primary)] whitespace-pre-wrap"
       >
         {@html renderUserText(message.content_md)}
       </div>
     </div>
   </div>
 {:else}
-  <!-- Assistant message -->
-  <article class="group py-3">
-    <!-- Provenance header (essential across mid-thread provider switches) -->
-    <div class="mb-2 flex items-center gap-2 text-xs">
-      <span
-        class="h-2 w-2 rounded-full prov-dot-{provider?.accent ?? 'gemini'} {isStreaming
-          ? 'animate-pulse-dot'
-          : ''}"
-      ></span>
-      <span class="font-semibold text-[var(--text-primary)]">
-        {provider?.name ?? message.provider_id ?? 'Assistant'}
-      </span>
-      <span class="text-[var(--text-muted)]">/</span>
-      <span class="font-medium text-[var(--text-secondary)]">
-        {model?.display_name ?? shortModelLabel(message.model_id)}
-      </span>
-      {#if message.reasoning_effort}
+  <!-- Assistant message: plain on canvas -->
+  <article class="group py-4">
+    <!-- Provenance metadata bar -->
+    <div class="mb-2.5 flex items-center justify-between gap-2 border-b border-[var(--line)] pb-1.5">
+      <div class="flex min-w-0 flex-wrap items-center gap-2">
         <span
-          class="rounded bg-[var(--bg-hover)] px-1.5 py-[1px] text-[0.64rem] capitalize text-[var(--text-muted)]"
-        >
-          {message.reasoning_effort}
+          class="mc-lamp {isStreaming
+            ? 'mc-lamp-live animate-pulse-dot'
+            : `prov-dot-${provider?.accent ?? 'gemini'}`}"
+        ></span>
+        <span class="mc-label text-[var(--text-primary)]">
+          {provider?.name ?? message.provider_id ?? 'ASSISTANT'}
         </span>
-      {/if}
-      {#if message.transport_kind}
-        <span class="font-mono-code text-[0.64rem] text-[var(--text-muted)]">
-          {message.transport_kind}
+        <span class="mc-mono text-[11px] text-[var(--text-muted)]">/</span>
+        <span class="mc-mono text-[11.5px] font-medium text-[var(--text-secondary)]">
+          {model?.display_name ?? shortModelLabel(message.model_id)}
         </span>
-      {/if}
+        {#if message.reasoning_effort}
+          <span
+            class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-surface)] px-1.5 py-0 text-[10px] uppercase tracking-[0.06em] text-[var(--text-muted)]"
+          >
+            {message.reasoning_effort}
+          </span>
+        {/if}
+        {#if message.transport_kind}
+          <span class="mc-mono text-[10.5px] text-[var(--text-muted)]">
+            {message.transport_kind}
+          </span>
+        {/if}
+      </div>
+
+      <time
+        datetime={message.created_at}
+        title={message.created_at}
+        class="mc-mono shrink-0 text-[10.5px] text-[var(--text-muted)] opacity-0 transition-opacity duration-100 ease-out group-hover:opacity-100 group-focus-within:opacity-100"
+      >
+        {formatClock(message.created_at)}
+      </time>
     </div>
 
-    <!-- Non-fatal warning banners (TurnEvent::Warning) -->
+    <!-- Non-fatal warning banners -->
     {#if message.warnings.length > 0}
-      <div class="mb-2.5 space-y-1.5">
+      <div class="mb-3 space-y-1.5">
         {#each message.warnings as w, idx (`${w.code}-${idx}`)}
           <div
-            class="flex items-start gap-2 rounded-lg border border-[var(--accent-amber)]/35 bg-[var(--accent-amber-soft)] px-3 py-2 text-xs text-[var(--accent-amber)]"
+            class="flex items-start gap-2 rounded-[var(--radius-ctrl)] border border-[var(--accent-amber-border)] border-l-2 border-l-[var(--accent-amber)] bg-[var(--accent-amber-soft)] px-3 py-2 text-xs text-[var(--accent-amber-badge)]"
           >
-            <Icon name="alert" size={14} class="mt-0.5" />
+            <Icon name="alert" size={13} class="mt-0.5" />
             <div>
-              <span class="font-mono-code font-semibold">{w.code}:</span>
-              <span class="ml-1 text-[var(--text-primary)]">{w.message}</span>
+              <span class="mc-mono font-semibold uppercase">{w.code}:</span>
+              <span class="ml-1.5 text-[var(--text-primary)]">{w.message}</span>
             </div>
           </div>
         {/each}
@@ -176,33 +215,33 @@
 
     <!-- Collapsible Reasoning Block -->
     {#if message.reasoning_md}
-      <div class="mb-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+      <div class="mb-3 rounded-[var(--radius-panel)] border border-[var(--line)] bg-[var(--bg-surface)]">
         <button
           type="button"
-          class="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+          class="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left transition-colors duration-100 ease-out hover:bg-[var(--bg-hover)]"
           onclick={() => (reasoningExpanded = !reasoningExpanded)}
         >
-          <span class="flex items-center gap-1.5">
-            <Icon name="brain" size={13} class="text-[var(--text-muted)]" />
-            <span class="font-medium">
-              {isStreaming && !message.content_md ? 'Thinking…' : 'Reasoning'}
+          <span class="flex items-center gap-2">
+            <Icon name="brain" size={12} class="text-[var(--text-muted)]" />
+            <span class="mc-label text-[var(--text-secondary)]">
+              {isStreaming && !message.content_md ? 'THINKING' : 'REASONING'}
             </span>
             {#if message.reasoning_duration_ms}
-              <span class="tabular-nums text-[0.7rem] text-[var(--text-muted)]">
-                · {formatDuration(message.reasoning_duration_ms)}
+              <span class="mc-mono text-[11px] text-[var(--text-muted)]">
+                {formatDuration(message.reasoning_duration_ms)}
               </span>
             {/if}
           </span>
           <Icon
             name={reasoningExpanded ? 'chevron-down' : 'chevron-right'}
-            size={13}
+            size={12}
             class="text-[var(--text-muted)]"
           />
         </button>
 
         {#if reasoningExpanded}
           <div
-            class="border-t border-[var(--border-subtle)] px-3 py-2.5 text-xs leading-relaxed whitespace-pre-wrap text-[var(--text-secondary)]"
+            class="border-t border-[var(--line)] bg-[var(--bg-code)] px-3 py-2.5 text-[12.5px] leading-relaxed whitespace-pre-wrap text-[var(--text-secondary)]"
           >
             {message.reasoning_md}
           </div>
@@ -210,48 +249,44 @@
       </div>
     {/if}
 
-    <!-- Inline Tool & Subagent Cards (§5) -->
+    <!-- Inline Tool & Subagent Invocations -->
     {#if message.tool_invocations.length > 0}
       <div class="mb-3 space-y-1.5">
         {#each message.tool_invocations as inv (inv.id)}
           {#if inv.is_subagent}
             {@const subProv = cockpit.getProvider(inv.target_provider ?? null)}
             <div
-              class="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] transition hover:border-[var(--accent-blue)]/50"
+              class="rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-surface)]"
             >
               <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
-                <div class="flex min-w-0 items-center gap-2 text-xs">
-                  <span
-                    class="flex h-5 w-5 items-center justify-center rounded-md bg-[var(--accent-blue-soft)] text-[var(--accent-blue)]"
-                  >
-                    <Icon name="bot" size={12} />
-                  </span>
-                  <span class="h-1.5 w-1.5 rounded-full prov-dot-{subProv?.accent ?? 'opencode'}"></span>
-                  <span class="font-medium text-[var(--text-primary)]">
+                <div class="flex min-w-0 flex-wrap items-center gap-2 text-xs">
+                  <Icon name="bot" size={13} class="text-[var(--accent-cyan)]" />
+                  <span class="mc-lamp prov-dot-{subProv?.accent ?? 'opencode'}"></span>
+                  <span class="mc-mono text-[11.5px] font-medium text-[var(--text-primary)]">
                     {subagentSummary(inv)}
                   </span>
                   <span
-                    class="rounded border border-[var(--border-subtle)] px-1.5 py-[1px] text-[0.64rem] text-[var(--text-muted)]"
+                    class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--line)] px-1.5 py-0 text-[10px] uppercase text-[var(--text-muted)]"
                   >
                     {inv.target_mode ?? 'readonly'}
                   </span>
                   <span
-                    class="rounded px-1.5 py-[1px] text-[0.64rem] font-medium {inv.status === 'running'
-                      ? 'bg-[var(--accent-blue-soft)] text-[var(--accent-blue)]'
+                    class="mc-mono rounded-[var(--radius-ctrl)] border px-1.5 py-0 text-[10px] font-semibold uppercase {inv.status === 'running'
+                      ? 'border-[var(--accent-cyan-border)] bg-[var(--accent-cyan-soft)] text-[var(--accent-cyan)]'
                       : inv.status === 'ok'
-                        ? 'bg-[var(--accent-green-soft)] text-[var(--accent-green)]'
-                        : 'bg-[var(--accent-red-soft)] text-[var(--accent-red)]'}"
+                        ? 'border-[var(--accent-green-border)] bg-[var(--accent-green-soft)] text-[var(--accent-green)]'
+                        : 'border-[var(--accent-red-border)] bg-[var(--accent-red-soft)] text-[var(--accent-red)]'}"
                   >
                     {inv.status}
                   </span>
                   {#if inv.duration_ms !== null}
-                    <span class="tabular-nums text-[0.68rem] text-[var(--text-muted)]">
+                    <span class="mc-mono text-[11px] text-[var(--text-muted)]">
                       {formatDuration(inv.duration_ms)}
                     </span>
                   {/if}
                   {#if inv.usage}
-                    <span class="tabular-nums hidden text-[0.68rem] text-[var(--text-muted)] sm:inline">
-                      · {formatTokens(inv.usage.input_tokens)} in / {formatTokens(inv.usage.output_tokens)} out
+                    <span class="mc-mono hidden text-[11px] text-[var(--text-muted)] sm:inline">
+                      {formatTokens(inv.usage.input_tokens)} IN / {formatTokens(inv.usage.output_tokens)} OUT
                     </span>
                   {/if}
                 </div>
@@ -259,26 +294,26 @@
                 <div class="flex items-center gap-1.5">
                   <button
                     type="button"
-                    class="rounded-md px-2 py-1 text-[0.7rem] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    class="mc-label rounded-[var(--radius-ctrl)] border border-[var(--line)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
                     onclick={() => toggleTool(inv.id)}
                   >
-                    {expandedTools[inv.id] ? 'Hide' : 'Preview'}
+                    {expandedTools[inv.id] ? 'HIDE' : 'PREVIEW'}
                   </button>
                   <button
                     type="button"
-                    class="rounded-md bg-[var(--bg-hover)] px-2 py-1 text-[0.7rem] font-medium text-[var(--accent-blue)] hover:bg-[var(--bg-active)]"
+                    class="mc-label rounded-[var(--radius-ctrl)] border border-[var(--accent-cyan-border)] bg-[var(--accent-cyan-soft)] px-2 py-0.5 text-[10px] text-[var(--accent-cyan)] transition-colors duration-100 ease-out hover:bg-[var(--bg-elevated)]"
                     onclick={() => cockpit.inspectSubagent(inv.id)}
                   >
-                    Inspect →
+                    INSPECT →
                   </button>
                 </div>
               </div>
 
               {#if expandedTools[inv.id]}
-                <div class="border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 px-3 py-2.5 text-xs">
+                <div class="border-t border-[var(--line)] bg-[var(--bg-code)] px-3 py-2.5 text-xs">
                   {#if inv.prompt_text}
-                    <p class="mb-2 text-[0.72rem] text-[var(--text-muted)]">
-                      <strong class="text-[var(--text-secondary)]">Task:</strong>
+                    <p class="mb-2 text-[12px] text-[var(--text-muted)]">
+                      <span class="mc-label mr-1.5 text-[var(--text-secondary)]">TASK</span>
                       {inv.prompt_text}
                     </p>
                   {/if}
@@ -287,42 +322,42 @@
                       {@html renderMarkdown(inv.result_text)}
                     </div>
                   {:else}
-                    <p class="text-[var(--text-muted)]">Waiting for subagent result…</p>
+                    <p class="mc-mono text-[11px] text-[var(--text-muted)]">RUNNING…</p>
                   {/if}
                 </div>
               {/if}
             </div>
           {:else}
-            <!-- Standard workspace CLI tool card -->
-            <div class="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+            <!-- Standard CLI tool invocation -->
+            <div class="rounded-[var(--radius-panel)] border border-[var(--line)] bg-[var(--bg-surface)]">
               <button
                 type="button"
-                class="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs hover:bg-[var(--bg-hover)]"
+                class="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs transition-colors duration-100 ease-out hover:bg-[var(--bg-hover)]"
                 onclick={() => toggleTool(inv.id)}
               >
                 <span class="flex min-w-0 items-center gap-2">
                   <Icon name="terminal" size={12} class="text-[var(--text-muted)]" />
-                  <span class="font-mono-code font-medium text-[var(--text-primary)]">
+                  <span class="mc-mono text-[11.5px] font-medium text-[var(--text-primary)]">
                     {inv.tool_name}
                   </span>
                   {#if typeof inv.args_json.path === 'string'}
-                    <span class="font-mono-code truncate text-[0.7rem] text-[var(--text-muted)]">
+                    <span class="mc-mono truncate text-[11px] text-[var(--text-muted)]">
                       {inv.args_json.path}
                     </span>
                   {/if}
                 </span>
-                <span class="flex shrink-0 items-center gap-2 text-[0.68rem]">
+                <span class="mc-mono flex shrink-0 items-center gap-2 text-[10.5px]">
                   <span
-                    class={inv.status === 'ok'
+                    class="uppercase font-semibold {inv.status === 'ok'
                       ? 'text-[var(--accent-green)]'
                       : inv.status === 'running'
-                        ? 'text-[var(--accent-blue)]'
-                        : 'text-[var(--accent-red)]'}
+                        ? 'text-[var(--accent-cyan)]'
+                        : 'text-[var(--accent-red)]'}"
                   >
                     {inv.status}
                   </span>
                   {#if inv.duration_ms !== null}
-                    <span class="tabular-nums text-[var(--text-muted)]">
+                    <span class="text-[var(--text-muted)]">
                       {formatDuration(inv.duration_ms)}
                     </span>
                   {/if}
@@ -336,15 +371,13 @@
 
               {#if expandedTools[inv.id]}
                 <div
-                  class="font-mono-code border-t border-[var(--border-subtle)] bg-[var(--bg-code)] px-3 py-2 text-[0.72rem] text-[var(--text-secondary)]"
+                  class="mc-mono border-t border-[var(--line)] bg-[var(--bg-code)] px-3 py-2 text-[11.5px] text-[var(--text-secondary)]"
                 >
-                  <div class="mb-1 text-[0.66rem] uppercase tracking-wider text-[var(--text-muted)]">
-                    Args
-                  </div>
+                  <div class="mc-label mb-1 text-[10px] text-[var(--text-muted)]">ARGS</div>
                   <pre class="m-0 overflow-x-auto">{JSON.stringify(inv.args_json, null, 2)}</pre>
                   {#if inv.result_text}
-                    <div class="mt-2 mb-1 text-[0.66rem] uppercase tracking-wider text-[var(--text-muted)]">
-                      Output
+                    <div class="mc-label mt-2.5 mb-1 border-t border-[var(--line)] pt-2 text-[10px] text-[var(--text-muted)]">
+                      OUTPUT
                     </div>
                     <pre class="m-0 overflow-x-auto whitespace-pre-wrap">{inv.result_text}</pre>
                   {/if}
@@ -364,54 +397,54 @@
         {@html renderedHtml}
       </div>
     {:else if isStreaming}
-      <div class="flex items-center gap-2 py-1 text-xs text-[var(--text-muted)]">
-        <span class="animate-pulse-dot h-2 w-2 rounded-full bg-[var(--accent-blue)]"></span>
-        <span>Streaming response…</span>
+      <div class="flex items-center gap-2 py-1">
+        <span class="mc-lamp mc-lamp-live animate-pulse-dot"></span>
+        <span class="mc-label text-[var(--accent-cyan)]">STREAMING</span>
       </div>
     {/if}
 
-    <!-- Micro-footer: usage stats + copy (§7) -->
+    <!-- Telemetry micro-footer -->
     {#if !isStreaming && (message.usage || message.content_md)}
       <div
-        class="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[0.7rem] text-[var(--text-muted)]"
+        class="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]"
       >
         <div
-          class="tabular-nums flex flex-wrap items-center gap-2"
+          class="mc-mono flex flex-wrap items-center gap-2"
           title={message.usage ? summarizeUsageTooltip(message.usage) : undefined}
         >
           {#if message.usage}
             {#if message.usage.latency_ms !== null}
               <span>{formatDuration(message.usage.latency_ms)}</span>
-              <span>·</span>
+              <span class="text-[var(--border-strong)]">|</span>
             {/if}
             <span>
-              {formatTokens(message.usage.input_tokens)} in · {formatTokens(message.usage.output_tokens)} out
+              {formatTokens(message.usage.input_tokens)} IN / {formatTokens(message.usage.output_tokens)} OUT
             </span>
             {#if cacheRate !== null}
-              <span>·</span>
-              <span class="text-[var(--accent-green)]">{cacheRate}% cached</span>
+              <span class="text-[var(--border-strong)]">|</span>
+              <span class="text-[var(--accent-green)]">{cacheRate}% CACHED</span>
             {/if}
             {#if message.usage.usage_source !== 'exact'}
               <span
-                class="rounded bg-[var(--bg-hover)] px-1 py-[1px] text-[0.62rem]"
+                class="rounded-[var(--radius-ctrl)] border border-[var(--line)] px-1 py-0 text-[9.5px] uppercase"
               >
-                {message.usage.usage_source === 'estimated' ? '~est' : 'n/a'}
+                {message.usage.usage_source === 'estimated' ? '~EST' : 'N/A'}
               </span>
             {/if}
           {:else if message.stop_reason === 'mock_complete'}
-            <span class="text-[var(--accent-green)]">IPC event channel verified</span>
+            <span class="text-[var(--accent-green)]">IPC OK</span>
           {/if}
         </div>
 
-        <div class="flex items-center gap-1 opacity-70 transition group-hover:opacity-100">
+        <div class="flex items-center gap-1 opacity-0 transition-opacity duration-100 ease-out group-hover:opacity-100 group-focus-within:opacity-100">
           <button
             type="button"
-            class="flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            class="mc-label flex items-center gap-1 rounded-[var(--radius-ctrl)] border border-[var(--line)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             onclick={copyFullMessage}
             title="Copy Markdown"
           >
-            <Icon name={copiedMessage ? 'check' : 'copy'} size={12} />
-            <span>{copiedMessage ? 'Copied' : 'Copy'}</span>
+            <Icon name={copiedMessage ? 'check' : 'copy'} size={11} />
+            <span>{copiedMessage ? 'COPIED' : 'COPY'}</span>
           </button>
         </div>
       </div>
