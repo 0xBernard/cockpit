@@ -326,8 +326,17 @@ pub async fn check_all_provider_quotas_with_config(config: Option<&Config>) -> V
             status: QuotaStatus::Unavailable,
             source: "openai_compat".into(),
             windows: default_windows(),
-            checked_at,
+            checked_at: checked_at.clone(),
             note: Some("No cap on local; cloud limits via HTTP headers".into()),
+        },
+        ProviderQuota {
+            provider_id: "claude".into(),
+            provider_name: "Claude".into(),
+            status: QuotaStatus::Unavailable,
+            source: "claude_cli".into(),
+            windows: default_windows(),
+            checked_at,
+            note: Some("Claude CLI does not expose quota windows locally".into()),
         },
     ]
 }
@@ -372,6 +381,8 @@ mod tests {
                 api_key_file: None,
                 auth_source: None,
                 default_effort: None,
+                permission_mode: None,
+                allowed_tools: Vec::new(),
                 model_catalog: Vec::new(),
             },
         );

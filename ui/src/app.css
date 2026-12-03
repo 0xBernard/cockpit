@@ -38,6 +38,7 @@
   --prov-codex: #34d399;
   --prov-opencode: #f59e0b;
   --prov-ollama: #a78bfa;
+  --prov-claude: #e07a5f;
 
   --tok-kw: #c084fc;
   --tok-type: #38bdf8;
@@ -87,6 +88,7 @@
   --prov-codex: #059669;
   --prov-opencode: #d97706;
   --prov-ollama: #7c3aed;
+  --prov-claude: #c2573a;
 
   --tok-kw: #7c3aed;
   --tok-type: #0284c7;
@@ -170,6 +172,7 @@ select:focus-visible {
 .prov-dot-codex { background: var(--prov-codex); }
 .prov-dot-opencode { background: var(--prov-opencode); }
 .prov-dot-ollama { background: var(--prov-ollama); }
+.prov-dot-claude { background: var(--prov-claude); }
 
 /* Markdown prose styling */
 .md-prose {

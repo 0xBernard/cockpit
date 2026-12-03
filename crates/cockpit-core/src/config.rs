@@ -28,6 +28,10 @@ pub struct ProviderConfig {
     pub auth_source: Option<String>,
     pub default_effort: Option<String>,
     #[serde(default)]
+    pub permission_mode: Option<String>,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    #[serde(default)]
     pub model_catalog: Vec<String>,
 }
 
@@ -52,6 +56,8 @@ impl Config {
                 api_key_file: None,
                 auth_source: None,
                 default_effort: Some("high".into()),
+                permission_mode: None,
+                allowed_tools: Vec::new(),
                 model_catalog: Vec::new(),
             },
         );
@@ -66,6 +72,8 @@ impl Config {
                 api_key_file: None,
                 auth_source: None,
                 default_effort: Some("high".into()),
+                permission_mode: None,
+                allowed_tools: Vec::new(),
                 model_catalog: Vec::new(),
             },
         );
@@ -80,6 +88,8 @@ impl Config {
                 api_key_file: None,
                 auth_source: None,
                 default_effort: Some("medium".into()),
+                permission_mode: None,
+                allowed_tools: Vec::new(),
                 model_catalog: Vec::new(),
             },
         );
@@ -94,6 +104,24 @@ impl Config {
                 api_key_file: None,
                 auth_source: None,
                 default_effort: None,
+                permission_mode: None,
+                allowed_tools: Vec::new(),
+                model_catalog: Vec::new(),
+            },
+        );
+        providers.insert(
+            "claude".into(),
+            ProviderConfig {
+                enabled: false,
+                transport: "claude_cli".into(),
+                binary: Some(PathBuf::from("claude")),
+                base_url: None,
+                api_key_env: None,
+                api_key_file: None,
+                auth_source: None,
+                default_effort: Some("high".into()),
+                permission_mode: None,
+                allowed_tools: Vec::new(),
                 model_catalog: Vec::new(),
             },
         );
@@ -159,10 +187,18 @@ mod tests {
         assert!(defaults.providers["codex"].enabled);
         assert!(defaults.providers["opencode"].enabled);
         assert!(defaults.providers["ollama"].enabled);
+        assert!(!defaults.providers["claude"].enabled);
+        assert_eq!(defaults.providers["claude"].transport, "claude_cli");
         let reg = crate::BackendRegistry::from_config(&defaults);
         assert!(reg.get("gemini").is_some());
         assert!(reg.get("codex").is_some());
         assert!(reg.get("opencode").is_some());
         assert!(reg.get("ollama").is_some());
+        assert!(reg.get("claude").is_none());
+
+        let mut with_claude = defaults.clone();
+        with_claude.providers.get_mut("claude").unwrap().enabled = true;
+        let reg2 = crate::BackendRegistry::from_config(&with_claude);
+        assert!(reg2.get("claude").is_some());
     }
 }

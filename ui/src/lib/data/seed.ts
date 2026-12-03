@@ -241,6 +241,70 @@ export const INITIAL_PROVIDERS: ProviderProfile[] = [
         supports_attachments: false
       }
     ]
+  },
+  {
+    id: 'claude',
+    name: 'Claude',
+    enabled: false,
+    accent: 'claude',
+    transport: 'claude_cli',
+    binary: 'claude',
+    default_effort: 'high',
+    capabilities: {
+      supports_resume: true,
+      supports_streaming: true,
+      supports_native_tools: true,
+      supports_mcp_injection: false,
+      supports_attachments: false,
+      supports_tool_disable: true,
+      supports_readonly_sandbox: true,
+      usage_granularity: 'exact_tokens'
+    },
+    health: {
+      reachable: false,
+      authenticated: null,
+      version: null,
+      message: 'Provider disabled',
+      checked_at: nowIso
+    },
+    models: [
+      {
+        provider_id: 'claude',
+        model_id: 'default',
+        display_name: 'Claude Default',
+        context_window: 200_000,
+        supports_reasoning: true,
+        supports_attachments: false,
+        effort_levels: ['low', 'medium', 'high', 'xhigh']
+      },
+      {
+        provider_id: 'claude',
+        model_id: 'sonnet',
+        display_name: 'Claude Sonnet',
+        context_window: 200_000,
+        supports_reasoning: true,
+        supports_attachments: false,
+        effort_levels: ['low', 'medium', 'high', 'xhigh']
+      },
+      {
+        provider_id: 'claude',
+        model_id: 'opus',
+        display_name: 'Claude Opus',
+        context_window: 200_000,
+        supports_reasoning: true,
+        supports_attachments: false,
+        effort_levels: ['low', 'medium', 'high', 'xhigh']
+      },
+      {
+        provider_id: 'claude',
+        model_id: 'haiku',
+        display_name: 'Claude Haiku',
+        context_window: 200_000,
+        supports_reasoning: true,
+        supports_attachments: false,
+        effort_levels: ['low', 'medium', 'high']
+      }
+    ]
   }
 ];
 

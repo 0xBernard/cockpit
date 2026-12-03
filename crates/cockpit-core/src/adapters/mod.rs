@@ -1,5 +1,6 @@
 pub mod agy;
 pub mod agy_acp;
+pub mod claude;
 pub mod codex;
 pub mod openai_compat;
 pub mod opencode;
@@ -90,6 +91,14 @@ pub fn build_backend_for_config(
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("opencode")),
         ))),
+        "claude_cli" => Some(Arc::new(claude::ClaudeCliAdapter::new(
+            provider_id.to_string(),
+            cfg.binary.clone().unwrap_or_else(|| PathBuf::from("claude")),
+            cfg.default_effort.clone(),
+            cfg.permission_mode.clone(),
+            cfg.allowed_tools.clone(),
+            cfg.model_catalog.clone(),
+        ))),
         "openai_compat" => Some(Arc::new(openai_compat::OpenAiCompatAdapter::new(
             provider_id.to_string(),
             cfg,
@@ -128,6 +137,7 @@ pub fn resolve_binary(configured: &Path) -> Option<PathBuf> {
         if let Ok(profile) = std::env::var("USERPROFILE") {
             let p = PathBuf::from(profile);
             dirs.push(p.join(".local").join("bin"));
+            dirs.push(p.join(".claude").join("local"));
             dirs.push(p.join(".opencode").join("bin"));
         }
         if let Ok(appdata) = std::env::var("APPDATA") {
@@ -153,6 +163,7 @@ pub fn resolve_binary(configured: &Path) -> Option<PathBuf> {
         if let Ok(home) = std::env::var("HOME") {
             let h = PathBuf::from(home);
             dirs.push(h.join(".local").join("bin"));
+            dirs.push(h.join(".claude").join("local"));
             dirs.push(h.join(".opencode").join("bin"));
         }
         dirs.push(PathBuf::from("/opt/node-v22/bin"));

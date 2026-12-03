@@ -95,6 +95,8 @@ fn config(base_url: String) -> ProviderConfig {
         api_key_file: None,
         auth_source: None,
         default_effort: None,
+        permission_mode: None,
+        allowed_tools: Vec::new(),
         model_catalog: Vec::new(),
     }
 }

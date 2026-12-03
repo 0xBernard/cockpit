@@ -44,7 +44,7 @@ export interface ProviderProfile {
   id: string;
   name: string;
   enabled: boolean;
-  accent: 'gemini' | 'codex' | 'opencode' | 'ollama';
+  accent: 'gemini' | 'codex' | 'opencode' | 'ollama' | 'claude';
   transport: string;
   available_transports?: Array<{
     id: string;

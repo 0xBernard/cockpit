@@ -450,6 +450,8 @@ async fn update_provider_config(
                 api_key_file: None,
                 auth_source: None,
                 default_effort: None,
+                permission_mode: None,
+                allowed_tools: Vec::new(),
                 model_catalog: Vec::new(),
             });
         if let Some(en) = patch.enabled {

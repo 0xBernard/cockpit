@@ -1,4 +1,4 @@
-//! Incremental and batch JSONL wire-format normalizers for agy, Codex, and OpenCode CLIs.
+//! Incremental and batch JSONL wire-format normalizers for agy, Codex, OpenCode, and Claude CLIs.
 //! Unknown provider events are ignored; malformed JSON is returned as an error.
 use crate::TurnEvent;
 use serde_json::Value;
@@ -9,6 +9,7 @@ pub enum Cli {
     Agy,
     Codex,
     OpenCode,
+    Claude,
 }
 
 /// Stateful incremental JSONL line parser used by live CLI adapters and fixture tests.
@@ -17,6 +18,9 @@ pub struct StreamParser {
     bound: bool,
     has_text: bool,
     codex_streamed_items: HashSet<String>,
+    claude_msg_streamed_text: bool,
+    claude_msg_streamed_thinking: bool,
+    claude_emitted_tool_ids: HashSet<String>,
 }
 
 impl StreamParser {
@@ -26,6 +30,9 @@ impl StreamParser {
             bound: false,
             has_text: false,
             codex_streamed_items: HashSet::new(),
+            claude_msg_streamed_text: false,
+            claude_msg_streamed_thinking: false,
+            claude_emitted_tool_ids: HashSet::new(),
         }
     }
 
@@ -40,6 +47,7 @@ impl StreamParser {
             Cli::Agy => self.handle_agy(&value, &mut events),
             Cli::Codex => self.handle_codex(&value, &mut events),
             Cli::OpenCode => self.handle_opencode(&value, &mut events),
+            Cli::Claude => self.handle_claude(&value, &mut events),
         }
         Ok(events)
     }
@@ -415,6 +423,267 @@ impl StreamParser {
             _ => {}
         }
     }
+
+    fn handle_claude(&mut self, value: &Value, events: &mut Vec<TurnEvent>) {
+        if !self.bound {
+            if let Some(sid) = value
+                .get("session_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                events.push(TurnEvent::SessionBound {
+                    provider_session_id: sid.into(),
+                });
+                self.bound = true;
+            }
+        }
+
+        let ev_type = value.get("type").and_then(Value::as_str).unwrap_or("");
+        match ev_type {
+            "stream_event" => {
+                let Some(ev) = value.get("event") else {
+                    return;
+                };
+                match ev.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "message_start" => {
+                        self.claude_msg_streamed_text = false;
+                        self.claude_msg_streamed_thinking = false;
+                    }
+                    "content_block_delta" => {
+                        let Some(delta) = ev.get("delta") else {
+                            return;
+                        };
+                        match delta.get("type").and_then(Value::as_str).unwrap_or("") {
+                            "text_delta" => {
+                                if let Some(text) = delta
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    events.push(TurnEvent::TextDelta { text: text.into() });
+                                    self.has_text = true;
+                                    self.claude_msg_streamed_text = true;
+                                }
+                            }
+                            "thinking_delta" => {
+                                if let Some(thinking) = delta
+                                    .get("thinking")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    events.push(TurnEvent::ReasoningDelta {
+                                        text: thinking.into(),
+                                    });
+                                    self.claude_msg_streamed_thinking = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "assistant" => {
+                let Some(blocks) = value
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_array)
+                else {
+                    return;
+                };
+                for block in blocks {
+                    match block.get("type").and_then(Value::as_str).unwrap_or("") {
+                        "text" if !self.claude_msg_streamed_text => {
+                            if let Some(text) = block
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                events.push(TurnEvent::TextDelta { text: text.into() });
+                                self.has_text = true;
+                            }
+                        }
+                        "thinking" if !self.claude_msg_streamed_thinking => {
+                            if let Some(thinking) = block
+                                .get("thinking")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                events.push(TurnEvent::ReasoningDelta {
+                                    text: thinking.into(),
+                                });
+                            }
+                        }
+                        "tool_use" => {
+                            let call_id = block
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            if !call_id.is_empty() && !self.claude_emitted_tool_ids.insert(call_id.clone()) {
+                                continue;
+                            }
+                            let name = block
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool")
+                                .to_string();
+                            let is_subagent =
+                                matches!(name.as_str(), "delegate_subagent" | "Agent" | "Task");
+                            let args_json = block
+                                .get("input")
+                                .cloned()
+                                .unwrap_or_else(|| Value::Object(Default::default()));
+                            events.push(TurnEvent::ToolCallStart {
+                                call_id,
+                                name,
+                                args_json,
+                                is_subagent,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "user" => {
+                self.claude_msg_streamed_text = false;
+                self.claude_msg_streamed_thinking = false;
+                let Some(blocks) = value
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_array)
+                else {
+                    return;
+                };
+                for block in blocks {
+                    if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                        continue;
+                    }
+                    let call_id = block
+                        .get("tool_use_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let output = extract_claude_tool_result(block.get("content"));
+                    let is_error = block
+                        .get("is_error")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    events.push(TurnEvent::ToolCallResult {
+                        call_id,
+                        output,
+                        is_error,
+                        duration_ms: None,
+                    });
+                }
+            }
+            "system" => {
+                if value.get("subtype").and_then(Value::as_str) == Some("permission_denied") {
+                    let tool = value
+                        .get("tool_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool");
+                    let reason = value
+                        .get("message")
+                        .or_else(|| value.get("decision_reason"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("Permission denied");
+                    events.push(TurnEvent::Warning {
+                        code: "permission_denied".into(),
+                        message: format!("{tool}: {reason}"),
+                    });
+                }
+            }
+            "result" => {
+                let is_error = value
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let subtype = value.get("subtype").and_then(Value::as_str);
+                let is_err_subtype = subtype.is_some_and(|s| s.starts_with("error"));
+
+                if !is_error && !is_err_subtype && !self.has_text {
+                    if let Some(text) = value
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        events.push(TurnEvent::TextDelta { text: text.into() });
+                        self.has_text = true;
+                    }
+                }
+
+                if let Some(usage) = value.get("usage").filter(|u| u.is_object()) {
+                    events.push(TurnEvent::UsageReport {
+                        input: usage.get("input_tokens").and_then(Value::as_u64),
+                        output: usage.get("output_tokens").and_then(Value::as_u64),
+                        cache_read: usage
+                            .get("cache_read_input_tokens")
+                            .and_then(Value::as_u64),
+                        cache_write: usage
+                            .get("cache_creation_input_tokens")
+                            .and_then(Value::as_u64),
+                        reasoning: usage
+                            .get("output_tokens_details")
+                            .and_then(|d| d.get("thinking_tokens"))
+                            .and_then(Value::as_u64),
+                        raw_json: Some(usage.clone()),
+                    });
+                }
+
+                if is_error || is_err_subtype {
+                    let code = subtype.unwrap_or("claude_error").to_string();
+                    let message = value
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .or_else(|| {
+                            value.get("errors").and_then(Value::as_array).map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join("; ")
+                            })
+                        })
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| code.clone());
+                    events.push(TurnEvent::TurnError {
+                        code,
+                        message,
+                        retryable: false,
+                    });
+                } else {
+                    let stop_reason = value
+                        .get("stop_reason")
+                        .and_then(Value::as_str)
+                        .or(subtype)
+                        .map(String::from);
+                    events.push(TurnEvent::TurnComplete { stop_reason });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_claude_tool_result(content: Option<&Value>) -> String {
+    let Some(val) = content else {
+        return String::new();
+    };
+    if let Some(s) = val.as_str() {
+        return s.to_string();
+    }
+    if let Some(arr) = val.as_array() {
+        let joined: Vec<&str> = arr
+            .iter()
+            .filter_map(|item| item.get("text").and_then(Value::as_str))
+            .collect();
+        if !joined.is_empty() {
+            return joined.join("\n");
+        }
+    }
+    val.to_string()
 }
 
 /// Normalize a complete captured stdout stream. Agy's final response repeats its
