@@ -1,20 +1,188 @@
 <script lang="ts">
   import { cockpit } from '$lib/stores/cockpit.svelte';
-  import { formatRelativeTime, quickHashHex } from '$lib/utils/format';
+  import type { BillingMode } from '$lib/types/cockpit';
+  import { formatRelativeTime, formatTokens, formatUsd } from '$lib/utils/format';
   import CornerTicks from './CornerTicks.svelte';
   import FigurePlate from './FigurePlate.svelte';
   import Icon from './Icon.svelte';
   import WormWordmark from './WormWordmark.svelte';
 
-  let providersChecksum = $derived(
-    quickHashHex(
-      cockpit.providers
-        .map((p) => `${p.id}:${p.transport}:${p.enabled}:${p.health.reachable}`)
-        .join('|')
-    )
-      .slice(0, 4)
-      .toUpperCase()
-  );
+  interface ProviderPreset {
+    label: string;
+    id: string;
+    name: string;
+    transport: string;
+    billing_mode: BillingMode;
+    base_url: string;
+    api_key_env: string;
+    model_catalog: string;
+  }
+
+  const PRESETS: ProviderPreset[] = [
+    {
+      label: 'OpenRouter',
+      id: 'openrouter',
+      name: 'OpenRouter',
+      transport: 'openai_compat',
+      billing_mode: 'payg',
+      base_url: 'https://openrouter.ai/api/v1',
+      api_key_env: 'OPENROUTER_API_KEY',
+      model_catalog: ''
+    },
+    {
+      label: 'OpenAI',
+      id: 'openai',
+      name: 'OpenAI API',
+      transport: 'openai_compat',
+      billing_mode: 'payg',
+      base_url: 'https://api.openai.com/v1',
+      api_key_env: 'OPENAI_API_KEY',
+      model_catalog: 'gpt-4.1, o4-mini'
+    },
+    {
+      label: 'DeepSeek',
+      id: 'deepseek',
+      name: 'DeepSeek API',
+      transport: 'openai_compat',
+      billing_mode: 'payg',
+      base_url: 'https://api.deepseek.com/v1',
+      api_key_env: 'DEEPSEEK_API_KEY',
+      model_catalog: 'deepseek-chat, deepseek-reasoner'
+    },
+    {
+      label: 'Groq',
+      id: 'groq',
+      name: 'Groq',
+      transport: 'openai_compat',
+      billing_mode: 'payg',
+      base_url: 'https://api.groq.com/openai/v1',
+      api_key_env: 'GROQ_API_KEY',
+      model_catalog: ''
+    },
+    {
+      label: 'Together',
+      id: 'together',
+      name: 'Together AI',
+      transport: 'openai_compat',
+      billing_mode: 'payg',
+      base_url: 'https://api.together.xyz/v1',
+      api_key_env: 'TOGETHER_API_KEY',
+      model_catalog: ''
+    },
+    {
+      label: 'LM Studio',
+      id: 'lmstudio',
+      name: 'LM Studio',
+      transport: 'openai_compat',
+      billing_mode: 'local',
+      base_url: 'http://localhost:1234/v1',
+      api_key_env: '',
+      model_catalog: ''
+    }
+  ];
+
+  let addingProvider = $state(false);
+  let draftName = $state('');
+  let draftId = $state('');
+  let idTouched = $state(false);
+  let draftTransport = $state('openai_compat');
+  let draftBilling = $state<BillingMode>('payg');
+  let draftBaseUrl = $state('');
+  let draftBinary = $state('');
+  let draftApiKeyEnv = $state('');
+  let draftApiKeyFile = $state('');
+  let draftModels = $state('');
+  let draftCredits = $state('');
+  let draftInPrice = $state('');
+  let draftOutPrice = $state('');
+  let savingNew = $state(false);
+
+  function slugify(text: string): string {
+    return text
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+  }
+
+  function applyPreset(preset: ProviderPreset) {
+    draftName = preset.name;
+    draftId = preset.id;
+    idTouched = false;
+    draftTransport = preset.transport;
+    draftBilling = preset.billing_mode;
+    draftBaseUrl = preset.base_url;
+    draftBinary = '';
+    draftApiKeyEnv = preset.api_key_env;
+    draftApiKeyFile = '';
+    draftModels = preset.model_catalog;
+    draftCredits = '';
+    draftInPrice = '';
+    draftOutPrice = '';
+  }
+
+  function resetDraft() {
+    draftName = '';
+    draftId = '';
+    idTouched = false;
+    draftTransport = 'openai_compat';
+    draftBilling = 'payg';
+    draftBaseUrl = '';
+    draftBinary = '';
+    draftApiKeyEnv = '';
+    draftApiKeyFile = '';
+    draftModels = '';
+    draftCredits = '';
+    draftInPrice = '';
+    draftOutPrice = '';
+  }
+
+  function parseOptionalNumber(raw: string): number | null {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const n = Number(trimmed);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  }
+
+  async function submitNewProvider(e: SubmitEvent) {
+    e.preventDefault();
+    if (savingNew) return;
+    const resolvedId = (idTouched ? draftId : slugify(draftName)) || slugify(draftId);
+    if (!resolvedId) {
+      cockpit.pushToast('Enter a provider name or ID.', 'warning');
+      return;
+    }
+    if (draftTransport === 'openai_compat' && !draftBaseUrl.trim()) {
+      cockpit.pushToast('OpenAI-compatible providers require a Base URL.', 'warning');
+      return;
+    }
+    savingNew = true;
+    try {
+      const ok = await cockpit.addProvider({
+        id: resolvedId,
+        name: draftName.trim() || resolvedId,
+        transport: draftTransport,
+        billing_mode: draftBilling,
+        binary: draftTransport === 'openai_compat' ? undefined : draftBinary.trim(),
+        base_url: draftTransport === 'openai_compat' ? draftBaseUrl.trim() : undefined,
+        api_key_env: draftTransport === 'openai_compat' ? draftApiKeyEnv.trim() : undefined,
+        api_key_file: draftTransport === 'openai_compat' ? draftApiKeyFile.trim() : undefined,
+        model_catalog: draftModels
+          .split(',')
+          .map((m) => m.trim())
+          .filter(Boolean),
+        credits_balance_usd: draftBilling === 'payg' ? parseOptionalNumber(draftCredits) : null,
+        input_price_per_mtok: draftBilling === 'payg' ? parseOptionalNumber(draftInPrice) : null,
+        output_price_per_mtok: draftBilling === 'payg' ? parseOptionalNumber(draftOutPrice) : null
+      });
+      if (ok) {
+        resetDraft();
+        addingProvider = false;
+      }
+    } finally {
+      savingNew = false;
+    }
+  }
 </script>
 
 <div class="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
@@ -31,10 +199,10 @@
         >
           <Icon name="panel-left" size={15} />
         </button>
+        <div class="hidden h-full shrink-0 items-center border-r border-[var(--line)] px-3 sm:flex">
+          <WormWordmark width={68} class="text-[var(--nasa-red)]" />
+        </div>
       {/if}
-      <div class="hidden h-full shrink-0 items-center border-r border-[var(--line)] px-3 sm:flex">
-        <WormWordmark width={76} class="text-[var(--nasa-red)]" />
-      </div>
       <div class="flex items-center gap-2 px-4">
         <span class="mc-label text-[var(--text-muted)]">SYSTEM</span>
         <span class="mc-mono text-[11px] text-[var(--text-muted)]">·</span>
@@ -43,7 +211,7 @@
     </div>
 
     <div class="flex shrink-0 items-stretch">
-      <div class="mc-mono hidden h-full items-center gap-1.5 border-l border-[var(--line)] px-3 text-[10.5px] uppercase tracking-[0.04em] text-[var(--text-secondary)] sm:flex">
+      <div class="mc-mono hidden h-full items-center gap-1.5 border-l border-[var(--line)] px-3 text-[11px] uppercase tracking-[0.04em] text-[var(--text-secondary)] sm:flex">
         <span
           class="mc-lamp {cockpit.healthyProviderCount > 0
             ? 'bg-[var(--accent-green)]'
@@ -52,18 +220,35 @@
         <span>ONLINE · {cockpit.healthyProviderCount}/{cockpit.providers.length}</span>
       </div>
 
-      <div class="mc-mono hidden h-full items-center gap-1.5 border-l border-[var(--line)] px-3 text-[10.5px] uppercase text-[var(--text-muted)] md:flex">
-        <span>{cockpit.isDesktop ? 'IPC' : 'WEB'}</span>
-      </div>
+      <button
+        type="button"
+        class="flex h-full items-center gap-1.5 border-l border-[var(--line)] px-3.5 text-[12px] font-medium transition-colors duration-100 ease-out {addingProvider
+          ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)]'
+          : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'}"
+        onclick={() => (addingProvider = !addingProvider)}
+      >
+        <Icon name="plus" size={13} />
+        <span>Add provider</span>
+      </button>
 
       <button
         type="button"
-        class="mc-label flex h-full items-center gap-1.5 border-l border-[var(--line)] px-3.5 text-[10px] text-[var(--text-primary)] transition-colors duration-100 ease-out hover:bg-[var(--bg-hover)]"
+        class="flex h-full items-center gap-1.5 border-l border-[var(--line)] px-3.5 text-[12px] font-medium text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         disabled={cockpit.checkingProviderId !== null}
         onclick={() => cockpit.checkAllProvidersHealth()}
       >
         <Icon name="refresh" size={12} class={cockpit.checkingProviderId !== null ? 'animate-spin' : ''} />
-        <span>CHECK HEALTH</span>
+        <span>Check health</span>
+      </button>
+
+      <button
+        type="button"
+        class="flex h-full items-center justify-center border-l border-[var(--line)] px-3 text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+        title="Back to chat (Esc)"
+        aria-label="Close Providers"
+        onclick={() => (cockpit.activeView = 'chat')}
+      >
+        <Icon name="x" size={15} />
       </button>
     </div>
   </header>
@@ -74,30 +259,271 @@
     <div class="relative z-10 h-full overflow-y-auto px-6 py-6 nasa-manual-pad">
       <!-- 12-col console grid with 24px gutters -->
       <div class="mx-auto grid min-w-0 max-w-[1280px] grid-cols-12 gap-6">
+        {#if addingProvider}
+          <section class="col-span-12 rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-surface)]">
+            <div class="flex items-center justify-between border-b border-[var(--line)] bg-[var(--bg-code-header)] px-4 py-2.5">
+              <div class="flex items-center gap-2">
+                <Icon name="plus" size={13} class="text-[var(--accent-paper)]" />
+                <h2 class="nasa-title text-[14.5px] text-[var(--text-primary)]">
+                  Add alternative provider
+                </h2>
+              </div>
+              <button
+                type="button"
+                class="rounded-[var(--radius-ctrl)] p-1 text-[var(--text-muted)] transition-colors duration-100 ease-out hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                aria-label="Cancel adding provider"
+                onclick={() => (addingProvider = false)}
+              >
+                <Icon name="x" size={13} />
+              </button>
+            </div>
+
+            <form onsubmit={submitNewProvider} class="space-y-4 p-4">
+              <!-- Quick presets -->
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="mc-label mr-1 text-[10.5px] text-[var(--text-muted)]">PRESETS</span>
+                {#each PRESETS as preset (preset.id)}
+                  <button
+                    type="button"
+                    class="rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                    onclick={() => applyPreset(preset)}
+                  >
+                    {preset.label}
+                  </button>
+                {/each}
+              </div>
+
+              <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <div>
+                  <label for="new-prov-name" class="mc-label mb-1 block text-[10.5px] text-[var(--text-muted)]">
+                    Display name
+                  </label>
+                  <input
+                    id="new-prov-name"
+                    type="text"
+                    required
+                    bind:value={draftName}
+                    oninput={() => {
+                      if (!idTouched) draftId = slugify(draftName);
+                    }}
+                    placeholder="OpenRouter"
+                    class="w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                  />
+                </div>
+
+                <div>
+                  <label for="new-prov-id" class="mc-label mb-1 block text-[10.5px] text-[var(--text-muted)]">
+                    Config ID
+                  </label>
+                  <input
+                    id="new-prov-id"
+                    type="text"
+                    required
+                    bind:value={draftId}
+                    oninput={() => (idTouched = true)}
+                    placeholder="openrouter"
+                    class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                  />
+                </div>
+
+                <div>
+                  <label for="new-prov-transport" class="mc-label mb-1 block text-[10.5px] text-[var(--text-muted)]">
+                    Transport
+                  </label>
+                  <select
+                    id="new-prov-transport"
+                    bind:value={draftTransport}
+                    onchange={() => {
+                      if (draftTransport !== 'openai_compat') {
+                        draftBilling = 'subscription';
+                      }
+                    }}
+                    class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                  >
+                    <option value="openai_compat">openai_compat (HTTP API)</option>
+                    <option value="codex_cli">codex_cli</option>
+                    <option value="opencode_cli">opencode_cli</option>
+                    <option value="agy_acp">agy_acp</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label for="new-prov-billing" class="mc-label mb-1 block text-[10.5px] text-[var(--text-muted)]">
+                    Billing model
+                  </label>
+                  <select
+                    id="new-prov-billing"
+                    bind:value={draftBilling}
+                    class="w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                  >
+                    <option value="payg">PAYG (Spend &amp; credits)</option>
+                    <option value="subscription">Subscription (Limits)</option>
+                    <option value="local">Local / Free</option>
+                  </select>
+                </div>
+              </div>
+
+              {#if draftTransport === 'openai_compat'}
+                <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <div>
+                    <label for="new-prov-url" class="mc-label mb-1 block text-[10.5px] text-[var(--text-muted)]">
+                      Base URL
+                    </label>
+                    <input
+                      id="new-prov-url"
+                      type="text"
+                      required
+                      bind:value={draftBaseUrl}
+                      placeholder="https://openrouter.ai/api/v1"
+                      class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                    />
+                  </div>
+                  <div>
+                    <label for="new-prov-env" class="mc-label mb-1 block text-[10.5px] text-[var(--text-muted)]">
+                      API key env var
+                    </label>
+                    <input
+                      id="new-prov-env"
+                      type="text"
+                      bind:value={draftApiKeyEnv}
+                      placeholder="OPENROUTER_API_KEY"
+                      class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                    />
+                  </div>
+                  <div>
+                    <label for="new-prov-file" class="mc-label mb-1 block text-[10.5px] text-[var(--text-muted)]">
+                      API key file (optional)
+                    </label>
+                    <input
+                      id="new-prov-file"
+                      type="text"
+                      bind:value={draftApiKeyFile}
+                      placeholder="C:\Users\...\openrouter.key"
+                      class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                    />
+                  </div>
+                </div>
+              {:else}
+                <div>
+                  <label for="new-prov-bin" class="mc-label mb-1 block text-[10.5px] text-[var(--text-muted)]">
+                    CLI binary
+                  </label>
+                  <input
+                    id="new-prov-bin"
+                    type="text"
+                    bind:value={draftBinary}
+                    placeholder="codex"
+                    class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                  />
+                </div>
+              {/if}
+
+              <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <div class={draftBilling === 'payg' ? 'lg:col-span-1' : 'sm:col-span-2 lg:col-span-4'}>
+                  <label for="new-prov-models" class="mc-label mb-1 block text-[10.5px] text-[var(--text-muted)]">
+                    Fallback models (comma-separated)
+                  </label>
+                  <input
+                    id="new-prov-models"
+                    type="text"
+                    bind:value={draftModels}
+                    placeholder="Auto-fetched via /models if empty"
+                    class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                  />
+                </div>
+
+                {#if draftBilling === 'payg'}
+                  <div>
+                    <label for="new-prov-credits" class="mc-label mb-1 block text-[10.5px] text-[var(--text-muted)]">
+                      Credits balance ($ USD)
+                    </label>
+                    <input
+                      id="new-prov-credits"
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      bind:value={draftCredits}
+                      placeholder="25.00"
+                      class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                    />
+                  </div>
+                  <div>
+                    <label for="new-prov-in-price" class="mc-label mb-1 block text-[10.5px] text-[var(--text-muted)]">
+                      Input $/1M tok
+                    </label>
+                    <input
+                      id="new-prov-in-price"
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      bind:value={draftInPrice}
+                      placeholder="3.00"
+                      class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                    />
+                  </div>
+                  <div>
+                    <label for="new-prov-out-price" class="mc-label mb-1 block text-[10.5px] text-[var(--text-muted)]">
+                      Output $/1M tok
+                    </label>
+                    <input
+                      id="new-prov-out-price"
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      bind:value={draftOutPrice}
+                      placeholder="15.00"
+                      class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                    />
+                  </div>
+                {/if}
+              </div>
+
+              <div class="flex items-center justify-end gap-2 border-t border-[var(--line)] pt-3">
+                <button
+                  type="button"
+                  class="rounded-[var(--radius-ctrl)] border border-[var(--line)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  onclick={() => {
+                    resetDraft();
+                    addingProvider = false;
+                  }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingNew || !draftName.trim()}
+                  class="flex items-center gap-1.5 rounded-[var(--radius-ctrl)] bg-[var(--btn-primary-bg)] px-3.5 py-1.5 text-[12px] font-semibold text-[var(--btn-primary-text)] transition-colors duration-100 ease-out hover:bg-[var(--btn-primary-hover)] disabled:opacity-40"
+                >
+                  <Icon name="plus" size={12} />
+                  <span>{savingNew ? 'Saving…' : 'Add provider'}</span>
+                </button>
+              </div>
+            </form>
+          </section>
+        {/if}
+
         <div class="col-span-12">
           <FigurePlate
-            fig="FIG. 01"
-            title="REGISTERED PROVIDERS"
-            meta={`${cockpit.healthyProviderCount}/${cockpit.providers.length} REACHABLE`}
-            code="CKPT-003/01"
+            title="Registered providers"
+            meta={`${cockpit.healthyProviderCount}/${cockpit.providers.length} reachable`}
             class="bg-[var(--bg-canvas)] px-2"
           />
         </div>
 
-        {#each cockpit.providers as provider, idx (provider.id)}
+        {#each cockpit.providers as provider (provider.id)}
           {@const checking = cockpit.checkingProviderId === provider.id}
-          {@const subCode = `CKPT-003/01${String.fromCharCode(65 + idx)}`}
+          {@const billing = cockpit.getProviderUsageSummary(provider.id)}
           <section
             class="col-span-12 flex min-w-0 flex-col justify-between rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-surface)] lg:col-span-6"
           >
             <div>
-              <!-- Figure-plate console bay header -->
+              <!-- Provider bay header -->
               <div
                 class="flex items-center justify-between gap-3 border-b border-[var(--line)] bg-[var(--bg-code-header)] px-4 py-2.5"
               >
                 <div class="flex min-w-0 items-center gap-2.5">
                   <span class="mc-lamp prov-dot-{provider.accent}"></span>
-                  <h3 class="nasa-title text-[15.5px] text-[var(--text-primary)]">
+                  <h3 class="nasa-title truncate text-[15.5px] text-[var(--text-primary)]">
                     {provider.name}
                   </h3>
                   <span
@@ -107,8 +533,7 @@
                   </span>
                 </div>
 
-                <div class="flex shrink-0 items-center gap-2">
-                  <span class="mc-mono hidden text-[9.5px] text-[var(--text-muted)] sm:inline">{subCode}</span>
+                <div class="flex shrink-0 items-center gap-1.5">
                   <span
                     class="mc-mono inline-flex shrink-0 items-center gap-1.5 rounded-[var(--radius-ctrl)] border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.06em] {!provider.enabled
                       ? 'border-[var(--accent-amber-border)] bg-[var(--accent-amber-soft)] text-[var(--accent-amber-badge)]'
@@ -127,10 +552,22 @@
                       {!provider.enabled ? 'DISABLED' : provider.health.reachable ? 'ONLINE' : 'OFFLINE'}
                     </span>
                   </span>
+
+                  {#if !provider.is_builtin}
+                    <button
+                      type="button"
+                      class="rounded-[var(--radius-ctrl)] border border-transparent p-1 text-[var(--text-muted)] transition-colors duration-100 ease-out hover:border-[var(--accent-red-border)] hover:bg-[var(--accent-red-soft)] hover:text-[var(--accent-red)]"
+                      title="Remove provider"
+                      aria-label="Remove {provider.name}"
+                      onclick={() => cockpit.removeProvider(provider.id)}
+                    >
+                      <Icon name="trash" size={12} />
+                    </button>
+                  {/if}
                 </div>
               </div>
 
-              <!-- Spec callout freshness & diagnostics strip -->
+              <!-- Diagnostics & live PAYG / usage readout -->
               <div class="border-b border-[var(--line)] px-4 py-2">
                 <div class="mc-mono flex flex-wrap items-center justify-between gap-2 text-[10.5px] uppercase tracking-[0.04em] text-[var(--text-muted)]">
                   <span>{provider.health.version ?? 'VERSION —'}</span>
@@ -174,7 +611,7 @@
                   </div>
                 {/if}
 
-                {#if provider.binary !== undefined}
+                {#if provider.binary !== undefined && provider.transport !== 'openai_compat'}
                   <div>
                     <label
                       for="binary-{provider.id}"
@@ -193,9 +630,9 @@
                   </div>
                 {/if}
 
-                {#if provider.base_url !== undefined}
+                {#if provider.transport === 'openai_compat' || provider.base_url !== undefined}
                   <div class="grid min-w-0 grid-cols-2 gap-3">
-                    <div class="min-w-0">
+                    <div class="col-span-2 min-w-0 sm:col-span-1">
                       <label
                         for="url-{provider.id}"
                         class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]"
@@ -205,11 +642,32 @@
                       <input
                         id="url-{provider.id}"
                         type="text"
-                        value={provider.base_url}
+                        value={provider.base_url ?? ''}
                         onchange={(e) =>
                           cockpit.updateProviderConfig(provider.id, { base_url: e.currentTarget.value })}
                         class="mc-mono min-w-0 w-full truncate rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
                       />
+                    </div>
+                    <div class="col-span-2 min-w-0 sm:col-span-1">
+                      <label
+                        for="billing-{provider.id}"
+                        class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]"
+                      >
+                        BILLING
+                      </label>
+                      <select
+                        id="billing-{provider.id}"
+                        value={provider.billing_mode}
+                        onchange={(e) =>
+                          cockpit.updateProviderConfig(provider.id, {
+                            billing_mode: e.currentTarget.value as BillingMode
+                          })}
+                        class="w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                      >
+                        <option value="payg">PAYG (Spend &amp; credits)</option>
+                        <option value="local">Local / Free</option>
+                        <option value="subscription">Subscription (Limits)</option>
+                      </select>
                     </div>
                     <div class="min-w-0">
                       <label
@@ -222,10 +680,104 @@
                         id="env-{provider.id}"
                         type="text"
                         value={provider.api_key_env ?? ''}
+                        placeholder="ENV_VAR_NAME"
                         onchange={(e) =>
                           cockpit.updateProviderConfig(provider.id, { api_key_env: e.currentTarget.value })}
                         class="mc-mono min-w-0 w-full truncate rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
                       />
+                    </div>
+                    <div class="min-w-0">
+                      <label
+                        for="file-{provider.id}"
+                        class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]"
+                      >
+                        API KEY FILE
+                      </label>
+                      <input
+                        id="file-{provider.id}"
+                        type="text"
+                        value={provider.api_key_file ?? ''}
+                        placeholder="/abs/path/to/key"
+                        onchange={(e) =>
+                          cockpit.updateProviderConfig(provider.id, { api_key_file: e.currentTarget.value })}
+                        class="mc-mono min-w-0 w-full truncate rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                      />
+                    </div>
+                  </div>
+                {/if}
+
+                {#if provider.billing_mode === 'payg'}
+                  <div class="rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-input)] p-2.5 space-y-2">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <span class="mc-label text-[10px] text-[var(--text-secondary)]">
+                        PAYG SPEND &amp; CREDITS
+                      </span>
+                      <span class="mc-mono text-[11px] text-[var(--text-primary)]">
+                        Spent {formatUsd(billing.spendUsd)}
+                        {#if billing.creditsRemainingUsd !== null}
+                          <span class="text-[var(--text-muted)]"> · </span>
+                          <span class="text-[var(--accent-green)]">{formatUsd(billing.creditsRemainingUsd)} left</span>
+                        {/if}
+                        {#if billing.isLiveCredits}
+                          <span class="ml-1 text-[10px] text-[var(--text-muted)]">(live)</span>
+                        {/if}
+                      </span>
+                    </div>
+                    <div class="grid grid-cols-3 gap-2">
+                      <div>
+                        <label for="credits-{provider.id}" class="mc-mono mb-0.5 block text-[9.5px] uppercase text-[var(--text-muted)]">
+                          Credits ($)
+                        </label>
+                        <input
+                          id="credits-{provider.id}"
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          value={provider.credits_balance_usd ?? ''}
+                          placeholder="Auto / set"
+                          onchange={(e) =>
+                            cockpit.updateProviderConfig(provider.id, {
+                              credits_balance_usd: parseOptionalNumber(e.currentTarget.value)
+                            })}
+                          class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                        />
+                      </div>
+                      <div>
+                        <label for="in-rate-{provider.id}" class="mc-mono mb-0.5 block text-[9.5px] uppercase text-[var(--text-muted)]">
+                          In $/1M
+                        </label>
+                        <input
+                          id="in-rate-{provider.id}"
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          value={provider.input_price_per_mtok ?? ''}
+                          placeholder="0.00"
+                          onchange={(e) =>
+                            cockpit.updateProviderConfig(provider.id, {
+                              input_price_per_mtok: parseOptionalNumber(e.currentTarget.value)
+                            })}
+                          class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                        />
+                      </div>
+                      <div>
+                        <label for="out-rate-{provider.id}" class="mc-mono mb-0.5 block text-[9.5px] uppercase text-[var(--text-muted)]">
+                          Out $/1M
+                        </label>
+                        <input
+                          id="out-rate-{provider.id}"
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          value={provider.output_price_per_mtok ?? ''}
+                          placeholder="0.00"
+                          onchange={(e) =>
+                            cockpit.updateProviderConfig(provider.id, {
+                              output_price_per_mtok: parseOptionalNumber(e.currentTarget.value)
+                            })}
+                          class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                        />
+                      </div>
                     </div>
                   </div>
                 {/if}
@@ -256,28 +808,33 @@
             <div class="flex items-center justify-between border-t border-[var(--line)] bg-[var(--bg-code-header)]/50 px-4 py-2">
               <span class="mc-mono text-[10.5px] uppercase tracking-[0.04em] text-[var(--text-muted)]">
                 {provider.models.length} {provider.models.length === 1 ? 'MODEL' : 'MODELS'} · {provider.id.toUpperCase()}
+                {#if billing.turns > 0}
+                  · {billing.turns}T ({formatTokens(billing.totalTokens)})
+                {/if}
               </span>
-              <button
-                type="button"
-                class="mc-label flex items-center gap-1.5 rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[10px] text-[var(--text-primary)] transition-colors duration-100 ease-out hover:border-[var(--border-interactive)] hover:bg-[var(--bg-hover)]"
-                disabled={checking || !provider.enabled}
-                onclick={() => cockpit.checkProviderHealth(provider.id)}
-              >
-                <Icon name="refresh" size={11} class={checking ? 'animate-spin' : ''} />
-                <span>{!provider.enabled ? 'PAUSED' : checking ? 'CHECKING…' : 'CHECK'}</span>
-              </button>
+              <div class="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  class="rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-input)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                  onclick={() =>
+                    cockpit.updateProviderConfig(provider.id, { enabled: !provider.enabled })}
+                >
+                  {provider.enabled ? 'Disable' : 'Enable'}
+                </button>
+                <button
+                  type="button"
+                  class="flex items-center gap-1.5 rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] transition-colors duration-100 ease-out hover:border-[var(--border-interactive)] hover:bg-[var(--bg-hover)]"
+                  disabled={checking || !provider.enabled}
+                  onclick={() => cockpit.checkProviderHealth(provider.id)}
+                >
+                  <Icon name="refresh" size={11} class={checking ? 'animate-spin' : ''} />
+                  <span>{!provider.enabled ? 'Paused' : checking ? 'Checking…' : 'Check'}</span>
+                </button>
+              </div>
             </div>
           </section>
         {/each}
       </div>
     </div>
   </div>
-
-  <!-- Bottom checksum / folio footer -->
-  <footer
-    class="mc-mono flex shrink-0 items-center justify-between border-t border-[var(--border-strong)] bg-[var(--bg-sidebar)] px-6 py-1.5 text-[10px] uppercase tracking-[0.06em] text-[var(--text-muted)]"
-  >
-    <span>DWG NO. CKPT-003 · REV C · {cockpit.providers.length} PROVIDERS</span>
-    <span class="text-[var(--text-secondary)]">FOLIO 003 · CKSM {providersChecksum}</span>
-  </footer>
 </div>

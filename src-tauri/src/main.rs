@@ -1,12 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use cockpit_core::{
-    config::{Config, ProviderConfig},
+    config::{is_builtin_provider, Config, ProviderConfig},
     store::{MessageRecord, SessionRecord, UsageEventRecord, WorkflowRunRecord, WorkspaceRecord},
     workflow::default_workflows_dir,
-    Attachment, BackendHealth, BackendRegistry, CockpitDb, GateDecision, Mode, ModelSpec,
-    PipelineRunner, ProviderQuota, SkillSummary, StartWorkflowRequest, TurnEvent,
-    TurnEventEnvelope, TurnExecutor, TurnInput, WorkflowEvent, WorkflowEventSink, WorkflowSummary,
+    ApprovalPolicy, Attachment, BackendHealth, BackendRegistry, CockpitDb, GateDecision,
+    InstructionDoc, Mode, ModelSpec, PipelineRunner, ProviderQuota, SkillSummary,
+    StartWorkflowRequest, TurnEvent, TurnEventEnvelope, TurnExecutor, TurnInput, WorkflowEvent,
+    WorkflowEventSink, WorkflowSummary, WorkspaceSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -17,6 +18,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 struct AppState {
     db: Arc<CockpitDb>,
+    home_dir: PathBuf,
     config_path: PathBuf,
     config: Arc<RwLock<Config>>,
     registry: Arc<RwLock<BackendRegistry>>,
@@ -41,12 +43,20 @@ impl WorkflowEventSink for TauriWorkflowEventSink {
 #[derive(Clone, Debug, Serialize)]
 struct ProviderBootstrap {
     id: String,
+    display_name: String,
     enabled: bool,
+    is_builtin: bool,
     transport: String,
+    billing_mode: String,
     binary: Option<String>,
     base_url: Option<String>,
     api_key_env: Option<String>,
+    api_key_file: Option<String>,
     default_effort: Option<String>,
+    model_catalog: Vec<String>,
+    credits_balance_usd: Option<f64>,
+    input_price_per_mtok: Option<f64>,
+    output_price_per_mtok: Option<f64>,
     health: BackendHealth,
     models: Vec<ModelSpec>,
 }
@@ -77,6 +87,8 @@ struct SendTurnArgs {
     provider_id: String,
     model_id: String,
     mode: Mode,
+    #[serde(default)]
+    approval_policy: ApprovalPolicy,
     user_text: String,
     reasoning_effort: Option<String>,
     attachments: Option<Vec<Attachment>>,
@@ -98,12 +110,19 @@ struct StartWorkflowArgs {
 
 #[derive(Clone, Debug, Deserialize)]
 struct ProviderConfigPatch {
+    display_name: Option<String>,
     enabled: Option<bool>,
     transport: Option<String>,
+    billing_mode: Option<String>,
     binary: Option<String>,
     base_url: Option<String>,
     api_key_env: Option<String>,
+    api_key_file: Option<String>,
     default_effort: Option<String>,
+    model_catalog: Option<Vec<String>>,
+    credits_balance_usd: Option<f64>,
+    input_price_per_mtok: Option<f64>,
+    output_price_per_mtok: Option<f64>,
 }
 
 #[tauri::command]
@@ -112,7 +131,8 @@ async fn bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapPayload,
     let sessions = state.db.list_sessions().map_err(|e| e.to_string())?;
     let usage_events = state.db.list_usage_events().map_err(|e| e.to_string())?;
 
-    let cfg = state.config.read().unwrap().clone();
+    let cfg_snapshot = state.config.read().unwrap().clone();
+    let cfg = cfg_snapshot.clone();
     let backends: Vec<(
         String,
         ProviderConfig,
@@ -163,20 +183,31 @@ async fn bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapPayload,
                 ),
             }
         };
+        let display_name = pcfg.display_label(&id);
+        let billing_mode = pcfg.resolved_billing_mode().to_string();
+        let is_builtin = is_builtin_provider(&id);
         providers.push(ProviderBootstrap {
             id,
+            display_name,
             enabled: pcfg.enabled,
+            is_builtin,
             transport: pcfg.transport,
+            billing_mode,
             binary: pcfg.binary.map(|p| p.display().to_string()),
             base_url: pcfg.base_url,
             api_key_env: pcfg.api_key_env,
+            api_key_file: pcfg.api_key_file,
             default_effort: pcfg.default_effort,
+            model_catalog: pcfg.model_catalog,
+            credits_balance_usd: pcfg.credits_balance_usd,
+            input_price_per_mtok: pcfg.input_price_per_mtok,
+            output_price_per_mtok: pcfg.output_price_per_mtok,
             health,
             models,
         });
     }
 
-    let quotas = cockpit_core::quota::check_all_provider_quotas().await;
+    let quotas = cockpit_core::quota::check_all_provider_quotas_for_config(&cfg_snapshot).await;
     let workflows = state.workflows.list_available();
     let workflow_runs = state.db.list_workflow_runs().map_err(|e| e.to_string())?;
     let skill_dirs: Vec<String> = state
@@ -292,6 +323,93 @@ async fn upsert_workspace(
 }
 
 #[tauri::command]
+async fn inspect_workspace(
+    state: State<'_, AppState>,
+    workspace_id: String,
+) -> Result<WorkspaceSnapshot, String> {
+    let ws = state
+        .db
+        .get_workspace(&workspace_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Workspace '{workspace_id}' not found"))?;
+    let home = state.home_dir.clone();
+    let root = PathBuf::from(ws.root_path);
+    tokio::task::spawn_blocking(move || cockpit_core::inspect_workspace(&home, &root))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_wiki_page(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    slug: String,
+    content: String,
+) -> Result<WorkspaceSnapshot, String> {
+    let ws = state
+        .db
+        .get_workspace(&workspace_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Workspace '{workspace_id}' not found"))?;
+    let home = state.home_dir.clone();
+    let root = PathBuf::from(ws.root_path);
+    tokio::task::spawn_blocking(move || {
+        cockpit_core::save_wiki_page(&root, &slug, &content)?;
+        Ok::<WorkspaceSnapshot, String>(cockpit_core::inspect_workspace(&home, &root))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn delete_wiki_page(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    slug: String,
+) -> Result<WorkspaceSnapshot, String> {
+    let ws = state
+        .db
+        .get_workspace(&workspace_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Workspace '{workspace_id}' not found"))?;
+    let home = state.home_dir.clone();
+    let root = PathBuf::from(ws.root_path);
+    tokio::task::spawn_blocking(move || {
+        cockpit_core::delete_wiki_page(&root, &slug)?;
+        Ok::<WorkspaceSnapshot, String>(cockpit_core::inspect_workspace(&home, &root))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn save_global_instruction(
+    state: State<'_, AppState>,
+    filename: String,
+    content: String,
+    workspace_id: Option<String>,
+) -> Result<Vec<InstructionDoc>, String> {
+    let ws_root = match workspace_id {
+        Some(id) => state
+            .db
+            .get_workspace(&id)
+            .map_err(|e| e.to_string())?
+            .map(|w| PathBuf::from(w.root_path)),
+        None => None,
+    };
+    let home = state.home_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        cockpit_core::save_global_instruction(&home, &filename, &content)?;
+        Ok::<Vec<InstructionDoc>, String>(cockpit_core::discover_instructions(
+            &home,
+            ws_root.as_deref(),
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn invalidate_binding(state: State<'_, AppState>, binding_id: String) -> Result<(), String> {
     state
         .db
@@ -345,6 +463,38 @@ async fn send_turn(
             .unwrap_or_else(|| args.provider_id.clone())
     };
 
+    let has_active_binding = state
+        .db
+        .get_active_binding(
+            &args.session_id,
+            &args.provider_id,
+            &transport_kind,
+            &args.model_id,
+        )
+        .ok()
+        .flatten()
+        .is_some();
+
+    // Inject global instructions + per-project LLM wiki on fresh provider sessions (and stateless HTTP APIs)
+    // so every backend shares the same context while keeping provider prompt caches intact on resume.
+    let seed_prefix = if !has_active_binding || transport_kind == "openai_compat" {
+        let ws_root = if args.mode == Mode::Work {
+            state
+                .db
+                .get_session_meta(&args.session_id)
+                .ok()
+                .flatten()
+                .and_then(|s| s.workspace_id)
+                .and_then(|ws_id| state.db.get_workspace(&ws_id).ok().flatten())
+                .map(|w| PathBuf::from(w.root_path))
+        } else {
+            None
+        };
+        cockpit_core::assemble_workspace_context(&state.home_dir, ws_root.as_deref())
+    } else {
+        None
+    };
+
     let mut input = TurnInput::new(
         args.session_id,
         args.provider_id,
@@ -353,8 +503,10 @@ async fn send_turn(
         args.mode,
         args.user_text,
     );
+    input.approval_policy = args.approval_policy;
     input.reasoning_effort = args.reasoning_effort;
     input.attachments = args.attachments.unwrap_or_default();
+    input.seed_prefix = seed_prefix;
 
     let mut started = state
         .turns
@@ -433,27 +585,42 @@ async fn update_provider_config(
     provider_id: String,
     patch: ProviderConfigPatch,
 ) -> Result<(), String> {
+    let clean_id = provider_id.trim().to_string();
+    if clean_id.is_empty() {
+        return Err("provider_id cannot be empty".into());
+    }
     let updated_cfg = {
         let mut cfg = state.config.write().unwrap();
         let entry = cfg
             .providers
-            .entry(provider_id.clone())
+            .entry(clean_id)
             .or_insert_with(|| ProviderConfig {
                 enabled: patch.enabled.unwrap_or(true),
-                transport: patch.transport.clone().unwrap_or_else(|| "agy_cli".into()),
-                binary: None,
-                base_url: None,
-                api_key_env: None,
-                api_key_file: None,
-                auth_source: None,
-                default_effort: None,
-                model_catalog: Vec::new(),
+                transport: patch
+                    .transport
+                    .clone()
+                    .unwrap_or_else(|| "openai_compat".into()),
+                ..Default::default()
             });
+        if let Some(name) = patch.display_name {
+            entry.display_name = if name.trim().is_empty() {
+                None
+            } else {
+                Some(name.trim().to_string())
+            };
+        }
         if let Some(en) = patch.enabled {
             entry.enabled = en;
         }
         if let Some(t) = patch.transport {
             entry.transport = t;
+        }
+        if let Some(bm) = patch.billing_mode {
+            entry.billing_mode = if bm.trim().is_empty() {
+                None
+            } else {
+                Some(bm.trim().to_string())
+            };
         }
         if let Some(b) = patch.binary {
             entry.binary = if b.trim().is_empty() {
@@ -463,26 +630,94 @@ async fn update_provider_config(
             };
         }
         if let Some(u) = patch.base_url {
-            entry.base_url = if u.trim().is_empty() { None } else { Some(u) };
+            entry.base_url = if u.trim().is_empty() {
+                None
+            } else {
+                Some(u.trim().to_string())
+            };
         }
         if let Some(k) = patch.api_key_env {
-            entry.api_key_env = if k.trim().is_empty() { None } else { Some(k) };
+            entry.api_key_env = if k.trim().is_empty() {
+                None
+            } else {
+                Some(k.trim().to_string())
+            };
+        }
+        if let Some(f) = patch.api_key_file {
+            entry.api_key_file = if f.trim().is_empty() {
+                None
+            } else {
+                Some(f.trim().to_string())
+            };
         }
         if let Some(e) = patch.default_effort {
-            entry.default_effort = Some(e);
+            entry.default_effort = if e.trim().is_empty() {
+                None
+            } else {
+                Some(e.trim().to_string())
+            };
+        }
+        if let Some(catalog) = patch.model_catalog {
+            entry.model_catalog = catalog
+                .into_iter()
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+                .collect();
+        }
+        if let Some(credits) = patch.credits_balance_usd {
+            entry.credits_balance_usd = if credits < 0.0 || !credits.is_finite() {
+                None
+            } else {
+                Some(credits)
+            };
+        }
+        if let Some(in_price) = patch.input_price_per_mtok {
+            entry.input_price_per_mtok = if in_price < 0.0 || !in_price.is_finite() {
+                None
+            } else {
+                Some(in_price)
+            };
+        }
+        if let Some(out_price) = patch.output_price_per_mtok {
+            entry.output_price_per_mtok = if out_price < 0.0 || !out_price.is_finite() {
+                None
+            } else {
+                Some(out_price)
+            };
         }
         cfg.clone()
     };
 
-    let _ = updated_cfg.save(&state.config_path);
+    updated_cfg
+        .save(&state.config_path)
+        .map_err(|e| e.to_string())?;
     let new_reg = BackendRegistry::from_config(&updated_cfg);
     *state.registry.write().unwrap() = new_reg;
     Ok(())
 }
 
 #[tauri::command]
-async fn check_provider_quotas() -> Result<Vec<ProviderQuota>, String> {
-    Ok(cockpit_core::quota::check_all_provider_quotas().await)
+async fn remove_provider(state: State<'_, AppState>, provider_id: String) -> Result<(), String> {
+    if is_builtin_provider(&provider_id) {
+        return Err("Built-in providers cannot be deleted; disable them instead.".into());
+    }
+    let updated_cfg = {
+        let mut cfg = state.config.write().unwrap();
+        cfg.providers.remove(&provider_id);
+        cfg.clone()
+    };
+    updated_cfg
+        .save(&state.config_path)
+        .map_err(|e| e.to_string())?;
+    let new_reg = BackendRegistry::from_config(&updated_cfg);
+    *state.registry.write().unwrap() = new_reg;
+    Ok(())
+}
+
+#[tauri::command]
+async fn check_provider_quotas(state: State<'_, AppState>) -> Result<Vec<ProviderQuota>, String> {
+    let cfg = state.config.read().unwrap().clone();
+    Ok(cockpit_core::quota::check_all_provider_quotas_for_config(&cfg).await)
 }
 
 #[tauri::command]
@@ -652,7 +887,7 @@ fn main() {
                     turns.clone(),
                     config.clone(),
                     registry.clone(),
-                    home_dir,
+                    home_dir.clone(),
                     Some(workflows_dir),
                 )
                 .with_event_sink(Arc::new(TauriWorkflowEventSink {
@@ -662,12 +897,17 @@ fn main() {
 
             app.manage(AppState {
                 db,
+                home_dir,
                 config_path,
                 config,
                 registry,
                 turns,
                 workflows,
             });
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -678,12 +918,17 @@ fn main() {
             update_session_model,
             update_session_mode,
             upsert_workspace,
+            inspect_workspace,
+            save_wiki_page,
+            delete_wiki_page,
+            save_global_instruction,
             invalidate_binding,
             send_turn,
             cancel_turn,
             check_provider_health,
             refresh_provider_models,
             update_provider_config,
+            remove_provider,
             check_provider_quotas,
             list_workflows,
             list_skills,

@@ -17,7 +17,9 @@ import type {
   ActiveView,
   ApprovalPolicy,
   AttachmentItem,
+  BillingMode,
   GateDecisionPayload,
+  InstructionDoc,
   Message,
   Mode,
   ModelSpec,
@@ -33,10 +35,12 @@ import type {
   ToolInvocation,
   TurnEvent,
   UsageEvent,
+  WikiPage,
   WorkflowRun,
   WorkflowStepRun,
   WorkflowSummary,
-  Workspace
+  Workspace,
+  WorkspaceSnapshot
 } from '$lib/types/cockpit';
 import { computeCacheHitRate, quickHashHex } from '$lib/utils/format';
 
@@ -153,6 +157,7 @@ class CockpitStore {
   submittingGateRunId = $state<string | null>(null);
   settingsOpen = $state(false);
   commandPaletteOpen = $state(false);
+  usagePopoverOpen = $state(false);
 
   theme = $state<ThemePreference>('dark');
   defaultApprovalPolicy = $state<ApprovalPolicy>('manual');
@@ -355,30 +360,83 @@ class CockpitStore {
     try {
       const data = await transport.bootstrap();
       if (data) {
-        // Hydrate providers (merge live health, models, binary/config)
+        // Hydrate providers (merge live health, models, binary/config, AND add user-configured custom providers)
         const nowIso = new Date().toISOString();
+        const accents: Array<ProviderProfile['accent']> = ['gemini', 'codex', 'opencode', 'ollama'];
         for (const bp of data.providers) {
           const existing = this.providers.find((p) => p.id === bp.id);
+          const mappedModels: ModelSpec[] = bp.models.map((m) => ({
+            provider_id: m.provider_id,
+            model_id: m.model_id,
+            display_name: m.display_name,
+            context_window: m.context_window,
+            supports_reasoning: Boolean(m.supports_reasoning),
+            supports_attachments: true
+          }));
+
           if (existing) {
+            existing.name = bp.display_name || existing.name;
             existing.enabled = bp.enabled;
+            existing.is_builtin = bp.is_builtin;
             existing.transport = bp.transport;
+            existing.billing_mode = bp.billing_mode ?? existing.billing_mode;
             if (bp.binary !== null) existing.binary = bp.binary;
             if (bp.base_url !== null) existing.base_url = bp.base_url;
             if (bp.api_key_env !== null) existing.api_key_env = bp.api_key_env;
+            existing.api_key_file = bp.api_key_file ?? undefined;
+            existing.model_catalog = bp.model_catalog ?? [];
+            existing.credits_balance_usd = bp.credits_balance_usd ?? null;
+            existing.input_price_per_mtok = bp.input_price_per_mtok ?? null;
+            existing.output_price_per_mtok = bp.output_price_per_mtok ?? null;
             if (bp.default_effort) {
               existing.default_effort = bp.default_effort as ReasoningEffort;
             }
             existing.health = { ...bp.health, checked_at: nowIso };
-            if (bp.models.length > 0) {
-              existing.models = bp.models.map((m) => ({
-                provider_id: m.provider_id,
-                model_id: m.model_id,
-                display_name: m.display_name,
-                context_window: m.context_window,
-                supports_reasoning: Boolean(m.supports_reasoning),
-                supports_attachments: true
-              }));
+            if (mappedModels.length > 0) {
+              existing.models = mappedModels;
             }
+          } else {
+            const isHttp = bp.transport === 'openai_compat';
+            const fallbackModels: ModelSpec[] =
+              mappedModels.length > 0
+                ? mappedModels
+                : (bp.model_catalog ?? []).map((mid) => ({
+                    provider_id: bp.id,
+                    model_id: mid,
+                    display_name: mid,
+                    context_window: null,
+                    supports_reasoning: false,
+                    supports_attachments: true
+                  }));
+            this.providers.push({
+              id: bp.id,
+              name: bp.display_name || bp.id,
+              enabled: bp.enabled,
+              is_builtin: bp.is_builtin,
+              accent: accents[this.providers.length % accents.length],
+              transport: bp.transport,
+              billing_mode: bp.billing_mode ?? (isHttp ? 'payg' : 'subscription'),
+              binary: bp.binary ?? undefined,
+              base_url: bp.base_url ?? undefined,
+              api_key_env: bp.api_key_env ?? undefined,
+              api_key_file: bp.api_key_file ?? undefined,
+              default_effort: (bp.default_effort as ReasoningEffort | null) ?? undefined,
+              model_catalog: bp.model_catalog ?? [],
+              credits_balance_usd: bp.credits_balance_usd ?? null,
+              input_price_per_mtok: bp.input_price_per_mtok ?? null,
+              output_price_per_mtok: bp.output_price_per_mtok ?? null,
+              capabilities: {
+                supports_resume: !isHttp,
+                supports_streaming: true,
+                supports_native_tools: !isHttp,
+                supports_mcp_injection: !isHttp,
+                supports_attachments: true,
+                supports_tool_disable: true,
+                usage_granularity: isHttp ? 'exact_tokens' : 'exact_tokens'
+              },
+              health: { ...bp.health, checked_at: nowIso },
+              models: fallbackModels
+            });
           }
         }
 
@@ -467,6 +525,12 @@ class CockpitStore {
             this.activeSessionId = mapped.id;
           }
         }
+
+        // Inspect active workspace (or first workspace) for live branch, git status, files, and LLM wiki.
+        const initialWsId = this.activeSession?.workspace_id ?? this.workspaces[0]?.id ?? null;
+        if (initialWsId) {
+          void this.refreshWorkspaceSnapshot(initialWsId);
+        }
       }
     } catch (error: unknown) {
       this.pushToast(`Bootstrap failed: ${String(error)}`, 'error');
@@ -546,6 +610,8 @@ class CockpitStore {
     const session = this.sessions.find((s) => s.id === sessionId);
     if (session?.mode === 'chat') {
       this.rightDrawerOpen = false;
+    } else if (session?.workspace_id) {
+      void this.refreshWorkspaceSnapshot(session.workspace_id);
     }
     const subs = this.activeSessionSubagents;
     this.selectedSubagentId = subs.length > 0 ? subs[subs.length - 1].id : null;
@@ -667,6 +733,7 @@ class CockpitStore {
       session.mode = 'work';
       session.workspace_id = ws.id;
       session.updated_at = new Date().toISOString();
+      void this.refreshWorkspaceSnapshot(ws.id);
     } catch (error: unknown) {
       this.pushToast(`Failed to attach workspace: ${String(error)}`, 'error');
     }
@@ -780,6 +847,7 @@ class CockpitStore {
         providerId: provider.id,
         modelId: model.model_id,
         mode: session.mode,
+        approvalPolicy: session.approval_policy,
         reasoningEffort: session.reasoning_effort,
         userText: clean,
         attachments
@@ -1038,6 +1106,8 @@ class CockpitStore {
     this.rightDrawerOpen = true;
   }
 
+  inspectingWorkspaceId = $state<string | null>(null);
+
   toggleRightDrawer(tab?: RightDrawerTab) {
     if (tab) {
       if (this.rightDrawerOpen && this.rightDrawerTab === tab) {
@@ -1049,23 +1119,158 @@ class CockpitStore {
     } else {
       this.rightDrawerOpen = !this.rightDrawerOpen;
     }
+    if (this.rightDrawerOpen && this.rightDrawerTab === 'memory' && this.activeWorkspace) {
+      void this.refreshWorkspaceSnapshot(this.activeWorkspace.id);
+    }
+  }
+
+  private applyWorkspaceSnapshot(ws: Workspace, snap: WorkspaceSnapshot) {
+    ws.branch = snap.branch;
+    ws.git_changes = snap.git_changes;
+    ws.sample_files = snap.files;
+    ws.wiki_pages = snap.wiki_pages;
+    ws.instructions = snap.instructions;
+    ws.memory_sha256 = snap.memory_sha256;
+    const indexPage = snap.wiki_pages.find((p) => p.slug === 'index');
+    const logPage = snap.wiki_pages.find((p) => p.slug === 'log');
+    if (indexPage) ws.project_md = indexPage.content;
+    if (logPage) ws.memory_md = logPage.content;
+  }
+
+  async refreshWorkspaceSnapshot(workspaceId: string) {
+    const ws = this.getWorkspace(workspaceId);
+    if (!ws || !this.isDesktop) return;
+    this.inspectingWorkspaceId = workspaceId;
+    try {
+      const snap = await transport.inspectWorkspace(workspaceId);
+      if (snap) {
+        this.applyWorkspaceSnapshot(ws, snap);
+      }
+    } catch {
+      // Keep last known snapshot on transient error.
+    } finally {
+      if (this.inspectingWorkspaceId === workspaceId) {
+        this.inspectingWorkspaceId = null;
+      }
+    }
+  }
+
+  async saveWikiPage(workspaceId: string, slug: string, content: string): Promise<boolean> {
+    const ws = this.getWorkspace(workspaceId);
+    if (!ws) return false;
+    const cleanSlug = slug
+      .trim()
+      .toLowerCase()
+      .replace(/\.md$/i, '')
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+    if (!cleanSlug) {
+      this.pushToast('Enter a valid wiki page name.', 'warning');
+      return false;
+    }
+    if (this.isDesktop) {
+      try {
+        const snap = await transport.saveWikiPage(workspaceId, cleanSlug, content);
+        if (snap) {
+          this.applyWorkspaceSnapshot(ws, snap);
+        }
+        this.pushToast(`Saved .cockpit/wiki/${cleanSlug}.md`, 'success');
+        return true;
+      } catch (error: unknown) {
+        this.pushToast(String(error), 'error');
+        return false;
+      }
+    }
+    const existingPages: WikiPage[] = ws.wiki_pages ?? [
+      { slug: 'index', title: 'Index', rel_path: '.cockpit/wiki/index.md', content: ws.project_md, bytes: ws.project_md.length, exists_on_disk: Boolean(ws.project_md) },
+      { slug: 'log', title: 'Log', rel_path: '.cockpit/wiki/log.md', content: ws.memory_md, bytes: ws.memory_md.length, exists_on_disk: Boolean(ws.memory_md) }
+    ];
+    const bytes = new TextEncoder().encode(content).length;
+    const idx = existingPages.findIndex((p) => p.slug === cleanSlug);
+    const updatedPage: WikiPage = {
+      slug: cleanSlug,
+      title: cleanSlug === 'index' ? 'Index' : cleanSlug === 'log' ? 'Log' : cleanSlug,
+      rel_path: `.cockpit/wiki/${cleanSlug}.md`,
+      content,
+      bytes,
+      exists_on_disk: true
+    };
+    ws.wiki_pages =
+      idx >= 0
+        ? existingPages.map((p, i) => (i === idx ? updatedPage : p))
+        : [...existingPages, updatedPage];
+    ws.memory_sha256 = quickHashHex(ws.wiki_pages.map((p) => `${p.slug}:${p.content}`).join('\n'));
+    this.pushToast(`Saved .cockpit/wiki/${cleanSlug}.md`, 'success');
+    return true;
+  }
+
+  async deleteWikiPage(workspaceId: string, slug: string) {
+    const ws = this.getWorkspace(workspaceId);
+    if (!ws) return;
+    if (this.isDesktop) {
+      try {
+        const snap = await transport.deleteWikiPage(workspaceId, slug);
+        if (snap) {
+          this.applyWorkspaceSnapshot(ws, snap);
+        }
+        this.pushToast(`Deleted .cockpit/wiki/${slug}.md`, 'info');
+      } catch (error: unknown) {
+        this.pushToast(String(error), 'error');
+      }
+      return;
+    }
+    ws.wiki_pages = (ws.wiki_pages ?? []).filter((p) => p.slug !== slug);
+  }
+
+  async saveGlobalInstruction(
+    filename: 'AGENTS.md' | 'CLAUDE.md',
+    content: string,
+    workspaceId?: string | null
+  ): Promise<boolean> {
+    if (this.isDesktop) {
+      try {
+        const docs = await transport.saveGlobalInstruction(filename, content, workspaceId);
+        const ws = workspaceId ? this.getWorkspace(workspaceId) : this.activeWorkspace;
+        if (ws && docs) {
+          ws.instructions = docs;
+        }
+        this.pushToast(`Saved global ~/.config/cockpit/${filename}`, 'success');
+        return true;
+      } catch (error: unknown) {
+        this.pushToast(String(error), 'error');
+        return false;
+      }
+    }
+    const ws = workspaceId ? this.getWorkspace(workspaceId) : this.activeWorkspace;
+    if (ws) {
+      const existing: InstructionDoc[] = ws.instructions ?? [];
+      const doc: InstructionDoc = {
+        scope: 'global',
+        label: `Global ${filename}`,
+        path: `~/.config/cockpit/${filename}`,
+        content,
+        bytes: new TextEncoder().encode(content).length,
+        editable: true
+      };
+      ws.instructions = [doc, ...existing.filter((d) => d.label !== doc.label)];
+    }
+    this.pushToast(`Saved global ${filename}`, 'success');
+    return true;
   }
 
   saveWorkspaceMemory(workspaceId: string, projectMd: string, memoryMd: string) {
-    const ws = this.getWorkspace(workspaceId);
-    if (!ws) return;
-    ws.project_md = projectMd;
-    ws.memory_md = memoryMd;
-    ws.memory_sha256 = quickHashHex(`${projectMd}\n---\n${memoryMd}`);
-    this.pushToast('Memory saved.', 'success');
+    void this.saveWikiPage(workspaceId, 'index', projectMd);
+    void this.saveWikiPage(workspaceId, 'log', memoryMd);
   }
 
   compactWorkspaceMemory(workspaceId: string) {
     const ws = this.getWorkspace(workspaceId);
     if (!ws) return;
-    const lines = ws.memory_md.split('\n').filter((l) => l.trim().length > 0);
-    ws.memory_md = lines.slice(-6).join('\n');
-    ws.memory_sha256 = quickHashHex(`${ws.project_md}\n---\n${ws.memory_md}`);
+    const logPage = ws.wiki_pages?.find((p) => p.slug === 'log');
+    const source = logPage?.content ?? ws.memory_md;
+    const lines = source.split('\n').filter((l) => l.trim().length > 0);
+    const compacted = lines.slice(-12).join('\n');
+    void this.saveWikiPage(workspaceId, 'log', compacted);
   }
 
   invalidateBinding(bindingId: string) {
@@ -1119,6 +1324,7 @@ class CockpitStore {
     this.workspaces = [ws, ...this.workspaces.filter((w) => w.id !== ws.id)];
     this.expandedProjects = { ...this.expandedProjects, [ws.id]: true };
     await this.createSession('work', ws.id);
+    void this.refreshWorkspaceSnapshot(ws.id);
   }
 
   async checkProviderHealth(providerId: string) {
@@ -1152,15 +1358,294 @@ class CockpitStore {
 
   async updateProviderConfig(
     providerId: string,
-    patch: Partial<Pick<ProviderProfile, 'transport' | 'binary' | 'base_url' | 'api_key_env' | 'default_effort'>>
+    patch: Partial<
+      Pick<
+        ProviderProfile,
+        | 'name'
+        | 'enabled'
+        | 'transport'
+        | 'billing_mode'
+        | 'binary'
+        | 'base_url'
+        | 'api_key_env'
+        | 'api_key_file'
+        | 'default_effort'
+        | 'model_catalog'
+        | 'credits_balance_usd'
+        | 'input_price_per_mtok'
+        | 'output_price_per_mtok'
+      >
+    >
   ) {
     const provider = this.getProvider(providerId);
     if (!provider) return;
     Object.assign(provider, patch);
-    await transport.updateProviderConfig(providerId, patch);
-    if (this.isDesktop) {
+
+    // Keep quota entry in sync locally for immediate UI feedback.
+    const quota = this.quotas.find((q) => q.provider_id === providerId);
+    if (quota) {
+      if (patch.name) quota.provider_name = patch.name;
+      if (patch.billing_mode) quota.billing_mode = patch.billing_mode;
+      if (patch.credits_balance_usd !== undefined && quota.source !== 'openrouter credits') {
+        quota.credits_total_usd = patch.credits_balance_usd;
+        quota.credits_remaining_usd = patch.credits_balance_usd;
+      }
+    }
+
+    await transport.updateProviderConfig(providerId, {
+      display_name: patch.name,
+      enabled: patch.enabled,
+      transport: patch.transport,
+      billing_mode: patch.billing_mode,
+      binary: patch.binary,
+      base_url: patch.base_url,
+      api_key_env: patch.api_key_env,
+      api_key_file: patch.api_key_file,
+      default_effort: patch.default_effort,
+      model_catalog: patch.model_catalog,
+      credits_balance_usd: patch.credits_balance_usd,
+      input_price_per_mtok: patch.input_price_per_mtok,
+      output_price_per_mtok: patch.output_price_per_mtok
+    });
+    if (this.isDesktop && provider.enabled) {
       await this.checkProviderHealth(providerId);
     }
+  }
+
+  async addProvider(input: {
+    id: string;
+    name: string;
+    transport: string;
+    billing_mode: BillingMode;
+    binary?: string;
+    base_url?: string;
+    api_key_env?: string;
+    api_key_file?: string;
+    model_catalog?: string[];
+    credits_balance_usd?: number | null;
+    input_price_per_mtok?: number | null;
+    output_price_per_mtok?: number | null;
+  }): Promise<boolean> {
+    const slug = input.id
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+    if (!slug) {
+      this.pushToast('Enter a valid provider ID.', 'warning');
+      return false;
+    }
+    if (this.providers.some((p) => p.id === slug)) {
+      this.pushToast(`Provider "${slug}" already exists.`, 'warning');
+      return false;
+    }
+    const cleanName = input.name.trim() || slug;
+    const isHttp = input.transport === 'openai_compat';
+    const cleanModels = (input.model_catalog ?? []).map((m) => m.trim()).filter(Boolean);
+    const accents: Array<ProviderProfile['accent']> = ['gemini', 'codex', 'opencode', 'ollama'];
+    const nowIso = new Date().toISOString();
+
+    const newProvider: ProviderProfile = {
+      id: slug,
+      name: cleanName,
+      enabled: true,
+      is_builtin: false,
+      accent: accents[this.providers.length % accents.length],
+      transport: input.transport,
+      billing_mode: input.billing_mode,
+      binary: isHttp ? undefined : input.binary?.trim() || undefined,
+      base_url: isHttp ? input.base_url?.trim() || undefined : undefined,
+      api_key_env: isHttp ? input.api_key_env?.trim() || undefined : undefined,
+      api_key_file: isHttp ? input.api_key_file?.trim() || undefined : undefined,
+      model_catalog: cleanModels,
+      credits_balance_usd: input.credits_balance_usd ?? null,
+      input_price_per_mtok: input.input_price_per_mtok ?? null,
+      output_price_per_mtok: input.output_price_per_mtok ?? null,
+      capabilities: {
+        supports_resume: !isHttp,
+        supports_streaming: true,
+        supports_native_tools: !isHttp,
+        supports_mcp_injection: !isHttp,
+        supports_attachments: true,
+        supports_tool_disable: true,
+        usage_granularity: 'exact_tokens'
+      },
+      health: {
+        reachable: false,
+        authenticated: null,
+        version: null,
+        message: 'Not checked yet',
+        checked_at: nowIso
+      },
+      models: cleanModels.map((mid) => ({
+        provider_id: slug,
+        model_id: mid,
+        display_name: mid,
+        context_window: null,
+        supports_reasoning: false,
+        supports_attachments: true
+      }))
+    };
+
+    try {
+      await transport.updateProviderConfig(slug, {
+        display_name: cleanName,
+        enabled: true,
+        transport: newProvider.transport,
+        billing_mode: newProvider.billing_mode,
+        binary: newProvider.binary,
+        base_url: newProvider.base_url,
+        api_key_env: newProvider.api_key_env,
+        api_key_file: newProvider.api_key_file,
+        model_catalog: cleanModels,
+        credits_balance_usd: newProvider.credits_balance_usd,
+        input_price_per_mtok: newProvider.input_price_per_mtok,
+        output_price_per_mtok: newProvider.output_price_per_mtok
+      });
+    } catch (error: unknown) {
+      this.pushToast(`Could not save provider: ${String(error)}`, 'error');
+      return false;
+    }
+
+    this.providers = [...this.providers, newProvider];
+    this.quotas = [
+      ...this.quotas,
+      {
+        provider_id: slug,
+        provider_name: cleanName,
+        billing_mode: newProvider.billing_mode,
+        status: newProvider.credits_balance_usd !== null ? 'partial' : 'unavailable',
+        source: newProvider.billing_mode === 'payg' ? 'payg' : newProvider.transport,
+        windows: [
+          { kind: 'five_hour', label: '5h', used_percent: null, used_label: null, limit_label: null, resets_at: null, resets_in: null },
+          { kind: 'weekly', label: 'Weekly', used_percent: null, used_label: null, limit_label: null, resets_at: null, resets_in: null },
+          { kind: 'monthly', label: 'Monthly', used_percent: null, used_label: null, limit_label: null, resets_at: null, resets_in: null }
+        ],
+        spend_usd: null,
+        credits_remaining_usd: newProvider.credits_balance_usd ?? null,
+        credits_total_usd: newProvider.credits_balance_usd ?? null,
+        checked_at: nowIso,
+        note: null
+      }
+    ];
+
+    this.pushToast(`Added provider ${cleanName}.`, 'success');
+    if (this.isDesktop) {
+      await this.checkProviderHealth(slug);
+      await this.refreshQuotas();
+    }
+    return true;
+  }
+
+  async removeProvider(providerId: string) {
+    const provider = this.getProvider(providerId);
+    if (!provider || provider.is_builtin) return;
+    try {
+      await transport.removeProvider(providerId);
+    } catch (error: unknown) {
+      this.pushToast(`Could not remove provider: ${String(error)}`, 'error');
+      return;
+    }
+    this.providers = this.providers.filter((p) => p.id !== providerId);
+    this.quotas = this.quotas.filter((q) => q.provider_id !== providerId);
+    const fallback = this.providers.find((p) => p.enabled) ?? this.providers[0];
+    if (fallback) {
+      for (const s of this.sessions) {
+        if (s.active_provider === providerId) {
+          s.active_provider = fallback.id;
+          s.active_model = fallback.models[0]?.model_id ?? 'default';
+        }
+      }
+    }
+    this.pushToast(`Removed provider ${provider.name}.`, 'info');
+  }
+
+  /**
+   * Computes live turn/token usage plus PAYG spend & remaining credits for a provider.
+   * For PAYG API-key providers: prefers live billing API data (e.g. OpenRouter /credits),
+   * and falls back to token-rate spend tracking against the user's configured credit balance.
+   */
+  getProviderUsageSummary(
+    providerId: string,
+    sinceMs?: number
+  ): {
+    billingMode: BillingMode;
+    turns: number;
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens: number;
+    totalTokens: number;
+    cacheRate: number | null;
+    estimatedSpendUsd: number | null;
+    spendUsd: number | null;
+    creditsRemainingUsd: number | null;
+    creditsTotalUsd: number | null;
+    remainingPercent: number | null;
+    isLiveCredits: boolean;
+    quota: ProviderQuota | undefined;
+  } {
+    const provider = this.getProvider(providerId);
+    const quota = this.quotas.find((q) => q.provider_id === providerId);
+    const billingMode: BillingMode =
+      provider?.billing_mode ?? quota?.billing_mode ?? 'subscription';
+
+    let turns = 0;
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let cacheReadTokens = 0;
+
+    for (const ev of this.usageEvents) {
+      if (ev.provider_id !== providerId) continue;
+      if (sinceMs !== undefined && new Date(ev.created_at).getTime() < sinceMs) continue;
+      turns += 1;
+      inputTokens += ev.input_tokens ?? 0;
+      outputTokens += ev.output_tokens ?? 0;
+      cacheReadTokens += ev.cache_read_tokens ?? 0;
+    }
+
+    const totalTokens = inputTokens + outputTokens;
+    const cacheRate = computeCacheHitRate(inputTokens > 0 ? inputTokens : null, cacheReadTokens > 0 ? cacheReadTokens : null);
+
+    const inRate = provider?.input_price_per_mtok ?? null;
+    const outRate = provider?.output_price_per_mtok ?? null;
+    const estimatedSpendUsd =
+      inRate !== null || outRate !== null
+        ? (inputTokens / 1_000_000) * (inRate ?? 0) + (outputTokens / 1_000_000) * (outRate ?? 0)
+        : null;
+
+    const isLiveCredits =
+      quota?.spend_usd !== null && quota?.spend_usd !== undefined;
+    const spendUsd = isLiveCredits ? (quota?.spend_usd ?? null) : estimatedSpendUsd;
+    const creditsTotalUsd =
+      isLiveCredits
+        ? (quota?.credits_total_usd ?? null)
+        : (provider?.credits_balance_usd ?? quota?.credits_total_usd ?? null);
+    const creditsRemainingUsd = isLiveCredits
+      ? (quota?.credits_remaining_usd ?? null)
+      : creditsTotalUsd !== null
+        ? Math.max(0, creditsTotalUsd - (estimatedSpendUsd ?? 0))
+        : null;
+    const remainingPercent =
+      creditsTotalUsd !== null && creditsTotalUsd > 0 && creditsRemainingUsd !== null
+        ? Math.min(100, Math.max(0, (creditsRemainingUsd / creditsTotalUsd) * 100))
+        : null;
+
+    return {
+      billingMode,
+      turns,
+      inputTokens,
+      outputTokens,
+      cacheReadTokens,
+      totalTokens,
+      cacheRate,
+      estimatedSpendUsd,
+      spendUsd,
+      creditsRemainingUsd,
+      creditsTotalUsd,
+      remainingPercent,
+      isLiveCredits,
+      quota
+    };
   }
 
   // --- Supervised Skill Chains (Workflows) ---

@@ -1,7 +1,6 @@
 <script lang="ts">
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import type { ApprovalPolicy, ThemePreference } from '$lib/types/cockpit';
-  import { quickHashHex } from '$lib/utils/format';
   import CornerTicks from './CornerTicks.svelte';
   import FigurePlate from './FigurePlate.svelte';
   import Icon from './Icon.svelte';
@@ -25,20 +24,21 @@
     }
     for (const p of cockpit.providers) {
       const lines = [`[providers.${p.id}]`, `transport = "${p.transport}"`];
+      if (!p.enabled) lines.push(`enabled = false`);
+      if (p.name) lines.push(`display_name = "${p.name}"`);
+      if (p.billing_mode) lines.push(`billing_mode = "${p.billing_mode}"`);
       if (p.binary) lines.push(`binary = "${p.binary}"`);
       if (p.base_url) lines.push(`base_url = "${p.base_url}"`);
       if (p.api_key_env) lines.push(`api_key_env = "${p.api_key_env}"`);
+      if (p.api_key_file) lines.push(`api_key_file = "${p.api_key_file.replace(/\\/g, '\\\\')}"`);
       if (p.default_effort) lines.push(`default_effort = "${p.default_effort}"`);
+      if (p.credits_balance_usd !== null && p.credits_balance_usd !== undefined) {
+        lines.push(`credits_balance_usd = ${p.credits_balance_usd}`);
+      }
       blocks.push(lines.join('\n'));
     }
     return blocks.join('\n\n');
   });
-
-  let configChecksum = $derived(
-    quickHashHex(`${configTomlPreview}:${cockpit.theme}:${cockpit.defaultApprovalPolicy}`)
-      .slice(0, 4)
-      .toUpperCase()
-  );
 
   async function copyConfig() {
     try {
@@ -87,57 +87,42 @@
       <CornerTicks inset={7} size={8} />
     </div>
 
-    <!-- NHB 1430.2 manual sheet header -->
+    <!-- Manual sheet header -->
     <div class="relative z-10 flex items-center justify-between border-b border-[#111111] bg-[#FFFFFF] px-7 py-3.5">
-      <div class="flex flex-col gap-1">
-        <div class="flex items-center gap-3">
-          <WormWordmark width={104} class="text-[#FC3D21]" />
-          <span class="h-4 w-px bg-[#111111]" aria-hidden="true"></span>
-          <h2 class="nasa-title text-[19px] leading-none text-[#111111]">
-            Settings
-          </h2>
-        </div>
-        <span class="mc-mono text-[10px] uppercase tracking-[0.08em] text-[#58544E]">
-          FLIGHT OPERATIONS CONSOLE · SYSTEM SPECIFICATION
-        </span>
+      <div class="flex items-center gap-3">
+        <WormWordmark width={104} class="text-[#FC3D21]" />
+        <span class="h-4 w-px bg-[#111111]" aria-hidden="true"></span>
+        <h2 class="nasa-title text-[19px] leading-none text-[#111111]">
+          Settings
+        </h2>
       </div>
 
-      <div class="flex items-center gap-3">
-        <div class="hidden text-right sm:block">
-          <div class="mc-mono text-[10px] font-semibold uppercase tracking-[0.08em] text-[#111111]">
-            DWG NO. CKPT-004
-          </div>
-          <div class="mc-mono text-[10px] uppercase tracking-[0.08em] text-[#706B64]">
-            NHB 1430.2 · REV C
-          </div>
-        </div>
-        <button
-          type="button"
-          class="border border-[#111111] bg-[#FFFFFF] p-1.5 text-[#111111] transition-colors duration-100 ease-out hover:bg-[#111111] hover:text-white"
-          aria-label="Close settings"
-          onclick={() => (cockpit.settingsOpen = false)}
-        >
-          <Icon name="x" size={14} />
-        </button>
-      </div>
+      <button
+        type="button"
+        class="border border-[#111111] bg-[#FFFFFF] p-1.5 text-[#111111] transition-colors duration-100 ease-out hover:bg-[#111111] hover:text-white"
+        aria-label="Close settings"
+        onclick={() => (cockpit.settingsOpen = false)}
+      >
+        <Icon name="x" size={14} />
+      </button>
     </div>
 
-    <!-- Ruled figure-plate specification body -->
-    <div class="relative z-10 flex-1 space-y-4 overflow-y-auto bg-[#FFFFFF] px-7 py-4 text-[13px]">
-      <!-- FIG. 01 — DISPLAY THEME -->
+    <!-- Ruled specification body -->
+    <div class="relative z-10 flex-1 space-y-5 overflow-y-auto bg-[#FFFFFF] px-7 py-5 text-[13px]">
+      <!-- Display Theme -->
       <section>
-        <FigurePlate fig="FIG. 01" title="DISPLAY THEME" meta={cockpit.theme.toUpperCase()} code="CKPT-004/01" />
+        <FigurePlate title="Display theme" meta={cockpit.theme.toUpperCase()} />
         <div class="mt-3 flex flex-wrap items-center justify-between gap-3">
-          <span class="nasa-title text-[14px] text-[#111111]">Surface register</span>
+          <span class="nasa-title text-[14px] text-[#111111]">Appearance</span>
           <div class="inline-flex border border-[#111111] divide-x divide-[#111111]">
             {#each [
-              { id: 'dark', label: 'DARK CONSOLE' },
-              { id: 'light', label: 'NASA MANUAL' },
-              { id: 'system', label: 'SYSTEM' }
+              { id: 'dark', label: 'Dark console' },
+              { id: 'light', label: 'NASA manual' },
+              { id: 'system', label: 'System' }
             ] as t (t.id)}
               <button
                 type="button"
-                class="mc-label px-3 py-1.5 text-[10px] transition-colors duration-100 ease-out {cockpit.theme === t.id
+                class="px-3 py-1.5 text-[12px] font-medium transition-colors duration-100 ease-out {cockpit.theme === t.id
                   ? 'bg-[#111111] text-white'
                   : 'bg-white text-[#111111] hover:bg-[#F3F2EE]'}"
                 onclick={() => cockpit.setTheme(t.id as ThemePreference)}
@@ -149,24 +134,22 @@
         </div>
       </section>
 
-      <!-- FIG. 02 — WORK APPROVAL -->
+      <!-- Work Approval -->
       <section>
         <FigurePlate
-          fig="FIG. 02"
-          title="WORK APPROVAL"
+          title="Work approval"
           meta={cockpit.defaultApprovalPolicy.toUpperCase()}
-          code="CKPT-004/02"
         />
         <div class="mt-3 flex flex-wrap items-center justify-between gap-3">
           <span class="nasa-title text-[14px] text-[#111111]">Execution gate policy</span>
           <div class="inline-flex border border-[#111111] divide-x divide-[#111111]">
             {#each [
-              { id: 'manual', label: 'MANUAL' },
+              { id: 'manual', label: 'Manual' },
               { id: 'yolo', label: 'YOLO' }
             ] as p (p.id)}
               <button
                 type="button"
-                class="mc-label px-3.5 py-1.5 text-[10px] transition-colors duration-100 ease-out {cockpit.defaultApprovalPolicy === p.id
+                class="px-3.5 py-1.5 text-[12px] font-medium transition-colors duration-100 ease-out {cockpit.defaultApprovalPolicy === p.id
                   ? p.id === 'yolo'
                     ? 'bg-[#FC3D21] text-white'
                     : 'bg-[#111111] text-white'
@@ -180,13 +163,11 @@
         </div>
       </section>
 
-      <!-- FIG. 03 — SKILL DIRECTORIES -->
+      <!-- Skill Directories -->
       <section>
         <FigurePlate
-          fig="FIG. 03"
-          title="SKILL DIRECTORIES"
-          meta={`${cockpit.skills.length} DISCOVERED`}
-          code="CKPT-004/03"
+          title="Skill directories"
+          meta={`${cockpit.skills.length} discovered`}
         />
         <div class="mt-3 space-y-2">
           {#if cockpit.skillDirs.length > 0}
@@ -221,28 +202,26 @@
             <button
               type="submit"
               disabled={!newSkillDir.trim()}
-              class="mc-label shrink-0 bg-[#111111] px-3.5 py-1.5 text-[10px] text-white transition-colors duration-100 ease-out hover:bg-[#2C2A27] disabled:opacity-35"
+              class="shrink-0 bg-[#111111] px-3.5 py-1.5 text-[12px] font-medium text-white transition-colors duration-100 ease-out hover:bg-[#2C2A27] disabled:opacity-35"
             >
-              ADD
+              Add
             </button>
           </form>
         </div>
       </section>
 
-      <!-- FIG. 04 — KEYBINDINGS -->
+      <!-- Keybindings -->
       <section>
         <FigurePlate
-          fig="FIG. 04"
-          title="KEYBINDINGS"
-          meta={`${SHORTCUTS.length} ASSIGNED`}
-          code="CKPT-004/04"
+          title="Keybindings"
+          meta={`${SHORTCUTS.length} assigned`}
         />
         <div class="mt-2 divide-y divide-[#C6C2BA] border-b border-[#111111]">
           {#each SHORTCUTS as [keys, desc] (keys)}
-            <div class="flex items-center justify-between py-1">
-              <span class="text-[12.5px] text-[#58544E]">{desc}</span>
+            <div class="flex items-center justify-between py-1.5">
+              <span class="text-[13px] text-[#524E48]">{desc}</span>
               <kbd
-                class="mc-mono border border-[#111111] bg-[#FFFFFF] px-1.5 py-0.5 text-[10px] font-medium text-[#111111]"
+                class="mc-mono border border-[#111111] bg-[#FFFFFF] px-1.5 py-0.5 text-[10.5px] font-medium text-[#111111]"
               >
                 {keys}
               </kbd>
@@ -251,35 +230,23 @@
         </div>
       </section>
 
-      <!-- FIG. 05 — CONFIG SPECIFICATION -->
+      <!-- Config -->
       <section>
-        <FigurePlate fig="FIG. 05" title="~/.config/cockpit/config.toml" code="CKPT-004/05">
+        <FigurePlate title="~/.config/cockpit/config.toml">
           {#snippet right()}
             <button
               type="button"
-              class="mc-label flex items-center gap-1 border border-[#111111] bg-white px-2 py-0.5 text-[9.5px] text-[#111111] transition-colors duration-100 ease-out hover:bg-[#111111] hover:text-white"
+              class="flex items-center gap-1 border border-[#111111] bg-white px-2.5 py-0.5 text-[11px] font-medium text-[#111111] transition-colors duration-100 ease-out hover:bg-[#111111] hover:text-white"
               onclick={copyConfig}
             >
               <Icon name={copiedConfig ? 'check' : 'copy'} size={10} />
-              <span>{copiedConfig ? 'COPIED' : 'COPY'}</span>
+              <span>{copiedConfig ? 'Copied' : 'Copy'}</span>
             </button>
           {/snippet}
         </FigurePlate>
         <pre
           class="mc-mono mt-2.5 overflow-x-auto border border-[#111111] bg-[#F6F5F1] p-3 text-[11.5px] leading-relaxed text-[#111111]">{configTomlPreview}</pre>
       </section>
-    </div>
-
-    <!-- Manual sheet decimal folio & checksum footer -->
-    <div
-      class="relative z-10 flex items-center justify-between border-t border-[#111111] bg-[#FFFFFF] px-7 py-2"
-    >
-      <span class="mc-mono text-[10px] uppercase tracking-[0.08em] text-[#58544E]">
-        COCKPIT · CONFIG SPECIFICATION · REV C
-      </span>
-      <span class="mc-mono text-[10px] font-semibold uppercase tracking-[0.08em] text-[#111111]">
-        FOLIO 004 · CKSM {configChecksum}
-      </span>
     </div>
   </div>
 </div>

@@ -1,7 +1,7 @@
 use crate::{
     adapters::{build_command, chat_scratch_dir, resolve_binary, select_cwd},
-    Backend, BackendCapabilities, BackendFuture, BackendHealth, Mode, ModelSpec, ProviderId,
-    TurnEvent, TurnHandle, TurnRequest, UsageGranularity,
+    ApprovalPolicy, Backend, BackendCapabilities, BackendFuture, BackendHealth, Mode, ModelSpec,
+    ProviderId, TurnEvent, TurnHandle, TurnRequest, UsageGranularity,
 };
 use serde_json::{json, Value};
 use std::{
@@ -23,6 +23,7 @@ use tokio::{
 struct ActiveSessionSink {
     tx: mpsc::Sender<TurnEvent>,
     mode: Mode,
+    approval_policy: ApprovalPolicy,
     saw_usage: bool,
 }
 
@@ -257,12 +258,12 @@ async fn handle_agent_request(
 ) -> Value {
     if method == "session/request_permission" {
         let sid = params.get("sessionId").and_then(Value::as_str).unwrap_or("");
-        let mode = active_turns
+        let (mode, approval_policy) = active_turns
             .lock()
             .await
             .get(sid)
-            .map(|s| s.mode)
-            .unwrap_or(Mode::Chat);
+            .map(|s| (s.mode, s.approval_policy))
+            .unwrap_or((Mode::Chat, ApprovalPolicy::Manual));
 
         let options = params
             .get("options")
@@ -270,8 +271,23 @@ async fn handle_agent_request(
             .cloned()
             .unwrap_or_default();
 
-        // Chat mode denies workspace tool execution; Work mode picks allow_once / allow_always.
-        let desired = if mode == Mode::Work {
+        // Inspect ACP toolCall kind to distinguish read-only inspection from mutating actions.
+        let tool_kind = params
+            .get("toolCall")
+            .and_then(|tc| tc.get("kind"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_read_only_tool = matches!(tool_kind.as_str(), "read" | "search" | "fetch" | "think");
+
+        // Chat mode denies tools; Work+YOLO auto-approves; Work+Manual allows read-only tools and rejects mutations.
+        let allow_action = match (mode, approval_policy) {
+            (Mode::Work, ApprovalPolicy::Yolo) => true,
+            (Mode::Work, ApprovalPolicy::Manual) => is_read_only_tool,
+            (Mode::Chat, _) => false,
+        };
+
+        let desired = if allow_action {
             options
                 .iter()
                 .find(|o| {
@@ -819,6 +835,7 @@ impl Backend for AgyAcpAdapter {
                     ActiveSessionSink {
                         tx: events_tx.clone(),
                         mode: req.mode,
+                        approval_policy: req.approval_policy,
                         saw_usage: false,
                     },
                 );

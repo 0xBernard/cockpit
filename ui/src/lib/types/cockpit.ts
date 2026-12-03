@@ -9,6 +9,7 @@ export type UsageSource = 'exact' | 'estimated' | 'unavailable';
 export type ActiveView = 'chat' | 'usage' | 'providers';
 export type RightDrawerTab = 'subagents' | 'memory';
 export type ThemePreference = 'dark' | 'light' | 'system';
+export type BillingMode = 'subscription' | 'payg' | 'local';
 
 export interface BackendCapabilities {
   supports_resume: boolean;
@@ -43,8 +44,10 @@ export interface ProviderProfile {
   id: string;
   name: string;
   enabled: boolean;
+  is_builtin?: boolean;
   accent: 'gemini' | 'codex' | 'opencode' | 'ollama';
   transport: string;
+  billing_mode: BillingMode;
   available_transports?: Array<{
     id: string;
     label: string;
@@ -54,7 +57,12 @@ export interface ProviderProfile {
   binary?: string;
   base_url?: string;
   api_key_env?: string;
+  api_key_file?: string;
   default_effort?: ReasoningEffort;
+  model_catalog?: string[];
+  credits_balance_usd?: number | null;
+  input_price_per_mtok?: number | null;
+  output_price_per_mtok?: number | null;
   capabilities: BackendCapabilities;
   health: BackendHealth;
   models: ModelSpec[];
@@ -96,6 +104,33 @@ export interface GitChange {
   path: string;
 }
 
+export interface WikiPage {
+  slug: string;
+  title: string;
+  rel_path: string;
+  content: string;
+  bytes: number;
+  exists_on_disk: boolean;
+}
+
+export interface InstructionDoc {
+  scope: 'global' | 'project';
+  label: string;
+  path: string;
+  content: string;
+  bytes: number;
+  editable: boolean;
+}
+
+export interface WorkspaceSnapshot {
+  branch: string;
+  git_changes: GitChange[];
+  files: string[];
+  wiki_pages: WikiPage[];
+  instructions: InstructionDoc[];
+  memory_sha256: string;
+}
+
 export interface Workspace {
   id: string;
   name: string;
@@ -108,6 +143,8 @@ export interface Workspace {
   memory_sha256: string;
   git_changes: GitChange[];
   sample_files: string[];
+  wiki_pages?: WikiPage[];
+  instructions?: InstructionDoc[];
   created_at: string;
   last_opened_at: string;
 }
@@ -254,9 +291,13 @@ export interface QuotaWindow {
 export interface ProviderQuota {
   provider_id: string;
   provider_name: string;
+  billing_mode?: BillingMode;
   status: QuotaStatus;
   source: string;
   windows: QuotaWindow[];
+  spend_usd?: number | null;
+  credits_remaining_usd?: number | null;
+  credits_total_usd?: number | null;
   checked_at: string;
   note: string | null;
 }

@@ -121,7 +121,7 @@
           ? 'text-[var(--accent-red)]'
           : 'text-[var(--accent-amber-badge)]'}"
       >
-        FIG. G{gate.step_idx + 1} — {gate.is_escalation ? 'ESCALATION GATE' : 'HOLD GATE'}
+        {gate.is_escalation ? 'ESCALATION GATE' : 'HOLD GATE'}
       </span>
       <span class="mc-mono text-[11px] text-[var(--text-muted)]">·</span>
       <h3 class="nasa-title text-[13.5px] text-[var(--text-primary)]">
@@ -129,12 +129,11 @@
       </h3>
     </div>
 
-    <span class="mc-mono text-[10px] uppercase tracking-[0.06em] text-[var(--text-secondary)]">
-      {#if totalSteps > 0}
-        {run.workflow_title} · STEP {gate.step_idx + 1}/{totalSteps} ·
-      {/if}
-      CKPT-001/G{gate.step_idx + 1}
-    </span>
+    {#if totalSteps > 0}
+      <span class="mc-mono text-[11px] uppercase tracking-[0.04em] text-[var(--text-secondary)]">
+        {run.workflow_title} · STEP {gate.step_idx + 1}/{totalSteps}
+      </span>
+    {/if}
   </div>
 
   <div class="p-4">

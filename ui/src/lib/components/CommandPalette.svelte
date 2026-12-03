@@ -162,7 +162,7 @@
     style="box-shadow: var(--shadow-popover);"
   >
     <div class="bg-[var(--bg-surface)] px-3.5 py-1">
-      <FigurePlate fig="FIG. 00" title="COMMAND INDEX" code="CKPT-000/K" class="border-t-0 border-b-0" />
+      <FigurePlate title="Commands" class="border-t-0 border-b-0" />
     </div>
 
     <div class="flex items-center gap-2.5 border-t border-b border-[var(--border-strong)] bg-[var(--bg-input)] px-3.5 py-2.5">
@@ -173,9 +173,9 @@
         autofocus
         bind:value={query}
         onkeydown={handleKeydown}
-        placeholder="COMMAND…"
+        placeholder="Type a command…"
         aria-label="Search commands"
-        class="mc-well-input mc-mono w-full bg-transparent text-[13px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+        class="mc-well-input w-full bg-transparent text-[13.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
       />
       <kbd
         class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]"
@@ -186,8 +186,8 @@
 
     <div class="max-h-[360px] divide-y divide-[var(--line-muted)] overflow-y-auto">
       {#if commands.length === 0}
-        <div class="mc-mono py-6 text-center text-[10.5px] uppercase tracking-[0.08em] text-[var(--text-muted)]">
-          FIG. 00 — NO SIGNAL · NO MATCHES
+        <div class="py-6 text-center text-[12px] text-[var(--text-muted)]">
+          No matching commands
         </div>
       {:else}
         {#each commands as item, idx (item.id)}

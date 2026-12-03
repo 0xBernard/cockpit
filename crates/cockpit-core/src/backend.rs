@@ -56,6 +56,13 @@ pub enum Mode {
     Chat,
     Work,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalPolicy {
+    #[default]
+    Manual,
+    Yolo,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxPolicy {
@@ -96,6 +103,8 @@ pub struct TurnRequest {
     pub provider_session_id: Option<String>,
     pub model_id: String,
     pub mode: Mode,
+    #[serde(default)]
+    pub approval_policy: ApprovalPolicy,
     #[serde(default)]
     pub sandbox_policy: Option<SandboxPolicy>,
     #[serde(default)]

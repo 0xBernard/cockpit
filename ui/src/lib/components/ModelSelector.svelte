@@ -82,7 +82,7 @@
   aria-label="Model selector"
 >
   <div class="bg-[var(--bg-surface)] px-3 py-1">
-    <FigurePlate fig="FIG. 00" title="MODEL REGISTRY" code="CKPT-001/M" class="border-t-0 border-b-0" />
+    <FigurePlate title="Models" class="border-t-0 border-b-0" />
   </div>
 
   <div class="flex items-center gap-2 border-t border-b border-[var(--border-strong)] bg-[var(--bg-input)] px-3 py-2">
@@ -93,9 +93,9 @@
       autofocus
       bind:value={query}
       onkeydown={handleKeydown}
-      placeholder="FILTER MODELS…"
+      placeholder="Filter models…"
       aria-label="Search models"
-      class="mc-well-input mc-mono w-full bg-transparent text-[11.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+      class="mc-well-input w-full bg-transparent text-[12.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
     />
     {#if query}
       <button
@@ -111,8 +111,8 @@
 
   <div class="max-h-[340px] overflow-y-auto divide-y divide-[var(--line)]">
     {#if filteredGroups.length === 0}
-      <div class="mc-mono py-6 text-center text-[10.5px] uppercase tracking-[0.08em] text-[var(--text-muted)]">
-        FIG. 00 — NO SIGNAL · NO MODELS
+      <div class="py-6 text-center text-[12px] text-[var(--text-muted)]">
+        No matching models
       </div>
     {:else}
       {#each filteredGroups as group (group.provider.id)}

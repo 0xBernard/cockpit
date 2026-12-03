@@ -7,8 +7,8 @@
     formatCacheRate,
     formatDuration,
     formatTokens,
+    formatUsd,
     median,
-    quickHashHex,
     shortModelLabel,
     triggerDownload
   } from '$lib/utils/format';
@@ -148,18 +148,17 @@
       .sort((a, b) => (b.input ?? 0) + (b.output ?? 0) - ((a.input ?? 0) + (a.output ?? 0)));
   });
 
-  let usageChecksum = $derived(
-    quickHashHex(
-      `usage:${windowFilter}:${workspaceFilter}:${roleFilter}:${filtered.length}:${kpis.input ?? 0}:${kpis.output ?? 0}`
-    )
-      .slice(0, 4)
-      .toUpperCase()
-  );
-
   function quotaBarColor(pct: number | null): string {
     if (pct === null) return 'bg-[var(--border-strong)]';
     if (pct >= 90) return 'bg-[var(--accent-red)]';
     if (pct >= 75) return 'bg-[var(--accent-amber)]';
+    return 'bg-[var(--accent-green)]';
+  }
+
+  function creditsBarColor(remainingPct: number | null): string {
+    if (remainingPct === null) return 'bg-[var(--border-strong)]';
+    if (remainingPct <= 10) return 'bg-[var(--accent-red)]';
+    if (remainingPct <= 25) return 'bg-[var(--accent-amber)]';
     return 'bg-[var(--accent-green)]';
   }
 
@@ -200,10 +199,10 @@
         >
           <Icon name="panel-left" size={15} />
         </button>
+        <div class="hidden h-full shrink-0 items-center border-r border-[var(--line)] px-3 sm:flex">
+          <WormWordmark width={68} class="text-[var(--nasa-red)]" />
+        </div>
       {/if}
-      <div class="hidden h-full shrink-0 items-center border-r border-[var(--line)] px-3 sm:flex">
-        <WormWordmark width={76} class="text-[var(--nasa-red)]" />
-      </div>
       <div class="flex items-center gap-2 px-4">
         <span class="mc-label text-[var(--text-muted)]">TELEMETRY</span>
         <span class="mc-mono text-[11px] text-[var(--text-muted)]">·</span>
@@ -253,6 +252,16 @@
         <Icon name="download" size={12} />
         <span>JSON</span>
       </button>
+
+      <button
+        type="button"
+        class="flex h-full items-center justify-center border-l border-[var(--line)] px-3 text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+        title="Back to chat (Esc)"
+        aria-label="Close Usage"
+        onclick={() => (cockpit.activeView = 'chat')}
+      >
+        <Icon name="x" size={15} />
+      </button>
     </div>
   </header>
 
@@ -262,67 +271,128 @@
     <div class="relative z-10 h-full overflow-y-auto px-6 py-6 nasa-manual-pad">
       <!-- 12-col console grid with 24px gutters -->
       <div class="mx-auto grid min-w-0 max-w-[1280px] grid-cols-12 gap-6">
-        <!-- FIG. 01 — PROVIDER QUOTAS -->
+        <!-- Provider Quotas & PAYG Credits -->
         <section class="col-span-12 space-y-4">
           <FigurePlate
-            fig="FIG. 01"
-            title="PROVIDER QUOTAS"
-            meta="5H · WEEKLY · MONTHLY"
-            code="CKPT-002/01"
+            title="Provider limits & credits"
+            meta="SUBSCRIPTIONS · PAYG SPEND"
             class="bg-[var(--bg-canvas)] px-2"
           />
 
           <div class="grid min-w-0 grid-cols-12 gap-6">
-            {#each cockpit.quotas as quota, idx (quota.provider_id)}
-              {@const prov = cockpit.getProvider(quota.provider_id)}
+            {#each cockpit.providers as prov (prov.id)}
+              {@const summary = cockpit.getProviderUsageSummary(prov.id)}
+              {@const quota = summary.quota}
               <div
                 class="col-span-12 min-w-0 rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-4 sm:col-span-6 xl:col-span-3"
               >
                 <div class="mb-3 flex items-center justify-between gap-2 border-b border-[var(--line)] pb-2">
-                  <div class="flex items-center gap-2">
-                    <span class="mc-lamp prov-dot-{prov?.accent ?? 'gemini'}"></span>
-                    <span class="nasa-title text-[14px] text-[var(--text-primary)]">
-                      {quota.provider_name}
+                  <div class="flex min-w-0 items-center gap-2">
+                    <span class="mc-lamp prov-dot-{prov.accent}"></span>
+                    <span class="nasa-title truncate text-[14px] text-[var(--text-primary)]">
+                      {prov.name}
                     </span>
                   </div>
-                  <span class="mc-mono text-[10px] uppercase text-[var(--text-muted)]">
-                    {quota.source} · 01{String.fromCharCode(65 + idx)}
+                  <span class="mc-mono shrink-0 text-[10px] uppercase text-[var(--text-muted)]">
+                    {summary.billingMode === 'payg'
+                      ? summary.isLiveCredits
+                        ? 'LIVE PAYG'
+                        : 'PAYG'
+                      : summary.billingMode === 'local'
+                        ? 'LOCAL'
+                        : (quota?.source ?? prov.transport)}
                   </span>
                 </div>
 
-                <div class="space-y-3">
-                  {#each quota.windows as w (w.kind)}
-                    <div class="space-y-1">
-                      <div class="mc-mono flex items-center justify-between text-[11px]">
-                        <span class="uppercase text-[var(--text-secondary)]">{w.label}</span>
-                        <div class="flex items-center gap-1.5">
-                          <span class="font-semibold text-[var(--text-primary)]">
-                            {formatWindowReading(w)}
-                          </span>
-                          {#if w.resets_in}
-                            <span class="text-[10px] text-[var(--text-muted)]">
-                              · {w.resets_in}
-                            </span>
-                          {/if}
+                {#if summary.billingMode === 'payg'}
+                  <div class="space-y-3">
+                    <div class="grid grid-cols-2 gap-2">
+                      <div>
+                        <div class="mc-mono text-[10px] uppercase text-[var(--text-muted)]">Spent</div>
+                        <div class="mc-mono mt-0.5 text-[16px] font-semibold text-[var(--text-primary)]">
+                          {formatUsd(summary.spendUsd)}
                         </div>
+                      </div>
+                      <div class="text-right">
+                        <div class="mc-mono text-[10px] uppercase text-[var(--text-muted)]">Credits left</div>
+                        <div
+                          class="mc-mono mt-0.5 text-[16px] font-semibold {summary.creditsRemainingUsd !== null
+                            ? 'text-[var(--accent-green)]'
+                            : 'text-[var(--text-muted)]'}"
+                        >
+                          {formatUsd(summary.creditsRemainingUsd)}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div class="space-y-1">
+                      <div class="mc-mono flex items-center justify-between text-[10.5px] text-[var(--text-muted)]">
+                        <span>
+                          {summary.creditsTotalUsd !== null
+                            ? `Budget ${formatUsd(summary.creditsTotalUsd)}`
+                            : 'No balance set'}
+                        </span>
+                        <span>{summary.turns}T · {formatTokens(summary.totalTokens)}</span>
                       </div>
                       <div class="h-1 overflow-hidden bg-[var(--track-bg)]">
                         <div
-                          class="h-full transition-all duration-100 ease-out {quotaBarColor(w.used_percent)}"
-                          style="width: {w.used_percent !== null ? Math.max(4, w.used_percent) : 0}%;"
+                          class="h-full transition-all duration-100 ease-out {creditsBarColor(summary.remainingPercent)}"
+                          style="width: {summary.remainingPercent !== null ? Math.max(4, summary.remainingPercent) : 0}%;"
                         ></div>
                       </div>
                     </div>
-                  {/each}
-                </div>
+                  </div>
+                {:else if summary.billingMode === 'local'}
+                  <div class="space-y-2.5">
+                    <div class="mc-mono text-[11px] text-[var(--text-secondary)]">
+                      Local inference · no rate limits or API spend
+                    </div>
+                    <div class="mc-mono flex items-center justify-between border-t border-[var(--line-muted)] pt-2 text-[11px] text-[var(--text-muted)]">
+                      <span>Turns</span>
+                      <span class="font-semibold text-[var(--text-primary)]">
+                        {summary.turns} · {formatTokens(summary.totalTokens)}
+                      </span>
+                    </div>
+                  </div>
+                {:else}
+                  <div class="space-y-3">
+                    {#each quota?.windows ?? [] as w (w.kind)}
+                      <div class="space-y-1">
+                        <div class="mc-mono flex items-center justify-between text-[11px]">
+                          <span class="uppercase text-[var(--text-secondary)]">{w.label}</span>
+                          <div class="flex items-center gap-1.5">
+                            <span class="font-semibold text-[var(--text-primary)]">
+                              {formatWindowReading(w)}
+                            </span>
+                            {#if w.resets_in}
+                              <span class="text-[10px] text-[var(--text-muted)]">
+                                · {w.resets_in}
+                              </span>
+                            {/if}
+                          </div>
+                        </div>
+                        <div class="h-1 overflow-hidden bg-[var(--track-bg)]">
+                          <div
+                            class="h-full transition-all duration-100 ease-out {quotaBarColor(w.used_percent)}"
+                            style="width: {w.used_percent !== null ? Math.max(4, w.used_percent) : 0}%;"
+                          ></div>
+                        </div>
+                      </div>
+                    {/each}
+                    <div class="mc-mono flex items-center justify-between border-t border-[var(--line-muted)] pt-1.5 text-[10.5px] text-[var(--text-muted)]">
+                      <span>Cockpit usage</span>
+                      <span>{summary.turns}T · {formatTokens(summary.totalTokens)}</span>
+                    </div>
+                  </div>
+                {/if}
               </div>
             {/each}
           </div>
         </section>
 
-        <!-- FIG. 02 — TURN TELEMETRY -->
+        <!-- Turn Telemetry -->
         <section class="col-span-12 space-y-4">
-          <FigurePlate fig="FIG. 02" title="TURN TELEMETRY" code="CKPT-002/02" class="bg-[var(--bg-canvas)] px-2">
+          <FigurePlate title="Turn telemetry" class="bg-[var(--bg-canvas)] px-2">
             {#snippet right()}
               <div class="flex flex-wrap items-center gap-2">
                 <div class="flex items-center rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] divide-x divide-[var(--line)]">
@@ -426,13 +496,11 @@
           </div>
         </section>
 
-        <!-- FIG. 03 — MODEL LEDGER -->
+        <!-- Model Ledger -->
         <section class="col-span-12 space-y-3">
           <FigurePlate
-            fig="FIG. 03"
-            title="MODEL LEDGER"
-            meta={`${groupedRows.length} ${groupedRows.length === 1 ? 'MODEL' : 'MODELS'}`}
-            code="CKPT-002/03"
+            title="Model ledger"
+            meta={`${groupedRows.length} ${groupedRows.length === 1 ? 'model' : 'models'}`}
             class="bg-[var(--bg-canvas)] px-2"
           />
 
@@ -457,11 +525,9 @@
                     <tr>
                       <td
                         colspan="9"
-                        class="px-4 py-8 text-center text-[10.5px] uppercase tracking-[0.08em] text-[var(--text-muted)]"
+                        class="px-4 py-8 text-center font-sans text-[12.5px] text-[var(--text-muted)]"
                       >
-                        <span class="font-semibold text-[var(--text-secondary)]">FIG. 00 — NO SIGNAL</span>
-                        <span class="mx-2">·</span>
-                        <span>NO TELEMETRY RECORDED</span>
+                        No telemetry recorded
                       </td>
                     </tr>
                   {:else}
@@ -515,12 +581,4 @@
       </div>
     </div>
   </div>
-
-  <!-- Bottom checksum / folio footer -->
-  <footer
-    class="mc-mono flex shrink-0 items-center justify-between border-t border-[var(--border-strong)] bg-[var(--bg-sidebar)] px-6 py-1.5 text-[10px] uppercase tracking-[0.06em] text-[var(--text-muted)]"
-  >
-    <span>DWG NO. CKPT-002 · REV C · WINDOW {windowFilter}</span>
-    <span class="text-[var(--text-secondary)]">FOLIO 002 · CKSM {usageChecksum}</span>
-  </footer>
 </div>

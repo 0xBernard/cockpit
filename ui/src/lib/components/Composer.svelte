@@ -1,8 +1,7 @@
 <script lang="ts">
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import type { AttachmentItem } from '$lib/types/cockpit';
-  import { formatCacheRate, formatTokens, quickHashHex } from '$lib/utils/format';
-  import FigurePlate from './FigurePlate.svelte';
+  import { formatCacheRate, formatTokens } from '$lib/utils/format';
   import Icon from './Icon.svelte';
   import ModelSelector from './ModelSelector.svelte';
   import WorkflowLauncher from './WorkflowLauncher.svelte';
@@ -25,34 +24,6 @@
   );
   let stats = $derived(cockpit.activeSessionStats);
   let activeBinding = $derived(cockpit.activeBinding);
-
-  let sessionChecksum = $derived(
-    quickHashHex(
-      `${cockpit.activeSession.id}:${cockpit.activeSession.active_provider}:${cockpit.activeSession.active_model}:${cockpit.activeSession.messages.length}`
-    )
-      .slice(0, 4)
-      .toUpperCase()
-  );
-
-  let sessionFolio = $derived(
-    String(
-      Math.max(
-        1,
-        cockpit.sessions.findIndex((s) => s.id === cockpit.activeSession.id) + 1
-      )
-    ).padStart(3, '0')
-  );
-
-  let composerMeta = $derived.by(() => {
-    const parts = [cockpit.activeSession.mode === 'work' ? 'WORK' : 'CHAT'];
-    if (cockpit.activeSession.mode === 'work' && cockpit.activeWorkspace) {
-      parts.push(cockpit.activeWorkspace.name.toUpperCase());
-    }
-    if (cockpit.activeModel.supports_reasoning) {
-      parts.push(cockpit.activeSession.reasoning_effort.toUpperCase());
-    }
-    return parts.join(' · ');
-  });
 
   let composerState = $derived.by(() => {
     if (cockpit.activeSession.status === 'error') return { label: 'FAULT', tone: 'red' as const };
@@ -206,15 +177,6 @@
       </div>
     {/if}
 
-    <!-- FIG. 02 — COMMAND INPUT -->
-    <FigurePlate
-      fig="FIG. 02"
-      title="COMMAND INPUT"
-      meta={composerMeta}
-      code="CKPT-001/02"
-      class="mb-2"
-    />
-
     <!-- Single hairline-bordered composer well -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
@@ -269,11 +231,11 @@
         rows="1"
         placeholder={blockingWorkflow
           ? blockingWorkflow.status === 'awaiting_decision'
-            ? 'GATE HOLD'
-            : `CHAIN ACTIVE · ${blockingWorkflow.workflow_title}`
-          : 'INPUT…'}
+            ? 'Waiting on decision gate…'
+            : `Chain active · ${blockingWorkflow.workflow_title}`
+          : 'Message…'}
         aria-label="Message input"
-        class="mc-well-input block max-h-[220px] w-full resize-none bg-transparent px-3.5 pt-2.5 pb-2 text-[14px] leading-[20px] text-[var(--text-primary)] outline-none placeholder:font-mono placeholder:text-[12px] placeholder:tracking-[0.06em] placeholder:text-[var(--text-muted)] disabled:cursor-not-allowed disabled:opacity-55"
+        class="mc-well-input block max-h-[220px] w-full resize-none bg-transparent px-3.5 pt-2.5 pb-2 text-[14px] leading-[21px] text-[var(--text-primary)] outline-none placeholder:text-[13.5px] placeholder:text-[var(--text-muted)] disabled:cursor-not-allowed disabled:opacity-55"
       ></textarea>
 
       <!-- Well action strip -->
@@ -285,7 +247,7 @@
           <div class="relative">
             <button
               type="button"
-              class="flex items-center gap-1.5 whitespace-nowrap rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-xs transition-colors duration-100 ease-out hover:border-[var(--border-interactive)]"
+              class="flex items-center gap-1.5 whitespace-nowrap rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-xs transition-colors duration-100 ease-out hover:border-[var(--border-interactive)]"
               onclick={() => {
                 cockpit.workflowPickerOpen = false;
                 cockpit.modelPickerOpen = !cockpit.modelPickerOpen;
@@ -293,12 +255,12 @@
               title="Switch model (Ctrl+M)"
             >
               <span class="mc-lamp prov-dot-{cockpit.activeProvider.accent}"></span>
-              <span class="mc-mono text-[11px] font-medium uppercase tracking-[0.03em] text-[var(--text-primary)]">
+              <span class="text-[12px] font-medium text-[var(--text-primary)]">
                 {cockpit.activeModel.display_name}
               </span>
               {#if cockpit.activeModel.supports_reasoning}
                 <span
-                  class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-input)] px-1 py-0 text-[9.5px] uppercase text-[var(--text-secondary)]"
+                  class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-input)] px-1 py-0 text-[10px] uppercase text-[var(--text-secondary)]"
                 >
                   {cockpit.activeSession.reasoning_effort}
                 </span>
@@ -328,7 +290,7 @@
             title="Attach"
             aria-label="Attach"
           >
-            <Icon name="paperclip" size={13} />
+            <Icon name="paperclip" size={14} />
           </button>
 
           {#if cockpit.activeSession.mode === 'work' && cockpit.activeWorkspace}
@@ -349,7 +311,7 @@
               <button
                 type="button"
                 disabled={Boolean(blockingWorkflow)}
-                class="mc-label flex items-center gap-1 whitespace-nowrap rounded-[var(--radius-ctrl)] border px-2 py-1 text-[10px] transition-colors duration-100 ease-out {cockpit.workflowPickerOpen
+                class="flex items-center gap-1 whitespace-nowrap rounded-[var(--radius-ctrl)] border px-2.5 py-1 text-[12px] font-medium transition-colors duration-100 ease-out {cockpit.workflowPickerOpen
                   ? 'border-[var(--accent-paper-border)] bg-[var(--accent-paper-soft)] text-[var(--accent-paper)]'
                   : 'border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'} disabled:opacity-45"
                 onclick={() => {
@@ -358,8 +320,8 @@
                 }}
                 title="Start Supervised Skill Chain"
               >
-                <Icon name="layers" size={11} />
-                <span>CHAIN</span>
+                <Icon name="layers" size={12} />
+                <span>Chain</span>
               </button>
 
               {#if cockpit.workflowPickerOpen}
@@ -375,10 +337,30 @@
         </div>
 
         <div class="flex items-center gap-2">
+          {#if cockpit.activeSession.mode === 'work'}
+            <button
+              type="button"
+              class="flex w-[88px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-[var(--radius-ctrl)] border py-1.5 text-[12px] font-medium transition-colors duration-100 ease-out {cockpit.activeSession
+                .approval_policy === 'yolo'
+                ? 'border-[var(--accent-amber-border)] bg-[var(--accent-amber-soft)] text-[var(--accent-amber-badge)]'
+                : 'border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-interactive)] hover:text-[var(--text-primary)]'}"
+              onclick={() =>
+                cockpit.setApprovalPolicy(
+                  cockpit.activeSession.approval_policy === 'manual' ? 'yolo' : 'manual'
+                )}
+              title={cockpit.activeSession.approval_policy === 'yolo'
+                ? 'Permissions: YOLO (auto-approve tool actions)'
+                : 'Permissions: Manual (ask before tool actions)'}
+            >
+              <Icon name={cockpit.activeSession.approval_policy === 'yolo' ? 'zap' : 'shield'} size={12} />
+              <span>{cockpit.activeSession.approval_policy === 'yolo' ? 'YOLO' : 'Manual'}</span>
+            </button>
+          {/if}
+
           {#if isStreaming}
             <button
               type="button"
-              class="mc-label flex items-center gap-1.5 rounded-[var(--radius-ctrl)] bg-[var(--btn-danger-bg)] px-3 py-1.5 text-[10.5px] text-[var(--btn-danger-text)] transition-opacity duration-100 ease-out hover:opacity-90"
+              class="flex min-w-[78px] items-center justify-center gap-1.5 rounded-[var(--radius-ctrl)] bg-[var(--btn-danger-bg)] px-3 py-1.5 text-[12px] font-semibold text-[var(--btn-danger-text)] transition-opacity duration-100 ease-out hover:opacity-90"
               onclick={() =>
                 blockingWorkflow
                   ? cockpit.abortWorkflow(blockingWorkflow.id)
@@ -386,12 +368,12 @@
               title="Stop (Esc)"
             >
               <Icon name="square" size={10} />
-              <span>STOP</span>
+              <span>Stop</span>
             </button>
           {:else}
             <button
               type="button"
-              class="mc-label flex items-center gap-1.5 rounded-[var(--radius-ctrl)] bg-[var(--btn-primary-bg)] px-3 py-1.5 text-[10.5px] text-[var(--btn-primary-text)] transition-colors duration-100 ease-out hover:bg-[var(--btn-primary-hover)] disabled:opacity-35"
+              class="flex min-w-[78px] items-center justify-center gap-1.5 rounded-[var(--radius-ctrl)] bg-[var(--btn-primary-bg)] px-3 py-1.5 text-[12px] font-semibold text-[var(--btn-primary-text)] transition-colors duration-100 ease-out hover:bg-[var(--btn-primary-hover)] disabled:opacity-35"
               disabled={Boolean(blockingWorkflow) ||
                 (!draft.trim() && attachments.length === 0) ||
                 Boolean(unsupportedAttachmentWarning)}
@@ -400,16 +382,16 @@
               aria-label="Send"
             >
               <Icon name="send" size={12} />
-              <span>SEND</span>
+              <span>Send</span>
             </button>
           {/if}
         </div>
       </div>
     </div>
 
-    <!-- Bottom spec-callout telemetry bar + Checksum / Folio footer -->
+    <!-- Bottom telemetry status bar -->
     <div
-      class="mc-mono mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-[var(--line)] pt-1.5 text-[10px] uppercase tracking-[0.06em] text-[var(--text-muted)]"
+      class="mc-mono mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-[var(--line)] pt-1.5 text-[11px] tracking-[0.02em] text-[var(--text-muted)]"
       role="status"
     >
       <div class="flex flex-wrap items-center gap-1.5">
@@ -423,17 +405,17 @@
             <span>SYNC #{activeBinding.last_synced_msg_seq}</span>
           </span>
         {:else}
-          <span>UNBOUND</span>
+          <span>Unbound</span>
         {/if}
         <span>·</span>
         {#if stats.turns > 0}
           <span>
-            {stats.turns}T · {formatTokens(stats.input)} IN · {formatTokens(stats.output)} OUT
+            {stats.turns}T · {formatTokens(stats.input)} in · {formatTokens(stats.output)} out
             {#if stats.cacheRead !== null}
-              · {formatTokens(stats.cacheRead)} CACHE
+              · {formatTokens(stats.cacheRead)} cache
             {/if}
             {#if stats.source === 'estimated'}
-              <span class="ml-0.5 text-[var(--accent-amber-badge)]">~EST</span>
+              <span class="ml-0.5 text-[var(--accent-amber-badge)]">~est</span>
             {/if}
           </span>
           <span>·</span>
@@ -445,13 +427,13 @@
             {formatCacheRate(stats.cacheRate)}
           </span>
         {:else}
-          <span>0T · 0 TOK</span>
+          <span>0 turns · 0 tok</span>
         {/if}
       </div>
 
       <div class="flex flex-wrap items-center gap-2">
         <span
-          class="flex items-center gap-1 font-semibold {composerState.tone === 'live' ||
+          class="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[0.06em] {composerState.tone === 'live' ||
           composerState.tone === 'cyan'
             ? 'text-[var(--accent-paper)]'
             : composerState.tone === 'amber'
@@ -472,10 +454,6 @@
                     : 'bg-[var(--accent-green)]'}"
           ></span>
           <span>{composerState.label}</span>
-        </span>
-        <span>·</span>
-        <span class="text-[var(--text-secondary)]">
-          FOLIO {sessionFolio} · CKSM {sessionChecksum}
         </span>
       </div>
     </div>

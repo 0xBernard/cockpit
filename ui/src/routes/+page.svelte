@@ -1,36 +1,19 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { cockpit } from '$lib/stores/cockpit.svelte';
-  import { quickHashHex } from '$lib/utils/format';
   import Sidebar from '$lib/components/Sidebar.svelte';
   import ChatHeader from '$lib/components/ChatHeader.svelte';
   import MessageStream from '$lib/components/MessageStream.svelte';
   import Composer from '$lib/components/Composer.svelte';
   import RightDrawer from '$lib/components/RightDrawer.svelte';
   import UsageDashboard from '$lib/components/UsageDashboard.svelte';
+  import UsagePopover from '$lib/components/UsagePopover.svelte';
   import ProvidersView from '$lib/components/ProvidersView.svelte';
   import SettingsModal from '$lib/components/SettingsModal.svelte';
   import CommandPalette from '$lib/components/CommandPalette.svelte';
-  import TitleBlockRail from '$lib/components/TitleBlockRail.svelte';
   import Icon from '$lib/components/Icon.svelte';
 
   let composerDraft = $state('');
-
-  let drawingNo = $derived(
-    cockpit.activeView === 'usage'
-      ? 'CKPT-002'
-      : cockpit.activeView === 'providers'
-        ? 'CKPT-003'
-        : 'CKPT-001'
-  );
-
-  let drawingSerial = $derived(
-    cockpit.activeView === 'chat'
-      ? `SN ${quickHashHex(cockpit.activeSession.id).slice(0, 4).toUpperCase()}`
-      : cockpit.activeView === 'usage'
-        ? `EVT ${String(cockpit.usageEvents.length).padStart(4, '0')}`
-        : `PRV ${String(cockpit.providers.length).padStart(2, '0')}`
-  );
 
   onMount(() => {
     cockpit.initTheme();
@@ -78,10 +61,14 @@
           cockpit.commandPaletteOpen = false;
         } else if (cockpit.settingsOpen) {
           cockpit.settingsOpen = false;
+        } else if (cockpit.usagePopoverOpen) {
+          cockpit.usagePopoverOpen = false;
         } else if (cockpit.modelPickerOpen) {
           cockpit.modelPickerOpen = false;
         } else if (cockpit.workflowPickerOpen) {
           cockpit.workflowPickerOpen = false;
+        } else if (cockpit.activeView !== 'chat') {
+          cockpit.activeView = 'chat';
         } else if (cockpit.activeSession.status === 'streaming') {
           cockpit.cancelTurn();
         }
@@ -124,17 +111,12 @@
     {#if cockpit.activeView === 'chat' && cockpit.rightDrawerOpen}
       <RightDrawer />
     {/if}
-
-    <!-- Signature Move 3: Persistent engineering drawing-sheet vertical title block -->
-    <TitleBlockRail
-      dwgNo={drawingNo}
-      rev="REV C"
-      sheet="SHEET 1 OF 1"
-      scale="SCALE —"
-      serial={drawingSerial}
-    />
   </div>
 </div>
+
+{#if cockpit.usagePopoverOpen}
+  <UsagePopover />
+{/if}
 
 {#if cockpit.settingsOpen}
   <SettingsModal />

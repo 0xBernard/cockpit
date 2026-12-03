@@ -128,9 +128,9 @@
         <div
           class="rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-3"
         >
-          <FigurePlate fig="FIG. 00" title="NO SIGNAL" code="CKPT-001/W" />
-          <p class="mc-mono mt-2 text-[10.5px] uppercase tracking-[0.06em] text-[var(--text-muted)]">
-            NO WORKFLOWS · ~/.config/cockpit/workflows/
+          <FigurePlate title="Workflows" />
+          <p class="mt-2 text-[12px] text-[var(--text-muted)]">
+            No workflows found in <span class="mc-mono text-[11px]">~/.config/cockpit/workflows/</span>
           </p>
         </div>
       {:else}
@@ -202,16 +202,16 @@
           <input
             type="text"
             bind:value={skillSearch}
-            placeholder="FILTER SKILLS…"
+            placeholder="Filter skills…"
             aria-label="Filter discovered skills"
-            class="mc-well-input mc-mono w-full bg-transparent text-[11px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+            class="mc-well-input w-full bg-transparent text-[12.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
           />
         </div>
 
         <div class="max-h-[250px] divide-y divide-[var(--line-muted)] overflow-y-auto rounded-[var(--radius-panel)] border border-[var(--border-strong)]">
           {#if filteredSkills.length === 0}
-            <div class="mc-mono bg-[var(--bg-surface)] px-3 py-5 text-center text-[10.5px] uppercase tracking-[0.08em] text-[var(--text-muted)]">
-              FIG. 00 — NO SIGNAL · NO SKILLS
+            <div class="bg-[var(--bg-surface)] px-3 py-5 text-center text-[12px] text-[var(--text-muted)]">
+              No matching skills
             </div>
           {:else}
             {#each filteredSkills as skill (skill.name)}

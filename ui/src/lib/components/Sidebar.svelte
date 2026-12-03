@@ -1,7 +1,7 @@
 <script lang="ts">
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import type { QuotaWindow, Session } from '$lib/types/cockpit';
-  import { formatRelativeTime } from '$lib/utils/format';
+  import { formatRelativeTime, formatTokens, formatUsd } from '$lib/utils/format';
   import Icon from './Icon.svelte';
   import WormWordmark from './WormWordmark.svelte';
 
@@ -10,11 +10,39 @@
   let newProjPath = $state('');
   let editingId = $state<string | null>(null);
   let editTitle = $state('');
-  const hasLimitData = $derived(
-    cockpit.quotas.some((quota) =>
-      quota.windows.some((w) => w.used_percent !== null || w.used_label || w.limit_label),
-    ),
+
+  let todayStartMs = $derived(
+    new Date(new Date().getFullYear(), new Date().getMonth(), new Date().getDate()).getTime()
   );
+
+  let sidebarUsageSummary = $derived.by(() => {
+    let turns = 0;
+    let totalTokens = 0;
+    let paygSpend = 0;
+    let hasPaygSpend = false;
+
+    for (const p of cockpit.providers) {
+      const s = cockpit.getProviderUsageSummary(p.id, todayStartMs);
+      turns += s.turns;
+      totalTokens += s.totalTokens;
+      if (s.billingMode === 'payg' && s.spendUsd !== null) {
+        paygSpend += s.spendUsd;
+        hasPaygSpend = true;
+      }
+    }
+    return {
+      turns,
+      totalTokens,
+      paygSpend: hasPaygSpend ? paygSpend : null
+    };
+  });
+
+  function creditsBarColor(remainingPct: number | null): string {
+    if (remainingPct === null) return 'bg-[var(--border-strong)]';
+    if (remainingPct <= 10) return 'bg-[var(--accent-red)]';
+    if (remainingPct <= 25) return 'bg-[var(--accent-amber)]';
+    return 'bg-[var(--accent-green)]';
+  }
 
   function startRename(s: Session, e: MouseEvent) {
     e.stopPropagation();
@@ -90,17 +118,17 @@
   </div>
 
   <!-- Filter well -->
-  <div class="px-3 py-2">
+  <div class="px-3 py-2.5">
     <div
-      class="flex items-center gap-2 rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-input)] px-2 py-1 focus-within:border-[var(--border-focus)]"
+      class="flex items-center gap-2 rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-input)] px-2.5 py-1.5 focus-within:border-[var(--border-focus)]"
     >
-      <Icon name="search" size={12} class="text-[var(--text-muted)]" />
+      <Icon name="search" size={13} class="text-[var(--text-muted)]" />
       <input
         type="text"
         bind:value={cockpit.sidebarSearch}
-        placeholder="FILTER…"
+        placeholder="Filter…"
         aria-label="Search"
-        class="mc-well-input mc-mono w-full bg-transparent text-[11px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+        class="mc-well-input w-full bg-transparent text-[12.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
       />
       {#if cockpit.sidebarSearch}
         <button
@@ -109,32 +137,27 @@
           onclick={() => (cockpit.sidebarSearch = '')}
           aria-label="Clear"
         >
-          <Icon name="x" size={11} />
+          <Icon name="x" size={12} />
         </button>
       {/if}
     </div>
   </div>
 
-  <!-- Scrollable session tree: Figure-plate sections (CKPT-000) -->
+  <!-- Scrollable session tree -->
   <div class="flex-1 overflow-y-auto">
-    <!-- FIG. 01 — PROJECTS -->
+    <!-- Projects -->
     <section>
-      <div class="flex items-center justify-between gap-1 border-t border-b border-[var(--rule-major)] bg-[var(--bg-surface)] px-2.5 py-1.5">
+      <div class="flex items-center justify-between gap-1 border-t border-b border-[var(--rule-major)] bg-[var(--bg-surface)] px-3 py-1.5">
         <button
           type="button"
-          class="mc-mono flex min-w-0 items-center gap-1 whitespace-nowrap text-[9.5px] uppercase tracking-[0.06em] text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:text-[var(--text-primary)]"
+          class="flex min-w-0 items-center gap-1.5 whitespace-nowrap text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:text-[var(--text-primary)]"
           onclick={() => (cockpit.projectsSectionOpen = !cockpit.projectsSectionOpen)}
         >
-          <Icon name={cockpit.projectsSectionOpen ? 'chevron-down' : 'chevron-right'} size={10} />
-          <span class="font-semibold text-[var(--text-primary)]">FIG. 01</span>
-          <span class="text-[var(--text-muted)]">—</span>
-          <span>PROJECTS</span>
+          <Icon name={cockpit.projectsSectionOpen ? 'chevron-down' : 'chevron-right'} size={11} />
+          <span>Projects</span>
         </button>
 
         <div class="flex shrink-0 items-center gap-1 whitespace-nowrap">
-          <span class="mc-mono text-[9px] tracking-[0.04em] text-[var(--text-muted)]">
-            CKPT-000/01
-          </span>
           <button
             type="button"
             class="rounded-[var(--radius-ctrl)] p-0.5 text-[var(--text-muted)] transition-colors duration-100 ease-out hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -145,7 +168,7 @@
               addingProject = !addingProject;
             }}
           >
-            <Icon name="plus" size={11} />
+            <Icon name="plus" size={12} />
           </button>
         </div>
       </div>
@@ -159,30 +182,30 @@
             <input
               type="text"
               bind:value={newProjName}
-              placeholder="PROJECT NAME"
+              placeholder="Project name"
               aria-label="Folder name"
-              class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)] placeholder:text-[var(--text-muted)]"
+              class="w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)] placeholder:text-[var(--text-muted)]"
             />
             <input
               type="text"
               bind:value={newProjPath}
-              placeholder="/PATH/TO/REPO"
+              placeholder="/path/to/repo"
               aria-label="Path"
-              class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)] placeholder:text-[var(--text-muted)]"
+              class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)] placeholder:text-[var(--text-muted)]"
             />
             <div class="flex justify-end gap-1.5 pt-0.5">
               <button
                 type="button"
-                class="mc-label rounded-[var(--radius-ctrl)] border border-[var(--line)] px-2 py-1 text-[10px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                class="rounded-[var(--radius-ctrl)] border border-[var(--line)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
                 onclick={() => (addingProject = false)}
               >
-                CANCEL
+                Cancel
               </button>
               <button
                 type="submit"
-                class="mc-label rounded-[var(--radius-ctrl)] bg-[var(--btn-primary-bg)] px-2.5 py-1 text-[10px] text-[var(--btn-primary-text)] hover:bg-[var(--btn-primary-hover)]"
+                class="rounded-[var(--radius-ctrl)] bg-[var(--btn-primary-bg)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--btn-primary-text)] hover:bg-[var(--btn-primary-hover)]"
               >
-                ADD
+                Add
               </button>
             </div>
           </form>
@@ -337,24 +360,19 @@
       {/if}
     </section>
 
-    <!-- FIG. 02 — CHATS -->
+    <!-- Chats -->
     <section>
-      <div class="flex items-center justify-between gap-1 border-t border-b border-[var(--rule-major)] bg-[var(--bg-surface)] px-2.5 py-1.5">
+      <div class="flex items-center justify-between gap-1 border-t border-b border-[var(--rule-major)] bg-[var(--bg-surface)] px-3 py-1.5">
         <button
           type="button"
-          class="mc-mono flex min-w-0 items-center gap-1 whitespace-nowrap text-[9.5px] uppercase tracking-[0.06em] text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:text-[var(--text-primary)]"
+          class="flex min-w-0 items-center gap-1.5 whitespace-nowrap text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:text-[var(--text-primary)]"
           onclick={() => (cockpit.chatsSectionOpen = !cockpit.chatsSectionOpen)}
         >
-          <Icon name={cockpit.chatsSectionOpen ? 'chevron-down' : 'chevron-right'} size={10} />
-          <span class="font-semibold text-[var(--text-primary)]">FIG. 02</span>
-          <span class="text-[var(--text-muted)]">—</span>
-          <span>CHATS</span>
+          <Icon name={cockpit.chatsSectionOpen ? 'chevron-down' : 'chevron-right'} size={11} />
+          <span>Chats</span>
         </button>
 
         <div class="flex shrink-0 items-center gap-1 whitespace-nowrap">
-          <span class="mc-mono text-[9px] tracking-[0.04em] text-[var(--text-muted)]">
-            CKPT-000/02
-          </span>
           <button
             type="button"
             class="rounded-[var(--radius-ctrl)] p-0.5 text-[var(--text-muted)] transition-colors duration-100 ease-out hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -362,7 +380,7 @@
             aria-label="New chat"
             onclick={() => cockpit.createSession('chat')}
           >
-            <Icon name="plus" size={11} />
+            <Icon name="plus" size={12} />
           </button>
         </div>
       </div>
@@ -453,25 +471,22 @@
     </section>
   </div>
 
-  <!-- FIG. 03 — QUOTAS -->
+  <!-- Usage & Quotas -->
   <div>
-    <div class="flex items-center justify-between gap-1 border-t border-b border-[var(--rule-major)] bg-[var(--bg-surface)] px-2.5 py-1.5">
+    <div class="flex items-center justify-between gap-1 border-t border-b border-[var(--rule-major)] bg-[var(--bg-surface)] px-3 py-1.5">
       <button
         type="button"
-        class="mc-mono flex min-w-0 items-center gap-1 whitespace-nowrap text-[9.5px] uppercase tracking-[0.06em] text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:text-[var(--text-primary)]"
+        class="flex min-w-0 items-center gap-1.5 whitespace-nowrap text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:text-[var(--text-primary)]"
         onclick={() => (cockpit.limitsSectionOpen = !cockpit.limitsSectionOpen)}
       >
-        <Icon name={cockpit.limitsSectionOpen ? 'chevron-down' : 'chevron-right'} size={10} />
-        <span class="font-semibold text-[var(--text-primary)]">FIG. 03</span>
-        <span class="text-[var(--text-muted)]">—</span>
-        <span>QUOTAS</span>
+        <Icon name={cockpit.limitsSectionOpen ? 'chevron-down' : 'chevron-right'} size={11} />
+        <span>Usage &amp; Quotas</span>
       </button>
       <div class="flex shrink-0 items-center gap-1 whitespace-nowrap">
-        <span class="mc-mono text-[9px] tracking-[0.04em] text-[var(--text-muted)]">CKPT-000/03</span>
         <button
           type="button"
           class="rounded-[var(--radius-ctrl)] p-0.5 text-[var(--text-muted)] transition-colors duration-100 ease-out hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          title="Refresh usage limits"
+          title="Refresh quotas & credits"
           aria-label="Refresh usage limits"
           disabled={cockpit.checkingQuotas}
           onclick={() => cockpit.refreshQuotas()}
@@ -484,34 +499,68 @@
     {#if cockpit.limitsSectionOpen}
       <button
         type="button"
-        class="w-full space-y-2 px-3 py-2 text-left transition-colors duration-100 ease-out hover:bg-[var(--bg-hover)]"
-        onclick={() => (cockpit.activeView = 'usage')}
-        title="Open Usage & Limits"
+        class="w-full space-y-2 px-3 py-2.5 text-left transition-colors duration-100 ease-out hover:bg-[var(--bg-hover)]"
+        onclick={() => (cockpit.usagePopoverOpen = !cockpit.usagePopoverOpen)}
+        title="Open usage & credits popover"
       >
-        {#if !hasLimitData}
-          <p class="mc-mono text-[10px] uppercase tracking-[0.08em] text-[var(--text-muted)]">
-            FIG. 00 — NO SIGNAL · NO QUOTA DATA
-          </p>
-        {/if}
-        {#each cockpit.quotas as quota (quota.provider_id)}
-          {@const prov = cockpit.getProvider(quota.provider_id)}
+        <div class="mc-mono flex items-center justify-between border-b border-[var(--line-muted)] pb-1.5 text-[10.5px] text-[var(--text-muted)]">
+          <span>Today · {sidebarUsageSummary.turns}T · {formatTokens(sidebarUsageSummary.totalTokens)}</span>
+          {#if sidebarUsageSummary.paygSpend !== null}
+            <span class="font-semibold text-[var(--text-primary)]">
+              {formatUsd(sidebarUsageSummary.paygSpend)}
+            </span>
+          {/if}
+        </div>
+
+        {#each cockpit.providers.filter((p) => p.enabled) as prov (prov.id)}
+          {@const summary = cockpit.getProviderUsageSummary(prov.id)}
+          {@const quota = summary.quota}
+          {@const hasSubLimits = Boolean(
+            quota?.windows.some((w) => w.used_percent !== null || w.used_label || w.limit_label)
+          )}
           <div class="space-y-1">
-            <div class="flex items-center justify-between text-[11px]">
-              <span class="mc-mono flex items-center gap-1.5 uppercase font-medium text-[var(--text-secondary)]">
-                <span class="mc-lamp prov-dot-{prov?.accent ?? 'gemini'}"></span>
-                <span>{quota.provider_name}</span>
+            <div class="flex items-center justify-between gap-2 text-[12px]">
+              <span class="flex min-w-0 items-center gap-2 font-medium text-[var(--text-secondary)]">
+                <span class="mc-lamp prov-dot-{prov.accent}"></span>
+                <span class="truncate">{prov.name}</span>
               </span>
-              {#if hasLimitData}
-                <span class="mc-mono flex items-center gap-1 text-[10px] text-[var(--text-muted)]">
+
+              {#if summary.billingMode === 'payg'}
+                <span class="mc-mono shrink-0 text-[10.5px] text-[var(--text-muted)]">
+                  {#if summary.creditsRemainingUsd !== null}
+                    <span class="text-[var(--text-primary)]">{formatUsd(summary.creditsRemainingUsd)}</span>
+                    <span> left</span>
+                  {:else if summary.spendUsd !== null}
+                    <span class="text-[var(--text-primary)]">{formatUsd(summary.spendUsd)}</span>
+                  {:else}
+                    <span>{summary.turns}T · {formatTokens(summary.totalTokens)}</span>
+                  {/if}
+                </span>
+              {:else if summary.billingMode === 'subscription' && quota && hasSubLimits}
+                <span class="mc-mono flex shrink-0 items-center gap-1 text-[10.5px] text-[var(--text-muted)]">
                   <span>5H {shortWindowValue(quota.windows[0])}</span>
                   <span>·</span>
                   <span>W {shortWindowValue(quota.windows[1])}</span>
-                  <span>·</span>
-                  <span>M {shortWindowValue(quota.windows[2])}</span>
+                </span>
+              {:else if summary.billingMode === 'local'}
+                <span class="mc-mono shrink-0 text-[10.5px] text-[var(--text-muted)]">
+                  {summary.turns > 0 ? `${summary.turns}T · ${formatTokens(summary.totalTokens)}` : 'Local'}
+                </span>
+              {:else}
+                <span class="mc-mono shrink-0 text-[10.5px] text-[var(--text-muted)]">
+                  {summary.turns > 0 ? `${summary.turns}T · ${formatTokens(summary.totalTokens)}` : '—'}
                 </span>
               {/if}
             </div>
-            {#if hasLimitData}
+
+            {#if summary.billingMode === 'payg' && summary.remainingPercent !== null}
+              <div class="h-[3px] overflow-hidden bg-[var(--track-bg)]">
+                <div
+                  class="h-full transition-all duration-100 ease-out {creditsBarColor(summary.remainingPercent)}"
+                  style="width: {Math.max(4, summary.remainingPercent)}%;"
+                ></div>
+              </div>
+            {:else if summary.billingMode === 'subscription' && quota && hasSubLimits}
               <div class="grid grid-cols-3 gap-1">
                 {#each quota.windows as w (w.kind)}
                   <div class="h-[3px] overflow-hidden bg-[var(--track-bg)]">
@@ -536,17 +585,23 @@
   >
     <button
       type="button"
-      class="flex w-full items-center justify-between border-l-2 px-3 py-2 text-left transition-colors duration-100 ease-out {cockpit.activeView === 'usage'
+      class="flex w-full items-center justify-between border-l-2 px-3 py-2 text-left transition-colors duration-100 ease-out {cockpit.activeView === 'usage' || cockpit.usagePopoverOpen
         ? 'border-l-[var(--active-rail)] bg-[var(--bg-active)] text-[var(--text-primary)]'
         : 'border-l-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'}"
-      onclick={() => (cockpit.activeView = 'usage')}
+      onclick={() => {
+        if (cockpit.activeView === 'usage') {
+          cockpit.activeView = 'chat';
+        } else {
+          cockpit.usagePopoverOpen = !cockpit.usagePopoverOpen;
+        }
+      }}
     >
-      <span class="mc-label flex items-center gap-2">
-        <Icon name="bar-chart" size={13} />
-        <span>USAGE</span>
+      <span class="ui-label flex items-center gap-2">
+        <Icon name="bar-chart" size={14} />
+        <span>Usage</span>
       </span>
-      <span class="mc-mono text-[10px] text-[var(--text-muted)]">
-        {cockpit.usageEvents.length} · CKPT-002
+      <span class="mc-mono text-[11px] text-[var(--text-muted)]">
+        {cockpit.usageEvents.length}
       </span>
     </button>
 
@@ -555,40 +610,43 @@
       class="flex w-full items-center justify-between border-l-2 px-3 py-2 text-left transition-colors duration-100 ease-out {cockpit.activeView === 'providers'
         ? 'border-l-[var(--active-rail)] bg-[var(--bg-active)] text-[var(--text-primary)]'
         : 'border-l-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'}"
-      onclick={() => (cockpit.activeView = 'providers')}
+      onclick={() => {
+        cockpit.usagePopoverOpen = false;
+        cockpit.activeView = cockpit.activeView === 'providers' ? 'chat' : 'providers';
+      }}
     >
-      <span class="mc-label flex items-center gap-2">
-        <Icon name="cpu" size={13} />
-        <span>PROVIDERS</span>
+      <span class="ui-label flex items-center gap-2">
+        <Icon name="cpu" size={14} />
+        <span>Providers</span>
       </span>
-      <span class="mc-mono flex items-center gap-1.5 text-[10px] text-[var(--text-muted)]">
+      <span class="mc-mono flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
         <span
           class="mc-lamp {cockpit.healthyProviderCount > 0
             ? 'bg-[var(--accent-green)]'
             : 'bg-[var(--accent-amber)]'}"
         ></span>
-        <span>{cockpit.healthyProviderCount}/{cockpit.providers.length} · CKPT-003</span>
+        <span>{cockpit.healthyProviderCount}/{cockpit.providers.length}</span>
       </span>
     </button>
 
     <div class="flex items-stretch divide-x divide-[var(--line)]">
       <button
         type="button"
-        class="mc-label flex flex-1 items-center gap-2 border-l-2 border-l-transparent px-3 py-2 text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+        class="ui-label flex flex-1 items-center gap-2 border-l-2 border-l-transparent px-3 py-2 text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         onclick={() => (cockpit.settingsOpen = true)}
       >
-        <Icon name="settings" size={13} />
-        <span>SETTINGS</span>
+        <Icon name="settings" size={14} />
+        <span>Settings</span>
       </button>
       <button
         type="button"
-        class="mc-label flex items-center gap-1.5 px-3 py-2 text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+        class="ui-label flex items-center gap-1.5 px-3 py-2 text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         title="Toggle dark / manual print theme"
         aria-label="Toggle theme"
         onclick={() => cockpit.toggleThemeQuick()}
       >
-        <Icon name={cockpit.theme === 'light' ? 'moon' : 'sun'} size={12} />
-        <span class="text-[10px]">{cockpit.theme === 'light' ? 'DARK' : 'MANUAL'}</span>
+        <Icon name={cockpit.theme === 'light' ? 'moon' : 'sun'} size={13} />
+        <span class="text-[12px]">{cockpit.theme === 'light' ? 'Dark' : 'Manual'}</span>
       </button>
     </div>
   </nav>

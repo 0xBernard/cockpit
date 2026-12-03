@@ -1,9 +1,7 @@
 <script lang="ts">
   import { cockpit } from '$lib/stores/cockpit.svelte';
-  import { quickHashHex } from '$lib/utils/format';
   import CornerTicks from './CornerTicks.svelte';
   import DecisionGateCard from './DecisionGateCard.svelte';
-  import FigurePlate from './FigurePlate.svelte';
   import Icon from './Icon.svelte';
   import MessageItem from './MessageItem.svelte';
 
@@ -13,22 +11,6 @@
   let messages = $derived(cockpit.activeSession.messages);
   let activeRun = $derived(cockpit.activeWorkflowRun);
   let awaitingGate = $derived(cockpit.activeAwaitingGate);
-
-  let sessionSerial = $derived(
-    quickHashHex(cockpit.activeSession.id).slice(0, 4).toUpperCase()
-  );
-  let sessionDate = $derived(
-    cockpit.activeSession.created_at ? cockpit.activeSession.created_at.slice(0, 10) : '2026-12-01'
-  );
-  let sessionMeta = $derived.by(() => {
-    const parts: string[] = [];
-    if (cockpit.activeSession.mode === 'work' && cockpit.activeWorkspace) {
-      parts.push(cockpit.activeWorkspace.name.toUpperCase());
-      parts.push(cockpit.activeWorkspace.branch.toUpperCase());
-    }
-    parts.push(`SN ${sessionSerial}`, 'REV C', sessionDate);
-    return parts.join(' · ');
-  });
 
   let parsedDefSteps = $derived.by(() => {
     if (!activeRun) return [];
@@ -81,21 +63,8 @@
   class="nasa-grid-canvas relative flex min-h-0 flex-1 flex-col overflow-hidden"
   aria-label="Message stream"
 >
-  <!-- Signature Move 3: Corner registration/crop ticks on main drafting canvas -->
+  <!-- Subtle corner registration ticks on main canvas -->
   <CornerTicks inset={10} size={11} />
-
-  <!-- FIG. 01 — SESSION figure-plate header band (sits cleanly ON drafting sheet, clear of top corner ticks) -->
-  <div class="relative z-10 shrink-0 px-6 pt-5 sm:px-9 nasa-manual-pad">
-    <div class="mx-auto w-full max-w-[820px]">
-      <FigurePlate
-        fig="FIG. 01"
-        title={cockpit.activeSession.mode === 'work' ? 'WORKSPACE SESSION' : 'SESSION'}
-        meta={sessionMeta}
-        code="CKPT-001/01"
-        class="bg-[var(--bg-canvas)] px-2"
-      />
-    </div>
-  </div>
 
   {#if activeRun}
     <div
@@ -193,24 +162,33 @@
     class="relative z-10 flex-1 overflow-y-auto px-5 py-5 sm:px-8 nasa-manual-pad"
   >
     {#if messages.length === 0 && !awaitingGate}
-      <!-- Empty state: Figure-plate treatment (FIG. 00 — NO SIGNAL + one mono line) -->
+      <!-- Calm readiness empty state -->
       <div class="flex h-full items-center justify-center">
         <div
-          class="w-full max-w-[460px] rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-5 py-4"
+          class="w-full max-w-[440px] rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-5 py-4"
         >
-          <FigurePlate fig="FIG. 00" title="NO SIGNAL" code="CKPT-001/00" />
+          <div class="flex items-center justify-between border-b border-[var(--line)] pb-2.5">
+            <div class="flex items-center gap-2">
+              <span class="mc-lamp prov-dot-{cockpit.activeProvider.accent}"></span>
+              <span class="nasa-title text-[14px] text-[var(--text-primary)]">
+                {cockpit.activeModel.display_name}
+              </span>
+            </div>
+            <span class="mc-mono text-[11px] uppercase tracking-[0.06em] text-[var(--accent-green)]">
+              READY
+            </span>
+          </div>
 
-          <div class="mc-mono mt-3 flex flex-wrap items-center gap-2 text-[11px] uppercase tracking-[0.06em] text-[var(--text-secondary)]">
-            <span class="mc-lamp prov-dot-{cockpit.activeProvider.accent}"></span>
-            <span class="font-medium text-[var(--text-primary)]">{cockpit.activeProvider.name}</span>
+          <div class="mt-2.5 flex flex-wrap items-center gap-2 text-[12.5px] text-[var(--text-secondary)]">
+            <span>{cockpit.activeProvider.name}</span>
             <span class="text-[var(--text-muted)]">·</span>
-            <span>{cockpit.activeModel.display_name}</span>
+            <span>{cockpit.activeSession.mode === 'work' ? 'Work mode' : 'Chat mode'}</span>
             {#if cockpit.activeSession.mode === 'work' && cockpit.activeWorkspace}
               <span class="text-[var(--text-muted)]">·</span>
-              <span>{cockpit.activeWorkspace.name}</span>
+              <span class="mc-mono text-[11.5px] text-[var(--text-primary)]">
+                {cockpit.activeWorkspace.name}
+              </span>
             {/if}
-            <span class="text-[var(--text-muted)]">·</span>
-            <span class="text-[var(--text-muted)]">STANDBY</span>
           </div>
 
           {#if (cockpit.activeSession.mode === 'work' && cockpit.activeWorkspace) || cockpit.isDesktop}
@@ -218,22 +196,22 @@
               {#if cockpit.activeSession.mode === 'work' && cockpit.activeWorkspace}
                 <button
                   type="button"
-                  class="mc-label inline-flex items-center gap-1.5 rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[10px] text-[var(--text-primary)] transition-colors duration-100 ease-out hover:border-[var(--accent-paper)] hover:text-[var(--accent-paper)]"
+                  class="inline-flex items-center gap-1.5 rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[12px] font-medium text-[var(--text-primary)] transition-colors duration-100 ease-out hover:border-[var(--accent-paper)] hover:text-[var(--accent-paper)]"
                   onclick={() => cockpit.openWorkflowLauncher()}
                 >
-                  <Icon name="layers" size={11} />
-                  <span>START CHAIN</span>
+                  <Icon name="layers" size={12} />
+                  <span>Start chain</span>
                 </button>
               {/if}
               {#if cockpit.isDesktop}
                 <button
                   type="button"
-                  class="mc-label inline-flex items-center gap-1.5 rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-input)] px-2.5 py-1 text-[10px] text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                  class="mc-mono inline-flex items-center gap-1.5 rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-input)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
                   disabled={cockpit.activeSession.status === 'streaming'}
                   onclick={() => cockpit.runDesktopIpcSmokeTest()}
                 >
                   <Icon name="terminal" size={11} class="text-[var(--accent-green)]" />
-                  <span>STREAM_MOCK_TURN</span>
+                  <span>stream_mock_turn</span>
                 </button>
               {/if}
             </div>

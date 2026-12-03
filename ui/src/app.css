@@ -29,14 +29,14 @@
   --border-interactive: #55544B;
   --rule-major: #3E3D36;
   --border-focus: #EDE6D8;
-  --grid-minor: rgba(237, 230, 216, 0.042);
-  --grid-major: rgba(237, 230, 216, 0.09);
-  --reg-tick: rgba(237, 230, 216, 0.28);
+  --grid-minor: rgba(237, 230, 216, 0.026);
+  --grid-major: rgba(237, 230, 216, 0.058);
+  --reg-tick: rgba(237, 230, 216, 0.20);
 
-  /* Text */
-  --text-primary: #E8EDF0;
-  --text-secondary: #A8A69C;
-  --text-muted: #75736B;
+  /* Text (WCAG AA contrast >= 4.5:1 for muted/secondary on dark surfaces) */
+  --text-primary: #EFECE6;
+  --text-secondary: #B4B1A8;
+  --text-muted: #8C8980;
   --text-inverse: #0B0D10;
 
   /* NASA Red — strictly rationed: top band, worm wordmark, critical/destructive only */
@@ -87,9 +87,9 @@
   --tok-add: #65C18C;
   --tok-del: #E03A1F;
 
-  /* Helvetica-first typography (never Inter / Poppins / startup sans) */
-  --font-display: 'Helvetica Now Display', 'Helvetica Neue', Helvetica, Arial, 'IBM Plex Sans', sans-serif;
-  --font-sans: 'Helvetica Neue', Helvetica, Arial, 'IBM Plex Sans', sans-serif;
+  /* Neo-grotesque technical manual typography (IBM Plex Sans primary, Plex Mono telemetry) */
+  --font-display: 'IBM Plex Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif;
+  --font-sans: 'IBM Plex Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif;
   --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
   /* Geometry & elevation (0–2px strict radii; zero decorative shadows) */
@@ -125,14 +125,14 @@
   --border-interactive: #111111;
   --rule-major: #111111;
   --border-focus: #111111;
-  --grid-minor: rgba(17, 17, 17, 0.045);
-  --grid-major: rgba(17, 17, 17, 0.11);
-  --reg-tick: rgba(17, 17, 17, 0.5);
+  --grid-minor: rgba(17, 17, 17, 0.032);
+  --grid-major: rgba(17, 17, 17, 0.075);
+  --reg-tick: rgba(17, 17, 17, 0.36);
 
-  /* Black Helvetica + NASA warm gray secondary */
+  /* Black technical-manual ink + warm gray secondary */
   --text-primary: #111111;
-  --text-secondary: #58544E;
-  --text-muted: #706B64;
+  --text-secondary: #524E48;
+  --text-muted: #66615A;
   --text-inverse: #FFFFFF;
 
   --nasa-red: #FC3D21;
@@ -178,8 +178,8 @@
   --tok-add: #176B4D;
   --tok-del: #FC3D21;
 
-  --font-display: 'Helvetica Now Display', 'Helvetica Neue', Helvetica, Arial, 'IBM Plex Sans', sans-serif;
-  --font-sans: 'Helvetica Neue', Helvetica, Arial, 'IBM Plex Sans', sans-serif;
+  --font-display: 'IBM Plex Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif;
+  --font-sans: 'IBM Plex Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif;
   --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
   --radius-ctrl: 0px;
@@ -224,15 +224,15 @@
   background-position: -1px -1px;
 }
 
-/* Signature Move 4: Hard Helvetica display & panel heading discipline */
+/* Clean neo-grotesque display & panel headings */
 .nasa-title {
   font-family: var(--font-display);
-  letter-spacing: -0.02em;
+  letter-spacing: -0.015em;
   font-weight: 500;
   text-align: left;
 }
 
-/* Signature Move 3: Figure-plate panel header (hairline rule above and below) */
+/* Ruled technical-manual section header (hairline rule above and below) */
 .nasa-fig-plate {
   display: flex;
   align-items: center;
@@ -240,12 +240,13 @@
   gap: 12px;
   border-top: 1px solid var(--rule-major);
   border-bottom: 1px solid var(--line);
-  padding: 5px 0;
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  line-height: 15px;
+  padding: 6px 0;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  line-height: 16px;
+  font-weight: 600;
   text-transform: uppercase;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.06em;
   font-variant-numeric: tabular-nums;
 }
 
@@ -291,12 +292,20 @@ body {
 /* Structural console utilities */
 .mc-label {
   font-family: var(--font-mono);
-  font-size: 10.5px;
-  line-height: 15px;
+  font-size: 11px;
+  line-height: 16px;
   font-weight: 600;
   text-transform: uppercase;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.06em;
   font-variant-numeric: tabular-nums;
+}
+
+.ui-label {
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  line-height: 18px;
+  font-weight: 500;
+  letter-spacing: -0.005em;
 }
 
 .mc-section-bar {
@@ -390,11 +399,11 @@ select:focus-visible,
   padding: 0.08em 0.36em;
 }
 
-/* Markdown prose styling (Helvetica technical manual register) */
+/* Markdown prose styling (IBM Plex Sans technical manual register) */
 .md-prose {
   font-family: var(--font-sans);
-  font-size: 14px;
-  line-height: 22px;
+  font-size: 14.5px;
+  line-height: 23px;
   color: var(--text-primary);
   word-break: break-word;
 }

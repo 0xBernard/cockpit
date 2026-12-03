@@ -1,6 +1,29 @@
+use crate::config::{Config, ProviderConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    path::PathBuf,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BillingMode {
+    #[default]
+    Subscription,
+    Payg,
+    Local,
+}
+
+impl BillingMode {
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw {
+            "payg" => Self::Payg,
+            "local" => Self::Local,
+            _ => Self::Subscription,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -34,9 +57,17 @@ pub struct QuotaWindow {
 pub struct ProviderQuota {
     pub provider_id: String,
     pub provider_name: String,
+    #[serde(default)]
+    pub billing_mode: BillingMode,
     pub status: QuotaStatus,
     pub source: String,
     pub windows: Vec<QuotaWindow>,
+    #[serde(default)]
+    pub spend_usd: Option<f64>,
+    #[serde(default)]
+    pub credits_remaining_usd: Option<f64>,
+    #[serde(default)]
+    pub credits_total_usd: Option<f64>,
     pub checked_at: String,
     pub note: Option<String>,
 }
@@ -195,9 +226,13 @@ pub fn parse_quota_json(
     ProviderQuota {
         provider_id: provider_id.to_string(),
         provider_name: provider_name.to_string(),
+        billing_mode: BillingMode::Subscription,
         status,
         source: source.to_string(),
         windows,
+        spend_usd: None,
+        credits_remaining_usd: None,
+        credits_total_usd: None,
         checked_at: now_unix_secs(),
         note: None,
     }
@@ -234,84 +269,237 @@ async fn run_cli_json(binary: &str, args: &[&str], timeout_secs: u64) -> Option<
     serde_json::from_slice::<Value>(&output.stdout).ok()
 }
 
+fn read_provider_api_key(cfg: &ProviderConfig) -> Option<String> {
+    if let Some(file_path) = cfg
+        .api_key_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let path = PathBuf::from(file_path);
+        if path.is_absolute() {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    if let Some(env_name) = cfg
+        .api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(raw) = std::env::var(env_name) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Parses OpenRouter `/api/v1/credits` response `{ data: { total_credits, total_usage } }`.
+pub fn parse_openrouter_credits_json(raw: &Value) -> Option<(f64, f64, f64)> {
+    let data = raw.get("data").unwrap_or(raw);
+    let total_credits = data.get("total_credits").and_then(|v| v.as_f64())?;
+    let total_usage = data
+        .get("total_usage")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let remaining = (total_credits - total_usage).max(0.0);
+    Some((total_usage, remaining, total_credits))
+}
+
+async fn probe_openrouter_credits(base_url: &str, api_key: &str) -> Option<(f64, f64, f64)> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(4))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .ok()?;
+    let url = format!("{}/credits", base_url.trim_end_matches('/'));
+    let resp = client
+        .get(&url)
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {api_key}"))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json = resp.json::<Value>().await.ok()?;
+    parse_openrouter_credits_json(&json)
+}
+
 /// Probes locally available quota/usage surfaces for all configured providers.
 /// Never fabricates percentages: providers without an exposed cap return `Unavailable`.
 pub async fn check_all_provider_quotas() -> Vec<ProviderQuota> {
+    check_all_provider_quotas_for_config(&Config::default_providers()).await
+}
+
+/// Probes quota limits (subscriptions) and live credit balances (PAYG API keys) for all providers in `config`.
+pub async fn check_all_provider_quotas_for_config(config: &Config) -> Vec<ProviderQuota> {
     let checked_at = now_unix_secs();
+    let mut results = Vec::with_capacity(config.providers.len());
 
-    // Probe opencode stats (7d and 30d) if `opencode` binary is available on PATH.
-    let opencode_quota = {
-        let mut windows = default_windows();
-        let mut has_data = false;
+    // Keep well-known built-in providers in a stable order first, then any custom providers alphabetically.
+    let mut ordered_ids: Vec<&String> = Vec::with_capacity(config.providers.len());
+    for builtin in ["gemini", "codex", "opencode", "ollama"] {
+        if let Some((k, _)) = config.providers.get_key_value(builtin) {
+            ordered_ids.push(k);
+        }
+    }
+    for k in config.providers.keys() {
+        if !matches!(k.as_str(), "gemini" | "codex" | "opencode" | "ollama") {
+            ordered_ids.push(k);
+        }
+    }
 
-        if let Some(day_json) = run_cli_json("opencode", &["stats", "--json", "--days", "1"], 3).await {
-            if let Some(tok) = extract_opencode_tokens(&day_json) {
-                windows[0].used_label = Some(format!("{} tok (24h)", format_compact_count(tok)));
-                has_data = true;
-            }
-        }
-        if let Some(week_json) = run_cli_json("opencode", &["stats", "--json", "--days", "7"], 3).await {
-            if let Some(tok) = extract_opencode_tokens(&week_json) {
-                windows[1].used_label = Some(format!("{} tok", format_compact_count(tok)));
-                has_data = true;
-            }
-        }
-        if let Some(month_json) = run_cli_json("opencode", &["stats", "--json", "--days", "30"], 3).await {
-            if let Some(tok) = extract_opencode_tokens(&month_json) {
-                windows[2].used_label = Some(format!("{} tok", format_compact_count(tok)));
-                has_data = true;
-            }
-        }
+    for id in ordered_ids {
+        let pcfg = &config.providers[id];
+        let provider_name = pcfg.display_label(id);
+        let billing_mode = BillingMode::from_str_lossy(pcfg.resolved_billing_mode());
 
-        ProviderQuota {
-            provider_id: "opencode".into(),
-            provider_name: "opencode Go".into(),
-            status: if has_data {
+        if billing_mode == BillingMode::Payg {
+            // Live-probe OpenRouter credits if base_url points to openrouter.ai and a key is available.
+            let mut spend_usd = None;
+            let mut credits_remaining_usd = pcfg.credits_balance_usd;
+            let mut credits_total_usd = pcfg.credits_balance_usd;
+            let mut status = if pcfg.credits_balance_usd.is_some() {
                 QuotaStatus::Partial
             } else {
                 QuotaStatus::Unavailable
-            },
-            source: "opencode stats".into(),
-            windows,
-            checked_at: checked_at.clone(),
-            note: if has_data {
-                None
-            } else {
-                Some("No limit header reported".into())
-            },
-        }
-    };
+            };
+            let mut source = "payg".to_string();
+            let mut note = Some("Spend tracked locally; set credit balance or use live billing API".into());
 
-    vec![
-        ProviderQuota {
-            provider_id: "gemini".into(),
-            provider_name: "Gemini".into(),
+            if let Some(base_url) = pcfg.base_url.as_deref() {
+                if base_url.to_ascii_lowercase().contains("openrouter.ai") {
+                    if let Some(key) = read_provider_api_key(pcfg) {
+                        if let Some((spent, rem, total)) = probe_openrouter_credits(base_url, &key).await {
+                            spend_usd = Some(spent);
+                            credits_remaining_usd = Some(rem);
+                            credits_total_usd = Some(total);
+                            status = QuotaStatus::Available;
+                            source = "openrouter credits".into();
+                            note = None;
+                        }
+                    }
+                }
+            }
+
+            results.push(ProviderQuota {
+                provider_id: id.clone(),
+                provider_name,
+                billing_mode,
+                status,
+                source,
+                windows: default_windows(),
+                spend_usd,
+                credits_remaining_usd,
+                credits_total_usd,
+                checked_at: checked_at.clone(),
+                note,
+            });
+            continue;
+        }
+
+        if billing_mode == BillingMode::Local {
+            results.push(ProviderQuota {
+                provider_id: id.clone(),
+                provider_name,
+                billing_mode,
+                status: QuotaStatus::Unavailable,
+                source: "local".into(),
+                windows: default_windows(),
+                spend_usd: None,
+                credits_remaining_usd: None,
+                credits_total_usd: None,
+                checked_at: checked_at.clone(),
+                note: Some("Local inference — no API spend or rate limits".into()),
+            });
+            continue;
+        }
+
+        // Subscription / CLI providers
+        if pcfg.transport == "opencode_cli" {
+            let binary = pcfg
+                .binary
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "opencode".into());
+            let mut windows = default_windows();
+            let mut has_data = false;
+
+            if let Some(day_json) = run_cli_json(&binary, &["stats", "--json", "--days", "1"], 3).await {
+                if let Some(tok) = extract_opencode_tokens(&day_json) {
+                    windows[0].used_label = Some(format!("{} tok (24h)", format_compact_count(tok)));
+                    has_data = true;
+                }
+            }
+            if let Some(week_json) = run_cli_json(&binary, &["stats", "--json", "--days", "7"], 3).await {
+                if let Some(tok) = extract_opencode_tokens(&week_json) {
+                    windows[1].used_label = Some(format!("{} tok", format_compact_count(tok)));
+                    has_data = true;
+                }
+            }
+            if let Some(month_json) = run_cli_json(&binary, &["stats", "--json", "--days", "30"], 3).await {
+                if let Some(tok) = extract_opencode_tokens(&month_json) {
+                    windows[2].used_label = Some(format!("{} tok", format_compact_count(tok)));
+                    has_data = true;
+                }
+            }
+
+            results.push(ProviderQuota {
+                provider_id: id.clone(),
+                provider_name,
+                billing_mode,
+                status: if has_data {
+                    QuotaStatus::Partial
+                } else {
+                    QuotaStatus::Unavailable
+                },
+                source: "opencode stats".into(),
+                windows,
+                spend_usd: None,
+                credits_remaining_usd: None,
+                credits_total_usd: None,
+                checked_at: checked_at.clone(),
+                note: if has_data {
+                    None
+                } else {
+                    Some("No limit header reported".into())
+                },
+            });
+            continue;
+        }
+
+        let note = match pcfg.transport.as_str() {
+            "agy_acp" | "agy_cli" => Some("agy does not report quota headroom".into()),
+            "codex_cli" => Some("Captured from codex rate_limits events".into()),
+            _ => Some("No limit header reported".into()),
+        };
+
+        results.push(ProviderQuota {
+            provider_id: id.clone(),
+            provider_name,
+            billing_mode,
             status: QuotaStatus::Unavailable,
-            source: "agy_acp".into(),
+            source: pcfg.transport.clone(),
             windows: default_windows(),
+            spend_usd: None,
+            credits_remaining_usd: None,
+            credits_total_usd: None,
             checked_at: checked_at.clone(),
-            note: Some("agy does not report quota headroom".into()),
-        },
-        ProviderQuota {
-            provider_id: "codex".into(),
-            provider_name: "Codex".into(),
-            status: QuotaStatus::Unavailable,
-            source: "codex_cli".into(),
-            windows: default_windows(),
-            checked_at: checked_at.clone(),
-            note: Some("Captured from codex rate_limits events".into()),
-        },
-        opencode_quota,
-        ProviderQuota {
-            provider_id: "ollama".into(),
-            provider_name: "Ollama".into(),
-            status: QuotaStatus::Unavailable,
-            source: "openai_compat".into(),
-            windows: default_windows(),
-            checked_at,
-            note: Some("No cap on local; cloud limits via HTTP headers".into()),
-        },
-    ]
+            note,
+        });
+    }
+
+    results
 }
 
 fn extract_opencode_tokens(val: &Value) -> Option<u64> {
@@ -361,5 +549,19 @@ mod tests {
         let q = parse_quota_json("gemini", "Gemini", "agy_cli", &json!({}));
         assert_eq!(q.status, QuotaStatus::Unavailable);
         assert!(q.windows.iter().all(|w| w.used_percent.is_none()));
+    }
+
+    #[test]
+    fn parses_openrouter_credits_payload() {
+        let payload = json!({
+            "data": {
+                "total_credits": 25.0,
+                "total_usage": 3.75
+            }
+        });
+        let (spent, rem, total) = parse_openrouter_credits_json(&payload).unwrap();
+        assert!((spent - 3.75).abs() < 1e-6);
+        assert!((rem - 21.25).abs() < 1e-6);
+        assert!((total - 25.0).abs() < 1e-6);
     }
 }

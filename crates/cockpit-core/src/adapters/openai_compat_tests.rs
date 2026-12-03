@@ -89,13 +89,8 @@ fn config(base_url: String) -> ProviderConfig {
     ProviderConfig {
         enabled: true,
         transport: "openai_compat".into(),
-        binary: None,
         base_url: Some(base_url),
-        api_key_env: None,
-        api_key_file: None,
-        auth_source: None,
-        default_effort: None,
-        model_catalog: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -109,6 +104,7 @@ fn request() -> TurnRequest {
         provider_session_id: None,
         model_id: "test-model".into(),
         mode: Mode::Chat,
+        approval_policy: crate::ApprovalPolicy::Manual,
         sandbox_policy: None,
         network_access: false,
         workspace_root: None,
