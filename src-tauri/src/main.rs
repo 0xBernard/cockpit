@@ -4,8 +4,8 @@ use cockpit_core::{
     config::{Config, ProviderConfig},
     store::{MessageRecord, SessionRecord, UsageEventRecord, WorkflowRunRecord, WorkspaceRecord},
     workflow::default_workflows_dir,
-    Attachment, BackendHealth, BackendRegistry, CockpitDb, GateDecision, Mode, ModelSpec,
-    PipelineRunner, ProviderQuota, SkillSummary, StartWorkflowRequest, TurnEvent,
+    Attachment, BackendCapabilities, BackendHealth, BackendRegistry, CockpitDb, GateDecision, Mode,
+    ModelSpec, PipelineRunner, ProviderQuota, SkillSummary, StartWorkflowRequest, TurnEvent,
     TurnEventEnvelope, TurnExecutor, TurnInput, WorkflowEvent, WorkflowEventSink, WorkflowSummary,
 };
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,7 @@ struct ProviderBootstrap {
     base_url: Option<String>,
     api_key_env: Option<String>,
     default_effort: Option<String>,
+    capabilities: Option<BackendCapabilities>,
     health: BackendHealth,
     models: Vec<ModelSpec>,
 }
@@ -120,16 +121,17 @@ async fn bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapPayload,
     )> = {
         let reg = state.registry.read().unwrap();
         cfg.providers
-            .into_iter()
+            .iter()
             .map(|(id, pcfg)| {
-                let backend = reg.get(&id);
-                (id, pcfg, backend)
+                let backend = reg.get(id);
+                (id.clone(), pcfg.clone(), backend)
             })
             .collect()
     };
 
     let mut providers = Vec::with_capacity(backends.len());
     for (id, pcfg, backend) in backends {
+        let capabilities = backend.as_ref().map(|b| b.capabilities());
         let (health, models) = if !pcfg.enabled {
             (
                 BackendHealth {
@@ -171,12 +173,13 @@ async fn bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapPayload,
             base_url: pcfg.base_url,
             api_key_env: pcfg.api_key_env,
             default_effort: pcfg.default_effort,
+            capabilities,
             health,
             models,
         });
     }
 
-    let quotas = cockpit_core::quota::check_all_provider_quotas().await;
+    let quotas = cockpit_core::quota::check_all_provider_quotas_with_config(Some(&cfg)).await;
     let workflows = state.workflows.list_available();
     let workflow_runs = state.db.list_workflow_runs().map_err(|e| e.to_string())?;
     let skill_dirs: Vec<String> = state
@@ -481,8 +484,9 @@ async fn update_provider_config(
 }
 
 #[tauri::command]
-async fn check_provider_quotas() -> Result<Vec<ProviderQuota>, String> {
-    Ok(cockpit_core::quota::check_all_provider_quotas().await)
+async fn check_provider_quotas(state: State<'_, AppState>) -> Result<Vec<ProviderQuota>, String> {
+    let cfg = state.config.read().unwrap().clone();
+    Ok(cockpit_core::quota::check_all_provider_quotas_with_config(Some(&cfg)).await)
 }
 
 #[tauri::command]

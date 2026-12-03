@@ -4,6 +4,8 @@ use crate::{
     Backend, BackendCapabilities, BackendFuture, BackendHealth, ModelSpec, ProviderId, TurnHandle,
     TurnRequest, UsageGranularity,
 };
+#[cfg(windows)]
+use crate::{adapters::MAX_WINDOWS_ARGV_PROMPT_BYTES, TurnEvent};
 use std::{path::PathBuf, process::Stdio, time::Duration};
 
 pub struct OpenCodeCliAdapter {
@@ -59,6 +61,7 @@ impl Backend for OpenCodeCliAdapter {
             supports_mcp_injection: true,
             supports_attachments: true,
             supports_tool_disable: true,
+            supports_readonly_sandbox: false,
             usage_granularity: UsageGranularity::ExactTokens,
         }
     }
@@ -120,6 +123,22 @@ impl Backend for OpenCodeCliAdapter {
                 prompt.push_str("\n\n");
             }
             prompt.push_str(&req.user_text);
+
+            #[cfg(windows)]
+            if prompt.len() > MAX_WINDOWS_ARGV_PROMPT_BYTES {
+                let (handle, tx, _cancel_rx) = TurnHandle::channel(2);
+                let _ = tx
+                    .send(TurnEvent::TurnError {
+                        code: "prompt_too_long_for_argv".into(),
+                        message: format!(
+                            "Prompt ({} bytes) exceeds the safe Windows CLI argument limit ({MAX_WINDOWS_ARGV_PROMPT_BYTES} bytes) for opencode_cli.",
+                            prompt.len()
+                        ),
+                        retryable: false,
+                    })
+                    .await;
+                return Ok(handle);
+            }
 
             let mut args: Vec<String> = vec!["run".into(), "--format".into(), "json".into()];
             if !req.model_id.is_empty() {

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { cockpit } from '$lib/stores/cockpit.svelte';
-  import type { ApprovalPolicy, ThemePreference } from '$lib/types/cockpit';
+  import type { ThemePreference } from '$lib/types/cockpit';
   import Icon from './Icon.svelte';
 
   let copiedConfig = $state(false);
@@ -100,24 +100,12 @@
         </div>
       </section>
 
-      <section class="flex items-center justify-between gap-4 border-t border-[var(--border-subtle)] pt-4">
-        <h3 class="font-semibold text-[var(--text-primary)]">Work Approval</h3>
-        <div class="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5">
-          {#each [
-            { id: 'manual', label: 'Manual' },
-            { id: 'yolo', label: 'YOLO' }
-          ] as p (p.id)}
-            <button
-              type="button"
-              class="rounded-md px-3 py-1 transition {cockpit.defaultApprovalPolicy === p.id
-                ? 'bg-[var(--bg-active)] font-medium text-[var(--text-primary)]'
-                : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'}"
-              onclick={() => (cockpit.defaultApprovalPolicy = p.id as ApprovalPolicy)}
-            >
-              {p.label}
-            </button>
-          {/each}
-        </div>
+      <section class="border-t border-[var(--border-subtle)] pt-4">
+        <h3 class="mb-1 font-semibold text-[var(--text-primary)]">Tool &amp; Sandbox Policy</h3>
+        <p class="text-[0.7rem] text-[var(--text-secondary)]">
+          Tool permissions follow each CLI backend&apos;s sandbox policy (and each workflow step&apos;s
+          <code class="font-mono-code">read_only</code> / <code class="font-mono-code">workspace_write</code> setting).
+        </p>
       </section>
 
       <section class="border-t border-[var(--border-subtle)] pt-4">

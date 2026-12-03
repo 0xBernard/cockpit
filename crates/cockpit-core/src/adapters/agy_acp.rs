@@ -1,7 +1,7 @@
 use crate::{
     adapters::{build_command, chat_scratch_dir, resolve_binary, select_cwd},
     Backend, BackendCapabilities, BackendFuture, BackendHealth, Mode, ModelSpec, ProviderId,
-    TurnEvent, TurnHandle, TurnRequest, UsageGranularity,
+    SandboxPolicy, TurnEvent, TurnHandle, TurnRequest, UsageGranularity,
 };
 use serde_json::{json, Value};
 use std::{
@@ -23,6 +23,8 @@ use tokio::{
 struct ActiveSessionSink {
     tx: mpsc::Sender<TurnEvent>,
     mode: Mode,
+    sandbox_policy: Option<SandboxPolicy>,
+    network_access: bool,
     saw_usage: bool,
 }
 
@@ -250,6 +252,99 @@ impl AcpClient {
     }
 }
 
+fn evaluate_acp_permission(
+    mode: Mode,
+    sandbox_policy: Option<SandboxPolicy>,
+    network_access: bool,
+    params: &Value,
+) -> (Value, Option<String>) {
+    let options = params
+        .get("options")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let tool_kind = params
+        .get("toolCall")
+        .and_then(|tc| tc.get("kind"))
+        .and_then(Value::as_str)
+        .map(|k| k.trim().to_ascii_lowercase());
+    let tool_title = params
+        .get("toolCall")
+        .and_then(|tc| tc.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or("tool call");
+
+    let (allow, denial_warning) = match mode {
+        Mode::Chat => (false, None),
+        Mode::Work => match sandbox_policy {
+            Some(SandboxPolicy::ReadOnly) => {
+                let is_readonly_kind = matches!(
+                    tool_kind.as_deref(),
+                    Some("read" | "search" | "think")
+                );
+                if is_readonly_kind {
+                    (true, None)
+                } else {
+                    let kind_label = tool_kind.as_deref().unwrap_or("unknown");
+                    (
+                        false,
+                        Some(format!(
+                            "Blocked '{tool_title}' (kind: {kind_label}) under read_only sandbox policy."
+                        )),
+                    )
+                }
+            }
+            Some(SandboxPolicy::WorkspaceWrite) => {
+                if !network_access && matches!(tool_kind.as_deref(), Some("fetch")) {
+                    (
+                        false,
+                        Some(format!(
+                            "Blocked '{tool_title}' (kind: fetch) because network_access is disabled for this step."
+                        )),
+                    )
+                } else {
+                    (true, None)
+                }
+            }
+            None => (true, None),
+        },
+    };
+
+    let desired = if allow {
+        options
+            .iter()
+            .find(|o| {
+                matches!(
+                    o.get("kind").and_then(Value::as_str),
+                    Some("allow_once" | "allow_always")
+                )
+            })
+            .or_else(|| options.first())
+    } else {
+        options.iter().find(|o| {
+            matches!(
+                o.get("kind").and_then(Value::as_str),
+                Some("reject_once" | "reject_always")
+            )
+        })
+    };
+
+    let response = if let Some(opt) = desired.and_then(|o| o.get("optionId").and_then(Value::as_str))
+    {
+        json!({
+            "outcome": {
+                "outcome": "selected",
+                "optionId": opt
+            }
+        })
+    } else {
+        json!({ "outcome": { "outcome": "cancelled" } })
+    };
+
+    (response, denial_warning)
+}
+
 async fn handle_agent_request(
     method: &str,
     params: &Value,
@@ -257,48 +352,27 @@ async fn handle_agent_request(
 ) -> Value {
     if method == "session/request_permission" {
         let sid = params.get("sessionId").and_then(Value::as_str).unwrap_or("");
-        let mode = active_turns
-            .lock()
-            .await
-            .get(sid)
-            .map(|s| s.mode)
-            .unwrap_or(Mode::Chat);
-
-        let options = params
-            .get("options")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-
-        // Chat mode denies workspace tool execution; Work mode picks allow_once / allow_always.
-        let desired = if mode == Mode::Work {
-            options
-                .iter()
-                .find(|o| {
-                    matches!(
-                        o.get("kind").and_then(Value::as_str),
-                        Some("allow_once" | "allow_always")
-                    )
-                })
-                .or_else(|| options.first())
-        } else {
-            options.iter().find(|o| {
-                matches!(
-                    o.get("kind").and_then(Value::as_str),
-                    Some("reject_once" | "reject_always")
-                )
-            })
+        let (mode, sandbox_policy, network_access, tx) = {
+            let guard = active_turns.lock().await;
+            match guard.get(sid) {
+                Some(s) => (s.mode, s.sandbox_policy, s.network_access, Some(s.tx.clone())),
+                None => (Mode::Chat, None, false, None),
+            }
         };
 
-        if let Some(opt) = desired.and_then(|o| o.get("optionId").and_then(Value::as_str)) {
-            return json!({
-                "outcome": {
-                    "outcome": "selected",
-                    "optionId": opt
-                }
-            });
+        let (response, denial_warning) =
+            evaluate_acp_permission(mode, sandbox_policy, network_access, params);
+
+        if let (Some(message), Some(events_tx)) = (denial_warning, tx) {
+            let _ = events_tx
+                .send(TurnEvent::Warning {
+                    code: "sandbox_permission_denied".into(),
+                    message,
+                })
+                .await;
         }
-        return json!({ "outcome": { "outcome": "cancelled" } });
+
+        return response;
     }
     json!({})
 }
@@ -623,6 +697,7 @@ impl Backend for AgyAcpAdapter {
             supports_mcp_injection: true,
             supports_attachments: true,
             supports_tool_disable: true,
+            supports_readonly_sandbox: true,
             usage_granularity: UsageGranularity::ExactTokens,
         }
     }
@@ -819,6 +894,8 @@ impl Backend for AgyAcpAdapter {
                     ActiveSessionSink {
                         tx: events_tx.clone(),
                         mode: req.mode,
+                        sandbox_policy: req.sandbox_policy,
+                        network_access: req.network_access,
                         saw_usage: false,
                     },
                 );
@@ -1036,5 +1113,88 @@ mod tests {
             split_model_and_effort("gemini-4-neon", Some("xhigh")),
             ("gemini-4-neon".into(), Some("xhigh".into()))
         );
+    }
+
+    #[test]
+    fn enforces_readonly_and_network_sandbox_on_acp_permissions() {
+        let make_params = |kind: Option<&str>| {
+            let mut tc = json!({ "title": "Test tool" });
+            if let Some(k) = kind {
+                tc["kind"] = json!(k);
+            }
+            json!({
+                "sessionId": "s1",
+                "toolCall": tc,
+                "options": [
+                    { "optionId": "allow", "kind": "allow_once" },
+                    { "optionId": "reject", "kind": "reject_once" }
+                ]
+            })
+        };
+
+        // Chat mode rejects everything including read.
+        let (resp, warn) = evaluate_acp_permission(Mode::Chat, None, false, &make_params(Some("read")));
+        assert_eq!(resp["outcome"]["optionId"], "reject");
+        assert!(warn.is_none());
+
+        // Work + ReadOnly allows read/search/think.
+        for allowed in ["read", "search", "think"] {
+            let (resp, warn) = evaluate_acp_permission(
+                Mode::Work,
+                Some(SandboxPolicy::ReadOnly),
+                false,
+                &make_params(Some(allowed)),
+            );
+            assert_eq!(resp["outcome"]["optionId"], "allow", "expected {allowed} allowed");
+            assert!(warn.is_none());
+        }
+
+        // Work + ReadOnly fails closed on write/shell/fetch/other/missing.
+        for blocked in [
+            Some("edit"),
+            Some("delete"),
+            Some("move"),
+            Some("execute"),
+            Some("fetch"),
+            Some("other"),
+            None,
+        ] {
+            let (resp, warn) = evaluate_acp_permission(
+                Mode::Work,
+                Some(SandboxPolicy::ReadOnly),
+                false,
+                &make_params(blocked),
+            );
+            assert_eq!(resp["outcome"]["optionId"], "reject", "expected {blocked:?} rejected");
+            assert!(warn.is_some());
+        }
+
+        // Work + WorkspaceWrite blocks fetch when network_access = false, allows when true.
+        let (resp_no_net, warn_no_net) = evaluate_acp_permission(
+            Mode::Work,
+            Some(SandboxPolicy::WorkspaceWrite),
+            false,
+            &make_params(Some("fetch")),
+        );
+        assert_eq!(resp_no_net["outcome"]["optionId"], "reject");
+        assert!(warn_no_net.is_some());
+
+        let (resp_net, warn_net) = evaluate_acp_permission(
+            Mode::Work,
+            Some(SandboxPolicy::WorkspaceWrite),
+            true,
+            &make_params(Some("fetch")),
+        );
+        assert_eq!(resp_net["outcome"]["optionId"], "allow");
+        assert!(warn_net.is_none());
+
+        let (resp_edit, warn_edit) = evaluate_acp_permission(
+            Mode::Work,
+            Some(SandboxPolicy::WorkspaceWrite),
+            false,
+            &make_params(Some("edit")),
+        );
+        assert_eq!(resp_edit["outcome"]["optionId"], "allow");
+        assert!(warn_edit.is_none());
     }
 }

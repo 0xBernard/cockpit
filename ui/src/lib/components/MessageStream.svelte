@@ -15,12 +15,26 @@
     if (!activeRun) return [];
     try {
       const parsed = JSON.parse(activeRun.definition_json) as {
-        steps?: Array<{ id: string; title: string; kind: string }>;
+        steps?: Array<{ id: string; title: string; kind: string; skill?: string | null }>;
       };
       return parsed.steps ?? [];
     } catch {
       return [];
     }
+  });
+
+  let currentActiveSkill = $derived.by(() => {
+    if (!activeRun) return null;
+    if (
+      activeRun.status !== 'running' &&
+      activeRun.status !== 'awaiting_decision' &&
+      activeRun.status !== 'interrupted'
+    ) {
+      return null;
+    }
+    const step = parsedDefSteps[activeRun.current_step_idx];
+    const name = step?.skill?.trim();
+    return name ? name : null;
   });
 
   let lastContentLen = $derived(
@@ -97,6 +111,16 @@
             <span class="capitalize">{activeRun.status.replace('_', ' ')}</span>
           </span>
 
+          {#if currentActiveSkill}
+            <span
+              class="font-mono-code inline-flex items-center gap-1 rounded-md border border-[var(--accent-blue)]/30 bg-[var(--accent-blue-soft)] px-2 py-0.5 text-[0.66rem] font-medium text-[var(--accent-blue)]"
+              title="Active workflow skill"
+            >
+              <Icon name="terminal" size={10} />
+              <span>skill: {currentActiveSkill}</span>
+            </span>
+          {/if}
+
           {#if parsedDefSteps.length > 0}
             <div class="hidden flex-wrap items-center gap-1 md:flex">
               {#each parsedDefSteps as defStep, idx (defStep.id)}
@@ -113,6 +137,7 @@
                     : isDone
                       ? 'text-[var(--accent-green)]'
                       : 'text-[var(--text-muted)]'}"
+                  title={defStep.skill ? `Skill: ${defStep.skill}` : defStep.title}
                 >
                   {idx + 1}. {defStep.title}
                 </span>
@@ -183,7 +208,7 @@
                 <span>Start Supervised Skill Chain</span>
               </button>
             {/if}
-            {#if cockpit.isDesktop}
+            {#if cockpit.isDesktop && import.meta.env.DEV}
               <button
                 type="button"
                 class="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-xs text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"

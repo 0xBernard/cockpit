@@ -294,6 +294,33 @@ pub async fn probe_cli_version(configured: &Path, version_args: &[&str]) -> Back
     }
 }
 
+pub(crate) const MAX_WINDOWS_ARGV_PROMPT_BYTES: usize = 7_500;
+
+pub(crate) async fn kill_process_tree(child: &mut tokio::process::Child, pid: Option<u32>) {
+    if let Some(pid) = pid {
+        #[cfg(windows)]
+        {
+            let mut tk = Command::new("taskkill");
+            tk.args(["/T", "/F", "/PID", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            tk.creation_flags(CREATE_NO_WINDOW);
+            let _ = tk.status().await;
+        }
+        #[cfg(unix)]
+        {
+            let _ = Command::new("kill")
+                .args(["-KILL", &format!("-{pid}")])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+    }
+    let _ = child.kill().await;
+}
+
 /// Spawns a CLI subprocess, pipes optional stdin, streams JSONL stdout through `StreamParser`,
 /// and enforces cancellation + clean process termination.
 pub fn spawn_streaming_cli(
@@ -307,6 +334,10 @@ pub fn spawn_streaming_cli(
 
     tokio::spawn(async move {
         let mut cmd = build_command(&resolved_binary, &args);
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
         cmd.current_dir(&cwd)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -329,6 +360,7 @@ pub fn spawn_streaming_cli(
                 return;
             }
         };
+        let child_pid = child.id();
 
         if let Some(payload) = stdin_payload {
             if let Some(mut stdin) = child.stdin.take() {
@@ -364,7 +396,7 @@ pub fn spawn_streaming_cli(
 
         loop {
             if *cancel_rx.borrow() {
-                let _ = child.kill().await;
+                kill_process_tree(&mut child, child_pid).await;
                 let _ = events_tx
                     .send(TurnEvent::TurnComplete {
                         stop_reason: Some("cancelled".into()),
@@ -376,7 +408,7 @@ pub fn spawn_streaming_cli(
             tokio::select! {
                 changed = cancel_rx.changed() => {
                     if changed.is_ok() && *cancel_rx.borrow() {
-                        let _ = child.kill().await;
+                        kill_process_tree(&mut child, child_pid).await;
                         let _ = events_tx.send(TurnEvent::TurnComplete {
                             stop_reason: Some("cancelled".into()),
                         }).await;
@@ -397,7 +429,7 @@ pub fn spawn_streaming_cli(
                                             saw_terminal = true;
                                         }
                                         if events_tx.send(ev).await.is_err() {
-                                            let _ = child.kill().await;
+                                            kill_process_tree(&mut child, child_pid).await;
                                             return;
                                         }
                                     }
@@ -469,4 +501,40 @@ pub fn spawn_streaming_cli(
     });
 
     handle
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelling_streaming_cli_terminates_process_and_emits_cancelled() {
+        #[cfg(windows)]
+        let (bin, args) = (
+            PathBuf::from("cmd.exe"),
+            vec![
+                "/D".into(),
+                "/S".into(),
+                "/C".into(),
+                "ping -n 30 127.0.0.1 >nul".into(),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (bin, args) = (PathBuf::from("sh"), vec!["-c".into(), "sleep 30".into()]);
+
+        let mut handle = spawn_streaming_cli(Cli::Codex, bin, args, chat_scratch_dir(), None);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        handle.cancel();
+
+        let ev = tokio::time::timeout(Duration::from_secs(5), handle.events.recv())
+            .await
+            .expect("cancel timed out")
+            .expect("missing terminal event");
+        assert!(matches!(
+            ev,
+            TurnEvent::TurnComplete {
+                stop_reason: Some(ref r)
+            } if r == "cancelled"
+        ));
+    }
 }

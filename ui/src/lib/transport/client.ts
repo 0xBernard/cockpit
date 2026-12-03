@@ -3,6 +3,7 @@ import { listen } from '@tauri-apps/api/event';
 import { INITIAL_QUOTAS } from '$lib/data/seed';
 import type {
   AttachmentItem,
+  BackendCapabilities,
   BackendHealth,
   GateDecisionPayload,
   Mode,
@@ -125,6 +126,7 @@ export interface RustProviderBootstrap {
   base_url: string | null;
   api_key_env: string | null;
   default_effort: string | null;
+  capabilities: BackendCapabilities | null;
   health: {
     reachable: boolean;
     authenticated: boolean | null;

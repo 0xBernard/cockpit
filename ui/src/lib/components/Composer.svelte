@@ -274,9 +274,14 @@
           />
           <button
             type="button"
-            class="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            disabled={cockpit.isDesktop || !cockpit.activeProvider.capabilities.supports_attachments}
+            class="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40"
             onclick={() => fileInputEl?.click()}
-            title="Attach"
+            title={cockpit.isDesktop
+              ? 'File attachments coming soon'
+              : cockpit.activeProvider.capabilities.supports_attachments
+                ? 'Attach'
+                : 'Active provider does not support attachments'}
             aria-label="Attach"
           >
             <Icon name="paperclip" size={14} />

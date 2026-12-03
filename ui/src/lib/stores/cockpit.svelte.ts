@@ -355,9 +355,17 @@ class CockpitStore {
     try {
       const data = await transport.bootstrap();
       if (data) {
-        // Hydrate providers (merge live health, models, binary/config)
+        // Hydrate providers (merge live health, capabilities, models, binary/config, and register custom providers)
         const nowIso = new Date().toISOString();
         for (const bp of data.providers) {
+          const hydratedModels = bp.models.map((m) => ({
+            provider_id: m.provider_id,
+            model_id: m.model_id,
+            display_name: m.display_name,
+            context_window: m.context_window,
+            supports_reasoning: Boolean(m.supports_reasoning),
+            supports_attachments: bp.capabilities?.supports_attachments ?? false
+          }));
           const existing = this.providers.find((p) => p.id === bp.id);
           if (existing) {
             existing.enabled = bp.enabled;
@@ -368,17 +376,42 @@ class CockpitStore {
             if (bp.default_effort) {
               existing.default_effort = bp.default_effort as ReasoningEffort;
             }
-            existing.health = { ...bp.health, checked_at: nowIso };
-            if (bp.models.length > 0) {
-              existing.models = bp.models.map((m) => ({
-                provider_id: m.provider_id,
-                model_id: m.model_id,
-                display_name: m.display_name,
-                context_window: m.context_window,
-                supports_reasoning: Boolean(m.supports_reasoning),
-                supports_attachments: true
-              }));
+            if (bp.capabilities) {
+              existing.capabilities = bp.capabilities;
             }
+            existing.health = { ...bp.health, checked_at: nowIso };
+            if (hydratedModels.length > 0) {
+              existing.models = hydratedModels;
+            }
+          } else {
+            const displayName = bp.id
+              .split(/[-_]+/)
+              .filter(Boolean)
+              .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+              .join(' ');
+            this.providers.push({
+              id: bp.id,
+              name: displayName || bp.id,
+              enabled: bp.enabled,
+              accent: 'ollama',
+              transport: bp.transport,
+              binary: bp.binary ?? undefined,
+              base_url: bp.base_url ?? undefined,
+              api_key_env: bp.api_key_env ?? undefined,
+              default_effort: (bp.default_effort as ReasoningEffort | null) ?? undefined,
+              capabilities: bp.capabilities ?? {
+                supports_resume: false,
+                supports_streaming: true,
+                supports_native_tools: false,
+                supports_mcp_injection: false,
+                supports_attachments: false,
+                supports_tool_disable: true,
+                supports_readonly_sandbox: false,
+                usage_granularity: 'exact_tokens'
+              },
+              health: { ...bp.health, checked_at: nowIso },
+              models: hydratedModels
+            });
           }
         }
 
@@ -387,7 +420,7 @@ class CockpitStore {
           id: w.id,
           name: w.name,
           root_path: w.root_path,
-          branch: 'main',
+          branch: '',
           default_provider: w.default_provider ?? 'codex',
           default_model: w.default_model ?? 'gpt-6.2-astra',
           project_md: '',

@@ -90,8 +90,10 @@
             : 'text-[var(--text-muted)]'}
         >
           {message.handoff_meta.reused_binding
-            ? `Resumed warm binding (delta from #${message.handoff_meta.synced_from_seq})`
-            : `Fresh binding seeded from #1..#${message.handoff_meta.synced_from_seq}`}
+            ? `Resumed existing binding (last synced #${message.handoff_meta.synced_from_seq})`
+            : message.transport_kind === 'openai_compat'
+              ? 'Replaying thread history'
+              : 'Started fresh provider thread (prior messages not re-seeded)'}
         </span>
       {/if}
     </div>

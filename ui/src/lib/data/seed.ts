@@ -31,6 +31,7 @@ export const INITIAL_PROVIDERS: ProviderProfile[] = [
       supports_mcp_injection: true,
       supports_attachments: true,
       supports_tool_disable: true,
+      supports_readonly_sandbox: true,
       usage_granularity: 'exact_tokens'
     },
     health: {
@@ -94,6 +95,7 @@ export const INITIAL_PROVIDERS: ProviderProfile[] = [
       supports_mcp_injection: true,
       supports_attachments: true,
       supports_tool_disable: false,
+      supports_readonly_sandbox: true,
       usage_granularity: 'exact_tokens'
     },
     health: {
@@ -148,6 +150,7 @@ export const INITIAL_PROVIDERS: ProviderProfile[] = [
       supports_mcp_injection: true,
       supports_attachments: true,
       supports_tool_disable: true,
+      supports_readonly_sandbox: false,
       usage_granularity: 'exact_tokens'
     },
     health: {
@@ -202,7 +205,8 @@ export const INITIAL_PROVIDERS: ProviderProfile[] = [
       supports_mcp_injection: false,
       supports_attachments: true,
       supports_tool_disable: true,
-      usage_granularity: 'estimated_only'
+      supports_readonly_sandbox: false,
+      usage_granularity: 'exact_tokens'
     },
     health: {
       reachable: false,

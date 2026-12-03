@@ -161,6 +161,7 @@ impl Backend for OpenAiCompatAdapter {
             supports_mcp_injection: false,
             supports_attachments: true,
             supports_tool_disable: true,
+            supports_readonly_sandbox: false,
             usage_granularity: UsageGranularity::ExactTokens,
         }
     }

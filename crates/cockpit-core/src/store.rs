@@ -220,6 +220,8 @@ pub struct SessionMeta {
     pub mode: String,
     pub title: String,
     pub status: String,
+    pub active_provider: Option<String>,
+    pub active_model: Option<String>,
     pub message_count: i64,
 }
 
@@ -361,7 +363,7 @@ impl CockpitDb {
     pub fn get_session_meta(&self, session_id: &str) -> SqlResult<Option<SessionMeta>> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT s.id, s.workspace_id, s.mode, s.title, s.status,
+            "SELECT s.id, s.workspace_id, s.mode, s.title, s.status, s.active_provider, s.active_model,
                     (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
              FROM sessions s
              WHERE s.id = ?1",
@@ -373,7 +375,9 @@ impl CockpitDb {
                     mode: r.get(2)?,
                     title: r.get(3)?,
                     status: r.get(4)?,
-                    message_count: r.get(5)?,
+                    active_provider: r.get(5)?,
+                    active_model: r.get(6)?,
+                    message_count: r.get(7)?,
                 })
             },
         )

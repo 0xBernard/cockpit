@@ -103,23 +103,6 @@
       </button>
     </div>
 
-    {#if cockpit.activeSession.mode === 'work'}
-      <button
-        type="button"
-        class="flex items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-[0.7rem] font-medium transition {cockpit.activeSession
-          .approval_policy === 'yolo'
-          ? 'border-[var(--accent-amber)]/40 bg-[var(--accent-amber-soft)] text-[var(--accent-amber)]'
-          : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'}"
-        onclick={() =>
-          cockpit.setApprovalPolicy(
-            cockpit.activeSession.approval_policy === 'manual' ? 'yolo' : 'manual'
-          )}
-      >
-        <Icon name={cockpit.activeSession.approval_policy === 'yolo' ? 'zap' : 'shield'} size={12} />
-        <span>{cockpit.activeSession.approval_policy === 'yolo' ? 'YOLO' : 'Manual'}</span>
-      </button>
-    {/if}
-
     <div class="flex items-center gap-0.5 border-l border-[var(--border-subtle)] pl-1.5">
       <button
         type="button"

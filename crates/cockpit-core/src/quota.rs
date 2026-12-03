@@ -1,6 +1,13 @@
+use crate::{
+    adapters::{build_command, resolve_binary},
+    config::Config,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -213,16 +220,12 @@ fn format_compact_count(n: u64) -> String {
     }
 }
 
-async fn run_cli_json(binary: &str, args: &[&str], timeout_secs: u64) -> Option<Value> {
-    let mut cmd = tokio::process::Command::new(binary);
-    cmd.args(args)
-        .stdout(std::process::Stdio::piped())
+async fn run_cli_json(binary: &Path, args: &[&str], timeout_secs: u64) -> Option<Value> {
+    let resolved = resolve_binary(binary)?;
+    let owned_args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let mut cmd = build_command(&resolved, &owned_args);
+    cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
 
     let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
         .await
@@ -237,26 +240,41 @@ async fn run_cli_json(binary: &str, args: &[&str], timeout_secs: u64) -> Option<
 /// Probes locally available quota/usage surfaces for all configured providers.
 /// Never fabricates percentages: providers without an exposed cap return `Unavailable`.
 pub async fn check_all_provider_quotas() -> Vec<ProviderQuota> {
-    let checked_at = now_unix_secs();
+    check_all_provider_quotas_with_config(None).await
+}
 
-    // Probe opencode stats (7d and 30d) if `opencode` binary is available on PATH.
+/// Probes locally available quota/usage surfaces using configured binary paths when available.
+pub async fn check_all_provider_quotas_with_config(config: Option<&Config>) -> Vec<ProviderQuota> {
+    let checked_at = now_unix_secs();
+    let opencode_bin = config
+        .and_then(|c| c.providers.get("opencode"))
+        .and_then(|p| p.binary.as_deref())
+        .unwrap_or_else(|| Path::new("opencode"));
+
+    // Probe opencode stats (1d, 7d, and 30d) if the configured opencode binary is resolvable.
     let opencode_quota = {
         let mut windows = default_windows();
         let mut has_data = false;
 
-        if let Some(day_json) = run_cli_json("opencode", &["stats", "--json", "--days", "1"], 3).await {
+        if let Some(day_json) =
+            run_cli_json(opencode_bin, &["stats", "--json", "--days", "1"], 3).await
+        {
             if let Some(tok) = extract_opencode_tokens(&day_json) {
                 windows[0].used_label = Some(format!("{} tok (24h)", format_compact_count(tok)));
                 has_data = true;
             }
         }
-        if let Some(week_json) = run_cli_json("opencode", &["stats", "--json", "--days", "7"], 3).await {
+        if let Some(week_json) =
+            run_cli_json(opencode_bin, &["stats", "--json", "--days", "7"], 3).await
+        {
             if let Some(tok) = extract_opencode_tokens(&week_json) {
                 windows[1].used_label = Some(format!("{} tok", format_compact_count(tok)));
                 has_data = true;
             }
         }
-        if let Some(month_json) = run_cli_json("opencode", &["stats", "--json", "--days", "30"], 3).await {
+        if let Some(month_json) =
+            run_cli_json(opencode_bin, &["stats", "--json", "--days", "30"], 3).await
+        {
             if let Some(tok) = extract_opencode_tokens(&month_json) {
                 windows[2].used_label = Some(format!("{} tok", format_compact_count(tok)));
                 has_data = true;
@@ -336,7 +354,34 @@ fn extract_opencode_tokens(val: &Value) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ProviderConfig;
     use serde_json::json;
+    use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn missing_configured_opencode_binary_returns_unavailable_cleanly() {
+        let mut cfg = Config::default();
+        cfg.providers.insert(
+            "opencode".into(),
+            ProviderConfig {
+                enabled: true,
+                transport: "opencode_cli".into(),
+                binary: Some(PathBuf::from("nonexistent-opencode-binary-xyz-999")),
+                base_url: None,
+                api_key_env: None,
+                api_key_file: None,
+                auth_source: None,
+                default_effort: None,
+                model_catalog: Vec::new(),
+            },
+        );
+        let quotas = check_all_provider_quotas_with_config(Some(&cfg)).await;
+        let opencode = quotas
+            .iter()
+            .find(|q| q.provider_id == "opencode")
+            .expect("opencode quota entry");
+        assert_eq!(opencode.status, QuotaStatus::Unavailable);
+    }
 
     #[test]
     fn normalizes_five_hour_weekly_and_monthly_windows() {

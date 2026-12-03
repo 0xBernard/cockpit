@@ -17,6 +17,7 @@ export interface BackendCapabilities {
   supports_mcp_injection: boolean;
   supports_attachments: boolean;
   supports_tool_disable: boolean;
+  supports_readonly_sandbox: boolean;
   usage_granularity: UsageGranularity;
 }
 

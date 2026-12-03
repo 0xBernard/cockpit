@@ -111,6 +111,7 @@ impl Backend for CodexCliAdapter {
             supports_mcp_injection: true,
             supports_attachments: true,
             supports_tool_disable: false,
+            supports_readonly_sandbox: true,
             usage_granularity: UsageGranularity::ExactTokens,
         }
     }

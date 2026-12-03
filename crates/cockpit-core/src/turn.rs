@@ -826,6 +826,7 @@ mod tests {
                 supports_mcp_injection: false,
                 supports_attachments: true,
                 supports_tool_disable: true,
+                supports_readonly_sandbox: true,
                 usage_granularity: UsageGranularity::ExactTokens,
             }
         }

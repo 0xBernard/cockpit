@@ -1,7 +1,6 @@
 <script lang="ts">
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import {
-    formatBytes,
     formatDuration,
     formatRelativeTime,
     formatTokens,
@@ -10,53 +9,12 @@
   import { renderMarkdown } from '$lib/utils/markdown';
   import Icon from './Icon.svelte';
 
-  let memoryDocTab = $state<'project' | 'memory'>('memory');
-  let draftProject = $state('');
-  let draftMemory = $state('');
-  let syncedWsId = $state<string | null>(null);
-
   let workspace = $derived(cockpit.activeWorkspace);
   let subagents = $derived(cockpit.activeSessionSubagents);
   let selectedSub = $derived(cockpit.selectedSubagent);
   let activeBindings = $derived(
     cockpit.activeSession.bindings.filter((b) => b.invalidated_at === null)
   );
-
-  $effect(() => {
-    const ws = workspace;
-    if (!ws) {
-      syncedWsId = null;
-      draftProject = '';
-      draftMemory = '';
-      return;
-    }
-    if (syncedWsId !== ws.id) {
-      syncedWsId = ws.id;
-      draftProject = ws.project_md;
-      draftMemory = ws.memory_md;
-    }
-  });
-
-  let isMemoryDirty = $derived(
-    Boolean(
-      workspace && (draftProject !== workspace.project_md || draftMemory !== workspace.memory_md)
-    )
-  );
-
-  let memoryBytes = $derived(new TextEncoder().encode(draftMemory).length);
-  const MEMORY_SOFT_CAP = 16 * 1024;
-  let memoryUsagePct = $derived(Math.min(100, Math.round((memoryBytes / MEMORY_SOFT_CAP) * 100)));
-
-  function saveMemory() {
-    if (!workspace) return;
-    cockpit.saveWorkspaceMemory(workspace.id, draftProject, draftMemory);
-  }
-
-  function compactMemory() {
-    if (!workspace) return;
-    cockpit.compactWorkspaceMemory(workspace.id);
-    draftMemory = workspace.memory_md;
-  }
 </script>
 
 <aside
@@ -219,79 +177,26 @@
                 <Icon name="folder" size={13} class="text-[var(--accent-blue)]" />
                 {workspace.name}
               </span>
-              <span
-                class="flex items-center gap-1 rounded bg-[var(--bg-hover)] px-1.5 py-0.5 text-[0.66rem] text-[var(--text-secondary)]"
-              >
-                <Icon name="git-branch" size={11} />
-                <span class="font-mono-code">{workspace.branch}</span>
-              </span>
+              {#if workspace.branch}
+                <span
+                  class="flex items-center gap-1 rounded bg-[var(--bg-hover)] px-1.5 py-0.5 text-[0.66rem] text-[var(--text-secondary)]"
+                >
+                  <Icon name="git-branch" size={11} />
+                  <span class="font-mono-code">{workspace.branch}</span>
+                </span>
+              {/if}
             </div>
             <p class="font-mono-code mt-1.5 break-all text-[0.65rem] leading-snug text-[var(--text-muted)]">
               {workspace.root_path}
             </p>
           </div>
 
-          <div>
-            <div class="mb-2 flex items-center justify-between">
-              <div class="flex items-center gap-1">
-                <button
-                  type="button"
-                  class="rounded-md px-2 py-1 text-xs font-medium transition {memoryDocTab === 'memory'
-                    ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
-                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'}"
-                  onclick={() => (memoryDocTab = 'memory')}
-                >
-                  memory.md
-                </button>
-                <button
-                  type="button"
-                  class="rounded-md px-2 py-1 text-xs font-medium transition {memoryDocTab === 'project'
-                    ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
-                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'}"
-                  onclick={() => (memoryDocTab = 'project')}
-                >
-                  project.md
-                </button>
-              </div>
-
-              {#if isMemoryDirty}
-                <button
-                  type="button"
-                  class="rounded-md bg-[var(--accent-blue)] px-2.5 py-1 text-[0.7rem] font-medium text-white hover:opacity-90"
-                  onclick={saveMemory}
-                >
-                  Save
-                </button>
-              {/if}
-            </div>
-
-            {#if memoryDocTab === 'memory'}
-              <textarea
-                bind:value={draftMemory}
-                rows="8"
-                aria-label="memory.md"
-                class="font-mono-code w-full resize-y rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] p-2.5 text-[0.73rem] leading-relaxed text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
-              ></textarea>
-              <div class="mt-1.5 flex items-center justify-between text-[0.66rem] text-[var(--text-muted)]">
-                <span class="tabular-nums">{formatBytes(memoryBytes)} / 16 KB ({memoryUsagePct}%)</span>
-                {#if memoryBytes > 0}
-                  <button
-                    type="button"
-                    class="text-[var(--accent-blue)] hover:underline"
-                    onclick={compactMemory}
-                  >
-                    Compact
-                  </button>
-                {/if}
-              </div>
-            {:else}
-              <textarea
-                bind:value={draftProject}
-                rows="8"
-                aria-label="project.md"
-                class="font-mono-code w-full resize-y rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] p-2.5 text-[0.73rem] leading-relaxed text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
-              ></textarea>
-            {/if}
+          <div class="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 text-[0.72rem] leading-relaxed text-[var(--text-secondary)]">
+            <div class="mb-1 font-semibold text-[var(--text-primary)]">Workspace Context</div>
+            Shared workspace memory editing is not enabled yet. Workflows automatically read
+            <code class="font-mono-code text-[var(--text-primary)]">AGENTS.md</code>,
+            <code class="font-mono-code text-[var(--text-primary)]">CLAUDE.md</code>, or
+            <code class="font-mono-code text-[var(--text-primary)]">README.md</code> from the workspace root.
           </div>
 
           {#if workspace.git_changes.length > 0}

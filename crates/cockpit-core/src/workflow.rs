@@ -5,11 +5,12 @@
 //!Bounded 1x auto-fix retries, and crash-durable human decision gates in SQLite.
 
 use crate::{
+    adapters::kill_process_tree,
     config::{Config, ProviderConfig},
     store::{
         now_iso, sha256_hex, MessageRecord, WorkflowRunRecord, WorkflowStepRunRecord,
     },
-    BackendRegistry, CockpitDb, Mode, SandboxPolicy, TurnEventEnvelope, TurnExecutor,
+    BackendRegistry, CockpitDb, Mode, SandboxPolicy, TurnEvent, TurnEventEnvelope, TurnExecutor,
     TurnFinalStatus, TurnInput,
 };
 use serde::{Deserialize, Serialize};
@@ -903,12 +904,10 @@ impl PipelineRunner {
                 ))
             })?;
 
-        let session_record = self
+        let session_meta = self
             .db
-            .list_sessions()
+            .get_session_meta(&run.session_id)
             .map_err(|e| WorkflowError::Storage(e.to_string()))?
-            .into_iter()
-            .find(|s| s.id == run.session_id)
             .ok_or_else(|| WorkflowError::SessionNotFound(run.session_id.clone()))?;
 
         let workspace = self
@@ -918,12 +917,19 @@ impl PipelineRunner {
             .ok_or_else(|| WorkflowError::WorkModeRequired(run.workspace_id.clone()))?;
         let workspace_root = PathBuf::from(&workspace.root_path);
 
-        let base_provider = session_record
+        let base_provider = session_meta
             .active_provider
             .unwrap_or_else(|| "codex".into());
-        let base_model = session_record
+        let base_model = session_meta
             .active_model
             .unwrap_or_else(|| "default".into());
+        let default_effort = self
+            .config
+            .read()
+            .unwrap()
+            .providers
+            .get(&base_provider)
+            .and_then(|p| p.default_effort.clone());
 
         match decision {
             GateDecision::Abort { note } => {
@@ -1004,7 +1010,7 @@ impl PipelineRunner {
                     workspace_root,
                     base_provider,
                     base_model,
-                    None,
+                    default_effort,
                     StepFeedback::HumanRevision {
                         note: clean_note,
                         prior_check_output: gate_step.check_output,
@@ -1063,7 +1069,7 @@ impl PipelineRunner {
                         workspace_root,
                         base_provider,
                         base_model,
-                        None,
+                        default_effort,
                         feedback,
                     )?;
                 }
@@ -1102,12 +1108,10 @@ impl PipelineRunner {
         let def: WorkflowDefinition = serde_json::from_str(&run.definition_json)
             .map_err(|e| WorkflowError::InvalidDefinition(e.to_string()))?;
 
-        let session_record = self
+        let session_meta = self
             .db
-            .list_sessions()
+            .get_session_meta(&run.session_id)
             .map_err(|e| WorkflowError::Storage(e.to_string()))?
-            .into_iter()
-            .find(|s| s.id == run.session_id)
             .ok_or_else(|| WorkflowError::SessionNotFound(run.session_id.clone()))?;
 
         let workspace = self
@@ -1130,17 +1134,27 @@ impl PipelineRunner {
             run: updated.clone(),
         });
 
+        let base_provider = session_meta
+            .active_provider
+            .unwrap_or_else(|| "codex".into());
+        let base_model = session_meta
+            .active_model
+            .unwrap_or_else(|| "default".into());
+        let default_effort = self
+            .config
+            .read()
+            .unwrap()
+            .providers
+            .get(&base_provider)
+            .and_then(|p| p.default_effort.clone());
+
         self.spawn_driver(
             updated.clone(),
             def,
             PathBuf::from(workspace.root_path),
-            session_record
-                .active_provider
-                .unwrap_or_else(|| "codex".into()),
-            session_record
-                .active_model
-                .unwrap_or_else(|| "default".into()),
-            None,
+            base_provider,
+            base_model,
+            default_effort,
             StepFeedback::None,
         )?;
 
@@ -1483,6 +1497,9 @@ impl PipelineRunner {
                         turn_input.network_access =
                             *network && *sandbox == SandboxPolicy::WorkspaceWrite;
 
+                        let warns_unsandboxed_readonly = *sandbox == SandboxPolicy::ReadOnly
+                            && !backend.capabilities().supports_readonly_sandbox;
+
                         let mut started = match turns.start_turn(backend, turn_input) {
                             Ok(s) => s,
                             Err(_) => {
@@ -1518,6 +1535,20 @@ impl PipelineRunner {
                                 session_title: started.session_title.clone(),
                                 user_message: started.user_message.clone(),
                                 assistant_message: started.assistant_message.clone(),
+                            });
+                        }
+
+                        if warns_unsandboxed_readonly {
+                            sink.on_turn_event(TurnEventEnvelope {
+                                session_id: session_id.clone(),
+                                message_id: started.assistant_message.id.clone(),
+                                event: TurnEvent::Warning {
+                                    code: "sandbox_not_enforced".into(),
+                                    message: format!(
+                                        "Provider '{}' ({}) does not enforce read_only sandboxing; review any workspace changes carefully.",
+                                        eff_provider, transport_kind
+                                    ),
+                                },
                             });
                         }
 
@@ -1964,17 +1995,23 @@ async fn build_skill_turn_input(
         Some(delta_parts.join("\n\n"))
     };
 
-    let mut user_text = match feedback {
+    let skill_tag = skill_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" · skill: {s}"))
+        .unwrap_or_default();
+
+    let user_text = match feedback {
         StepFeedback::None => {
             format!(
-                "[Workflow: {} · {}]\nGoal: {}",
-                def.title, step_title, run.user_goal
+                "[Workflow: {} · {}{}]\nGoal: {}",
+                def.title, step_title, skill_tag, run.user_goal
             )
         }
         StepFeedback::HumanRevision { note, .. } => {
             format!(
-                "[Workflow: {} · {} (Revision #{attempt})]\nGoal: {}\nFeedback: {}",
-                def.title, step_title, run.user_goal, note
+                "[Workflow: {} · {}{} (Revision #{attempt})]\nGoal: {}\nFeedback: {}",
+                def.title, step_title, skill_tag, run.user_goal, note
             )
         }
         StepFeedback::AutoFixCheck {
@@ -1987,14 +2024,11 @@ async fn build_skill_turn_input(
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "timeout".into());
             format!(
-                "[Workflow: {} · {} (Auto-Fix #{attempt})]\nCheck '{check_title}' (`{command}`) failed with exit code {code_label}. Diagnose and fix the failure while preserving the approved plan.",
-                def.title, step_title
+                "[Workflow: {} · {}{} (Auto-Fix #{attempt})]\nCheck '{check_title}' (`{command}`) failed with exit code {code_label}. Diagnose and fix the failure while preserving the approved plan.",
+                def.title, step_title, skill_tag
             )
         }
     };
-    if let Some(name) = skill_name.map(str::trim).filter(|s| !s.is_empty()) {
-        user_text.push_str(&format!("\n/{name}"));
-    }
 
     let mut input = TurnInput::new(
         &run.session_id,
@@ -2274,31 +2308,6 @@ async fn join_check_streams(
     }
 }
 
-async fn kill_process_tree(child: &mut tokio::process::Child, pid: Option<u32>) {
-    if let Some(pid) = pid {
-        #[cfg(windows)]
-        {
-            let mut tk = Command::new("taskkill");
-            tk.args(["/T", "/F", "/PID", &pid.to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            tk.creation_flags(CREATE_NO_WINDOW);
-            let _ = tk.status().await;
-        }
-        #[cfg(unix)]
-        {
-            let _ = Command::new("kill")
-                .args(["-KILL", &format!("-{pid}")])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
-        }
-    }
-    let _ = child.kill().await;
-}
-
 pub fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
@@ -2360,6 +2369,7 @@ mod tests {
 
     struct ScriptedBackend {
         id: ProviderId,
+        supports_readonly_sandbox: bool,
         requests: Arc<Mutex<Vec<TurnRequest>>>,
         script: TurnScript,
     }
@@ -2369,9 +2379,21 @@ mod tests {
         where
             F: Fn(usize, TurnRequest) -> BackendFuture<'static, TurnHandle> + Send + Sync + 'static,
         {
+            Self::with_readonly_sandbox(id, true, f)
+        }
+
+        fn with_readonly_sandbox<F>(
+            id: &str,
+            supports_readonly_sandbox: bool,
+            f: F,
+        ) -> (Arc<Self>, Arc<Mutex<Vec<TurnRequest>>>)
+        where
+            F: Fn(usize, TurnRequest) -> BackendFuture<'static, TurnHandle> + Send + Sync + 'static,
+        {
             let requests = Arc::new(Mutex::new(Vec::new()));
             let backend = Arc::new(Self {
                 id: ProviderId(id.to_string()),
+                supports_readonly_sandbox,
                 requests: requests.clone(),
                 script: Box::new(f),
             });
@@ -2392,6 +2414,7 @@ mod tests {
                 supports_mcp_injection: false,
                 supports_attachments: true,
                 supports_tool_disable: true,
+                supports_readonly_sandbox: self.supports_readonly_sandbox,
                 usage_granularity: UsageGranularity::ExactTokens,
             }
         }
@@ -3242,6 +3265,79 @@ verify = "auto"
         assert_eq!(finished.steps[3].step_id, "test_step_verify");
         assert_eq!(finished.steps[3].status, "skipped");
         assert_eq!(finished.steps[3].check_exit_code, None);
+
+        let _ = std::fs::remove_dir_all(&tmp_ws);
+    }
+
+    #[tokio::test]
+    async fn emits_sandbox_not_enforced_warning_and_displays_skill_without_slash_command() {
+        let def = WorkflowDefinition::parse_toml(
+            r#"
+id = "ro-warn"
+title = "Read Only Warn"
+
+[[steps]]
+kind = "skill"
+id = "review"
+title = "Review"
+skill = "plan"
+sandbox = "read_only"
+"#,
+        )
+        .unwrap();
+
+        let (backend, requests) = ScriptedBackend::with_readonly_sandbox("codex", false, |_i, _r| {
+            Box::pin(async move {
+                let (handle, tx, _cancel) = TurnHandle::channel(8);
+                tokio::spawn(async move {
+                    let _ = tx.send(TurnEvent::TextDelta { text: "looks good".into() }).await;
+                    let _ = tx
+                        .send(TurnEvent::TurnComplete {
+                            stop_reason: Some("end_turn".into()),
+                        })
+                        .await;
+                });
+                Ok(handle)
+            })
+        });
+
+        let (db, _turns, runner, sink, tmp_ws, session_id) = setup_harness(backend);
+
+        let run = runner
+            .start_custom_definition(
+                def,
+                StartWorkflowRequest {
+                    session_id,
+                    workflow_id: "ro-warn".into(),
+                    provider_id: "codex".into(),
+                    model_id: "gpt-5.3-codex".into(),
+                    user_goal: "Check changes".into(),
+                    reasoning_effort: None,
+                    check_commands: HashMap::new(),
+                    skip_checks: Vec::new(),
+                },
+            )
+            .unwrap();
+
+        let finished = wait_for_run_status(&db, &sink, &run.id, "completed").await;
+        assert_eq!(finished.status, "completed");
+
+        let reqs = requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].user_text.contains("skill: plan"));
+        assert!(!reqs[0].user_text.contains("\n/plan"));
+
+        let warnings: Vec<String> = sink
+            .turn_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|env| match &env.event {
+                TurnEvent::Warning { code, .. } => Some(code.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(warnings.iter().any(|c| c == "sandbox_not_enforced"));
 
         let _ = std::fs::remove_dir_all(&tmp_ws);
     }

@@ -32,6 +32,7 @@ pub struct BackendCapabilities {
     pub supports_mcp_injection: bool,
     pub supports_attachments: bool,
     pub supports_tool_disable: bool,
+    pub supports_readonly_sandbox: bool,
     pub usage_granularity: UsageGranularity,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
