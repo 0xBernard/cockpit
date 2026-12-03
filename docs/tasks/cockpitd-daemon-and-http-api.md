@@ -35,9 +35,15 @@ Unifying onto `cockpitd` **before** building Slice 3's 4 gate forms and triggers
 ### 1. Core Storage, Data Dir & Gate Concurrency (`crates/cockpit-core/`)
 
 #### 1.1 Migration `003_daemon_gates.sql` (`migrations/003_daemon_gates.sql`, `migrations.rs`)
-- Add optimistic-concurrency revision column to `workflow_step_runs`:
+- Add optimistic-concurrency revision to gates, idempotent run dispatch, and persisted reasoning effort across gates/restarts:
   ```sql
   ALTER TABLE workflow_step_runs ADD COLUMN gate_revision INTEGER NOT NULL DEFAULT 1;
+  ALTER TABLE workflow_runs ADD COLUMN idempotency_key TEXT;
+  ALTER TABLE workflow_runs ADD COLUMN reasoning_effort TEXT;
+
+  CREATE UNIQUE INDEX IF NOT EXISTS workflow_runs_idempotency_key
+      ON workflow_runs(idempotency_key)
+      WHERE idempotency_key IS NOT NULL;
   ```
 - Bump `MIGRATIONS` in `migrations.rs` to version `3`.
 
@@ -54,10 +60,14 @@ Unifying onto `cockpitd` **before** building Slice 3's 4 gate forms and triggers
 - Add `CockpitDb::list_open_gates()` returning all `workflow_step_runs` in `status = 'awaiting_decision'` joined with `workflow_runs` and `workspaces` metadata.
 - Add `CockpitDb::get_workflow_run_with_outputs(run_id)` (or hydrate step `assistant_output_md` from `messages.content_md` when `assistant_message_id IS NOT NULL`) so `GET /api/runs/{id}` includes each completed step's Markdown output without forcing callers to query raw chat transcripts.
 
-#### 1.3 Autonomous Run Start & Initial Plan (`workflow.rs`)
+#### 1.3 Autonomous Run Start, Idempotency & Initial Plan (`workflow.rs`)
 - Extend `StartWorkflowRequest`:
   - `session_id: Option<String>` and `workspace_id: Option<String>` (require at least one). When `session_id` is `None`, `PipelineRunner::start_run` automatically creates a Work-mode session under `workspace_id` (titled from workflow title + truncated goal) so headless `POST /api/runs` works with no pre-existing interactive chat session.
   - `approved_plan_md: Option<String>` — persisted immediately on `workflow_runs.approved_plan_md` at run creation (rather than only mid-run via `captures_plan`).
+  - `idempotency_key: Option<String>` — if a run already exists with the same `idempotency_key`:
+    - Matching `(workspace_id, workflow_id, user_goal, approved_plan_md)` returns the existing `WorkflowRunRecord` cleanly (no duplicate run spawned; HTTP `200 OK` instead of `201 Created`).
+    - Mismatched parameters return `WorkflowError::IdempotencyConflict` (HTTP `409 Conflict`).
+- Persist `reasoning_effort` on `workflow_runs` at start time and pass it through on `decide_gate` and `resume_interrupted_run` so effort settings survive gates and daemon restarts.
 - Extend `PipelineRunner::decide_gate(...)` (or add `decide_gate_checked(run_id, gate_id, expected_revision, decision)`):
   - Validate `gate_id` matches the open gate and `expected_revision` matches `gate_revision`.
   - Distinguish `WorkflowError::GateConflict` (`409`) vs `WorkflowError::InvalidGateAnswer` (`422`, e.g., empty revision note) vs `WorkflowError::NotFound` (`404`).
@@ -134,9 +144,9 @@ Add `crates/cockpitd` to root `Cargo.toml` in both `members` and `default-member
 - `GET /api/workflows` → list of `WorkflowSummary`
 - `GET /api/skills?workspace_id=...` → list of `SkillSummary`
 - `GET /api/runs?status=...&workspace_id=...` → list of `WorkflowRunRecord`
-- `POST /api/runs` → starts a workflow run (accepts `workspace_id` or `session_id`, `workflow_id`, `provider_id`, `model_id`, `user_goal`, `approved_plan_md?`, `reasoning_effort?`, `check_commands?`, `skip_checks?`) → `201 Created` with `WorkflowRunRecord`
+- `POST /api/runs` → starts a workflow run (accepts `workspace_id` or `session_id`, `workflow_id`, `provider_id`, `model_id`, `user_goal`, `approved_plan_md?`, `idempotency_key?` [also accepted via `Idempotency-Key` header], `reasoning_effort?`, `check_commands?`, `skip_checks?`) → `201 Created` with `WorkflowRunRecord` (`200 OK` on idempotent replay; `409 Conflict` if key reused with different payload)
 - `GET /api/runs/{id}` → run detail including `steps[]` (each with `assistant_output_md` when available) + `open_gate` object if `status == "awaiting_decision"`
-- `GET /api/gates?status=open` → list of open gates in forward-compatible gate envelope (ready for Slice 3's 4 gate forms):
+- `GET /api/gates?status=open` → list of open gates in a forward-compatible gate envelope (`form` is always `"approve"` in Slice 2; Slice 3 adds `"pick_one" | "edit_text" | "triage_list"` and optional `links`, `choices`, `items`, `drafts`, `images` fields without breaking Slice 2 clients):
   ```json
   {
     "gate_id": "stp_...",
@@ -152,7 +162,7 @@ Add `crates/cockpitd` to root `Cargo.toml` in both `members` and `default-member
   }
   ```
 - `POST /api/runs/{id}/gates/{gate_id}` → submit decision:
-  - Body: `{ "gate_revision": 1, "action": "approve" | "revise" | "abort", "note": "..." }`
+  - Body (Slice 2): `{ "gate_revision": 1, "action": "approve" | "revise" | "abort", "note"?: "..." }` *(Slice 3 extends this additively with optional `choice`, `drafts`, and `items` fields for the other three gate forms)*
   - `200 OK`: updated `WorkflowRunRecord`
   - `409 Conflict`: `{ "error": { "code": "gate_conflict", "message": "..." }, "run": <current WorkflowRunRecord> }` (stale `gate_revision`, already resolved, or wrong gate ID)
   - `422 Unprocessable Entity`: `{ "error": { "code": "invalid_gate_answer", "message": "..." } }` (invalid action or missing required note on `revise`)
@@ -204,7 +214,7 @@ Add `crates/cockpitd` to root `Cargo.toml` in both `members` and `default-member
 #### 3.3 `ui/src/lib/transport/client.ts`
 - Initialize `CockpitTransport` with `{ base_url, token }` from `invoke('get_daemon_connection')` (in Tauri) or optional dev env vars (`VITE_COCKPITD_URL` / `VITE_COCKPITD_TOKEN`) for browser dev.
 - Route all existing `CockpitTransport` methods to the `cockpitd` HTTP endpoints with `Authorization: Bearer <token>`.
-- Replace Tauri `listen('cockpit://...')` with a small **`fetch()` streaming SSE reader** (using `ReadableStream` + `TextDecoder`, NOT `EventSource`, so the `Authorization` header is sent cleanly without putting tokens in URLs), with exponential-backoff reconnect + `bootstrap()` resync on reconnect or `resync_required`.
+- Replace Tauri `listen('cockpit://...')` with a small **`fetch()` streaming SSE reader** (using `ReadableStream` + `TextDecoder`, NOT `EventSource`, so the `Authorization` header is sent cleanly without putting tokens in URLs), with exponential-backoff reconnect, a non-blocking reconnecting banner when the daemon is temporarily unreachable, and an automatic `bootstrap()` resync on reconnect or `resync_required` so no turn or gate transition is missed.
 - Surface `409 Conflict` on `decideGate` cleanly by updating the run state from the response's authoritative `run` payload.
 
 ---
@@ -219,13 +229,13 @@ Add `crates/cockpitd` to root `Cargo.toml` in both `members` and `default-member
 ## Tests & Verification
 
 1. **`cockpit-core` tests (`cargo test -p cockpit-core`):**
-   - Migration v1 → v3 and v2 → v3 preserves existing runs and sets `gate_revision = 1`.
-   - `start_run` with `workspace_id` only auto-creates a Work session and persists `approved_plan_md`.
-   - `decide_gate_checked` increments `gate_revision`, returns `GateConflict` on stale revision or already-resolved gate, and `InvalidGateAnswer` on empty revise note.
+   - Migration v1 → v3 and v2 → v3 preserves existing runs, sets `gate_revision = 1`, and creates the partial unique index on `workflow_runs(idempotency_key)`.
+   - `start_run` with `workspace_id` only auto-creates a Work session, persists `approved_plan_md` and `reasoning_effort`, replays identical `idempotency_key` calls without spawning a second run, and rejects mismatched `idempotency_key` reuse with `IdempotencyConflict`.
+   - `decide_gate_checked` increments `gate_revision`, preserves `reasoning_effort` across gates and restarts, returns `GateConflict` on stale revision or already-resolved gate, and returns `InvalidGateAnswer` on empty revise note.
 2. **`cockpitd` integration tests (`cargo test -p cockpitd` — real `axum` on `127.0.0.1:0`, stub `Backend`, zero external network):**
    - `GET /api/health` succeeds without auth; every other `/api/*` endpoint returns `401` without a valid Bearer token.
    - Single-writer lock rejects a second `cockpitd` instance on the same `--data-dir`.
-   - End-to-end automation flow: `POST /api/workspaces` → `POST /api/runs` (with `approved_plan_md`, no `session_id`) → `GET /api/gates?status=open` → two concurrent `POST /api/runs/{id}/gates/{gate_id}` calls return one `200` and one `409` with authoritative state → `422` on invalid revise → `GET /api/runs/{id}` includes step Markdown output.
+   - End-to-end automation flow: `POST /api/workspaces` → `POST /api/runs` (with `approved_plan_md` + `idempotency_key`, no `session_id`) → replay returns `200` with same run ID & mismatched reuse returns `409` → `GET /api/gates?status=open` → two concurrent `POST /api/runs/{id}/gates/{gate_id}` calls return one `200` and one `409` with authoritative state → `422` on invalid revise → `GET /api/runs/{id}` includes step Markdown output.
    - `GET /api/events` SSE stream delivers live `workflow_event` and `turn_event` frames and rejects unauthenticated connections.
    - Webhook test against a local stub `TcpListener` confirms `gate_waiting` and `run_finished` payloads arrive, and a `500`/timeout webhook does not stall run completion.
 3. **Formatting & UI checks:**

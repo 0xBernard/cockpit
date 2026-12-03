@@ -1,6 +1,6 @@
 # Cockpit — Daemon, Automation API & Deterministic Workflows Roadmap (003)
 
-- **Status:** Draft for discussion (Mitchell / Nathan)
+- **Status:** Ratified by Nathan 2026-12-03 (approved `cockpitd` single-writer daemon split, opt-in workflows, and `claude_cli` disabled by default)
 - **Date:** 2026-12-02
 - **Audience:** Nathan (design sign-off), Mitchell (implementation & workflows)
 - **Builds on:** [001-architecture.md](001-architecture.md), Supervised Skill Chains (`crates/cockpit-core/src/workflow.rs`), and [openai-compat-adapter.md](../tasks/openai-compat-adapter.md).
@@ -36,13 +36,14 @@ Keep `cockpit-core` **100% generic and workbench-focused**. Every capability in 
 
 ---
 
-## 3. Build Order (4 Slices)
+## 3. Build Order (Prerequisite + 4 Slices)
 
 | Slice | Scope | Spec / Status | Unlocks |
 | --- | --- | --- | --- |
+| **Pre-Slice 1: Core hardening & UI cleanup** | Enforce `SandboxPolicy::ReadOnly` in `agy_acp`, add `supports_readonly_sandbox` capability, share `kill_process_tree` across CLI adapters, replace `list_sessions()` N+1 in `workflow.rs`, hydrate custom providers, and remove/hide unwired UI stubs. | [core-hardening-and-ui-cleanup.md](../tasks/core-hardening-and-ui-cleanup.md) *(Ready)* | Trustworthy sandbox enforcement, clean Windows process cancellation, and honest UI before building on top of `cockpit-core`. |
 | **Slice 1: `claude_cli` adapter** | Official Claude Code CLI (`claude -p --output-format stream-json --verbose`) behind `Backend`, disabled by default in config, `acceptEdits` + scoped tools for `WorkspaceWrite` (opt-in bypass), Step 0 live probe + fixture tests. | [claude-cli-adapter.md](../tasks/claude-cli-adapter.md) *(Ready)* | Running Claude Code inside Cockpit chat and Work-mode workflows (including employer Claude Work accounts). |
-| **Slice 2: `cockpitd` single engine + thin desktop client + HTTP/SSE API** | Extract `cockpitd` binary owning `cockpit-core` + `axum` loopback HTTP/SSE API (`/api/workspaces`, `/api/workflows`, `/api/runs`, `/api/gates?status=open`, `/api/runs/{id}/gates/{gate_id}` with Bearer auth + `gate_revision` `409`/`422` + optional generic `webhook_url`). `cockpit-desktop` auto-attaches or auto-spawns local `cockpitd`. | [cockpitd-daemon-and-http-api.md](../tasks/cockpitd-daemon-and-http-api.md) *(Ready)* | 24/7 headless Mac mini & background work-laptop runs, remote MBP GUI attach, single contract shared by UI and external automation. |
-| **Slice 3: Deterministic workflow primitives + structured gates + triggers** | `$COCKPIT_RUN_DIR` artifact store, validated skill `output` schemas, `script` & `count` step kinds, 4 typed gate forms (`approve`, `pick_one`, `edit_text`, `triage_list` with `Revise`/`Abort` + `422` validation), `[trigger]` interval scheduler with `dedupe_key` & watermarks, per-step `timeout_secs`, and `unknown` crash recovery state. | Planned | Zero-token polling triggers, code-owned review/fix loops, structured decision cards in Cockpit UI & external clients (e.g., Handle PR comments end-to-end). |
+| **Slice 2: `cockpitd` single engine + thin desktop client + HTTP/SSE API** | Extract `cockpitd` binary owning `cockpit-core` + `axum` loopback HTTP/SSE API (`/api/workspaces`, `/api/workflows`, `/api/runs` with `idempotency_key`, `/api/gates?status=open`, `/api/runs/{id}/gates/{gate_id}` with Bearer auth + `gate_revision` `409`/`422` + optional generic `webhook_url`). `cockpit-desktop` auto-attaches or auto-spawns local `cockpitd`. | [cockpitd-daemon-and-http-api.md](../tasks/cockpitd-daemon-and-http-api.md) *(Ready)* | 24/7 headless Mac mini & background work-laptop runs, remote MBP GUI attach, single contract shared by UI and external automation. |
+| **Slice 3: Deterministic workflow primitives + structured gates + triggers** | Split `workflow.rs` into submodules, add `$COCKPIT_RUN_DIR` artifact store, stdout-validated skill `output` schemas, `script` & `count` step kinds, 4 typed gate forms (`approve`, `pick_one`, `edit_text`, `triage_list` with `Revise`/`Abort` + `422` validation), `[trigger]` interval scheduler with `dedupe_key` & watermarks, per-step `timeout_secs`, and `unknown` crash recovery state. | [deterministic-workflows-and-triggers.md](../tasks/deterministic-workflows-and-triggers.md) *(Ready)* | Zero-token polling triggers, code-owned review/fix loops, structured decision cards in Cockpit UI & external clients (e.g., Handle PR comments end-to-end). |
 | **Slice 4: Per-run worktrees, workspace env & `hermes` (`POST /v1/runs`) adapter** | Per-run `git worktree` + base ref + auto-cleanup policy, per-workspace `env` map (`CARGO_TARGET_DIR` / `sccache`), and full `Backend` adapter for `POST /v1/runs` with `Idempotency-Key` + step-level `external_run_id` / `unknown` reconciliation in `PipelineRunner`. | Planned | Concurrent isolated runs without SSD bloat, autonomous Mac mini recipes, and external stack scripts via `script` steps. |
 
 ---
