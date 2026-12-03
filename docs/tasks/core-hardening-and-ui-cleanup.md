@@ -179,4 +179,4 @@ Keep every visible control backed by real Rust behavior:
 - No splitting `workflow.rs` into submodules yet (do as a dedicated mechanical refactor right before Slice 3 adds `script`/`count`/gate forms/triggers).
 - No Tier 1/2 shared workspace memory persistence or mid-thread handoff-delta seeding (Phase 2 chat feature; keep hidden until built for real).
 - No MCP `SubagentBroker` implementation (Phase 3 chat feature).
-- No Luopan-specific code or concepts anywhere in `cockpit`.
+- No external-orchestrator-specific code or concepts anywhere in `cockpit`.

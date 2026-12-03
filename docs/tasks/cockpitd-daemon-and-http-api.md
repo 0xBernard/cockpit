@@ -14,7 +14,7 @@ Extract Cockpit's runtime engine (`CockpitDb`, `TurnExecutor`, `PipelineRunner`,
 This solves four needs at once without maintaining two parallel APIs:
 1. **24/7 headless Mac mini (`launchd`):** Keeps runs and (in Slice 3) triggers alive without a GUI window, behind `tailscale serve --https=8443`.
 2. **Work laptop background continuity:** Closing the Cockpit window does not kill active runs or break external gate polling.
-3. **External automation (e.g., Luopan Slice 7):** Exposes workspaces, workflows, runs, open gates (`409`/`422`), step Markdown outputs, and generic webhooks over `127.0.0.1` with Bearer auth.
+3. **External automation:** Exposes workspaces, workflows, runs, open gates (`409`/`422`), step Markdown outputs, and generic webhooks over `127.0.0.1` with Bearer auth.
 4. **Remote desktop attach:** Any `cockpit-desktop` instance (e.g., MacBook Pro) can point at a remote `cockpitd` URL over Tailscale using the exact same HTTP/SSE transport.
 
 ---
@@ -138,7 +138,7 @@ Add `crates/cockpitd` to root `Cargo.toml` in both `members` and `default-member
 - `GET /api/health` *(unauthenticated)* → `200 { ok: true, version, pid, uptime_secs }`
 - `GET /api/capabilities` *(authenticated)* → `200 { version, capabilities: { can_observe: true, can_dispatch: true, can_cancel: true, can_answer_gate: true, streaming_sse: true, webhooks: true } }`
 
-**B. Automation Core (Generic External Contract — unblocks Luopan Slice 7)**
+**B. Automation Core (Generic External Contract)**
 - `GET /api/workspaces` → list of `WorkspaceRecord`
 - `POST /api/workspaces` → upsert workspace (`name`, `root_path`, `default_provider?`, `default_model?`)
 - `GET /api/workflows` → list of `WorkflowSummary`
@@ -252,5 +252,5 @@ Add `crates/cockpitd` to root `Cargo.toml` in both `members` and `default-member
 
 - No new workflow step kinds (`script`, `count`), output schemas, 4 rich gate form renderers, or `[trigger]` scheduler (Slice 3).
 - No per-run `git worktree` / workspace `env` or `hermes` adapter (Slice 4).
-- No Luopan-specific fields, Decision Card types, or ELI5/PDF concepts anywhere in `cockpitd` (those live exclusively in Luopan Slice 7).
+- No external-orchestrator-specific fields, custom card types, or domain-specific concepts anywhere in `cockpitd` (keep the HTTP/SSE API generic).
 - No built-in TLS termination in `cockpitd` (loopback HTTP locally; Tailscale Serve handles HTTPS termination for remote access).

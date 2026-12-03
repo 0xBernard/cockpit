@@ -296,4 +296,4 @@ enabled = true
 - No `hermes` (`POST /v1/runs`) adapter (Slice 4).
 - No built-in PR-stacking engine or Azure DevOps/GitHub SDKs in `cockpit-core` (those stay in user scripts invoked by `script` steps).
 - No personal workflow presets committed to the repository.
-- No Luopan-specific schemas or card names anywhere in `cockpit`.
+- No external-orchestrator-specific schemas or custom card names anywhere in `cockpit`.
