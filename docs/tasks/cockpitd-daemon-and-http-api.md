@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-02
 - **Author:** Mitchell / Antigravity
-- **Status:** Proposed (Slice 2 of [003-daemon-and-workflows-roadmap.md](../design/003-daemon-and-workflows-roadmap.md))
+- **Status:** Implemented (Slice 2 of [003-daemon-and-workflows-roadmap.md](../design/003-daemon-and-workflows-roadmap.md))
 - **Repo:** root of `cockpit`
 
 ---
@@ -221,7 +221,7 @@ Add `crates/cockpitd` to root `Cargo.toml` in both `members` and `default-member
 
 ### 4. Deployment Examples (`docs/deploy/`)
 
-- `docs/deploy/dev.mitchell.cockpitd.plist.example`: Ready-to-copy macOS `launchd` LaunchAgent (`KeepAlive = true`, `RunAtLoad = true`, log paths, plus exact `tailscale serve --https=8443 http://127.0.0.1:7420` command).
+- `docs/deploy/dev.cockpit.cockpitd.plist.example`: Ready-to-copy macOS `launchd` LaunchAgent (`KeepAlive = true`, `RunAtLoad = true`, log paths, plus exact `tailscale serve --https=8443 http://127.0.0.1:7420` command).
 - `docs/deploy/windows-background.md`: Short note on running `cockpitd` on login via Task Scheduler on Windows (work laptop) so `cockpit-desktop` attaches automatically and closing the window keeps runs alive.
 
 ---

@@ -8,7 +8,7 @@
          cargo build --release -p cockpitd
          install -m 755 target/release/cockpitd /usr/local/bin/cockpitd
     2. Copy and customize paths below:
-         cp docs/deploy/dev.mitchell.cockpitd.plist.example ~/Library/LaunchAgents/dev.cockpit.cockpitd.plist
+         cp docs/deploy/dev.cockpit.cockpitd.plist.example ~/Library/LaunchAgents/dev.cockpit.cockpitd.plist
     3. Load with launchctl:
          launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.cockpit.cockpitd.plist
     4. Optional: expose over your Tailscale tailnet with automatic HTTPS:

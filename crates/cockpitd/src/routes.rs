@@ -21,7 +21,10 @@ use cockpit_core::{
     Attachment, BackendCapabilities, BackendHealth, BackendRegistry, GateDecision, Mode, ModelSpec,
     ProviderQuota, SkillSummary, StartWorkflowRequest, TurnInput, WorkflowError, WorkflowSummary,
 };
-use futures_util::stream::{self, Stream};
+use futures_util::{
+    future::join_all,
+    stream::{self, Stream},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{collections::HashMap, convert::Infallible, path::PathBuf, sync::Arc, time::Duration};
@@ -687,8 +690,7 @@ async fn get_bootstrap(State(state): State<Arc<DaemonState>>) -> Response {
             .collect()
     };
 
-    let mut providers = Vec::with_capacity(backends.len());
-    for (id, pcfg, backend) in backends {
+    let provider_futs = backends.into_iter().map(|(id, pcfg, backend)| async move {
         let capabilities = backend.as_ref().map(|b| b.capabilities());
         let (health, models) = if !pcfg.enabled {
             (
@@ -703,13 +705,14 @@ async fn get_bootstrap(State(state): State<Arc<DaemonState>>) -> Response {
         } else {
             match backend {
                 Some(b) => {
-                    let h = b.health_check().await.unwrap_or(BackendHealth {
+                    let (h_res, m_res) = tokio::join!(b.health_check(), b.list_models());
+                    let h = h_res.unwrap_or(BackendHealth {
                         reachable: false,
                         authenticated: None,
                         version: None,
                         message: Some("Health check failed".into()),
                     });
-                    let m = b.list_models().await.unwrap_or_default();
+                    let m = m_res.unwrap_or_default();
                     (h, m)
                 }
                 None => (
@@ -723,7 +726,7 @@ async fn get_bootstrap(State(state): State<Arc<DaemonState>>) -> Response {
                 ),
             }
         };
-        providers.push(ProviderBootstrap {
+        ProviderBootstrap {
             id,
             enabled: pcfg.enabled,
             transport: pcfg.transport,
@@ -734,10 +737,13 @@ async fn get_bootstrap(State(state): State<Arc<DaemonState>>) -> Response {
             capabilities,
             health,
             models,
-        });
-    }
+        }
+    });
 
-    let quotas = cockpit_core::quota::check_all_provider_quotas_with_config(Some(&cfg)).await;
+    let (providers, quotas) = tokio::join!(
+        join_all(provider_futs),
+        cockpit_core::quota::check_all_provider_quotas_with_config(Some(&cfg)),
+    );
     let workflows = state.workflows.list_available();
     let workflow_runs = match state.db.list_workflow_runs() {
         Ok(v) => v,

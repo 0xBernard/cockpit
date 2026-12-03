@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-03
 - **Author:** Mitchell / Antigravity
-- **Status:** Proposed (Prerequisite hardening before Slice 1 [`claude-cli-adapter.md`](claude-cli-adapter.md) and Slice 2 [`cockpitd-daemon-and-http-api.md`](cockpitd-daemon-and-http-api.md))
+- **Status:** Implemented (Prerequisite hardening before Slice 1 [`claude-cli-adapter.md`](claude-cli-adapter.md) and Slice 2 [`cockpitd-daemon-and-http-api.md`](cockpitd-daemon-and-http-api.md))
 - **Repo:** root of `cockpit`
 
 ---

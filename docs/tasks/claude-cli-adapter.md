@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-02
 - **Author:** Mitchell / Antigravity
-- **Status:** Proposed (Slice 1 of [003-daemon-and-workflows-roadmap.md](../design/003-daemon-and-workflows-roadmap.md))
+- **Status:** Implemented (Slice 1 of [003-daemon-and-workflows-roadmap.md](../design/003-daemon-and-workflows-roadmap.md))
 - **Repo:** root of `cockpit`
 
 ---
