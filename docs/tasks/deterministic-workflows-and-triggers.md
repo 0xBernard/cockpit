@@ -149,9 +149,10 @@ timeout_secs = 120
 side_effecting = true
 ```
 
-- Fields: `id`, `title`, `command`, `timeout_secs` (default `300`), `side_effecting` (bool, default `false`), `capture_stdout_as` (optional filename to write stdout directly into `$COCKPIT_OUT/<file>`), `output` (optional `{ file, schema }` validated after exit 0).
+- Fields: `id`, `title`, `command`, `timeout_secs` (default `300`), `side_effecting` (bool, default `false`), `capture_stdout_as` (optional filename to write stdout directly into `$COCKPIT_OUT/<file>`), `output` (optional `{ file, schema }` validated after exit 0), `required_artifacts` (optional `Vec<String>` of relative file paths under `$COCKPIT_OUT` that must exist and be non-empty after exit 0; also supported on `skill` steps).
 - Runs in `workspace_root` using the same cross-platform runner and `kill_process_tree` helper as `check`.
-- On non-zero exit, timeout, or output validation failure: parks at an escalation gate (`is_escalation = true`, `revise_to` optional) with exit code and tail-biased output so the user can retry/revise or abort.
+- **Exit-0 is not proof of output:** Even when a `script` or `skill` subprocess returns exit code `0` (e.g., CLI harnesses such as `agy` that may exit `0` after a denied tool action), any missing or empty file in `required_artifacts` fails verification cleanly and routes through the step's retry/escalation path.
+- On non-zero exit, timeout, missing `required_artifacts`, or output validation failure: parks at an escalation gate (`is_escalation = true`, `revise_to` optional) with exit code and tail-biased output so the user can retry/revise or abort.
 
 #### 3.2 `kind = "count"`
 Code-owned loop termination over structured JSON output from an earlier `skill` or `script` step:
@@ -249,6 +250,9 @@ timeout_secs = 30
 workspace_path = "C:/Users/me/repos/orders-api"   # or workspace_id
 provider = "claude"
 model = "sonnet"
+max_concurrent_runs = 1                           # optional: defaults to 1 (also bounded by daemon-level cap)
+max_runs_per_window = 4                           # optional manual envelope cap (unbounded if omitted)
+window_hours = 24                                 # rolling window for max_runs_per_window (default 24)
 enabled = true
 ```
 
@@ -260,7 +264,8 @@ enabled = true
   - No-op: `{"fire": false}` or `{"events": []}` → updates `last_checked_at`, does nothing.
   - Single event: `{"fire": true, "dedupe_key": "pr:1234", "watermark": {...}, "user_goal": "...", "approved_plan_md"?: "...", "payload"?: {...}}`.
   - Multi-event batch: `{"events": [{ "dedupe_key": "...", "watermark": {...}, "user_goal": "...", "payload"?: {...} }]}`.
-- **Deduplication & watermarks:**
+- **Deduplication, watermarks & manual admission caps:**
+  - Before launching a triggered run, `cockpitd` enforces simple deterministic admission caps (avoiding fragile subscription-quota guessing): `max_concurrent_runs` (defaults to `1` active `running` run for the workflow / daemon unless raised) and optional rolling `max_runs_per_window` over `window_hours` (counted from `workflow_runs.created_at`). If at cap, skip firing cleanly without advancing `watermark_json`.
   - For each event, `cockpitd` checks `workflow_runs_active_trigger_dedupe`. If an active (`running | awaiting_decision | unknown`) run already exists for `(workflow_id, dedupe_key)`, skip firing and leave `watermark_json` untouched.
   - Otherwise, start a Work-mode run via `PipelineRunner::start_run` with `idempotency_key = "trigger:<workflow_id>:<dedupe_key>:<sha256(watermark)>"`, write `payload` to `<run_dir>/trigger.json`, and upsert `trigger_states` with the new `watermark_json` and `last_run_id`.
 - **Observability & manual poke endpoints (`cockpitd`):**
@@ -276,11 +281,11 @@ enabled = true
 2. **Offline `cockpit-core` unit tests (`cargo test -p cockpit-core`):**
    - Migration `v1 → v4` and `v3 → v4` preserve existing runs and create `trigger_states` + `workflow_runs_active_trigger_dedupe`.
    - `extract_and_validate_output`: valid raw JSON, valid fenced ```` ```json ```` block with surrounding prose, missing JSON, invalid severity, duplicate item IDs, 1-retry success, and escalation gate after retry fails.
-   - `script` step: env vars (`COCKPIT_OUT`, `COCKPIT_RUN_DIR`), stdout capture, exit-0 vs non-zero escalation, timeout kill.
+   - `script` step: env vars (`COCKPIT_OUT`, `COCKPIT_RUN_DIR`), stdout capture, exit-0 vs non-zero escalation, exit-0 with missing/empty `required_artifacts` fails verification cleanly, timeout kill.
    - `count` step: passes at `0`, loops back to `fix_step` with matched items JSON when `> 0`, escalates to `triage_list` gate after `max_auto_fix_attempts`.
    - Crash recovery: `side_effecting = false` recovers as `interrupted`; `side_effecting = true` recovers as `unknown` and rejects `resume` without `confirm_unknown = true`.
    - All 4 gate forms: `422` on missing/unknown `choice`, missing draft ID, missing triage item ID, disallowed triage choice; `200` persists `gate_answer_json` and writes `decision.json`.
-   - Trigger evaluator: `{"fire": false}` creates zero sessions/runs; `{"fire": true, "dedupe_key": "pr:1"}` starts 1 run; second tick while active skips cleanly; after completion with new watermark starts a new run.
+   - Trigger evaluator: `{"fire": false}` creates zero sessions/runs; `{"fire": true, "dedupe_key": "pr:1"}` starts 1 run; second tick while active skips cleanly; `max_concurrent_runs` and `max_runs_per_window` block over-cap admission without advancing `watermark_json`; after completion with new watermark starts a new run.
 3. **`cockpitd` HTTP integration tests (`cargo test -p cockpitd`):**
    - End-to-end 5-step synthetic "triage → fix → edit-replies → script" workflow using stub `Backend` and local shell scripts: verifies `GET /api/gates?status=open` returns `triage_list` and `edit_text` envelopes, `422` on partial answer, `409` on stale `gate_revision`, `GET /api/runs/{id}/artifacts/...` path-traversal rejection, and `POST /api/triggers/{id}/tick`.
 4. **Formatting & UI checks:**
