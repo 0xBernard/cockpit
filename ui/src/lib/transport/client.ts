@@ -1,5 +1,4 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
 import { INITIAL_QUOTAS } from '$lib/data/seed';
 import type {
   AttachmentItem,
@@ -17,6 +16,24 @@ import type {
   WorkflowStepRun,
   WorkflowSummary
 } from '$lib/types/cockpit';
+
+export interface DaemonConnection {
+  base_url: string;
+  token: string;
+  mode: 'remote' | 'local_attached' | 'local_spawned' | 'dev_env' | string;
+}
+
+export type DaemonConnectionStatus = 'connected' | 'reconnecting' | 'disconnected';
+
+export class GateConflictError extends Error {
+  readonly run: WorkflowRun;
+
+  constructor(message: string, run: WorkflowRun) {
+    super(message);
+    this.name = 'GateConflictError';
+    this.run = run;
+  }
+}
 
 export interface TurnEventEnvelope {
   session_id: string;
@@ -187,38 +204,340 @@ export interface StreamController {
   cancel: () => void;
 }
 
+function readDevEnvConnection(): DaemonConnection | null {
+  const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
+  const url = env?.VITE_COCKPITD_URL?.trim();
+  const token = env?.VITE_COCKPITD_TOKEN?.trim();
+  if (url && token) {
+    return {
+      base_url: url.replace(/\/+$/, ''),
+      token,
+      mode: 'dev_env'
+    };
+  }
+  return null;
+}
+
 export class CockpitTransport {
   readonly isDesktop: boolean;
 
+  private connectionPromise: Promise<DaemonConnection | null> | null = null;
+  private turnListeners = new Set<(env: TurnEventEnvelope) => void>();
+  private workflowListeners = new Set<(ev: RustWorkflowEvent) => void>();
+  private resyncListeners = new Set<() => void>();
+  private statusListeners = new Set<(status: DaemonConnectionStatus) => void>();
+
+  private sseAbort: AbortController | null = null;
+  private sseRunning = false;
+  private sseEverConnected = false;
+
   constructor() {
-    this.isDesktop = typeof window !== 'undefined' && isTauri();
+    const inTauri = typeof window !== 'undefined' && isTauri();
+    const devConn = typeof window !== 'undefined' ? readDevEnvConnection() : null;
+    this.isDesktop = inTauri || devConn !== null;
+  }
+
+  async getConnection(): Promise<DaemonConnection | null> {
+    if (!this.isDesktop) return null;
+    if (!this.connectionPromise) {
+      this.connectionPromise = (async () => {
+        if (typeof window !== 'undefined' && isTauri()) {
+          const conn = await invoke<DaemonConnection>('get_daemon_connection');
+          return {
+            ...conn,
+            base_url: conn.base_url.replace(/\/+$/, '')
+          };
+        }
+        return readDevEnvConnection();
+      })();
+    }
+    return await this.connectionPromise;
+  }
+
+  private async requestJson<T>(
+    method: string,
+    path: string,
+    body?: unknown
+  ): Promise<T> {
+    const conn = await this.getConnection();
+    if (!conn) {
+      throw new Error('Cockpit daemon connection is not available.');
+    }
+
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${conn.token}`
+    };
+    if (body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
+
+    const resp = await fetch(`${conn.base_url}${path}`, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined
+    });
+
+    if (resp.status === 204) {
+      return undefined as T;
+    }
+
+    const text = await resp.text();
+    let parsed: unknown = null;
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = text;
+      }
+    }
+
+    if (!resp.ok) {
+      const obj = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+      const errObj =
+        obj?.error && typeof obj.error === 'object'
+          ? (obj.error as Record<string, unknown>)
+          : null;
+      const message =
+        (typeof errObj?.message === 'string' && errObj.message) ||
+        (typeof parsed === 'string' && parsed) ||
+        `HTTP ${resp.status}`;
+
+      if (resp.status === 409 && obj?.run && typeof obj.run === 'object') {
+        throw new GateConflictError(message, obj.run as WorkflowRun);
+      }
+      throw new Error(message);
+    }
+
+    return parsed as T;
+  }
+
+  private notifyStatus(status: DaemonConnectionStatus) {
+    for (const listener of this.statusListeners) {
+      listener(status);
+    }
+  }
+
+  private ensureSseLoop() {
+    if (!this.isDesktop || this.sseRunning) return;
+    if (
+      this.turnListeners.size === 0 &&
+      this.workflowListeners.size === 0 &&
+      this.resyncListeners.size === 0 &&
+      this.statusListeners.size === 0
+    ) {
+      return;
+    }
+
+    this.sseRunning = true;
+    const abort = new AbortController();
+    this.sseAbort = abort;
+
+    void (async () => {
+      let attempt = 0;
+
+      while (!abort.signal.aborted) {
+        const conn = await this.getConnection().catch(() => null);
+        if (!conn || abort.signal.aborted) break;
+
+        try {
+          const resp = await fetch(`${conn.base_url}/api/events`, {
+            method: 'GET',
+            headers: {
+              Authorization: `Bearer ${conn.token}`,
+              Accept: 'text/event-stream'
+            },
+            signal: abort.signal
+          });
+
+          if (!resp.ok || !resp.body) {
+            throw new Error(`SSE stream returned HTTP ${resp.status}`);
+          }
+
+          const wasDisconnected = this.sseEverConnected && attempt > 0;
+          this.sseEverConnected = true;
+          attempt = 0;
+          this.notifyStatus('connected');
+
+          if (wasDisconnected) {
+            for (const listener of this.resyncListeners) {
+              listener();
+            }
+          }
+
+          await this.consumeSseStream(resp.body, abort.signal);
+        } catch {
+          if (abort.signal.aborted) break;
+        }
+
+        if (abort.signal.aborted) break;
+        attempt += 1;
+        this.notifyStatus('reconnecting');
+        const delayMs = Math.min(5000, 500 * Math.pow(2, Math.min(attempt - 1, 4)));
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, delayMs);
+          abort.signal.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(timer);
+              resolve();
+            },
+            { once: true }
+          );
+        });
+      }
+
+      this.sseRunning = false;
+      this.sseAbort = null;
+      this.notifyStatus('disconnected');
+    })();
+  }
+
+  private maybeStopSseLoop() {
+    if (
+      this.turnListeners.size === 0 &&
+      this.workflowListeners.size === 0 &&
+      this.resyncListeners.size === 0 &&
+      this.statusListeners.size === 0
+    ) {
+      this.sseAbort?.abort();
+    }
+  }
+
+  private async consumeSseStream(
+    body: ReadableStream<Uint8Array>,
+    signal: AbortSignal
+  ): Promise<void> {
+    const reader = body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let eventName = 'message';
+    let dataLines: string[] = [];
+
+    const dispatchFrame = () => {
+      if (dataLines.length === 0) {
+        eventName = 'message';
+        return;
+      }
+      const rawData = dataLines.join('\n');
+      const currentEvent = eventName;
+      eventName = 'message';
+      dataLines = [];
+
+      if (currentEvent === 'resync_required') {
+        for (const listener of this.resyncListeners) {
+          listener();
+        }
+        return;
+      }
+
+      let payload: unknown;
+      try {
+        payload = JSON.parse(rawData);
+      } catch {
+        return;
+      }
+
+      if (currentEvent === 'turn_event') {
+        if (
+          payload &&
+          typeof payload === 'object' &&
+          'event' in payload &&
+          'session_id' in payload &&
+          'message_id' in payload
+        ) {
+          for (const listener of this.turnListeners) {
+            listener(payload as TurnEventEnvelope);
+          }
+        }
+      } else if (currentEvent === 'workflow_event') {
+        if (payload && typeof payload === 'object' && 'type' in payload) {
+          for (const listener of this.workflowListeners) {
+            listener(payload as RustWorkflowEvent);
+          }
+        }
+      }
+    };
+
+    try {
+      while (!signal.aborted) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        let nlIndex = buffer.indexOf('\n');
+        while (nlIndex !== -1) {
+          let line = buffer.slice(0, nlIndex);
+          buffer = buffer.slice(nlIndex + 1);
+          if (line.endsWith('\r')) {
+            line = line.slice(0, -1);
+          }
+
+          if (line === '') {
+            dispatchFrame();
+          } else if (line.startsWith(':')) {
+            // Keepalive comment frame; ignore.
+          } else if (line.startsWith('event:')) {
+            eventName = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            const val = line.slice(5);
+            dataLines.push(val.startsWith(' ') ? val.slice(1) : val);
+          }
+
+          nlIndex = buffer.indexOf('\n');
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
   }
 
   async bootstrap(): Promise<BootstrapPayload | null> {
     if (!this.isDesktop) return null;
-    return await invoke<BootstrapPayload>('bootstrap_state');
+    return await this.requestJson<BootstrapPayload>('GET', '/api/bootstrap');
   }
 
   async subscribeTurnEvents(
     onEnvelope: (env: TurnEventEnvelope) => void
   ): Promise<() => void> {
     if (!this.isDesktop) return () => {};
-    return await listen<TurnEventEnvelope | TurnEvent>('cockpit://turn-event', ({ payload }) => {
-      if ('event' in payload && 'session_id' in payload && 'message_id' in payload) {
-        onEnvelope(payload as TurnEventEnvelope);
-      }
-    });
+    this.turnListeners.add(onEnvelope);
+    this.ensureSseLoop();
+    return () => {
+      this.turnListeners.delete(onEnvelope);
+      this.maybeStopSseLoop();
+    };
   }
 
   async subscribeWorkflowEvents(
     onEvent: (event: RustWorkflowEvent) => void
   ): Promise<() => void> {
     if (!this.isDesktop) return () => {};
-    return await listen<RustWorkflowEvent>('cockpit://workflow-event', ({ payload }) => {
-      if (payload && typeof payload === 'object' && 'type' in payload) {
-        onEvent(payload);
-      }
-    });
+    this.workflowListeners.add(onEvent);
+    this.ensureSseLoop();
+    return () => {
+      this.workflowListeners.delete(onEvent);
+      this.maybeStopSseLoop();
+    };
+  }
+
+  subscribeResync(onResync: () => void): () => void {
+    if (!this.isDesktop) return () => {};
+    this.resyncListeners.add(onResync);
+    this.ensureSseLoop();
+    return () => {
+      this.resyncListeners.delete(onResync);
+      this.maybeStopSseLoop();
+    };
+  }
+
+  subscribeConnectionStatus(onStatus: (status: DaemonConnectionStatus) => void): () => void {
+    if (!this.isDesktop) return () => {};
+    this.statusListeners.add(onStatus);
+    this.ensureSseLoop();
+    return () => {
+      this.statusListeners.delete(onStatus);
+      this.maybeStopSseLoop();
+    };
   }
 
   async createSession(args: {
@@ -229,28 +548,33 @@ export class CockpitTransport {
     active_model: string | null;
   }): Promise<RustSessionRecord | null> {
     if (!this.isDesktop) return null;
-    return await invoke<RustSessionRecord>('create_session', {
-      workspaceId: args.workspace_id,
+    return await this.requestJson<RustSessionRecord>('POST', '/api/sessions', {
+      workspace_id: args.workspace_id,
       mode: args.mode,
       title: args.title,
-      activeProvider: args.active_provider,
-      activeModel: args.active_model
+      active_provider: args.active_provider,
+      active_model: args.active_model
     });
   }
 
   async renameSession(sessionId: string, title: string): Promise<void> {
     if (!this.isDesktop) return;
-    await invoke('rename_session', { sessionId, title });
+    await this.requestJson<void>('PATCH', `/api/sessions/${encodeURIComponent(sessionId)}`, {
+      title
+    });
   }
 
   async deleteSession(sessionId: string): Promise<void> {
     if (!this.isDesktop) return;
-    await invoke('delete_session', { sessionId });
+    await this.requestJson<void>('DELETE', `/api/sessions/${encodeURIComponent(sessionId)}`);
   }
 
   async updateSessionModel(sessionId: string, providerId: string, modelId: string): Promise<void> {
     if (!this.isDesktop) return;
-    await invoke('update_session_model', { sessionId, providerId, modelId });
+    await this.requestJson<void>('PATCH', `/api/sessions/${encodeURIComponent(sessionId)}`, {
+      provider_id: providerId,
+      model_id: modelId
+    });
   }
 
   async updateSessionMode(
@@ -259,7 +583,10 @@ export class CockpitTransport {
     workspaceId: string | null
   ): Promise<void> {
     if (!this.isDesktop) return;
-    await invoke('update_session_mode', { sessionId, mode, workspaceId });
+    await this.requestJson<void>('PATCH', `/api/sessions/${encodeURIComponent(sessionId)}`, {
+      mode,
+      workspace_id: workspaceId
+    });
   }
 
   async upsertWorkspace(args: {
@@ -269,23 +596,24 @@ export class CockpitTransport {
     default_model?: string | null;
   }): Promise<RustWorkspaceRecord | null> {
     if (!this.isDesktop) return null;
-    return await invoke<RustWorkspaceRecord>('upsert_workspace', {
+    return await this.requestJson<RustWorkspaceRecord>('POST', '/api/workspaces', {
       name: args.name,
-      rootPath: args.root_path,
-      defaultProvider: args.default_provider ?? null,
-      defaultModel: args.default_model ?? null
+      root_path: args.root_path,
+      default_provider: args.default_provider ?? null,
+      default_model: args.default_model ?? null
     });
   }
 
   async invalidateBinding(bindingId: string): Promise<void> {
     if (!this.isDesktop) return;
-    await invoke('invalidate_binding', { bindingId });
+    await this.requestJson<void>('DELETE', `/api/bindings/${encodeURIComponent(bindingId)}`);
   }
 
   async sendDesktopTurn(params: SendTurnParams): Promise<SendTurnAck> {
-    return await invoke<SendTurnAck>('send_turn', {
-      args: {
-        session_id: params.sessionId,
+    return await this.requestJson<SendTurnAck>(
+      'POST',
+      `/api/sessions/${encodeURIComponent(params.sessionId)}/turns`,
+      {
         provider_id: params.providerId,
         model_id: params.modelId,
         mode: params.mode,
@@ -297,70 +625,18 @@ export class CockpitTransport {
           display_name: a.name
         }))
       }
-    });
+    );
   }
 
   async cancelDesktopTurn(sessionId: string): Promise<void> {
     if (!this.isDesktop) return;
-    await invoke('cancel_turn', { sessionId });
-  }
-
-  streamDesktopMockTurn(onEvent: (event: TurnEvent) => void): StreamController {
-    let cancelled = false;
-    let unlisten: (() => void) | undefined;
-
-    if (!this.isDesktop) {
-      onEvent({
-        type: 'turn_error',
-        code: 'desktop_required',
-        message: 'Launch the Cockpit desktop app to invoke local CLIs.',
-        retryable: false
-      });
-      return { cancel: () => {} };
-    }
-
-    const start = async () => {
-      try {
-        unlisten = await listen<TurnEvent>('cockpit://turn-event', ({ payload }) => {
-          if (cancelled || 'event' in payload) return;
-          onEvent(payload);
-          if (payload.type === 'turn_complete' || payload.type === 'turn_error') {
-            unlisten?.();
-            unlisten = undefined;
-          }
-        });
-        if (cancelled) {
-          unlisten?.();
-          return;
-        }
-        await invoke('stream_mock_turn');
-      } catch (error: unknown) {
-        unlisten?.();
-        if (!cancelled) {
-          onEvent({
-            type: 'turn_error',
-            code: 'ipc_error',
-            message: String(error),
-            retryable: true
-          });
-        }
-      }
-    };
-    void start();
-
-    return {
-      cancel: () => {
-        cancelled = true;
-        unlisten?.();
-        unlisten = undefined;
-      }
-    };
+    await this.requestJson<void>('POST', `/api/sessions/${encodeURIComponent(sessionId)}/cancel`);
   }
 
   async checkProviderQuotas(): Promise<ProviderQuota[]> {
     if (this.isDesktop) {
       try {
-        return await invoke<ProviderQuota[]>('check_provider_quotas');
+        return await this.requestJson<ProviderQuota[]>('GET', '/api/providers/quotas');
       } catch {
         // Fallback below
       }
@@ -372,12 +648,12 @@ export class CockpitTransport {
   async checkProviderHealth(provider: ProviderProfile): Promise<BackendHealth> {
     const checked_at = new Date().toISOString();
     if (this.isDesktop) {
-      const h = await invoke<{
+      const h = await this.requestJson<{
         reachable: boolean;
         authenticated: boolean | null;
         version: string | null;
         message: string | null;
-      }>('check_provider_health', { providerId: provider.id });
+      }>('POST', `/api/providers/${encodeURIComponent(provider.id)}/health`);
       return { ...h, checked_at };
     }
     return {
@@ -390,7 +666,7 @@ export class CockpitTransport {
 
   async refreshProviderModels(providerId: string): Promise<ModelSpec[] | null> {
     if (!this.isDesktop) return null;
-    const rows = await invoke<
+    const rows = await this.requestJson<
       Array<{
         provider_id: string;
         model_id: string;
@@ -398,7 +674,7 @@ export class CockpitTransport {
         context_window: number | null;
         supports_reasoning: boolean | null;
       }>
-    >('refresh_provider_models', { providerId });
+    >('POST', `/api/providers/${encodeURIComponent(providerId)}/models/refresh`);
     return rows.map((r) => ({
       provider_id: r.provider_id,
       model_id: r.model_id,
@@ -421,19 +697,18 @@ export class CockpitTransport {
     }
   ): Promise<void> {
     if (!this.isDesktop) return;
-    await invoke('update_provider_config', { providerId, patch });
+    await this.requestJson<void>('PATCH', `/api/providers/${encodeURIComponent(providerId)}`, patch);
   }
 
   async listWorkflows(): Promise<WorkflowSummary[]> {
     if (!this.isDesktop) return [];
-    return await invoke<WorkflowSummary[]>('list_workflows');
+    return await this.requestJson<WorkflowSummary[]>('GET', '/api/workflows');
   }
 
   async listSkills(workspaceId?: string | null): Promise<SkillSummary[]> {
     if (!this.isDesktop) return [];
-    return await invoke<SkillSummary[]>('list_skills', {
-      workspaceId: workspaceId ?? null
-    });
+    const qs = workspaceId ? `?workspace_id=${encodeURIComponent(workspaceId)}` : '';
+    return await this.requestJson<SkillSummary[]>('GET', `/api/skills${qs}`);
   }
 
   async updateSkillDirs(
@@ -441,9 +716,9 @@ export class CockpitTransport {
     workspaceId?: string | null
   ): Promise<SkillSummary[]> {
     if (!this.isDesktop) return [];
-    return await invoke<SkillSummary[]>('update_skill_dirs', {
-      skillDirs,
-      workspaceId: workspaceId ?? null
+    return await this.requestJson<SkillSummary[]>('PUT', '/api/config/skill-dirs', {
+      skill_dirs: skillDirs,
+      workspace_id: workspaceId ?? null
     });
   }
 
@@ -457,33 +732,50 @@ export class CockpitTransport {
     checkCommands?: Record<string, string>;
     skipChecks?: string[];
   }): Promise<WorkflowRun> {
-    return await invoke<WorkflowRun>('start_workflow_run', {
-      args: {
-        session_id: params.sessionId,
-        workflow_id: params.workflowId,
-        provider_id: params.providerId,
-        model_id: params.modelId,
-        user_goal: params.userGoal,
-        reasoning_effort: params.reasoningEffort ?? null,
-        check_commands: params.checkCommands ?? {},
-        skip_checks: params.skipChecks ?? []
-      }
+    return await this.requestJson<WorkflowRun>('POST', '/api/runs', {
+      session_id: params.sessionId,
+      workflow_id: params.workflowId,
+      provider_id: params.providerId,
+      model_id: params.modelId,
+      user_goal: params.userGoal,
+      reasoning_effort: params.reasoningEffort ?? null,
+      check_commands: params.checkCommands ?? {},
+      skip_checks: params.skipChecks ?? []
     });
   }
 
-  async decideGate(runId: string, decision: GateDecisionPayload): Promise<WorkflowRun> {
-    return await invoke<WorkflowRun>('decide_gate', { runId, decision });
+  async decideGate(
+    runId: string,
+    gateId: string,
+    gateRevision: number,
+    decision: GateDecisionPayload
+  ): Promise<WorkflowRun> {
+    return await this.requestJson<WorkflowRun>(
+      'POST',
+      `/api/runs/${encodeURIComponent(runId)}/gates/${encodeURIComponent(gateId)}`,
+      {
+        gate_revision: gateRevision,
+        action: decision.action,
+        note: 'note' in decision ? (decision.note ?? null) : null
+      }
+    );
   }
 
   async abortWorkflowRun(runId: string, note?: string | null): Promise<WorkflowRun> {
-    return await invoke<WorkflowRun>('abort_workflow_run', {
-      runId,
-      note: note ?? null
-    });
+    return await this.requestJson<WorkflowRun>(
+      'POST',
+      `/api/runs/${encodeURIComponent(runId)}/abort`,
+      {
+        note: note ?? null
+      }
+    );
   }
 
   async resumeWorkflowRun(runId: string): Promise<WorkflowRun> {
-    return await invoke<WorkflowRun>('resume_workflow_run', { runId });
+    return await this.requestJson<WorkflowRun>(
+      'POST',
+      `/api/runs/${encodeURIComponent(runId)}/resume`
+    );
   }
 }
 

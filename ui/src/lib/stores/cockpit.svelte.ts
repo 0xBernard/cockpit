@@ -7,7 +7,10 @@ import {
   INITIAL_WORKSPACES
 } from '$lib/data/seed';
 import {
+  GateConflictError,
   transport,
+  type BootstrapPayload,
+  type DaemonConnectionStatus,
   type RustMessageRecord,
   type RustSessionRecord,
   type RustWorkflowEvent,
@@ -158,6 +161,8 @@ class CockpitStore {
   defaultApprovalPolicy = $state<ApprovalPolicy>('manual');
 
   isDesktop = $state(transport.isDesktop);
+  daemonStatus = $state<DaemonConnectionStatus>('connected');
+  daemonMode = $state<string | null>(null);
   bootstrapped = $state(false);
   checkingProviderId = $state<string | null>(null);
   checkingQuotas = $state(false);
@@ -168,6 +173,9 @@ class CockpitStore {
   private isolatedTurnMessageIds = new Set<string>();
   private unlistenTurns: (() => void) | null = null;
   private unlistenWorkflows: (() => void) | null = null;
+  private unlistenResync: (() => void) | null = null;
+  private unlistenStatus: (() => void) | null = null;
+  private resyncInFlight = false;
 
   get activeSession(): Session {
     return this.sessions.find((s) => s.id === this.activeSessionId) ?? this.sessions[0];
@@ -330,12 +338,184 @@ class CockpitStore {
     this.applyTheme();
   }
 
+  private async hydrateFromBootstrap(data: BootstrapPayload, preserveSelection: boolean) {
+    // Hydrate providers (merge live health, capabilities, models, binary/config, and register custom providers)
+    const nowIso = new Date().toISOString();
+    for (const bp of data.providers) {
+      const hydratedModels = bp.models.map((m) => ({
+        provider_id: m.provider_id,
+        model_id: m.model_id,
+        display_name: m.display_name,
+        context_window: m.context_window,
+        supports_reasoning: Boolean(m.supports_reasoning),
+        supports_attachments: bp.capabilities?.supports_attachments ?? false
+      }));
+      const existing = this.providers.find((p) => p.id === bp.id);
+      if (existing) {
+        existing.enabled = bp.enabled;
+        existing.transport = bp.transport;
+        if (bp.binary !== null) existing.binary = bp.binary;
+        if (bp.base_url !== null) existing.base_url = bp.base_url;
+        if (bp.api_key_env !== null) existing.api_key_env = bp.api_key_env;
+        if (bp.default_effort) {
+          existing.default_effort = bp.default_effort as ReasoningEffort;
+        }
+        if (bp.capabilities) {
+          existing.capabilities = bp.capabilities;
+        }
+        existing.health = { ...bp.health, checked_at: nowIso };
+        if (hydratedModels.length > 0) {
+          existing.models = hydratedModels;
+        }
+      } else {
+        const displayName = bp.id
+          .split(/[-_]+/)
+          .filter(Boolean)
+          .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+          .join(' ');
+        this.providers.push({
+          id: bp.id,
+          name: displayName || bp.id,
+          enabled: bp.enabled,
+          accent: 'ollama',
+          transport: bp.transport,
+          binary: bp.binary ?? undefined,
+          base_url: bp.base_url ?? undefined,
+          api_key_env: bp.api_key_env ?? undefined,
+          default_effort: (bp.default_effort as ReasoningEffort | null) ?? undefined,
+          capabilities: bp.capabilities ?? {
+            supports_resume: false,
+            supports_streaming: true,
+            supports_native_tools: false,
+            supports_mcp_injection: false,
+            supports_attachments: false,
+            supports_tool_disable: true,
+            supports_readonly_sandbox: false,
+            usage_granularity: 'exact_tokens'
+          },
+          health: { ...bp.health, checked_at: nowIso },
+          models: hydratedModels
+        });
+      }
+    }
+
+    // Always hydrate workspaces from SQLite in desktop mode (never retain fake seed workspaces).
+    this.workspaces = data.workspaces.map((w) => ({
+      id: w.id,
+      name: w.name,
+      root_path: w.root_path,
+      branch: '',
+      default_provider: w.default_provider ?? 'codex',
+      default_model: w.default_model ?? 'gpt-6.2-astra',
+      project_md: '',
+      memory_md: '',
+      memory_sha256: '00000000',
+      git_changes: [],
+      sample_files: [],
+      created_at: w.created_at,
+      last_opened_at: w.last_opened_at ?? w.created_at
+    }));
+    const expanded: Record<string, boolean> = {};
+    for (const w of this.workspaces) expanded[w.id] = this.expandedProjects[w.id] ?? true;
+    this.expandedProjects = expanded;
+
+    // Hydrate usage ledger & quotas
+    this.usageEvents = data.usage_events.map((u) => ({
+      id: u.id,
+      session_id: u.session_id,
+      workspace_id: u.workspace_id,
+      provider_id: u.provider_id,
+      model_id: u.model_id,
+      role_kind: u.role_kind,
+      mode: u.mode,
+      input_tokens: u.input_tokens,
+      output_tokens: u.output_tokens,
+      cache_read_tokens: u.cache_read_tokens,
+      cache_write_tokens: u.cache_write_tokens,
+      reasoning_tokens: u.reasoning_tokens,
+      latency_ms: u.latency_ms,
+      usage_source: u.usage_source,
+      created_at: u.created_at
+    }));
+    if (data.quotas.length > 0) {
+      this.quotas = data.quotas;
+    }
+    if (data.workflows) {
+      this.workflows = data.workflows;
+    }
+    if (data.workflow_runs) {
+      this.workflowRuns = data.workflow_runs;
+    }
+    if (data.skill_dirs) {
+      this.skillDirs = data.skill_dirs;
+    }
+    if (data.skills) {
+      this.skills = data.skills;
+    }
+
+    // Hydrate persisted SQLite sessions (or create one fresh persisted chat)
+    const fallbackProv =
+      this.providers.find((p) => p.enabled && p.health.reachable) ??
+      this.providers.find((p) => p.enabled) ??
+      this.providers[0];
+    if (data.sessions.length > 0) {
+      this.sessions = data.sessions.map((raw) => {
+        const mapped = mapRustSession(raw);
+        const p = this.getProvider(mapped.active_provider);
+        if (p && !p.enabled && mapped.messages.length === 0) {
+          mapped.active_provider = fallbackProv.id;
+          mapped.active_model = fallbackProv.models[0]?.model_id ?? 'gpt-5.3-codex';
+        }
+        return mapped;
+      });
+      if (!preserveSelection || !this.sessions.some((s) => s.id === this.activeSessionId)) {
+        this.activeSessionId = this.sessions[0].id;
+      }
+    } else if (!preserveSelection) {
+      const created = await transport.createSession({
+        workspace_id: null,
+        mode: 'chat',
+        title: 'New chat',
+        active_provider: fallbackProv.id,
+        active_model: fallbackProv.models[0]?.model_id ?? 'gpt-5.3-codex'
+      });
+      if (created) {
+        const mapped = mapRustSession(created);
+        this.sessions = [mapped];
+        this.activeSessionId = mapped.id;
+      }
+    }
+  }
+
+  private async resyncFromDaemon() {
+    if (!this.isDesktop || this.resyncInFlight) return;
+    this.resyncInFlight = true;
+    try {
+      const data = await transport.bootstrap();
+      if (data) {
+        await this.hydrateFromBootstrap(data, true);
+      }
+    } catch {
+      // SSE reconnect loop will retry automatically.
+    } finally {
+      this.resyncInFlight = false;
+    }
+  }
+
   async initDesktop(): Promise<() => void> {
     if (!this.isDesktop) {
       await this.refreshQuotas();
       this.bootstrapped = true;
       return () => {};
     }
+
+    this.unlistenStatus = transport.subscribeConnectionStatus((status) => {
+      this.daemonStatus = status;
+    });
+
+    this.unlistenResync = transport.subscribeResync(() => {
+      void this.resyncFromDaemon();
+    });
 
     this.unlistenWorkflows = await transport.subscribeWorkflowEvents((ev) => {
       this.applyWorkflowEvent(ev);
@@ -353,153 +533,11 @@ class CockpitStore {
     });
 
     try {
+      const conn = await transport.getConnection();
+      this.daemonMode = conn?.mode ?? null;
       const data = await transport.bootstrap();
       if (data) {
-        // Hydrate providers (merge live health, capabilities, models, binary/config, and register custom providers)
-        const nowIso = new Date().toISOString();
-        for (const bp of data.providers) {
-          const hydratedModels = bp.models.map((m) => ({
-            provider_id: m.provider_id,
-            model_id: m.model_id,
-            display_name: m.display_name,
-            context_window: m.context_window,
-            supports_reasoning: Boolean(m.supports_reasoning),
-            supports_attachments: bp.capabilities?.supports_attachments ?? false
-          }));
-          const existing = this.providers.find((p) => p.id === bp.id);
-          if (existing) {
-            existing.enabled = bp.enabled;
-            existing.transport = bp.transport;
-            if (bp.binary !== null) existing.binary = bp.binary;
-            if (bp.base_url !== null) existing.base_url = bp.base_url;
-            if (bp.api_key_env !== null) existing.api_key_env = bp.api_key_env;
-            if (bp.default_effort) {
-              existing.default_effort = bp.default_effort as ReasoningEffort;
-            }
-            if (bp.capabilities) {
-              existing.capabilities = bp.capabilities;
-            }
-            existing.health = { ...bp.health, checked_at: nowIso };
-            if (hydratedModels.length > 0) {
-              existing.models = hydratedModels;
-            }
-          } else {
-            const displayName = bp.id
-              .split(/[-_]+/)
-              .filter(Boolean)
-              .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-              .join(' ');
-            this.providers.push({
-              id: bp.id,
-              name: displayName || bp.id,
-              enabled: bp.enabled,
-              accent: 'ollama',
-              transport: bp.transport,
-              binary: bp.binary ?? undefined,
-              base_url: bp.base_url ?? undefined,
-              api_key_env: bp.api_key_env ?? undefined,
-              default_effort: (bp.default_effort as ReasoningEffort | null) ?? undefined,
-              capabilities: bp.capabilities ?? {
-                supports_resume: false,
-                supports_streaming: true,
-                supports_native_tools: false,
-                supports_mcp_injection: false,
-                supports_attachments: false,
-                supports_tool_disable: true,
-                supports_readonly_sandbox: false,
-                usage_granularity: 'exact_tokens'
-              },
-              health: { ...bp.health, checked_at: nowIso },
-              models: hydratedModels
-            });
-          }
-        }
-
-        // Always hydrate workspaces from SQLite in desktop mode (never retain fake seed workspaces).
-        this.workspaces = data.workspaces.map((w) => ({
-          id: w.id,
-          name: w.name,
-          root_path: w.root_path,
-          branch: '',
-          default_provider: w.default_provider ?? 'codex',
-          default_model: w.default_model ?? 'gpt-6.2-astra',
-          project_md: '',
-          memory_md: '',
-          memory_sha256: '00000000',
-          git_changes: [],
-          sample_files: [],
-          created_at: w.created_at,
-          last_opened_at: w.last_opened_at ?? w.created_at
-        }));
-        const expanded: Record<string, boolean> = {};
-        for (const w of this.workspaces) expanded[w.id] = true;
-        this.expandedProjects = expanded;
-
-        // Hydrate usage ledger & quotas
-        this.usageEvents = data.usage_events.map((u) => ({
-          id: u.id,
-          session_id: u.session_id,
-          workspace_id: u.workspace_id,
-          provider_id: u.provider_id,
-          model_id: u.model_id,
-          role_kind: u.role_kind,
-          mode: u.mode,
-          input_tokens: u.input_tokens,
-          output_tokens: u.output_tokens,
-          cache_read_tokens: u.cache_read_tokens,
-          cache_write_tokens: u.cache_write_tokens,
-          reasoning_tokens: u.reasoning_tokens,
-          latency_ms: u.latency_ms,
-          usage_source: u.usage_source,
-          created_at: u.created_at
-        }));
-        if (data.quotas.length > 0) {
-          this.quotas = data.quotas;
-        }
-        if (data.workflows) {
-          this.workflows = data.workflows;
-        }
-        if (data.workflow_runs) {
-          this.workflowRuns = data.workflow_runs;
-        }
-        if (data.skill_dirs) {
-          this.skillDirs = data.skill_dirs;
-        }
-        if (data.skills) {
-          this.skills = data.skills;
-        }
-
-        // Hydrate persisted SQLite sessions (or create one fresh persisted chat)
-        const fallbackProv =
-          this.providers.find((p) => p.enabled && p.health.reachable) ??
-          this.providers.find((p) => p.enabled) ??
-          this.providers[0];
-        if (data.sessions.length > 0) {
-          this.sessions = data.sessions.map((raw) => {
-            const mapped = mapRustSession(raw);
-            // If an existing empty session points at a paused provider, switch it to an active one.
-            const p = this.getProvider(mapped.active_provider);
-            if (p && !p.enabled && mapped.messages.length === 0) {
-              mapped.active_provider = fallbackProv.id;
-              mapped.active_model = fallbackProv.models[0]?.model_id ?? 'gpt-5.3-codex';
-            }
-            return mapped;
-          });
-          this.activeSessionId = this.sessions[0].id;
-        } else {
-          const created = await transport.createSession({
-            workspace_id: null,
-            mode: 'chat',
-            title: 'New chat',
-            active_provider: fallbackProv.id,
-            active_model: fallbackProv.models[0]?.model_id ?? 'gpt-5.3-codex'
-          });
-          if (created) {
-            const mapped = mapRustSession(created);
-            this.sessions = [mapped];
-            this.activeSessionId = mapped.id;
-          }
-        }
+        await this.hydrateFromBootstrap(data, false);
       }
     } catch (error: unknown) {
       this.pushToast(`Bootstrap failed: ${String(error)}`, 'error');
@@ -512,6 +550,10 @@ class CockpitStore {
       this.unlistenTurns = null;
       this.unlistenWorkflows?.();
       this.unlistenWorkflows = null;
+      this.unlistenResync?.();
+      this.unlistenResync = null;
+      this.unlistenStatus?.();
+      this.unlistenStatus = null;
     };
   }
 
@@ -831,49 +873,6 @@ class CockpitStore {
       session.status = 'error';
       this.pushToast(String(error), 'error');
     }
-  }
-
-  runDesktopIpcSmokeTest() {
-    const session = this.activeSession;
-    if (!session || session.status === 'streaming') return;
-
-    const nowIso = new Date().toISOString();
-    const nextSeq = (session.messages[session.messages.length - 1]?.seq ?? 0) + 1;
-    const provider = this.activeProvider;
-    const model = this.activeModel;
-
-    if (!provider.enabled) {
-      this.pushToast(`${provider.name} is disabled.`, 'warning');
-      return;
-    }
-
-    const assistantMsg: Message = {
-      id: `msg-ipc-${Date.now().toString(36)}`,
-      session_id: session.id,
-      seq: nextSeq,
-      role: 'assistant',
-      provider_id: provider.id,
-      transport_kind: 'tauri_ipc_mock',
-      model_id: 'stream_mock_turn',
-      content_md: '',
-      reasoning_md: null,
-      attachments: [],
-      tool_invocations: [],
-      warnings: [],
-      usage: null,
-      stop_reason: null,
-      created_at: nowIso
-    };
-
-    session.messages.push(assistantMsg);
-    session.status = 'streaming';
-    const startedAt = Date.now();
-    const targetMsg = session.messages[session.messages.length - 1];
-
-    const controller = transport.streamDesktopMockTurn((event) => {
-      this.applyTurnEvent(session, targetMsg, provider, model, event, startedAt);
-    });
-    this.activeControllers.set(session.id, controller);
   }
 
   cancelTurn(sessionId = this.activeSessionId) {
@@ -1443,14 +1442,24 @@ class CockpitStore {
     }
   }
 
-  async decideWorkflowGate(runId: string, decision: GateDecisionPayload) {
+  async decideWorkflowGate(
+    runId: string,
+    gateId: string,
+    gateRevision: number,
+    decision: GateDecisionPayload
+  ) {
     if (this.submittingGateRunId) return;
     this.submittingGateRunId = runId;
     try {
-      const updated = await transport.decideGate(runId, decision);
+      const updated = await transport.decideGate(runId, gateId, gateRevision, decision);
       this.upsertWorkflowRun(updated);
     } catch (error: unknown) {
-      this.pushToast(String(error), 'error');
+      if (error instanceof GateConflictError) {
+        this.upsertWorkflowRun(error.run);
+        this.pushToast('Gate was already updated elsewhere; refreshed to latest state.', 'warning');
+      } else {
+        this.pushToast(String(error), 'error');
+      }
     } finally {
       this.submittingGateRunId = null;
     }

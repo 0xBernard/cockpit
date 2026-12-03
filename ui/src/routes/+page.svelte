@@ -87,6 +87,16 @@
   {/if}
 
   <main class="flex min-w-0 flex-1 flex-col overflow-hidden">
+    {#if cockpit.isDesktop && cockpit.daemonStatus === 'reconnecting'}
+      <div
+        role="status"
+        class="flex items-center justify-center gap-2 border-b border-[var(--accent-amber)]/35 bg-[var(--accent-amber-soft)] px-3 py-1.5 text-xs font-medium text-[var(--accent-amber)]"
+      >
+        <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent-amber)]"></span>
+        <span>Reconnecting to Cockpit daemon… active runs continue in the background.</span>
+      </div>
+    {/if}
+
     {#if cockpit.activeView === 'chat'}
       <ChatHeader />
       <MessageStream />

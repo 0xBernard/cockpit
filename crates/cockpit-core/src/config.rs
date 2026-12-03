@@ -4,12 +4,110 @@ use std::{
     path::{Path, PathBuf},
 };
 
+fn default_daemon_bind() -> String {
+    "127.0.0.1:7420".into()
+}
+
+fn default_webhook_timeout_secs() -> u64 {
+    5
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WebhookConfig {
+    pub url: String,
+    #[serde(default)]
+    pub events: Vec<String>,
+    #[serde(default)]
+    pub secret_env: Option<String>,
+    #[serde(default = "default_webhook_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DaemonConfig {
+    #[serde(default = "default_daemon_bind")]
+    pub bind: String,
+    #[serde(default)]
+    pub auth_token_env: Option<String>,
+    #[serde(default)]
+    pub auth_token_file: Option<String>,
+    #[serde(default)]
+    pub remote_url: Option<String>,
+    #[serde(default)]
+    pub remote_token_file: Option<String>,
+    #[serde(default)]
+    pub remote_token_env: Option<String>,
+    #[serde(default)]
+    pub persist_on_close: bool,
+    #[serde(default)]
+    pub webhooks: Vec<WebhookConfig>,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            bind: default_daemon_bind(),
+            auth_token_env: None,
+            auth_token_file: None,
+            remote_url: None,
+            remote_token_file: None,
+            remote_token_env: None,
+            persist_on_close: false,
+            webhooks: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderConfig>,
     #[serde(default)]
     pub skill_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    pub daemon: DaemonConfig,
+}
+
+/// Resolves Cockpit's default application data directory matching Tauri's `com.cockpit.desktop`
+/// bundle identifier, overrideable via `COCKPIT_DATA_DIR`.
+pub fn default_data_dir() -> PathBuf {
+    if let Ok(ovr) = std::env::var("COCKPIT_DATA_DIR") {
+        let trimmed = ovr.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return PathBuf::from(appdata).join("com.cockpit.desktop");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("com.cockpit.desktop");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("com.cockpit.desktop");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("com.cockpit.desktop");
+        }
+    }
+    std::env::temp_dir().join("com.cockpit.desktop")
 }
 
 fn default_enabled() -> bool {
@@ -128,6 +226,7 @@ impl Config {
         Self {
             providers,
             skill_dirs: Vec::new(),
+            daemon: DaemonConfig::default(),
         }
     }
 
@@ -144,6 +243,7 @@ impl Config {
                 base.providers.insert(k, v);
             }
             base.skill_dirs = loaded.skill_dirs;
+            base.daemon = loaded.daemon;
         }
         base
     }

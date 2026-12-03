@@ -307,8 +307,10 @@ export interface WorkflowStepRun {
   is_escalation: boolean;
   revise_to_step_id: string | null;
   status: string;
+  gate_revision?: number;
   user_message_id: string | null;
   assistant_message_id: string | null;
+  assistant_output_md?: string | null;
   provider_session_id: string | null;
   decision: 'approved' | 'revise' | 'aborted' | null;
   decision_note: string | null;
@@ -329,6 +331,8 @@ export interface WorkflowRun {
   definition_sha256: string;
   user_goal: string;
   approved_plan_md: string | null;
+  idempotency_key?: string | null;
+  reasoning_effort?: string | null;
   status: WorkflowRunStatus;
   current_step_idx: number;
   created_at: string;

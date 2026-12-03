@@ -41,3 +41,20 @@ base_url = "http://localhost:11434/v1"
 # default_effort = "high"
 # permission_mode = "acceptEdits"   # or "dontAsk" / "bypassPermissions" (opt-in)
 # allowed_tools = ["Read", "Edit", "Write", "Glob", "Grep"]
+
+# Headless daemon settings (cockpitd).
+# [daemon]
+# bind = "127.0.0.1:7420"
+# persist_on_close = false
+# Optional explicit token source (defaults to auto-generated <data_dir>/daemon.token):
+# auth_token_env = "COCKPIT_DAEMON_TOKEN"
+# auth_token_file = "/abs/path/to/daemon.token"
+# Optional remote daemon attach for cockpit-desktop (e.g. over Tailscale):
+# remote_url = "https://mac-mini.tailnet.ts.net:8443"
+# remote_token_file = "/abs/path/to/remote-daemon.token"
+# Optional generic webhooks:
+# [[daemon.webhooks]]
+# url = "http://127.0.0.1:8787/hooks/cockpit"
+# events = ["gate_waiting", "run_finished"]
+# secret_env = "COCKPIT_WEBHOOK_SECRET"
+# timeout_secs = 5

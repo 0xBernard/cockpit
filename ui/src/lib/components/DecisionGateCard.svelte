@@ -62,7 +62,7 @@
 
   function handleApprove() {
     if (busy) return;
-    void cockpit.decideWorkflowGate(run.id, {
+    void cockpit.decideWorkflowGate(run.id, gate.id, gate.gate_revision ?? 1, {
       action: 'approve',
       note: note.trim() ? note.trim() : null
     });
@@ -70,7 +70,7 @@
 
   function handleSubmitRevise() {
     if (busy || !note.trim()) return;
-    void cockpit.decideWorkflowGate(run.id, {
+    void cockpit.decideWorkflowGate(run.id, gate.id, gate.gate_revision ?? 1, {
       action: 'revise',
       note: note.trim()
     });
@@ -78,7 +78,7 @@
 
   function handleAbort() {
     if (busy) return;
-    void cockpit.decideWorkflowGate(run.id, {
+    void cockpit.decideWorkflowGate(run.id, gate.id, gate.gate_revision ?? 1, {
       action: 'abort',
       note: note.trim() ? note.trim() : null
     });

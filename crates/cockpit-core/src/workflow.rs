@@ -559,18 +559,30 @@ impl WorkflowEventSink for NoopEventSink {
     fn on_turn_event(&self, _envelope: TurnEventEnvelope) {}
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct StartWorkflowRequest {
     pub session_id: String,
+    /// Required when `session_id` is empty (autonomous/headless run auto-creates a Work session).
+    pub workspace_id: Option<String>,
     pub workflow_id: String,
     pub provider_id: String,
     pub model_id: String,
     pub user_goal: String,
+    /// Optional pre-approved Markdown plan persisted on the run at start time.
+    pub approved_plan_md: Option<String>,
+    /// Optional caller-supplied idempotency key preventing duplicate runs on retry.
+    pub idempotency_key: Option<String>,
     pub reasoning_effort: Option<String>,
     /// Per-step verification command overrides keyed by `check` step ID.
     pub check_commands: HashMap<String, String>,
     /// Optional `check` step IDs to skip for this run.
     pub skip_checks: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StartRunResult {
+    pub run: WorkflowRunRecord,
+    pub replayed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -581,6 +593,12 @@ pub enum WorkflowError {
     SessionBusy(String),
     InvalidDefinition(String),
     InvalidState(String),
+    InvalidGateAnswer(String),
+    GateConflict {
+        message: String,
+        current_run: Box<WorkflowRunRecord>,
+    },
+    IdempotencyConflict(String),
     ProviderUnavailable(String),
     Storage(String),
 }
@@ -594,8 +612,11 @@ impl fmt::Display for WorkflowError {
             | Self::SessionBusy(msg)
             | Self::InvalidDefinition(msg)
             | Self::InvalidState(msg)
+            | Self::InvalidGateAnswer(msg)
+            | Self::IdempotencyConflict(msg)
             | Self::ProviderUnavailable(msg)
             | Self::Storage(msg) => write!(f, "{msg}"),
+            Self::GateConflict { message, .. } => write!(f, "{message}"),
         }
     }
 }
@@ -701,6 +722,13 @@ impl PipelineRunner {
     }
 
     pub fn start_run(&self, req: StartWorkflowRequest) -> Result<WorkflowRunRecord, WorkflowError> {
+        self.start_run_idempotent(req).map(|r| r.run)
+    }
+
+    pub fn start_run_idempotent(
+        &self,
+        req: StartWorkflowRequest,
+    ) -> Result<StartRunResult, WorkflowError> {
         let mut def = self.find_definition(&req.workflow_id).ok_or_else(|| {
             WorkflowError::NotFound(format!("Workflow '{}' not found", req.workflow_id))
         })?;
@@ -714,6 +742,16 @@ impl PipelineRunner {
     ) -> Result<WorkflowRunRecord, WorkflowError> {
         let base = def.clone();
         self.start_with_definition(base, &mut def, req)
+            .map(|r| r.run)
+    }
+
+    pub fn start_custom_definition_idempotent(
+        &self,
+        mut def: WorkflowDefinition,
+        req: StartWorkflowRequest,
+    ) -> Result<StartRunResult, WorkflowError> {
+        let base = def.clone();
+        self.start_with_definition(base, &mut def, req)
     }
 
     fn start_with_definition(
@@ -721,7 +759,7 @@ impl PipelineRunner {
         _original: WorkflowDefinition,
         def: &mut WorkflowDefinition,
         req: StartWorkflowRequest,
-    ) -> Result<WorkflowRunRecord, WorkflowError> {
+    ) -> Result<StartRunResult, WorkflowError> {
         let goal = req.user_goal.trim().to_string();
         if goal.is_empty() {
             return Err(WorkflowError::InvalidState(
@@ -729,37 +767,141 @@ impl PipelineRunner {
             ));
         }
 
+        let clean_idempotency = req
+            .idempotency_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let clean_plan = req
+            .approved_plan_md
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let clean_effort = req
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
         def.validate(Some(&req.provider_id))
             .map_err(WorkflowError::InvalidDefinition)?;
 
         // Ensure target base provider is enabled and registered.
         self.resolve_provider(&req.provider_id)?;
 
-        let session = self
-            .db
-            .get_session_meta(&req.session_id)
-            .map_err(|e| WorkflowError::Storage(e.to_string()))?
-            .ok_or_else(|| {
-                WorkflowError::SessionNotFound(format!("Session '{}' not found", req.session_id))
-            })?;
+        // Resolve workspace & session (auto-create Work session when session_id is empty).
+        let (session_id, workspace_id, workspace) = if !req.session_id.trim().is_empty() {
+            let sid = req.session_id.trim().to_string();
+            let session = self
+                .db
+                .get_session_meta(&sid)
+                .map_err(|e| WorkflowError::Storage(e.to_string()))?
+                .ok_or_else(|| {
+                    WorkflowError::SessionNotFound(format!("Session '{sid}' not found"))
+                })?;
 
-        if session.mode != "work" {
-            return Err(WorkflowError::WorkModeRequired(
-                "Workflows require Work mode attached to a workspace.".into(),
-            ));
-        }
-        let Some(workspace_id) = session.workspace_id else {
-            return Err(WorkflowError::WorkModeRequired(
-                "Attach a workspace before starting a workflow.".into(),
-            ));
+            if session.mode != "work" {
+                return Err(WorkflowError::WorkModeRequired(
+                    "Workflows require Work mode attached to a workspace.".into(),
+                ));
+            }
+            let Some(ws_id) = session.workspace_id else {
+                return Err(WorkflowError::WorkModeRequired(
+                    "Attach a workspace before starting a workflow.".into(),
+                ));
+            };
+            let ws = self
+                .db
+                .get_workspace(&ws_id)
+                .map_err(|e| WorkflowError::Storage(e.to_string()))?
+                .ok_or_else(|| {
+                    WorkflowError::WorkModeRequired(format!("Workspace '{ws_id}' not found"))
+                })?;
+            (sid, ws_id, ws)
+        } else {
+            let ws_id = req
+                .workspace_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    WorkflowError::WorkModeRequired(
+                        "Provide either session_id or workspace_id to start a workflow.".into(),
+                    )
+                })?
+                .to_string();
+            let ws = self
+                .db
+                .get_workspace(&ws_id)
+                .map_err(|e| WorkflowError::Storage(e.to_string()))?
+                .ok_or_else(|| {
+                    WorkflowError::WorkModeRequired(format!("Workspace '{ws_id}' not found"))
+                })?;
+
+            // Check idempotency BEFORE creating a new session so retries don't leave empty sessions.
+            if let Some(ref key) = clean_idempotency {
+                if let Some(existing) = self
+                    .db
+                    .get_workflow_run_by_idempotency_key(key)
+                    .map_err(|e| WorkflowError::Storage(e.to_string()))?
+                {
+                    if existing.workspace_id == ws_id
+                        && existing.workflow_id == def.id
+                        && existing.user_goal == goal
+                        && existing.approved_plan_md == clean_plan
+                    {
+                        return Ok(StartRunResult {
+                            run: existing,
+                            replayed: true,
+                        });
+                    }
+                    return Err(WorkflowError::IdempotencyConflict(format!(
+                        "Idempotency key '{key}' already exists for a different workflow request."
+                    )));
+                }
+            }
+
+            let short_goal = truncate_utf8_prefix(&goal, 48).replace('\n', " ");
+            let auto_title = format!("{}: {short_goal}", def.title);
+            let created = self
+                .db
+                .create_session(
+                    Some(&ws_id),
+                    Mode::Work,
+                    &auto_title,
+                    Some(&req.provider_id),
+                    Some(&req.model_id),
+                )
+                .map_err(|e| WorkflowError::Storage(e.to_string()))?;
+            (created.id, ws_id, ws)
         };
-        let workspace = self
-            .db
-            .get_workspace(&workspace_id)
-            .map_err(|e| WorkflowError::Storage(e.to_string()))?
-            .ok_or_else(|| {
-                WorkflowError::WorkModeRequired(format!("Workspace '{workspace_id}' not found"))
-            })?;
+
+        // Check idempotency for session-scoped requests as well.
+        if let Some(ref key) = clean_idempotency {
+            if let Some(existing) = self
+                .db
+                .get_workflow_run_by_idempotency_key(key)
+                .map_err(|e| WorkflowError::Storage(e.to_string()))?
+            {
+                if existing.workspace_id == workspace_id
+                    && existing.workflow_id == def.id
+                    && existing.user_goal == goal
+                    && existing.approved_plan_md == clean_plan
+                {
+                    return Ok(StartRunResult {
+                        run: existing,
+                        replayed: true,
+                    });
+                }
+                return Err(WorkflowError::IdempotencyConflict(format!(
+                    "Idempotency key '{key}' already exists for a different workflow request."
+                )));
+            }
+        }
+
         let workspace_root = PathBuf::from(&workspace.root_path);
         if !workspace_root.is_dir() {
             return Err(WorkflowError::WorkModeRequired(format!(
@@ -821,20 +963,19 @@ impl PipelineRunner {
             }
         }
 
-        if self.turns.active_turn_id(&req.session_id).is_some()
+        if self.turns.active_turn_id(&session_id).is_some()
             || self
                 .db
-                .has_blocking_workflow_run(&req.session_id)
+                .has_blocking_workflow_run(&session_id)
                 .map_err(|e| WorkflowError::Storage(e.to_string()))?
         {
             return Err(WorkflowError::SessionBusy(format!(
-                "Session '{}' already has an active turn or workflow run.",
-                req.session_id
+                "Session '{session_id}' already has an active turn or workflow run.",
             )));
         }
 
         self.db
-            .update_session_model(&req.session_id, &req.provider_id, &req.model_id)
+            .update_session_model(&session_id, &req.provider_id, &req.model_id)
             .map_err(|e| WorkflowError::Storage(e.to_string()))?;
 
         let def_json = serde_json::to_string(&def)
@@ -843,14 +984,17 @@ impl PipelineRunner {
 
         let run = self
             .db
-            .create_workflow_run(
-                &req.session_id,
+            .create_workflow_run_full(
+                &session_id,
                 &workspace_id,
                 &def.id,
                 &def.title,
                 &def_json,
                 &def_sha,
                 &goal,
+                clean_plan.as_deref(),
+                clean_idempotency.as_deref(),
+                clean_effort.as_deref(),
             )
             .map_err(|e| WorkflowError::Storage(e.to_string()))?;
 
@@ -864,16 +1008,39 @@ impl PipelineRunner {
             workspace_root,
             req.provider_id,
             req.model_id,
-            req.reasoning_effort,
+            clean_effort,
             StepFeedback::None,
         )?;
 
-        Ok(run)
+        Ok(StartRunResult {
+            run,
+            replayed: false,
+        })
     }
 
     pub fn decide_gate(
         &self,
         run_id: &str,
+        decision: GateDecision,
+    ) -> Result<WorkflowRunRecord, WorkflowError> {
+        self.decide_gate_inner(run_id, None, None, decision)
+    }
+
+    pub fn decide_gate_checked(
+        &self,
+        run_id: &str,
+        gate_id: &str,
+        expected_revision: i64,
+        decision: GateDecision,
+    ) -> Result<WorkflowRunRecord, WorkflowError> {
+        self.decide_gate_inner(run_id, Some(gate_id), Some(expected_revision), decision)
+    }
+
+    fn decide_gate_inner(
+        &self,
+        run_id: &str,
+        expected_gate_id: Option<&str>,
+        expected_revision: Option<i64>,
         decision: GateDecision,
     ) -> Result<WorkflowRunRecord, WorkflowError> {
         let run = self
@@ -883,6 +1050,15 @@ impl PipelineRunner {
             .ok_or_else(|| WorkflowError::NotFound(format!("Workflow run '{run_id}' not found")))?;
 
         if run.status != "awaiting_decision" {
+            if expected_gate_id.is_some() || expected_revision.is_some() {
+                return Err(WorkflowError::GateConflict {
+                    message: format!(
+                        "Workflow run '{run_id}' is '{}', not awaiting_decision.",
+                        run.status
+                    ),
+                    current_run: Box::new(run),
+                });
+            }
             return Err(WorkflowError::InvalidState(format!(
                 "Workflow run '{run_id}' is '{}', not awaiting_decision.",
                 run.status
@@ -898,11 +1074,33 @@ impl PipelineRunner {
             .rev()
             .find(|s| s.step_kind == "gate" && s.status == "awaiting_decision")
             .cloned()
-            .ok_or_else(|| {
-                WorkflowError::InvalidState(format!(
-                    "Workflow run '{run_id}' has no awaiting_decision gate step."
-                ))
+            .ok_or_else(|| WorkflowError::GateConflict {
+                message: format!("Workflow run '{run_id}' has no awaiting_decision gate step."),
+                current_run: Box::new(run.clone()),
             })?;
+
+        if let Some(gid) = expected_gate_id {
+            if gate_step.id != gid {
+                return Err(WorkflowError::GateConflict {
+                    message: format!(
+                        "Gate '{gid}' is not the currently open gate (active gate is '{}').",
+                        gate_step.id
+                    ),
+                    current_run: Box::new(run),
+                });
+            }
+        }
+        if let Some(rev) = expected_revision {
+            if gate_step.gate_revision != rev {
+                return Err(WorkflowError::GateConflict {
+                    message: format!(
+                        "Stale gate_revision {rev} (current revision is {}).",
+                        gate_step.gate_revision
+                    ),
+                    current_run: Box::new(run),
+                });
+            }
+        }
 
         let session_meta = self
             .db
@@ -923,20 +1121,23 @@ impl PipelineRunner {
         let base_model = session_meta
             .active_model
             .unwrap_or_else(|| "default".into());
-        let default_effort = self
-            .config
-            .read()
-            .unwrap()
-            .providers
-            .get(&base_provider)
-            .and_then(|p| p.default_effort.clone());
+        let effort = run.reasoning_effort.clone().or_else(|| {
+            self.config
+                .read()
+                .unwrap()
+                .providers
+                .get(&base_provider)
+                .and_then(|p| p.default_effort.clone())
+        });
 
         match decision {
             GateDecision::Abort { note } => {
-                self.db
-                    .resolve_workflow_gate(
+                let applied = self
+                    .db
+                    .resolve_workflow_gate_checked(
                         &run.id,
                         &gate_step.id,
+                        expected_revision,
                         "aborted",
                         run.current_step_idx,
                         "aborted",
@@ -945,6 +1146,17 @@ impl PipelineRunner {
                         None,
                     )
                     .map_err(|e| WorkflowError::Storage(e.to_string()))?;
+                if !applied {
+                    let latest = self
+                        .db
+                        .get_workflow_run(&run.id)
+                        .map_err(|e| WorkflowError::Storage(e.to_string()))?
+                        .unwrap_or(run);
+                    return Err(WorkflowError::GateConflict {
+                        message: "Gate was already resolved concurrently.".into(),
+                        current_run: Box::new(latest),
+                    });
+                }
                 let updated = self
                     .db
                     .get_workflow_run(&run.id)
@@ -958,7 +1170,7 @@ impl PipelineRunner {
             GateDecision::Revise { note } => {
                 let clean_note = note.trim().to_string();
                 if clean_note.is_empty() {
-                    return Err(WorkflowError::InvalidState(
+                    return Err(WorkflowError::InvalidGateAnswer(
                         "Revision note must not be empty.".into(),
                     ));
                 }
@@ -981,10 +1193,12 @@ impl PipelineRunner {
                         ))
                     })?;
 
-                self.db
-                    .resolve_workflow_gate(
+                let applied = self
+                    .db
+                    .resolve_workflow_gate_checked(
                         &run.id,
                         &gate_step.id,
+                        expected_revision,
                         "running",
                         target_idx,
                         "completed",
@@ -993,6 +1207,17 @@ impl PipelineRunner {
                         None,
                     )
                     .map_err(|e| WorkflowError::Storage(e.to_string()))?;
+                if !applied {
+                    let latest = self
+                        .db
+                        .get_workflow_run(&run.id)
+                        .map_err(|e| WorkflowError::Storage(e.to_string()))?
+                        .unwrap_or(run);
+                    return Err(WorkflowError::GateConflict {
+                        message: "Gate was already resolved concurrently.".into(),
+                        current_run: Box::new(latest),
+                    });
+                }
 
                 let updated = self
                     .db
@@ -1010,7 +1235,7 @@ impl PipelineRunner {
                     workspace_root,
                     base_provider,
                     base_model,
-                    default_effort,
+                    effort,
                     StepFeedback::HumanRevision {
                         note: clean_note,
                         prior_check_output: gate_step.check_output,
@@ -1025,17 +1250,18 @@ impl PipelineRunner {
                     .filter(|s| !s.is_empty())
                     .map(String::from);
 
-                // If any completed skill step with `captures_plan = true` ran before this gate,
-                // snapshot its latest assistant reply as `approved_plan_md`.
-                let captured_plan = self.capture_latest_plan_before_gate(&run, &def, gate_step.step_idx)?;
+                let captured_plan =
+                    self.capture_latest_plan_before_gate(&run, &def, gate_step.step_idx)?;
                 let next_idx = gate_step.step_idx + 1;
                 let finished = next_idx >= def.steps.len();
                 let next_status = if finished { "completed" } else { "running" };
 
-                self.db
-                    .resolve_workflow_gate(
+                let applied = self
+                    .db
+                    .resolve_workflow_gate_checked(
                         &run.id,
                         &gate_step.id,
+                        expected_revision,
                         next_status,
                         next_idx,
                         "completed",
@@ -1044,6 +1270,17 @@ impl PipelineRunner {
                         captured_plan.as_deref(),
                     )
                     .map_err(|e| WorkflowError::Storage(e.to_string()))?;
+                if !applied {
+                    let latest = self
+                        .db
+                        .get_workflow_run(&run.id)
+                        .map_err(|e| WorkflowError::Storage(e.to_string()))?
+                        .unwrap_or(run);
+                    return Err(WorkflowError::GateConflict {
+                        message: "Gate was already resolved concurrently.".into(),
+                        current_run: Box::new(latest),
+                    });
+                }
 
                 let updated = self
                     .db
@@ -1069,7 +1306,7 @@ impl PipelineRunner {
                         workspace_root,
                         base_provider,
                         base_model,
-                        default_effort,
+                        effort,
                         feedback,
                     )?;
                 }
@@ -1140,13 +1377,14 @@ impl PipelineRunner {
         let base_model = session_meta
             .active_model
             .unwrap_or_else(|| "default".into());
-        let default_effort = self
-            .config
-            .read()
-            .unwrap()
-            .providers
-            .get(&base_provider)
-            .and_then(|p| p.default_effort.clone());
+        let effort = run.reasoning_effort.clone().or_else(|| {
+            self.config
+                .read()
+                .unwrap()
+                .providers
+                .get(&base_provider)
+                .and_then(|p| p.default_effort.clone())
+        });
 
         self.spawn_driver(
             updated.clone(),
@@ -1154,7 +1392,7 @@ impl PipelineRunner {
             PathBuf::from(workspace.root_path),
             base_provider,
             base_model,
-            default_effort,
+            effort,
             StepFeedback::None,
         )?;
 
@@ -2831,7 +3069,7 @@ prompt = "review"
                 user_goal: "Add workflow support".into(),
                 reasoning_effort: Some("high".into()),
                 check_commands: HashMap::from([("test".into(), "exit 0".into())]),
-                skip_checks: Vec::new(),
+                ..Default::default()
             })
             .unwrap();
 
@@ -2941,9 +3179,8 @@ prompt = "review"
                 provider_id: "codex".into(),
                 model_id: "gpt-5.3-codex".into(),
                 user_goal: "Add parser".into(),
-                reasoning_effort: None,
                 check_commands: HashMap::from([("test".into(), "exit 0".into())]),
-                skip_checks: Vec::new(),
+                ..Default::default()
             })
             .unwrap();
 
@@ -3042,12 +3279,11 @@ prompt = "review"
                 provider_id: "codex".into(),
                 model_id: "gpt-5.3-codex".into(),
                 user_goal: "Trigger failing test".into(),
-                reasoning_effort: None,
                 check_commands: HashMap::from([(
                     "test".into(),
                     "echo 'assertion failed at line 42' && exit 2".into(),
                 )]),
-                skip_checks: Vec::new(),
+                ..Default::default()
             })
             .unwrap();
 
@@ -3127,9 +3363,7 @@ prompt = "review"
                 provider_id: "codex".into(),
                 model_id: "gpt-5.3-codex".into(),
                 user_goal: "Restart test".into(),
-                reasoning_effort: None,
-                check_commands: HashMap::new(),
-                skip_checks: Vec::new(),
+                ..Default::default()
             })
             .unwrap();
 
@@ -3241,12 +3475,12 @@ verify = "auto"
                     provider_id: "codex".into(),
                     model_id: "gpt-5.3-codex".into(),
                     user_goal: "Verify per-step controls".into(),
-                    reasoning_effort: None,
                     check_commands: HashMap::from([(
                         "build_step_verify".into(),
                         "echo build-ok".into(),
                     )]),
                     skip_checks: vec!["test_step_verify".into()],
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -3312,9 +3546,7 @@ sandbox = "read_only"
                     provider_id: "codex".into(),
                     model_id: "gpt-5.3-codex".into(),
                     user_goal: "Check changes".into(),
-                    reasoning_effort: None,
-                    check_commands: HashMap::new(),
-                    skip_checks: Vec::new(),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -3338,6 +3570,117 @@ sandbox = "read_only"
             })
             .collect();
         assert!(warnings.iter().any(|c| c == "sandbox_not_enforced"));
+
+        let _ = std::fs::remove_dir_all(&tmp_ws);
+    }
+
+    #[tokio::test]
+    async fn autonomous_start_idempotency_and_checked_gate_revision_concurrency() {
+        let (backend, requests) = ScriptedBackend::new("codex", |_idx, _req| {
+            Box::pin(async move {
+                let (handle, tx, _cancel) = TurnHandle::channel(8);
+                tokio::spawn(async move {
+                    let _ = tx.send(TurnEvent::TextDelta { text: "step output md".into() }).await;
+                    let _ = tx
+                        .send(TurnEvent::TurnComplete {
+                            stop_reason: Some("end_turn".into()),
+                        })
+                        .await;
+                });
+                Ok(handle)
+            })
+        });
+
+        let (db, _turns, runner, sink, tmp_ws, _session_id) = setup_harness(backend);
+        let ws = db.list_workspaces().unwrap().into_iter().next().unwrap();
+
+        let base_req = StartWorkflowRequest {
+            workspace_id: Some(ws.id.clone()),
+            workflow_id: "quick-change".into(),
+            provider_id: "codex".into(),
+            model_id: "gpt-5.3-codex".into(),
+            user_goal: "Autonomous run".into(),
+            approved_plan_md: Some("# Initial plan".into()),
+            idempotency_key: Some("dispatch-42".into()),
+            reasoning_effort: Some("medium".into()),
+            ..Default::default()
+        };
+
+        let first = runner.start_run_idempotent(base_req.clone()).unwrap();
+        assert!(!first.replayed);
+        assert_eq!(first.run.approved_plan_md.as_deref(), Some("# Initial plan"));
+        assert_eq!(first.run.reasoning_effort.as_deref(), Some("medium"));
+
+        // Identical idempotency_key replays without launching a second run.
+        let replay = runner.start_run_idempotent(base_req.clone()).unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.run.id, first.run.id);
+
+        // Mismatched payload with same key returns IdempotencyConflict.
+        let mut conflicting = base_req;
+        conflicting.user_goal = "Different goal".into();
+        assert!(matches!(
+            runner.start_run_idempotent(conflicting),
+            Err(WorkflowError::IdempotencyConflict(_))
+        ));
+
+        // Wait for Gate 1 and verify list_open_gates + assistant_output_md hydration.
+        let at_gate = wait_for_run_status(&db, &sink, &first.run.id, "awaiting_decision").await;
+        assert_eq!(at_gate.steps[0].assistant_output_md.as_deref(), Some("step output md"));
+        let open = db.list_open_gates().unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].run_id, first.run.id);
+        assert_eq!(open[0].gate_revision, 1);
+
+        // Empty revise note returns InvalidGateAnswer (422).
+        assert!(matches!(
+            runner.decide_gate_checked(
+                &first.run.id,
+                &open[0].gate_id,
+                1,
+                GateDecision::Revise { note: "   ".into() },
+            ),
+            Err(WorkflowError::InvalidGateAnswer(_))
+        ));
+
+        // Stale gate_revision returns GateConflict (409) with authoritative run.
+        assert!(matches!(
+            runner.decide_gate_checked(
+                &first.run.id,
+                &open[0].gate_id,
+                99,
+                GateDecision::Approve { note: None },
+            ),
+            Err(WorkflowError::GateConflict { .. })
+        ));
+
+        // Correct revision succeeds and increments gate_revision; second attempt returns GateConflict.
+        let approved = runner
+            .decide_gate_checked(
+                &first.run.id,
+                &open[0].gate_id,
+                1,
+                GateDecision::Approve { note: None },
+            )
+            .unwrap();
+        let resolved_gate = approved.steps.iter().find(|s| s.id == open[0].gate_id).unwrap();
+        assert_eq!(resolved_gate.gate_revision, 2);
+        assert!(matches!(
+            runner.decide_gate_checked(
+                &first.run.id,
+                &open[0].gate_id,
+                1,
+                GateDecision::Approve { note: None },
+            ),
+            Err(WorkflowError::GateConflict { .. })
+        ));
+
+        // Wait for next step and verify reasoning_effort ("medium") survived Gate 1!
+        wait_for_run_status(&db, &sink, &first.run.id, "awaiting_decision").await;
+        let reqs = requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(reqs[1].reasoning_effort.as_deref(), Some("medium"));
 
         let _ = std::fs::remove_dir_all(&tmp_ws);
     }

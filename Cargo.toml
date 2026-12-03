@@ -1,4 +1,4 @@
 [workspace]
-members = ["crates/cockpit-core", "src-tauri"]
-default-members = ["crates/cockpit-core"]
+members = ["crates/cockpit-core", "crates/cockpitd", "src-tauri"]
+default-members = ["crates/cockpit-core", "crates/cockpitd"]
 resolver = "2"

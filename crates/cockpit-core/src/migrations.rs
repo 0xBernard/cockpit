@@ -3,6 +3,7 @@ use rusqlite::{Connection, Result};
 const MIGRATIONS: &[(u32, &str)] = &[
     (1, include_str!("../migrations/001_initial.sql")),
     (2, include_str!("../migrations/002_workflows.sql")),
+    (3, include_str!("../migrations/003_daemon_gates.sql")),
 ];
 
 /// Applies each version atomically. Application storage location is owned by Tauri.
@@ -30,7 +31,7 @@ mod tests {
         let mut db = Connection::open_in_memory().unwrap();
         migrate(&mut db).unwrap();
         migrate(&mut db).unwrap();
-        assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0)).unwrap(), 2);
+        assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0)).unwrap(), 3);
         assert_eq!(db.pragma_query_value(None, "foreign_keys", |r| r.get::<_, i32>(0)).unwrap(), 1);
         db.execute_batch("INSERT INTO sessions VALUES ('s',NULL,'chat','Title','agy','model','idle','now','now');
             INSERT INTO usage_events(id,session_id,provider_id,model_id,role_kind,mode,usage_source,created_at)
@@ -49,5 +50,36 @@ mod tests {
         db.execute("UPDATE session_bindings SET invalidated_at='later' WHERE id='a'", []).unwrap();
         db.execute(insert, []).unwrap();
         assert_eq!(db.query_row("SELECT COUNT(*) FROM session_bindings", [], |r| r.get::<_, i32>(0)).unwrap(), 2);
+    }
+
+    #[test]
+    fn upgrades_v2_database_to_v3_preserving_runs_with_gate_revision_default() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.pragma_update(None, "foreign_keys", true).unwrap();
+        db.execute_batch(MIGRATIONS[0].1).unwrap();
+        db.execute_batch(MIGRATIONS[1].1).unwrap();
+        db.pragma_update(None, "user_version", 2).unwrap();
+        db.execute_batch(
+            "INSERT INTO workspaces VALUES ('w','demo','/tmp/demo',NULL,'codex','m','now','now');
+             INSERT INTO sessions VALUES ('s','w','work','T','codex','m','idle','now','now');
+             INSERT INTO workflow_runs VALUES ('r','s','w','wf','WF','{}','sha','goal',NULL,'awaiting_decision',0,'now','now',NULL);
+             INSERT INTO workflow_step_runs VALUES ('st','r','s',0,'g','Gate','gate',1,0,'p','awaiting_decision',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,'now',NULL);",
+        )
+        .unwrap();
+
+        migrate(&mut db).unwrap();
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
+                .unwrap(),
+            3
+        );
+        let rev: i64 = db
+            .query_row(
+                "SELECT gate_revision FROM workflow_step_runs WHERE id = 'st'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rev, 1);
     }
 }

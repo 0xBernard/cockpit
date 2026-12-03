@@ -208,17 +208,6 @@
                 <span>Start Supervised Skill Chain</span>
               </button>
             {/if}
-            {#if cockpit.isDesktop && import.meta.env.DEV}
-              <button
-                type="button"
-                class="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-xs text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-                disabled={cockpit.activeSession.status === 'streaming'}
-                onclick={() => cockpit.runDesktopIpcSmokeTest()}
-              >
-                <Icon name="terminal" size={12} class="text-[var(--accent-green)]" />
-                <span>stream_mock_turn</span>
-              </button>
-            {/if}
           </div>
         </div>
       </div>

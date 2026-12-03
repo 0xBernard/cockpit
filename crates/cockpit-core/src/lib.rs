@@ -12,14 +12,15 @@ pub mod workflow;
 
 pub use adapters::BackendRegistry;
 pub use backend::*;
+pub use config::{default_data_dir, DaemonConfig, WebhookConfig};
 pub use quota::{ProviderQuota, QuotaStatus, QuotaWindow, QuotaWindowKind};
-pub use store::CockpitDb;
+pub use store::{CockpitDb, OpenGateRecord};
 pub use turn::{
     StartedTurn, TurnEventEnvelope, TurnExecutor, TurnFinalStatus, TurnInput, TurnOutcome,
     TurnStartError,
 };
 pub use workflow::{
-    discover_skills, GateDecision, PipelineRunner, SkillSummary, StartWorkflowRequest,
-    WorkflowDefinition, WorkflowError, WorkflowEvent, WorkflowEventSink, WorkflowStepDef,
-    WorkflowStepSummary, WorkflowSummary,
+    discover_skills, GateDecision, PipelineRunner, SkillSummary, StartRunResult,
+    StartWorkflowRequest, WorkflowDefinition, WorkflowError, WorkflowEvent, WorkflowEventSink,
+    WorkflowStepDef, WorkflowStepSummary, WorkflowSummary,
 };

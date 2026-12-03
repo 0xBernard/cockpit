@@ -1,0 +1,24 @@
+[package]
+name = "cockpitd"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "cockpitd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cockpitd"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8"
+cockpit-core = { path = "../cockpit-core" }
+fs2 = "0.4"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+getrandom = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tower-http = { version = "0.6", features = ["cors"] }

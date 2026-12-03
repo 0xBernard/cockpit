@@ -253,8 +253,11 @@ pub struct WorkflowStepRunRecord {
     pub is_escalation: bool,
     pub revise_to_step_id: Option<String>,
     pub status: String,
+    pub gate_revision: i64,
     pub user_message_id: Option<String>,
     pub assistant_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_output_md: Option<String>,
     pub provider_session_id: Option<String>,
     pub decision: Option<String>,
     pub decision_note: Option<String>,
@@ -276,12 +279,35 @@ pub struct WorkflowRunRecord {
     pub definition_sha256: String,
     pub user_goal: String,
     pub approved_plan_md: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     pub status: String,
     pub current_step_idx: usize,
     pub created_at: String,
     pub updated_at: String,
     pub completed_at: Option<String>,
     pub steps: Vec<WorkflowStepRunRecord>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenGateRecord {
+    pub gate_id: String,
+    pub gate_revision: i64,
+    pub run_id: String,
+    pub workflow_id: String,
+    pub workflow_title: String,
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub step_id: String,
+    pub step_title: String,
+    pub is_escalation: bool,
+    pub revise_to_step_id: Option<String>,
+    pub check_command: Option<String>,
+    pub check_exit_code: Option<i32>,
+    pub check_output: Option<String>,
+    pub started_at: String,
 }
 
 pub struct CockpitDb {
@@ -1130,6 +1156,34 @@ impl CockpitDb {
         definition_sha256: &str,
         user_goal: &str,
     ) -> SqlResult<WorkflowRunRecord> {
+        self.create_workflow_run_full(
+            session_id,
+            workspace_id,
+            workflow_id,
+            workflow_title,
+            definition_json,
+            definition_sha256,
+            user_goal,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_workflow_run_full(
+        &self,
+        session_id: &str,
+        workspace_id: &str,
+        workflow_id: &str,
+        workflow_title: &str,
+        definition_json: &str,
+        definition_sha256: &str,
+        user_goal: &str,
+        approved_plan_md: Option<&str>,
+        idempotency_key: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> SqlResult<WorkflowRunRecord> {
         let conn = self.conn.lock().unwrap();
         let id = new_id();
         let now = now_iso();
@@ -1137,8 +1191,9 @@ impl CockpitDb {
             "INSERT INTO workflow_runs (
                 id, session_id, workspace_id, workflow_id, workflow_title,
                 definition_json, definition_sha256, user_goal, approved_plan_md,
+                idempotency_key, reasoning_effort,
                 status, current_step_idx, created_at, updated_at, completed_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, 'running', 0, ?9, ?9, NULL)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'running', 0, ?12, ?12, NULL)",
             params![
                 &id,
                 session_id,
@@ -1148,6 +1203,9 @@ impl CockpitDb {
                 definition_json,
                 definition_sha256,
                 user_goal,
+                approved_plan_md,
+                idempotency_key,
+                reasoning_effort,
                 &now
             ],
         )?;
@@ -1160,7 +1218,9 @@ impl CockpitDb {
             definition_json: definition_json.into(),
             definition_sha256: definition_sha256.into(),
             user_goal: user_goal.into(),
-            approved_plan_md: None,
+            approved_plan_md: approved_plan_md.map(String::from),
+            idempotency_key: idempotency_key.map(String::from),
+            reasoning_effort: reasoning_effort.map(String::from),
             status: "running".into(),
             current_step_idx: 0,
             created_at: now.clone(),
@@ -1268,8 +1328,10 @@ impl CockpitDb {
             is_escalation,
             revise_to_step_id: revise_to_step_id.map(String::from),
             status: status.into(),
+            gate_revision: 1,
             user_message_id: None,
             assistant_message_id: None,
+            assistant_output_md: None,
             provider_session_id: None,
             decision: None,
             decision_note: None,
@@ -1344,6 +1406,36 @@ impl CockpitDb {
         note: Option<&str>,
         approved_plan_md: Option<&str>,
     ) -> SqlResult<()> {
+        let _ = self.resolve_workflow_gate_checked(
+            run_id,
+            step_run_id,
+            None,
+            next_run_status,
+            next_step_idx,
+            step_status,
+            decision,
+            note,
+            approved_plan_md,
+        )?;
+        Ok(())
+    }
+
+    /// Atomically resolves an awaiting gate with optional optimistic concurrency on `gate_revision`.
+    /// Returns `Ok(false)` without mutating state if the gate is no longer awaiting_decision or
+    /// `expected_gate_revision` does not match.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_workflow_gate_checked(
+        &self,
+        run_id: &str,
+        step_run_id: &str,
+        expected_gate_revision: Option<i64>,
+        next_run_status: &str,
+        next_step_idx: usize,
+        step_status: &str,
+        decision: &str,
+        note: Option<&str>,
+        approved_plan_md: Option<&str>,
+    ) -> SqlResult<bool> {
         let mut conn = self.conn.lock().unwrap();
         let now = now_iso();
         let completed_at = if matches!(next_run_status, "completed" | "aborted") {
@@ -1352,12 +1444,30 @@ impl CockpitDb {
             None
         };
         let tx = conn.transaction()?;
-        tx.execute(
+        let updated = tx.execute(
             "UPDATE workflow_step_runs
-             SET status = ?1, decision = ?2, decision_note = ?3, ended_at = ?4
-             WHERE id = ?5 AND run_id = ?6",
-            params![step_status, decision, note, &now, step_run_id, run_id],
+             SET status = ?1,
+                 decision = ?2,
+                 decision_note = ?3,
+                 gate_revision = gate_revision + 1,
+                 ended_at = ?4
+             WHERE id = ?5
+               AND run_id = ?6
+               AND status = 'awaiting_decision'
+               AND (?7 IS NULL OR gate_revision = ?7)",
+            params![
+                step_status,
+                decision,
+                note,
+                &now,
+                step_run_id,
+                run_id,
+                expected_gate_revision
+            ],
         )?;
+        if updated == 0 {
+            return Ok(false);
+        }
         tx.execute(
             "UPDATE workflow_runs
              SET status = ?1,
@@ -1376,7 +1486,7 @@ impl CockpitDb {
             ],
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     pub fn abort_workflow_run_in_db(
@@ -1441,6 +1551,18 @@ impl CockpitDb {
         Self::query_workflow_run_locked(&conn, "WHERE id = ?1", params![run_id])
     }
 
+    pub fn get_workflow_run_by_idempotency_key(
+        &self,
+        idempotency_key: &str,
+    ) -> SqlResult<Option<WorkflowRunRecord>> {
+        let conn = self.conn.lock().unwrap();
+        Self::query_workflow_run_locked(
+            &conn,
+            "WHERE idempotency_key = ?1 LIMIT 1",
+            params![idempotency_key],
+        )
+    }
+
     pub fn get_active_workflow_run_for_session(
         &self,
         session_id: &str,
@@ -1453,17 +1575,69 @@ impl CockpitDb {
         )
     }
 
+    pub fn list_open_gates(&self) -> SqlResult<Vec<OpenGateRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT wsr.id, wsr.gate_revision, wsr.run_id,
+                    wr.workflow_id, wr.workflow_title,
+                    wr.workspace_id, w.name,
+                    wsr.step_id, wsr.step_title, wsr.is_escalation,
+                    wsr.revise_to_step_id, wsr.check_command, wsr.check_exit_code,
+                    wsr.check_output, wsr.started_at
+             FROM workflow_step_runs wsr
+             JOIN workflow_runs wr ON wr.id = wsr.run_id
+             JOIN workspaces w ON w.id = wr.workspace_id
+             WHERE wsr.step_kind = 'gate'
+               AND wsr.status = 'awaiting_decision'
+               AND wr.status = 'awaiting_decision'
+             ORDER BY wsr.started_at ASC, wsr.id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(OpenGateRecord {
+                    gate_id: r.get(0)?,
+                    gate_revision: r.get(1)?,
+                    run_id: r.get(2)?,
+                    workflow_id: r.get(3)?,
+                    workflow_title: r.get(4)?,
+                    workspace_id: r.get(5)?,
+                    workspace_name: r.get(6)?,
+                    step_id: r.get(7)?,
+                    step_title: r.get(8)?,
+                    is_escalation: r.get::<_, i64>(9)? != 0,
+                    revise_to_step_id: r.get(10)?,
+                    check_command: r.get(11)?,
+                    check_exit_code: r.get(12)?,
+                    check_output: r.get(13)?,
+                    started_at: r.get(14)?,
+                })
+            })?
+            .collect::<SqlResult<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub fn list_workflow_runs(&self) -> SqlResult<Vec<WorkflowRunRecord>> {
+        self.list_workflow_runs_filtered(None, None)
+    }
+
+    pub fn list_workflow_runs_filtered(
+        &self,
+        status: Option<&str>,
+        workspace_id: Option<&str>,
+    ) -> SqlResult<Vec<WorkflowRunRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut r_stmt = conn.prepare(
             "SELECT id, session_id, workspace_id, workflow_id, workflow_title,
                     definition_json, definition_sha256, user_goal, approved_plan_md,
+                    idempotency_key, reasoning_effort,
                     status, current_step_idx, created_at, updated_at, completed_at
              FROM workflow_runs
+             WHERE (?1 IS NULL OR status = ?1)
+               AND (?2 IS NULL OR workspace_id = ?2)
              ORDER BY updated_at DESC, created_at DESC",
         )?;
         let mut runs = r_stmt
-            .query_map([], Self::map_workflow_run_row)?
+            .query_map(params![status, workspace_id], Self::map_workflow_run_row)?
             .collect::<SqlResult<Vec<_>>>()?;
 
         for run in &mut runs {
@@ -1480,6 +1654,7 @@ impl CockpitDb {
         let sql = format!(
             "SELECT id, session_id, workspace_id, workflow_id, workflow_title,
                     definition_json, definition_sha256, user_goal, approved_plan_md,
+                    idempotency_key, reasoning_effort,
                     status, current_step_idx, created_at, updated_at, completed_at
              FROM workflow_runs {where_clause}"
         );
@@ -1504,11 +1679,13 @@ impl CockpitDb {
             definition_sha256: r.get(6)?,
             user_goal: r.get(7)?,
             approved_plan_md: r.get(8)?,
-            status: r.get(9)?,
-            current_step_idx: r.get::<_, i64>(10)? as usize,
-            created_at: r.get(11)?,
-            updated_at: r.get(12)?,
-            completed_at: r.get(13)?,
+            idempotency_key: r.get(9)?,
+            reasoning_effort: r.get(10)?,
+            status: r.get(11)?,
+            current_step_idx: r.get::<_, i64>(12)? as usize,
+            created_at: r.get(13)?,
+            updated_at: r.get(14)?,
+            completed_at: r.get(15)?,
             steps: Vec::new(),
         })
     }
@@ -1518,14 +1695,17 @@ impl CockpitDb {
         run_id: &str,
     ) -> SqlResult<Vec<WorkflowStepRunRecord>> {
         let mut s_stmt = conn.prepare(
-            "SELECT id, run_id, session_id, step_idx, step_id, step_title, step_kind,
-                    attempt, is_escalation, revise_to_step_id, status,
-                    user_message_id, assistant_message_id, provider_session_id,
-                    decision, decision_note, check_command, check_exit_code, check_output,
-                    started_at, ended_at
-             FROM workflow_step_runs
-             WHERE run_id = ?1
-             ORDER BY rowid ASC",
+            "SELECT wsr.id, wsr.run_id, wsr.session_id, wsr.step_idx, wsr.step_id,
+                    wsr.step_title, wsr.step_kind, wsr.attempt, wsr.is_escalation,
+                    wsr.revise_to_step_id, wsr.status, wsr.gate_revision,
+                    wsr.user_message_id, wsr.assistant_message_id, m.content_md,
+                    wsr.provider_session_id, wsr.decision, wsr.decision_note,
+                    wsr.check_command, wsr.check_exit_code, wsr.check_output,
+                    wsr.started_at, wsr.ended_at
+             FROM workflow_step_runs wsr
+             LEFT JOIN messages m ON m.id = wsr.assistant_message_id
+             WHERE wsr.run_id = ?1
+             ORDER BY wsr.rowid ASC",
         )?;
         let rows = s_stmt
             .query_map(params![run_id], |r| {
@@ -1541,16 +1721,18 @@ impl CockpitDb {
                     is_escalation: r.get::<_, i64>(8)? != 0,
                     revise_to_step_id: r.get(9)?,
                     status: r.get(10)?,
-                    user_message_id: r.get(11)?,
-                    assistant_message_id: r.get(12)?,
-                    provider_session_id: r.get(13)?,
-                    decision: r.get(14)?,
-                    decision_note: r.get(15)?,
-                    check_command: r.get(16)?,
-                    check_exit_code: r.get(17)?,
-                    check_output: r.get(18)?,
-                    started_at: r.get(19)?,
-                    ended_at: r.get(20)?,
+                    gate_revision: r.get(11)?,
+                    user_message_id: r.get(12)?,
+                    assistant_message_id: r.get(13)?,
+                    assistant_output_md: r.get(14)?,
+                    provider_session_id: r.get(15)?,
+                    decision: r.get(16)?,
+                    decision_note: r.get(17)?,
+                    check_command: r.get(18)?,
+                    check_exit_code: r.get(19)?,
+                    check_output: r.get(20)?,
+                    started_at: r.get(21)?,
+                    ended_at: r.get(22)?,
                 })
             })?
             .collect::<SqlResult<Vec<_>>>()?;
