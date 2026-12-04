@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-03
 - **Author:** Mitchell / Antigravity
-- **Status:** Proposed (Slice 3 of [003-daemon-and-workflows-roadmap.md](../design/003-daemon-and-workflows-roadmap.md); depends on Slice 2 [`cockpitd-daemon-and-http-api.md`](cockpitd-daemon-and-http-api.md))
+- **Status:** Implemented (Backend & `cockpitd` complete; `DecisionGateCard.svelte` 4-form UI deferred until after `ui/mission-control-rework` merge — Slice 3 of [003-daemon-and-workflows-roadmap.md](../design/003-daemon-and-workflows-roadmap.md))
 - **Repo:** root of `cockpit`
 
 ---

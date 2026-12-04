@@ -266,6 +266,7 @@ async fn health_is_open_and_all_other_api_routes_require_bearer_auth() {
         "/api/workflows",
         "/api/runs",
         "/api/gates?status=open",
+        "/api/triggers",
         "/api/bootstrap",
         "/api/events",
     ] {
@@ -745,4 +746,579 @@ async fn webhooks_deliver_gate_and_finish_events_and_failures_do_not_stall_runs(
 
     daemon.shutdown().await.unwrap();
     hook_task.abort();
+}
+
+struct SequenceBackend {
+    id: String,
+    replies: Vec<String>,
+    idx: AtomicUsize,
+}
+
+impl SequenceBackend {
+    fn new(id: &str, replies: Vec<&str>) -> Self {
+        Self {
+            id: id.into(),
+            replies: replies.into_iter().map(String::from).collect(),
+            idx: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Backend for SequenceBackend {
+    fn id(&self) -> ProviderId {
+        ProviderId(self.id.clone())
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            supports_resume: true,
+            supports_streaming: true,
+            supports_native_tools: true,
+            supports_mcp_injection: false,
+            supports_attachments: false,
+            supports_tool_disable: true,
+            supports_readonly_sandbox: true,
+            usage_granularity: UsageGranularity::ExactTokens,
+        }
+    }
+
+    fn health_check(&self) -> BackendFuture<'_, BackendHealth> {
+        Box::pin(async {
+            Ok(BackendHealth {
+                reachable: true,
+                authenticated: Some(true),
+                version: Some("seq-1.0".into()),
+                message: None,
+            })
+        })
+    }
+
+    fn list_models(&self) -> BackendFuture<'_, Vec<ModelSpec>> {
+        let id = self.id.clone();
+        Box::pin(async move {
+            Ok(vec![ModelSpec {
+                provider_id: ProviderId(id),
+                model_id: "stub-model".into(),
+                display_name: "Stub Model".into(),
+                context_window: Some(128_000),
+                supports_reasoning: Some(true),
+            }])
+        })
+    }
+
+    fn send_turn(&self, _req: TurnRequest) -> BackendFuture<'_, TurnHandle> {
+        let i = self.idx.fetch_add(1, Ordering::SeqCst);
+        let text = self
+            .replies
+            .get(i)
+            .cloned()
+            .unwrap_or_else(|| "default reply".into());
+        Box::pin(async move {
+            let (handle, tx, _cancel) = TurnHandle::channel(16);
+            tokio::spawn(async move {
+                let _ = tx.send(TurnEvent::TextDelta { text }).await;
+                let _ = tx
+                    .send(TurnEvent::TurnComplete {
+                        stop_reason: Some("end_turn".into()),
+                    })
+                    .await;
+            });
+            Ok(handle)
+        })
+    }
+
+    fn close_session<'a>(&'a self, _provider_session_id: &'a str) -> BackendFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn write_api_script(dir: &Path, name: &str, win_body: &str, unix_body: &str) -> String {
+    #[cfg(windows)]
+    {
+        let _ = unix_body;
+        let path = dir.join(format!("{name}.cmd"));
+        fs::write(&path, format!("@echo off\r\n{win_body}\r\n")).unwrap();
+        format!("\"{}\"", path.display())
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = win_body;
+        let path = dir.join(format!("{name}.sh"));
+        fs::write(&path, format!("#!/bin/sh\n{unix_body}\n")).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+        format!("\"{}\"", path.display())
+    }
+}
+
+#[tokio::test]
+async fn slice3_end_to_end_triage_edit_artifacts_triggers_and_unknown_resume() {
+    let dir = TempDir::new("slice3");
+    let ws_dir = dir.path().join("project");
+    let data_dir = dir.path().join("data");
+    let home_dir = dir.path().join("home");
+    let wf_dir = home_dir.join(".config/cockpit/workflows");
+    fs::create_dir_all(&ws_dir).unwrap();
+    fs::create_dir_all(&wf_dir).unwrap();
+
+    let trig_payload = ws_dir.join("trig.json");
+    fs::write(
+        &trig_payload,
+        r#"{"fire": true, "dedupe_key": "pr:77", "watermark": {"c": 1}, "user_goal": "Handle PR 77 comments", "payload": {"pr": 77}}"#,
+    )
+    .unwrap();
+    let trig_cmd = write_api_script(
+        &ws_dir,
+        "trig",
+        &format!("type \"{}\"", trig_payload.display()),
+        &format!("cat \"{}\"", trig_payload.display()),
+    );
+
+    let fetch_cmd = write_api_script(
+        &ws_dir,
+        "fetch",
+        "echo {\"threads\":[{\"id\":\"th-1\",\"text\":\"Add guard\"}]} > \"%COCKPIT_OUT%\\threads.json\"",
+        "printf '{\"threads\":[{\"id\":\"th-1\",\"text\":\"Add guard\"}]}\\n' > \"$COCKPIT_OUT/threads.json\"",
+    );
+
+    let push_marker = ws_dir.join("pushed.txt");
+    let push_cmd = write_api_script(
+        &ws_dir,
+        "push",
+        &format!(
+            "copy \"%COCKPIT_RUN_DIR%\\steps\\approve_replies\\latest\\decision.json\" \"{}\" >nul",
+            push_marker.display()
+        ),
+        &format!(
+            "cp \"$COCKPIT_RUN_DIR/steps/approve_replies/latest/decision.json\" \"{}\"",
+            push_marker.display()
+        ),
+    );
+
+    let wf_toml = format!(
+        r#"
+id = "handle-comments"
+title = "Handle PR Comments"
+
+[trigger]
+kind = "script"
+command = {trig_cmd}
+every_minutes = 5
+workspace_path = {ws}
+provider = "stub"
+model = "stub-model"
+enabled = true
+
+[[steps]]
+kind = "script"
+id = "fetch"
+title = "Fetch Threads"
+command = {fetch_cmd}
+required_artifacts = ["threads.json"]
+
+[[steps]]
+kind = "skill"
+id = "validate"
+title = "Validate Comments"
+sandbox = "read_only"
+inputs = ["trigger.json", "fetch/threads.json"]
+prompt = "Validate PR comments"
+output = {{ file = "verdicts.json", schema = "triage_items" }}
+
+[[steps]]
+kind = "gate"
+id = "triage"
+title = "Triage Comments"
+form = "triage_list"
+items_from = "validate/verdicts.json"
+choices = ["fix", "push_back", "ignore"]
+revise_to = "validate"
+
+[[steps]]
+kind = "skill"
+id = "fix"
+title = "Fix Approved Comments"
+sandbox = "workspace_write"
+inputs = ["triage/decision.json"]
+prompt = "Fix approved comments"
+
+[[steps]]
+kind = "skill"
+id = "draft_replies"
+title = "Draft Replies"
+sandbox = "read_only"
+inputs = ["triage/decision.json"]
+prompt = "Draft replies"
+output = {{ file = "replies.json", schema = "edit_drafts" }}
+
+[[steps]]
+kind = "gate"
+id = "approve_replies"
+title = "Approve Replies"
+form = "edit_text"
+items_from = "draft_replies/replies.json"
+revise_to = "draft_replies"
+
+[[steps]]
+kind = "script"
+id = "push_resolve"
+title = "Push & Resolve"
+command = {push_cmd}
+side_effecting = true
+"#,
+        trig_cmd = serde_json::to_string(&trig_cmd).unwrap(),
+        ws = serde_json::to_string(&ws_dir.display().to_string()).unwrap(),
+        fetch_cmd = serde_json::to_string(&fetch_cmd).unwrap(),
+        push_cmd = serde_json::to_string(&push_cmd).unwrap(),
+    );
+    fs::write(wf_dir.join("handle-comments.toml"), wf_toml).unwrap();
+
+    let mut cfg = Config::default_providers();
+    cfg.providers.insert(
+        "stub".into(),
+        ProviderConfig {
+            enabled: true,
+            transport: "codex_cli".into(),
+            binary: None,
+            base_url: None,
+            api_key_env: None,
+            api_key_file: None,
+            auth_source: None,
+            default_effort: Some("high".into()),
+            permission_mode: None,
+            allowed_tools: Vec::new(),
+            model_catalog: Vec::new(),
+        },
+    );
+
+    let seq_backend = SequenceBackend::new(
+        "stub",
+        vec![
+            // validate output (triage_items)
+            r#"{"items":[{"id":"th-1","title":"Add null guard","body":"Validator: valid","default":"fix"}]}"#,
+            // fix reply
+            "Added null guard in handler.",
+            // draft_replies output (edit_drafts)
+            r#"{"drafts":[{"id":"th-1","title":"Reply to th-1","text":"Done — added the null guard."}]}"#,
+        ],
+    );
+    let mut registry = BackendRegistry::new();
+    registry.register(Arc::new(seq_backend));
+
+    let daemon = RunningDaemon::start_with_config_and_registry(
+        DaemonOptions {
+            bind_addr: Some("127.0.0.1:0".into()),
+            data_dir: data_dir.clone(),
+            config_path: home_dir.join(".config/cockpit/config.toml"),
+            home_dir: home_dir.clone(),
+            workflows_dir: Some(wf_dir),
+        },
+        cfg,
+        registry,
+    )
+    .await
+    .unwrap();
+    let client = reqwest::Client::new();
+
+    // 1. List triggers & poke POST /api/triggers/handle-comments/tick.
+    let triggers_resp: Value = client
+        .get(format!("{}/api/triggers", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(triggers_resp.as_array().unwrap().len(), 1);
+    assert_eq!(triggers_resp[0]["trigger_id"], "handle-comments");
+
+    let tick_resp = client
+        .post(format!(
+            "{}/api/triggers/handle-comments/tick",
+            daemon.base_url
+        ))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tick_resp.status(), StatusCode::OK);
+    let tick_json: Value = tick_resp.json().await.unwrap();
+    assert_eq!(tick_json["fired_run_ids"].as_array().unwrap().len(), 1);
+    let run_id = tick_json["fired_run_ids"][0].as_str().unwrap().to_string();
+
+    // 2. Wait for triage_list gate and inspect GET /api/gates?status=open envelope.
+    let at_triage = wait_for_run_status(
+        &client,
+        &daemon.base_url,
+        &daemon.token,
+        &run_id,
+        "awaiting_decision",
+    )
+    .await;
+    assert_eq!(at_triage["open_gate"]["form"], "triage_list");
+    assert_eq!(
+        at_triage["open_gate"]["choices"],
+        json!(["fix", "push_back", "ignore"])
+    );
+    assert_eq!(at_triage["open_gate"]["items"][0]["id"], "th-1");
+
+    let gates: Vec<Value> = client
+        .get(format!("{}/api/gates?status=open", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(gates.len(), 1);
+    assert_eq!(gates[0]["form"], "triage_list");
+    let triage_gate_id = gates[0]["gate_id"].as_str().unwrap().to_string();
+
+    // 3. Partial / missing triage answer returns 422.
+    let bad_triage = client
+        .post(format!(
+            "{}/api/runs/{run_id}/gates/{triage_gate_id}",
+            daemon.base_url
+        ))
+        .bearer_auth(&daemon.token)
+        .json(&json!({
+            "gate_revision": 1,
+            "action": "approve",
+            "items": []
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_triage.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 4. Stale revision returns 409 with authoritative WorkflowRunDetail including `open_gate`.
+    let stale_triage = client
+        .post(format!(
+            "{}/api/runs/{run_id}/gates/{triage_gate_id}",
+            daemon.base_url
+        ))
+        .bearer_auth(&daemon.token)
+        .json(&json!({
+            "gate_revision": 99,
+            "action": "approve",
+            "items": [{ "id": "th-1", "choice": "fix" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_triage.status(), StatusCode::CONFLICT);
+    let stale_body: Value = stale_triage.json().await.unwrap();
+    assert_eq!(stale_body["run"]["open_gate"]["form"], "triage_list");
+
+    // 5. Valid triage answer advances through fix + draft_replies to edit_text gate.
+    let ok_triage = client
+        .post(format!(
+            "{}/api/runs/{run_id}/gates/{triage_gate_id}",
+            daemon.base_url
+        ))
+        .bearer_auth(&daemon.token)
+        .json(&json!({
+            "gate_revision": 1,
+            "action": "approve",
+            "items": [{ "id": "th-1", "choice": "fix", "note": "Keep existing check too" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_triage.status(), StatusCode::OK);
+
+    // Wait for `approve_replies` (`edit_text`) gate!
+    let at_edit = loop {
+        let cur = wait_for_run_status(
+            &client,
+            &daemon.base_url,
+            &daemon.token,
+            &run_id,
+            "awaiting_decision",
+        )
+        .await;
+        if cur["open_gate"]["form"] == "edit_text" {
+            break cur;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+    assert_eq!(at_edit["open_gate"]["drafts"][0]["id"], "th-1");
+    let edit_gate_id = at_edit["open_gate"]["gate_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 6. Artifact serving: valid artifact returns 200; traversal returns 400.
+    let art_ok = client
+        .get(format!(
+            "{}/api/runs/{run_id}/artifacts/steps/validate/latest/verdicts.json",
+            daemon.base_url
+        ))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(art_ok.status(), StatusCode::OK);
+    assert!(art_ok.text().await.unwrap().contains("Add null guard"));
+
+    let art_traversal = client
+        .get(format!(
+            "{}/api/runs/{run_id}/artifacts/steps%2F..%2F..%2Fdaemon.token",
+            daemon.base_url
+        ))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(art_traversal.status(), StatusCode::BAD_REQUEST);
+    let art_err: Value = art_traversal.json().await.unwrap();
+    assert_eq!(art_err["error"]["code"], "invalid_artifact_path");
+
+    // 7. Submit edited draft -> push_resolve script copies decision.json to ws_dir/pushed.txt -> completed!
+    let ok_edit = client
+        .post(format!(
+            "{}/api/runs/{run_id}/gates/{edit_gate_id}",
+            daemon.base_url
+        ))
+        .bearer_auth(&daemon.token)
+        .json(&json!({
+            "gate_revision": 1,
+            "action": "approve",
+            "drafts": [{ "id": "th-1", "text": "Fixed and verified with unit tests." }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_edit.status(), StatusCode::OK);
+
+    let finished = wait_for_run_status(
+        &client,
+        &daemon.base_url,
+        &daemon.token,
+        &run_id,
+        "completed",
+    )
+    .await;
+    assert_eq!(finished["status"], "completed");
+    let pushed = fs::read_to_string(&push_marker).unwrap();
+    assert!(pushed.contains("Fixed and verified with unit tests."));
+
+    // 8. Verify POST /api/runs/{id}/resume rejects `unknown` runs with 409 until confirm_unknown=true.
+    let ws = daemon
+        .state
+        .db
+        .list_workspaces()
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let sess = daemon
+        .state
+        .db
+        .create_session(
+            Some(&ws.id),
+            cockpit_core::Mode::Work,
+            "Unknown test",
+            Some("stub"),
+            Some("stub-model"),
+        )
+        .unwrap();
+    let unk_def = cockpit_core::WorkflowDefinition::parse_toml(
+        r#"
+id = "side-fx-api"
+title = "Side Effect API"
+
+[[steps]]
+kind = "script"
+id = "push"
+title = "Push"
+command = "exit 0"
+side_effecting = true
+"#,
+    )
+    .unwrap();
+    let def_json = serde_json::to_string(&unk_def).unwrap();
+    let unk_run = daemon
+        .state
+        .db
+        .create_workflow_run(
+            &sess.id,
+            &ws.id,
+            &unk_def.id,
+            &unk_def.title,
+            &def_json,
+            "sha",
+            "Unknown recovery test",
+        )
+        .unwrap();
+    let _unk_step = daemon
+        .state
+        .db
+        .create_workflow_step_run_full(
+            &unk_run.id,
+            &sess.id,
+            0,
+            "push",
+            "Push",
+            "script",
+            1,
+            false,
+            None,
+            "running",
+            Some("exit 0"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        daemon.state.db.recover_interrupted_workflow_runs().unwrap(),
+        1
+    );
+
+    let resume_no_confirm = client
+        .post(format!(
+            "{}/api/runs/{}/resume",
+            daemon.base_url, unk_run.id
+        ))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resume_no_confirm.status(), StatusCode::CONFLICT);
+    let resume_err: Value = resume_no_confirm.json().await.unwrap();
+    assert_eq!(
+        resume_err["error"]["code"],
+        "unknown_step_requires_confirmation"
+    );
+
+    let resume_confirmed = client
+        .post(format!(
+            "{}/api/runs/{}/resume",
+            daemon.base_url, unk_run.id
+        ))
+        .bearer_auth(&daemon.token)
+        .json(&json!({ "confirm_unknown": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resume_confirmed.status(), StatusCode::OK);
+    let unk_done = wait_for_run_status(
+        &client,
+        &daemon.base_url,
+        &daemon.token,
+        &unk_run.id,
+        "completed",
+    )
+    .await;
+    assert_eq!(unk_done["status"], "completed");
+
+    daemon.shutdown().await.unwrap();
 }

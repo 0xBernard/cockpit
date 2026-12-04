@@ -11,10 +11,11 @@ use cockpit_core::{
 use lock::{now_iso_utc, DaemonDiscovery, DaemonLock, DiscoveryGuard};
 use routes::{build_router, DAEMON_VERSION};
 use std::{
+    collections::HashMap,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::{
     net::TcpListener,
@@ -27,6 +28,7 @@ pub const EVENT_CHANNEL_CAPACITY: usize = 512;
 
 pub struct DaemonState {
     pub db: Arc<CockpitDb>,
+    pub data_dir: PathBuf,
     pub config_path: PathBuf,
     pub config: Arc<RwLock<Config>>,
     pub registry: Arc<RwLock<BackendRegistry>>,
@@ -39,8 +41,10 @@ pub struct DaemonState {
 }
 
 impl DaemonState {
+    #[allow(clippy::too_many_arguments)]
     pub fn build(
         db: Arc<CockpitDb>,
+        data_dir: PathBuf,
         config_path: PathBuf,
         config: Config,
         registry: BackendRegistry,
@@ -67,11 +71,13 @@ impl DaemonState {
                 home_dir,
                 workflows_dir,
             )
+            .with_data_dir(data_dir.clone())
             .with_event_sink(sink),
         );
 
         Arc::new(Self {
             db,
+            data_dir,
             config_path,
             config,
             registry,
@@ -101,6 +107,7 @@ pub struct RunningDaemon {
     pub token_source: TokenSource,
     pub state: Arc<DaemonState>,
     join_handle: Option<JoinHandle<Result<(), String>>>,
+    trigger_handle: Option<JoinHandle<()>>,
     _discovery: DiscoveryGuard,
     _lock: DaemonLock,
 }
@@ -149,6 +156,7 @@ impl RunningDaemon {
 
         let state = DaemonState::build(
             db,
+            options.data_dir.clone(),
             options.config_path,
             config,
             registry,
@@ -169,6 +177,7 @@ impl RunningDaemon {
 
         let router = build_router(state.clone());
         let mut shutdown_rx = state.shutdown_tx.subscribe();
+        let trigger_handle = spawn_trigger_scheduler(state.clone(), state.shutdown_tx.subscribe());
 
         let join_handle = tokio::spawn(async move {
             axum::serve(listener, router)
@@ -190,6 +199,7 @@ impl RunningDaemon {
             token_source,
             state,
             join_handle: Some(join_handle),
+            trigger_handle: Some(trigger_handle),
             _discovery: discovery,
             _lock: lock,
         })
@@ -197,6 +207,9 @@ impl RunningDaemon {
 
     pub async fn shutdown(mut self) -> Result<(), String> {
         let _ = self.state.shutdown_tx.send(true);
+        if let Some(th) = self.trigger_handle.take() {
+            let _ = th.await;
+        }
         if let Some(handle) = self.join_handle.take() {
             match handle.await {
                 Ok(res) => res?,
@@ -206,6 +219,45 @@ impl RunningDaemon {
         // `_discovery` and `_lock` drop here, removing `daemon.json` and releasing `cockpitd.lock`.
         Ok(())
     }
+}
+
+fn spawn_trigger_scheduler(
+    state: Arc<DaemonState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last_tick: HashMap<String, Instant> = HashMap::new();
+        let mut interval = tokio::time::interval(Duration::from_secs(15));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        return;
+                    }
+                }
+                _ = interval.tick() => {
+                    if *shutdown_rx.borrow() {
+                        return;
+                    }
+                    let now = Instant::now();
+                    let triggers = state.workflows.list_triggers();
+                    for trig in triggers {
+                        if !trig.trigger.enabled {
+                            continue;
+                        }
+                        let period = Duration::from_secs(trig.trigger.every_minutes.saturating_mul(60));
+                        let prev = last_tick.entry(trig.trigger_id.clone()).or_insert(now);
+                        if now.duration_since(*prev) >= period {
+                            *prev = now;
+                            let _ = state.workflows.tick_trigger(&trig.trigger_id).await;
+                        }
+                    }
+                }
+            }
+        }
+    })
 }
 
 pub fn default_home_dir() -> PathBuf {

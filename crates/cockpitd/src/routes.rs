@@ -1,6 +1,9 @@
 use crate::{
     auth::{require_bearer_auth, AuthToken},
-    webhooks::{open_gate_envelope_from_run, DaemonBroadcastEvent, OpenGateEnvelope},
+    webhooks::{
+        open_gate_envelope_from_record, open_gate_envelope_from_run, DaemonBroadcastEvent,
+        OpenGateEnvelope,
+    },
     DaemonState,
 };
 use axum::{
@@ -18,7 +21,8 @@ use axum::{
 use cockpit_core::{
     config::ProviderConfig,
     store::{MessageRecord, SessionRecord, UsageEventRecord, WorkflowRunRecord, WorkspaceRecord},
-    Attachment, BackendCapabilities, BackendHealth, BackendRegistry, GateDecision, Mode, ModelSpec,
+    workflow::artifacts::{resolve_run_artifact_path, run_dir_for, validate_safe_rel_path},
+    Attachment, BackendCapabilities, BackendHealth, BackendRegistry, GateAnswer, Mode, ModelSpec,
     ProviderQuota, SkillSummary, StartWorkflowRequest, TurnInput, WorkflowError, WorkflowSummary,
 };
 use futures_util::{
@@ -124,15 +128,20 @@ struct StartRunBody {
 #[derive(Clone, Debug, Deserialize)]
 struct GateDecisionBody {
     gate_revision: Option<i64>,
-    action: String,
-    #[serde(default)]
-    note: Option<String>,
+    #[serde(flatten)]
+    answer: GateAnswer,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 struct AbortRunBody {
     #[serde(default)]
     note: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct ResumeRunBody {
+    #[serde(default)]
+    confirm_unknown: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -194,7 +203,30 @@ fn error_response(status: StatusCode, code: &str, message: impl Into<String>) ->
         .into_response()
 }
 
-fn map_workflow_error(err: WorkflowError) -> Response {
+fn to_run_detail(state: &DaemonState, run: WorkflowRunRecord) -> WorkflowRunDetail {
+    let open_gate = if run.status == "awaiting_decision" {
+        run.steps
+            .iter()
+            .rev()
+            .find(|s| s.step_kind == "gate" && s.status == "awaiting_decision")
+            .map(|gate| {
+                let ws_name = state
+                    .db
+                    .get_workspace(&run.workspace_id)
+                    .ok()
+                    .flatten()
+                    .map(|w| w.name)
+                    .unwrap_or_else(|| run.workspace_id.clone());
+                open_gate_envelope_from_run(&run, gate, ws_name)
+            })
+    } else {
+        None
+    };
+
+    WorkflowRunDetail { run, open_gate }
+}
+
+fn map_workflow_error(state: &DaemonState, err: WorkflowError) -> Response {
     match err {
         WorkflowError::NotFound(m) | WorkflowError::SessionNotFound(m) => {
             error_response(StatusCode::NOT_FOUND, "not_found", m)
@@ -215,7 +247,21 @@ fn map_workflow_error(err: WorkflowError) -> Response {
                     "code": "gate_conflict",
                     "message": message,
                 },
-                "run": current_run,
+                "run": to_run_detail(state, *current_run),
+            })),
+        )
+            .into_response(),
+        WorkflowError::UnknownRequiresConfirmation {
+            message,
+            current_run,
+        } => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": {
+                    "code": "unknown_step_requires_confirmation",
+                    "message": message,
+                },
+                "run": to_run_detail(state, *current_run),
             })),
         )
             .into_response(),
@@ -280,10 +326,16 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/skills", get(list_skills))
         .route("/api/runs", get(list_runs).post(start_run))
         .route("/api/runs/{id}", get(get_run))
+        .route(
+            "/api/runs/{id}/artifacts/{*rel_path}",
+            get(get_run_artifact),
+        )
         .route("/api/runs/{id}/gates/{gate_id}", post(decide_gate))
         .route("/api/runs/{id}/abort", post(abort_run))
         .route("/api/runs/{id}/resume", post(resume_run))
         .route("/api/gates", get(list_gates))
+        .route("/api/triggers", get(list_triggers))
+        .route("/api/triggers/{trigger_id}/tick", post(tick_trigger))
         // Workbench parity
         .route("/api/bootstrap", get(get_bootstrap))
         .route("/api/sessions", post(create_session))
@@ -335,6 +387,8 @@ async fn get_capabilities() -> impl IntoResponse {
             "can_answer_gate": true,
             "streaming_sse": true,
             "webhooks": true,
+            "typed_gates": true,
+            "triggers": true,
         }
     }))
 }
@@ -450,6 +504,7 @@ async fn start_run(
         reasoning_effort: body.reasoning_effort,
         check_commands: body.check_commands,
         skip_checks: body.skip_checks,
+        ..Default::default()
     };
 
     match state.workflows.start_run_idempotent(req) {
@@ -459,9 +514,9 @@ async fn start_run(
             } else {
                 StatusCode::CREATED
             };
-            (status, Json(res.run)).into_response()
+            (status, Json(to_run_detail(&state, res.run))).into_response()
         }
-        Err(err) => map_workflow_error(err),
+        Err(err) => map_workflow_error(&state, err),
     }
 }
 
@@ -484,26 +539,86 @@ async fn get_run(State(state): State<Arc<DaemonState>>, Path(id): Path<String>) 
         }
     };
 
-    let open_gate = if run.status == "awaiting_decision" {
-        run.steps
-            .iter()
-            .rev()
-            .find(|s| s.step_kind == "gate" && s.status == "awaiting_decision")
-            .map(|gate| {
-                let ws_name = state
-                    .db
-                    .get_workspace(&run.workspace_id)
-                    .ok()
-                    .flatten()
-                    .map(|w| w.name)
-                    .unwrap_or_else(|| run.workspace_id.clone());
-                open_gate_envelope_from_run(&run, gate, ws_name)
-            })
-    } else {
-        None
+    Json(to_run_detail(&state, run)).into_response()
+}
+
+async fn get_run_artifact(
+    State(state): State<Arc<DaemonState>>,
+    Path((run_id, rel_path)): Path<(String, String)>,
+) -> Response {
+    let clean_rel = rel_path.trim_start_matches('/');
+    if let Err(msg) = validate_safe_rel_path(clean_rel) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_artifact_path", msg);
+    }
+
+    let run = match state.db.get_workflow_run(&run_id) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Workflow run '{run_id}' not found."),
+            )
+        }
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
     };
 
-    Json(WorkflowRunDetail { run, open_gate }).into_response()
+    let run_dir = run
+        .run_dir
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| run_dir_for(state.workflows.data_dir(), &run_id));
+
+    let resolved = match resolve_run_artifact_path(&run_dir, clean_rel) {
+        Ok(p) => p,
+        Err(msg) if msg.contains("outside") => {
+            return error_response(StatusCode::FORBIDDEN, "artifact_path_forbidden", msg);
+        }
+        Err(msg) => {
+            return error_response(StatusCode::NOT_FOUND, "artifact_not_found", msg);
+        }
+    };
+
+    let bytes = match tokio::fs::read(&resolved).await {
+        Ok(b) => b,
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "artifact_read_error",
+                format!("Failed to read artifact '{clean_rel}': {e}"),
+            );
+        }
+    };
+
+    let content_type = match resolved
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("json") => "application/json",
+        Some("md") | Some("markdown") => "text/markdown; charset=utf-8",
+        Some("txt") | Some("log") => "text/plain; charset=utf-8",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("pdf") => "application/pdf",
+        _ => "application/octet-stream",
+    };
+
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, content_type)],
+        bytes,
+    )
+        .into_response()
 }
 
 async fn list_gates(
@@ -544,27 +659,7 @@ async fn list_gates(
                 continue;
             }
         }
-        envelopes.push(OpenGateEnvelope {
-            gate_id: rec.gate_id.clone(),
-            gate_revision: rec.gate_revision,
-            run_id: rec.run_id.clone(),
-            workflow: crate::webhooks::GateWorkflowRef {
-                id: rec.workflow_id,
-                title: rec.workflow_title,
-            },
-            workspace: crate::webhooks::GateWorkspaceRef {
-                id: rec.workspace_id,
-                name: rec.workspace_name,
-            },
-            form: "approve".into(),
-            title: rec.step_title.clone(),
-            summary: rec.check_output.unwrap_or(rec.step_title),
-            is_escalation: rec.is_escalation,
-            answer: crate::webhooks::GateAnswerTarget {
-                method: "POST".into(),
-                path: format!("/api/runs/{}/gates/{}", rec.run_id, rec.gate_id),
-            },
-        });
+        envelopes.push(open_gate_envelope_from_record(&rec));
     }
 
     Json(envelopes).into_response()
@@ -583,29 +678,12 @@ async fn decide_gate(
         );
     };
 
-    let decision = match body.action.trim().to_ascii_lowercase().as_str() {
-        "approve" => GateDecision::Approve { note: body.note },
-        "revise" => GateDecision::Revise {
-            note: body.note.unwrap_or_default(),
-        },
-        "abort" => GateDecision::Abort { note: body.note },
-        other => {
-            return error_response(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "invalid_gate_answer",
-                format!(
-                    "Unsupported gate action '{other}'; expected 'approve', 'revise', or 'abort'."
-                ),
-            );
-        }
-    };
-
     match state
         .workflows
-        .decide_gate_checked(&run_id, &gate_id, expected_revision, decision)
+        .decide_gate_with_answer(&run_id, &gate_id, expected_revision, body.answer)
     {
-        Ok(run) => (StatusCode::OK, Json(run)).into_response(),
-        Err(err) => map_workflow_error(err),
+        Ok(run) => (StatusCode::OK, Json(to_run_detail(&state, run))).into_response(),
+        Err(err) => map_workflow_error(&state, err),
     }
 }
 
@@ -630,15 +708,48 @@ async fn abort_run(
     };
 
     match state.workflows.abort_run(&run_id, note.as_deref()) {
-        Ok(run) => (StatusCode::OK, Json(run)).into_response(),
-        Err(err) => map_workflow_error(err),
+        Ok(run) => (StatusCode::OK, Json(to_run_detail(&state, run))).into_response(),
+        Err(err) => map_workflow_error(&state, err),
     }
 }
 
-async fn resume_run(State(state): State<Arc<DaemonState>>, Path(run_id): Path<String>) -> Response {
-    match state.workflows.resume_interrupted_run(&run_id) {
-        Ok(run) => (StatusCode::OK, Json(run)).into_response(),
-        Err(err) => map_workflow_error(err),
+async fn resume_run(
+    State(state): State<Arc<DaemonState>>,
+    Path(run_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let confirm_unknown = if body.is_empty() {
+        false
+    } else {
+        match serde_json::from_slice::<ResumeRunBody>(&body) {
+            Ok(parsed) => parsed.confirm_unknown,
+            Err(e) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_json",
+                    format!("Invalid resume payload: {e}"),
+                )
+            }
+        }
+    };
+
+    match state.workflows.resume_run(&run_id, confirm_unknown) {
+        Ok(run) => (StatusCode::OK, Json(to_run_detail(&state, run))).into_response(),
+        Err(err) => map_workflow_error(&state, err),
+    }
+}
+
+async fn list_triggers(State(state): State<Arc<DaemonState>>) -> impl IntoResponse {
+    Json(state.workflows.list_trigger_summaries())
+}
+
+async fn tick_trigger(
+    State(state): State<Arc<DaemonState>>,
+    Path(trigger_id): Path<String>,
+) -> Response {
+    match state.workflows.tick_trigger(&trigger_id).await {
+        Ok(outcome) => (StatusCode::OK, Json(outcome)).into_response(),
+        Err(err) => map_workflow_error(&state, err),
     }
 }
 
