@@ -51,6 +51,7 @@ pub struct OpenGateEnvelope {
     pub title: String,
     pub summary: String,
     pub is_escalation: bool,
+    pub can_revise: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<GateLink>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -147,6 +148,7 @@ pub fn open_gate_envelope_from_run(
         title: gate.step_title.clone(),
         summary,
         is_escalation: gate.is_escalation,
+        can_revise: gate.revise_to_step_id.is_some(),
         links: payload.links,
         images: payload.images,
         options: payload.options,
@@ -196,6 +198,7 @@ pub fn open_gate_envelope_from_record(rec: &OpenGateRecord) -> OpenGateEnvelope 
         title: rec.step_title.clone(),
         summary,
         is_escalation: rec.is_escalation,
+        can_revise: rec.revise_to_step_id.is_some(),
         links: payload.links,
         images: payload.images,
         options: payload.options,
