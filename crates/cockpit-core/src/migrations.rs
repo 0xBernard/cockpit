@@ -4,21 +4,44 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (1, include_str!("../migrations/001_initial.sql")),
     (2, include_str!("../migrations/002_workflows.sql")),
     (3, include_str!("../migrations/003_daemon_gates.sql")),
+    (4, include_str!("../migrations/004_workflow_primitives.sql")),
 ];
 
-/// Applies each version atomically. Application storage location is owned by Tauri.
+/// Applies each version atomically. Application storage location is owned by Tauri / cockpitd.
 pub fn migrate(connection: &mut Connection) -> Result<()> {
-    connection.pragma_update(None, "foreign_keys", true)?;
     connection.pragma_update(None, "journal_mode", "WAL")?;
     let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version > MIGRATIONS.last().map_or(0, |(version, _)| *version) {
-        return Err(rusqlite::Error::InvalidParameterName(format!("unsupported database version {version}")));
+    let latest = MIGRATIONS.last().map_or(0, |(v, _)| *v);
+    if version > latest {
+        return Err(rusqlite::Error::InvalidParameterName(format!(
+            "unsupported database version {version}"
+        )));
     }
-    for &(next_version, sql) in MIGRATIONS.iter().filter(|(next, _)| *next > version) {
-        let transaction = connection.transaction()?;
-        transaction.execute_batch(sql)?;
-        transaction.pragma_update(None, "user_version", next_version)?;
-        transaction.commit()?;
+    if version < latest {
+        // Temporarily disable FK enforcement outside the transaction so table-rebuild migrations
+        // (e.g. widening CHECK constraints in 004) follow SQLite's documented rebuild procedure,
+        // then re-enable and run `PRAGMA foreign_key_check` immediately after.
+        connection.pragma_update(None, "foreign_keys", false)?;
+        let apply_result: Result<()> = (|| {
+            for &(next_version, sql) in MIGRATIONS.iter().filter(|(next, _)| *next > version) {
+                let transaction = connection.transaction()?;
+                transaction.execute_batch(sql)?;
+                transaction.pragma_update(None, "user_version", next_version)?;
+                transaction.commit()?;
+            }
+            Ok(())
+        })();
+        connection.pragma_update(None, "foreign_keys", true)?;
+        apply_result?;
+        let mut fk_stmt = connection.prepare("PRAGMA foreign_key_check")?;
+        let has_fk_violation = fk_stmt.exists([])?;
+        if has_fk_violation {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "foreign key check failed after migration".into(),
+            ));
+        }
+    } else {
+        connection.pragma_update(None, "foreign_keys", true)?;
     }
     Ok(())
 }
@@ -31,12 +54,25 @@ mod tests {
         let mut db = Connection::open_in_memory().unwrap();
         migrate(&mut db).unwrap();
         migrate(&mut db).unwrap();
-        assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0)).unwrap(), 3);
-        assert_eq!(db.pragma_query_value(None, "foreign_keys", |r| r.get::<_, i32>(0)).unwrap(), 1);
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
+                .unwrap(),
+            4
+        );
+        assert_eq!(
+            db.pragma_query_value(None, "foreign_keys", |r| r.get::<_, i32>(0))
+                .unwrap(),
+            1
+        );
         db.execute_batch("INSERT INTO sessions VALUES ('s',NULL,'chat','Title','agy','model','idle','now','now');
             INSERT INTO usage_events(id,session_id,provider_id,model_id,role_kind,mode,usage_source,created_at)
             VALUES('u','s','agy','model','driver','chat','unavailable','now');").unwrap();
-        assert_eq!(db.query_row("SELECT input_tokens FROM usage_events", [], |r| r.get::<_, Option<u64>>(0)).unwrap(), None);
+        assert_eq!(
+            db.query_row("SELECT input_tokens FROM usage_events", [], |r| r
+                .get::<_, Option<u64>>(0))
+                .unwrap(),
+            None
+        );
         assert!(db.execute("INSERT INTO messages(id,session_id,seq,role,content_md,created_at) VALUES ('m','missing',1,'user','x','now')", []).is_err());
     }
     #[test]
@@ -47,9 +83,18 @@ mod tests {
             INSERT INTO session_bindings VALUES ('a','s','agy','agy_cli','model','remote',0,NULL,'now','now',NULL);").unwrap();
         let insert = "INSERT INTO session_bindings VALUES ('b','s','agy','agy_cli','model','remote2',0,NULL,'now','now',NULL)";
         assert!(db.execute(insert, []).is_err());
-        db.execute("UPDATE session_bindings SET invalidated_at='later' WHERE id='a'", []).unwrap();
+        db.execute(
+            "UPDATE session_bindings SET invalidated_at='later' WHERE id='a'",
+            [],
+        )
+        .unwrap();
         db.execute(insert, []).unwrap();
-        assert_eq!(db.query_row("SELECT COUNT(*) FROM session_bindings", [], |r| r.get::<_, i32>(0)).unwrap(), 2);
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM session_bindings", [], |r| r
+                .get::<_, i32>(0))
+                .unwrap(),
+            2
+        );
     }
 
     #[test]
@@ -71,7 +116,7 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
                 .unwrap(),
-            3
+            4
         );
         let rev: i64 = db
             .query_row(
@@ -81,5 +126,77 @@ mod tests {
             )
             .unwrap();
         assert_eq!(rev, 1);
+
+        // Verify widened CHECK constraints accept `unknown` status and `script`/`count` kinds.
+        db.execute(
+            "INSERT INTO workflow_step_runs (
+                id, run_id, session_id, step_idx, step_id, step_title, step_kind,
+                attempt, is_escalation, status, started_at, side_effecting
+             ) VALUES ('st2','r','s',1,'push','Push','script',1,0,'unknown','now',1)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO trigger_states (trigger_id, dedupe_key, watermark_json, last_checked_at, last_run_id)
+             VALUES ('wf','pr:1','{\"c\":1}','now','r')",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn upgrades_v3_database_to_v4_preserving_runs_and_enforcing_trigger_dedupe() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.pragma_update(None, "foreign_keys", true).unwrap();
+        db.execute_batch(MIGRATIONS[0].1).unwrap();
+        db.execute_batch(MIGRATIONS[1].1).unwrap();
+        db.execute_batch(MIGRATIONS[2].1).unwrap();
+        db.pragma_update(None, "user_version", 3).unwrap();
+        db.execute_batch(
+            "INSERT INTO workspaces VALUES ('w','demo','/tmp/demo',NULL,'codex','m','now','now');
+             INSERT INTO sessions VALUES ('s1','w','work','T1','codex','m','idle','now','now');
+             INSERT INTO sessions VALUES ('s2','w','work','T2','codex','m','idle','now','now');
+             INSERT INTO workflow_runs VALUES ('r1','s1','w','wf','WF','{}','sha','goal','plan','completed',1,'now','now','now','idem-1','high');
+             INSERT INTO workflow_step_runs VALUES ('st1','r1','s1',0,'p','Plan','skill',1,0,NULL,'completed',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,'now','now',2);",
+        )
+        .unwrap();
+
+        migrate(&mut db).unwrap();
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
+                .unwrap(),
+            4
+        );
+
+        let (idem, effort): (Option<String>, Option<String>) = db
+            .query_row(
+                "SELECT idempotency_key, reasoning_effort FROM workflow_runs WHERE id = 'r1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(idem.as_deref(), Some("idem-1"));
+        assert_eq!(effort.as_deref(), Some("high"));
+
+        // Active trigger dedupe index blocks a second active run for the same (workflow_id, trigger_dedupe_key).
+        db.execute(
+            "INSERT INTO workflow_runs (
+                id, session_id, workspace_id, workflow_id, workflow_title,
+                definition_json, definition_sha256, user_goal, status, current_step_idx,
+                created_at, updated_at, trigger_dedupe_key
+             ) VALUES ('r2','s1','w','wf','WF','{}','sha','g','unknown',0,'now','now','pr:99')",
+            [],
+        )
+        .unwrap();
+        assert!(db
+            .execute(
+                "INSERT INTO workflow_runs (
+                    id, session_id, workspace_id, workflow_id, workflow_title,
+                    definition_json, definition_sha256, user_goal, status, current_step_idx,
+                    created_at, updated_at, trigger_dedupe_key
+                 ) VALUES ('r3','s2','w','wf','WF','{}','sha','g','running',0,'now','now','pr:99')",
+                [],
+            )
+            .is_err());
     }
 }

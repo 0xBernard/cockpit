@@ -1,21 +1,36 @@
 use super::{
+    artifacts::{
+        evaluate_count_step, extract_and_validate_output, promote_attempt_to_latest, run_dir_for,
+        step_attempt_dir, step_latest_dir, validate_artifact_file, validate_safe_rel_path,
+        verify_required_artifacts, write_file_atomic,
+    },
     checks::{
         detect_workspace_check_command, run_shell_check, truncate_utf8_prefix, wait_cancelled,
     },
+    gates::{
+        build_auto_skip_answer, build_count_escalation_payload, build_gate_payload,
+        should_skip_gate, validate_gate_answer, write_decision_json, GateAnswer, GatePayload,
+    },
     prompt::build_skill_turn_input,
-    schema::{load_workflows, WorkflowDefinition, WorkflowStepDef, WorkflowSummary},
+    schema::{
+        load_triggers, load_workflows, GateForm, ResolvedTriggerDef, WorkflowDefinition,
+        WorkflowStepDef, WorkflowSummary,
+    },
     skills::{discover_skills, resolve_skill_markdown, SkillSummary},
-    GateDecision, NoopEventSink, StartRunResult, StartWorkflowRequest, StepFeedback,
-    WorkflowError, WorkflowEvent, WorkflowEventSink,
+    triggers::{
+        build_trigger_summaries, evaluate_trigger_tick, TriggerSummary, TriggerTickOutcome,
+    },
+    GateDecision, NoopEventSink, StartRunResult, StartWorkflowRequest, StepFeedback, WorkflowError,
+    WorkflowEvent, WorkflowEventSink,
 };
 use crate::{
     config::{Config, ProviderConfig},
-    store::{now_iso, sha256_hex, WorkflowRunRecord},
+    store::{new_id, now_iso, sha256_hex, WorkflowRunRecord},
     BackendRegistry, CockpitDb, Mode, SandboxPolicy, TurnEvent, TurnEventEnvelope, TurnExecutor,
     TurnFinalStatus,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
     time::Duration,
@@ -55,6 +70,7 @@ pub struct PipelineRunner {
     config: Arc<RwLock<Config>>,
     registry: Arc<RwLock<BackendRegistry>>,
     home_dir: PathBuf,
+    data_dir: PathBuf,
     workflows_dir: Option<PathBuf>,
     sink: Arc<dyn WorkflowEventSink>,
     active_runs: Arc<Mutex<HashMap<String, ActiveRunEntry>>>,
@@ -69,21 +85,32 @@ impl PipelineRunner {
         home_dir: PathBuf,
         workflows_dir: Option<PathBuf>,
     ) -> Self {
+        let default_data = home_dir.join("data");
         Self {
             db,
             turns,
             config,
             registry,
             home_dir,
+            data_dir: default_data,
             workflows_dir,
             sink: Arc::new(NoopEventSink),
             active_runs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
+    pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
+        self.data_dir = data_dir;
+        self
+    }
+
     pub fn with_event_sink(mut self, sink: Arc<dyn WorkflowEventSink>) -> Self {
         self.sink = sink;
         self
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
     }
 
     pub fn list_available(&self) -> Vec<WorkflowSummary> {
@@ -103,6 +130,27 @@ impl PipelineRunner {
             .into_iter()
             .find(|(def, _)| def.id == workflow_id)
             .map(|(def, _)| def)
+    }
+
+    pub fn list_triggers(&self) -> Vec<ResolvedTriggerDef> {
+        load_triggers(self.workflows_dir.as_deref())
+    }
+
+    pub fn list_trigger_summaries(&self) -> Vec<TriggerSummary> {
+        let defs = self.list_triggers();
+        build_trigger_summaries(&self.db, &defs)
+    }
+
+    pub async fn tick_trigger(
+        &self,
+        trigger_id: &str,
+    ) -> Result<TriggerTickOutcome, WorkflowError> {
+        let def = self
+            .list_triggers()
+            .into_iter()
+            .find(|t| t.trigger_id == trigger_id)
+            .ok_or_else(|| WorkflowError::NotFound(format!("Trigger '{trigger_id}' not found.")))?;
+        Ok(evaluate_trigger_tick(&self.db, self, &self.data_dir, &def).await)
     }
 
     pub fn start_run(&self, req: StartWorkflowRequest) -> Result<WorkflowRunRecord, WorkflowError> {
@@ -165,6 +213,18 @@ impl PipelineRunner {
             .map(String::from);
         let clean_effort = req
             .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let clean_dedupe = req
+            .trigger_dedupe_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let clean_trigger_payload = req
+            .trigger_payload_json
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -307,9 +367,7 @@ impl PipelineRunner {
                     skill.as_deref(),
                     prompt,
                 )
-                .map_err(|msg| {
-                    WorkflowError::InvalidDefinition(format!("Step '{id}': {msg}"))
-                })?;
+                .map_err(|msg| WorkflowError::InvalidDefinition(format!("Step '{id}': {msg}")))?;
             }
         }
 
@@ -366,9 +424,20 @@ impl PipelineRunner {
             .map_err(|e| WorkflowError::InvalidDefinition(e.to_string()))?;
         let def_sha = sha256_hex(def_json.as_bytes());
 
+        let run_id = new_id();
+        let run_dir = run_dir_for(&self.data_dir, &run_id);
+        std::fs::create_dir_all(run_dir.join("steps"))
+            .map_err(|e| WorkflowError::Storage(format!("Failed to create run_dir: {e}")))?;
+        if let Some(ref payload_json) = clean_trigger_payload {
+            write_file_atomic(&run_dir.join("trigger.json"), payload_json.as_bytes())
+                .map_err(WorkflowError::Storage)?;
+        }
+        let run_dir_str = run_dir.display().to_string();
+
         let run = self
             .db
-            .create_workflow_run_full(
+            .create_workflow_run_with_meta(
+                Some(&run_id),
                 &session_id,
                 &workspace_id,
                 &def.id,
@@ -379,12 +448,14 @@ impl PipelineRunner {
                 clean_plan.as_deref(),
                 clean_idempotency.as_deref(),
                 clean_effort.as_deref(),
+                Some(&run_dir_str),
+                clean_dedupe.as_deref(),
+                clean_trigger_payload.as_deref(),
             )
             .map_err(|e| WorkflowError::Storage(e.to_string()))?;
 
-        self.sink.on_workflow_event(WorkflowEvent::RunUpdated {
-            run: run.clone(),
-        });
+        self.sink
+            .on_workflow_event(WorkflowEvent::RunUpdated { run: run.clone() });
 
         self.spawn_driver(
             run.clone(),
@@ -407,7 +478,7 @@ impl PipelineRunner {
         run_id: &str,
         decision: GateDecision,
     ) -> Result<WorkflowRunRecord, WorkflowError> {
-        self.decide_gate_inner(run_id, None, None, decision)
+        self.decide_gate_inner(run_id, None, None, GateAnswer::from(decision))
     }
 
     pub fn decide_gate_checked(
@@ -417,7 +488,22 @@ impl PipelineRunner {
         expected_revision: i64,
         decision: GateDecision,
     ) -> Result<WorkflowRunRecord, WorkflowError> {
-        self.decide_gate_inner(run_id, Some(gate_id), Some(expected_revision), decision)
+        self.decide_gate_inner(
+            run_id,
+            Some(gate_id),
+            Some(expected_revision),
+            GateAnswer::from(decision),
+        )
+    }
+
+    pub fn decide_gate_with_answer(
+        &self,
+        run_id: &str,
+        gate_id: &str,
+        expected_revision: i64,
+        answer: GateAnswer,
+    ) -> Result<WorkflowRunRecord, WorkflowError> {
+        self.decide_gate_inner(run_id, Some(gate_id), Some(expected_revision), answer)
     }
 
     fn decide_gate_inner(
@@ -425,7 +511,7 @@ impl PipelineRunner {
         run_id: &str,
         expected_gate_id: Option<&str>,
         expected_revision: Option<i64>,
-        decision: GateDecision,
+        answer: GateAnswer,
     ) -> Result<WorkflowRunRecord, WorkflowError> {
         let run = self
             .db
@@ -486,6 +572,21 @@ impl PipelineRunner {
             }
         }
 
+        let gate_form = GateForm::from_str_lossy(gate_step.gate_form.as_deref());
+        let gate_payload: GatePayload = gate_step
+            .gate_payload_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+
+        validate_gate_answer(
+            gate_form,
+            &gate_payload,
+            gate_step.revise_to_step_id.is_some(),
+            &answer,
+        )
+        .map_err(WorkflowError::InvalidGateAnswer)?;
+
         let session_meta = self
             .db
             .get_session_meta(&run.session_id)
@@ -514,11 +615,19 @@ impl PipelineRunner {
                 .and_then(|p| p.default_effort.clone())
         });
 
-        match decision {
-            GateDecision::Abort { note } => {
+        let answer_json = serde_json::to_string(&answer).ok();
+        let run_dir = run
+            .run_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| run_dir_for(&self.data_dir, &run.id));
+
+        let action = answer.action.trim().to_ascii_lowercase();
+        match action.as_str() {
+            "abort" => {
                 let applied = self
                     .db
-                    .resolve_workflow_gate_checked(
+                    .resolve_workflow_gate_with_answer(
                         &run.id,
                         &gate_step.id,
                         expected_revision,
@@ -526,7 +635,8 @@ impl PipelineRunner {
                         run.current_step_idx,
                         "aborted",
                         "aborted",
-                        note.as_deref(),
+                        answer.note.as_deref(),
+                        answer_json.as_deref(),
                         None,
                     )
                     .map_err(|e| WorkflowError::Storage(e.to_string()))?;
@@ -541,6 +651,8 @@ impl PipelineRunner {
                         current_run: Box::new(latest),
                     });
                 }
+                let _ =
+                    write_decision_json(&run_dir, &gate_step.step_id, gate_form, &answer, false);
                 let updated = self
                     .db
                     .get_workflow_run(&run.id)
@@ -551,22 +663,19 @@ impl PipelineRunner {
                 });
                 Ok(updated)
             }
-            GateDecision::Revise { note } => {
-                let clean_note = note.trim().to_string();
-                if clean_note.is_empty() {
-                    return Err(WorkflowError::InvalidGateAnswer(
-                        "Revision note must not be empty.".into(),
-                    ));
-                }
-                let target_id = gate_step
-                    .revise_to_step_id
+            "revise" => {
+                let clean_note = answer
+                    .note
                     .as_deref()
-                    .ok_or_else(|| {
-                        WorkflowError::InvalidDefinition(format!(
-                            "Gate '{}' has no revise_to target.",
-                            gate_step.step_id
-                        ))
-                    })?;
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let target_id = gate_step.revise_to_step_id.as_deref().ok_or_else(|| {
+                    WorkflowError::InvalidGateAnswer(format!(
+                        "Gate '{}' has no revise_to target.",
+                        gate_step.step_id
+                    ))
+                })?;
                 let target_idx = def
                     .steps
                     .iter()
@@ -579,7 +688,7 @@ impl PipelineRunner {
 
                 let applied = self
                     .db
-                    .resolve_workflow_gate_checked(
+                    .resolve_workflow_gate_with_answer(
                         &run.id,
                         &gate_step.id,
                         expected_revision,
@@ -588,6 +697,7 @@ impl PipelineRunner {
                         "completed",
                         "revise",
                         Some(&clean_note),
+                        answer_json.as_deref(),
                         None,
                     )
                     .map_err(|e| WorkflowError::Storage(e.to_string()))?;
@@ -602,6 +712,8 @@ impl PipelineRunner {
                         current_run: Box::new(latest),
                     });
                 }
+                let _ =
+                    write_decision_json(&run_dir, &gate_step.step_id, gate_form, &answer, false);
 
                 let updated = self
                     .db
@@ -627,8 +739,9 @@ impl PipelineRunner {
                 )?;
                 Ok(updated)
             }
-            GateDecision::Approve { note } => {
-                let clean_note = note
+            "approve" => {
+                let clean_note = answer
+                    .note
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -642,7 +755,7 @@ impl PipelineRunner {
 
                 let applied = self
                     .db
-                    .resolve_workflow_gate_checked(
+                    .resolve_workflow_gate_with_answer(
                         &run.id,
                         &gate_step.id,
                         expected_revision,
@@ -651,6 +764,7 @@ impl PipelineRunner {
                         "completed",
                         "approved",
                         clean_note.as_deref(),
+                        answer_json.as_deref(),
                         captured_plan.as_deref(),
                     )
                     .map_err(|e| WorkflowError::Storage(e.to_string()))?;
@@ -665,6 +779,8 @@ impl PipelineRunner {
                         current_run: Box::new(latest),
                     });
                 }
+                let _ =
+                    write_decision_json(&run_dir, &gate_step.step_id, gate_form, &answer, false);
 
                 let updated = self
                     .db
@@ -697,27 +813,51 @@ impl PipelineRunner {
 
                 Ok(updated)
             }
+            other => Err(WorkflowError::InvalidGateAnswer(format!(
+                "Unsupported gate action '{other}'."
+            ))),
         }
     }
 
     pub fn resume_interrupted_run(&self, run_id: &str) -> Result<WorkflowRunRecord, WorkflowError> {
+        self.resume_run(run_id, false)
+    }
+
+    /// Resumes an `interrupted` run, or an `unknown` run only when `confirm_unknown` is `true`.
+    pub fn resume_run(
+        &self,
+        run_id: &str,
+        confirm_unknown: bool,
+    ) -> Result<WorkflowRunRecord, WorkflowError> {
         let run = self
             .db
             .get_workflow_run(run_id)
             .map_err(|e| WorkflowError::Storage(e.to_string()))?
             .ok_or_else(|| WorkflowError::NotFound(format!("Workflow run '{run_id}' not found")))?;
 
-        if run.status != "interrupted" {
-            return Err(WorkflowError::InvalidState(format!(
-                "Workflow run '{run_id}' is '{}', not interrupted.",
-                run.status
-            )));
+        match run.status.as_str() {
+            "interrupted" => {}
+            "unknown" => {
+                if !confirm_unknown {
+                    return Err(WorkflowError::UnknownRequiresConfirmation {
+                        message: format!(
+                            "Workflow run '{run_id}' was interrupted during a side-effecting step and is in 'unknown' state. Reconcile external state and resend with confirm_unknown=true to resume."
+                        ),
+                        current_run: Box::new(run),
+                    });
+                }
+            }
+            other => {
+                return Err(WorkflowError::InvalidState(format!(
+                    "Workflow run '{run_id}' is '{other}', not interrupted or unknown."
+                )));
+            }
         }
 
         if self.turns.active_turn_id(&run.session_id).is_some()
             || self
                 .db
-                .has_blocking_workflow_run(&run.session_id)
+                .has_blocking_workflow_run_excluding(&run.session_id, &run.id)
                 .map_err(|e| WorkflowError::Storage(e.to_string()))?
         {
             return Err(WorkflowError::SessionBusy(format!(
@@ -854,16 +994,11 @@ impl PipelineRunner {
             return Ok(None);
         }
 
-        let Some(latest_plan_step) = run
-            .steps
-            .iter()
-            .rev()
-            .find(|sr| {
-                sr.status == "completed"
-                    && plan_step_ids.contains(sr.step_id.as_str())
-                    && sr.assistant_message_id.is_some()
-            })
-        else {
+        let Some(latest_plan_step) = run.steps.iter().rev().find(|sr| {
+            sr.status == "completed"
+                && plan_step_ids.contains(sr.step_id.as_str())
+                && sr.assistant_message_id.is_some()
+        }) else {
             return Ok(None);
         };
 
@@ -948,12 +1083,20 @@ impl PipelineRunner {
         let config = self.config.clone();
         let registry = self.registry.clone();
         let home_dir = self.home_dir.clone();
+        let data_dir = self.data_dir.clone();
         let sink = self.sink.clone();
 
         tokio::spawn(async move {
             let _guard = guard;
             let run_id = initial_run.id.clone();
             let session_id = initial_run.session_id.clone();
+            let run_dir = initial_run
+                .run_dir
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| run_dir_for(&data_dir, &run_id));
+            let _ = std::fs::create_dir_all(run_dir.join("steps"));
+
             let mut step_idx = initial_run.current_step_idx;
             let mut pending_feedback = initial_feedback;
 
@@ -972,11 +1115,91 @@ impl PipelineRunner {
                     WorkflowStepDef::Gate {
                         id,
                         title,
+                        description,
+                        form,
+                        items_from,
+                        choices,
                         revise_to,
-                        ..
+                        skip_when,
                     } => {
                         let attempt = db.count_step_attempts(&run_id, id).unwrap_or(0) + 1;
-                        let Ok(gate_rec) = db.create_workflow_step_run(
+                        let payload = match build_gate_payload(
+                            &run_id,
+                            Some(&run_dir),
+                            title,
+                            *form,
+                            items_from.as_deref(),
+                            choices,
+                            description.as_deref(),
+                        ) {
+                            Ok(p) => p,
+                            Err(err) => {
+                                park_escalation_gate(
+                                    &db,
+                                    &sink,
+                                    &run_id,
+                                    &session_id,
+                                    step_idx,
+                                    &format!("{id}_payload_escalation"),
+                                    &format!("Escalation: {title} payload invalid"),
+                                    attempt,
+                                    revise_to.as_deref(),
+                                    GateForm::Approve,
+                                    None,
+                                    None,
+                                    None,
+                                    Some(&err),
+                                );
+                                return;
+                            }
+                        };
+
+                        let payload_json = serde_json::to_string(&payload).ok();
+                        let latest_dir = step_latest_dir(&run_dir, id);
+                        let latest_dir_str = latest_dir.display().to_string();
+
+                        // Evaluate optional `skip_when` condition.
+                        if skip_when
+                            .as_ref()
+                            .is_some_and(|cond| should_skip_gate(Some(&run_dir), cond))
+                        {
+                            let auto_answer = build_auto_skip_answer(*form, &payload);
+                            let answer_json = serde_json::to_string(&auto_answer).ok();
+                            let _ = write_decision_json(&run_dir, id, *form, &auto_answer, true);
+                            let Ok(gate_rec) = db.create_workflow_step_run_full(
+                                &run_id,
+                                &session_id,
+                                step_idx,
+                                id,
+                                title,
+                                "gate",
+                                attempt,
+                                false,
+                                revise_to.as_deref(),
+                                "skipped",
+                                None,
+                                None,
+                                None,
+                                Some(form.as_str()),
+                                payload_json.as_deref(),
+                                Some(&latest_dir_str),
+                                false,
+                            ) else {
+                                return;
+                            };
+                            let _ = db.finish_skipped_gate(
+                                &gate_rec.id,
+                                auto_answer.note.as_deref(),
+                                answer_json.as_deref(),
+                            );
+                            if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
+                                sink.on_workflow_event(WorkflowEvent::RunUpdated { run: r });
+                            }
+                            step_idx += 1;
+                            continue;
+                        }
+
+                        let Ok(gate_rec) = db.create_workflow_step_run_full(
                             &run_id,
                             &session_id,
                             step_idx,
@@ -985,11 +1208,15 @@ impl PipelineRunner {
                             "gate",
                             attempt,
                             false,
-                            Some(revise_to.as_str()),
+                            revise_to.as_deref(),
                             "awaiting_decision",
                             None,
                             None,
                             None,
+                            Some(form.as_str()),
+                            payload_json.as_deref(),
+                            Some(&latest_dir_str),
+                            false,
                         ) else {
                             return;
                         };
@@ -1023,8 +1250,17 @@ impl PipelineRunner {
                         model,
                         verify: _,
                         network,
+                        inputs,
+                        output,
+                        required_artifacts,
+                        timeout_secs,
+                        side_effecting,
                     } => {
                         let attempt = db.count_step_attempts(&run_id, id).unwrap_or(0) + 1;
+                        let attempt_dir = step_attempt_dir(&run_dir, id, attempt);
+                        let _ = std::fs::create_dir_all(&attempt_dir);
+                        let attempt_dir_str = attempt_dir.display().to_string();
+
                         let eff_provider = provider
                             .as_deref()
                             .filter(|s| !s.trim().is_empty())
@@ -1047,9 +1283,9 @@ impl PipelineRunner {
                                         .as_ref()
                                         .map(|p| p.transport.clone())
                                         .unwrap_or_else(|| eff_provider.clone());
-                                    let effort = default_effort.clone().or_else(|| {
-                                        pcfg.and_then(|p| p.default_effort)
-                                    });
+                                    let effort = default_effort
+                                        .clone()
+                                        .or_else(|| pcfg.and_then(|p| p.default_effort));
                                     (backend, transport, effort)
                                 })
                             }
@@ -1073,7 +1309,7 @@ impl PipelineRunner {
                             return;
                         };
 
-                        let Ok(mut step_rec) = db.create_workflow_step_run(
+                        let Ok(mut step_rec) = db.create_workflow_step_run_full(
                             &run_id,
                             &session_id,
                             step_idx,
@@ -1087,18 +1323,24 @@ impl PipelineRunner {
                             None,
                             None,
                             None,
+                            None,
+                            None,
+                            Some(&attempt_dir_str),
+                            *side_effecting,
                         ) else {
                             return;
                         };
 
                         let feedback = std::mem::replace(&mut pending_feedback, StepFeedback::None);
                         let skill_dirs = config.read().unwrap().skill_dirs.clone();
-                        let mut turn_input = build_skill_turn_input(
+                        let mut turn_input = match build_skill_turn_input(
                             &db,
                             &home_dir,
                             &workspace_root,
                             &skill_dirs,
                             &current_run,
+                            Some(&run_dir),
+                            Some(&attempt_dir),
                             &def,
                             id,
                             title,
@@ -1108,6 +1350,9 @@ impl PipelineRunner {
                             *fresh_context,
                             *captures_plan,
                             *include_diff,
+                            inputs,
+                            output.as_ref(),
+                            required_artifacts,
                             attempt,
                             &eff_provider,
                             &transport_kind,
@@ -1115,7 +1360,35 @@ impl PipelineRunner {
                             effort,
                             &feedback,
                         )
-                        .await;
+                        .await
+                        {
+                            Ok(ti) => ti,
+                            Err(err) => {
+                                let _ = db.finish_workflow_step_check(
+                                    &step_rec.id,
+                                    "failed",
+                                    None,
+                                    &err,
+                                );
+                                park_escalation_gate(
+                                    &db,
+                                    &sink,
+                                    &run_id,
+                                    &session_id,
+                                    step_idx,
+                                    &format!("{id}_input_escalation"),
+                                    &format!("Escalation: {title} input missing"),
+                                    attempt,
+                                    Some(id.as_str()),
+                                    GateForm::Approve,
+                                    None,
+                                    None,
+                                    None,
+                                    Some(&err),
+                                );
+                                return;
+                            }
+                        };
                         turn_input.network_access =
                             *network && *sandbox == SandboxPolicy::WorkspaceWrite;
 
@@ -1181,23 +1454,80 @@ impl PipelineRunner {
                             }
                         });
 
-                        let outcome = tokio::select! {
-                            res = &mut started.completion => res.ok(),
+                        enum SkillWait {
+                            Done(Option<crate::TurnOutcome>),
+                            TimedOut,
+                            Cancelled,
+                        }
+
+                        let wait = tokio::select! {
+                            res = &mut started.completion => SkillWait::Done(res.ok()),
+                            _ = tokio::time::sleep(Duration::from_secs(*timeout_secs)) => {
+                                turns.cancel_session(&session_id);
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    &mut started.completion,
+                                )
+                                .await;
+                                SkillWait::TimedOut
+                            }
                             _ = wait_cancelled(&mut cancel_rx) => {
                                 turns.cancel_session(&session_id);
-                                started.completion.await.ok()
+                                let _ = started.completion.await;
+                                SkillWait::Cancelled
                             }
                         };
                         let _ = events_forwarder.await;
 
-                        if *cancel_rx.borrow() {
+                        if matches!(wait, SkillWait::Cancelled) || *cancel_rx.borrow() {
                             if let Ok(Some(aborted)) = db.abort_workflow_run_in_db(&run_id, None) {
                                 sink.on_workflow_event(WorkflowEvent::RunUpdated { run: aborted });
                             }
                             return;
                         }
 
-                        let Some(outcome) = outcome else {
+                        if matches!(wait, SkillWait::TimedOut) {
+                            let timeout_msg =
+                                format!("Skill step '{id}' timed out after {timeout_secs}s.");
+                            let _ = db.finish_workflow_step_check(
+                                &step_rec.id,
+                                "failed",
+                                None,
+                                &timeout_msg,
+                            );
+                            if *side_effecting {
+                                park_escalation_gate(
+                                    &db,
+                                    &sink,
+                                    &run_id,
+                                    &session_id,
+                                    step_idx,
+                                    &format!("{id}_timeout_escalation"),
+                                    &format!("Escalation: {title} timed out"),
+                                    attempt,
+                                    Some(id.as_str()),
+                                    GateForm::Approve,
+                                    None,
+                                    None,
+                                    None,
+                                    Some(&timeout_msg),
+                                );
+                            } else {
+                                let _ = db.set_workflow_run_state(
+                                    &run_id,
+                                    "interrupted",
+                                    step_idx,
+                                    None,
+                                    None,
+                                );
+                                if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
+                                    sink.on_workflow_event(WorkflowEvent::RunUpdated { run: r });
+                                }
+                            }
+                            return;
+                        }
+
+                        let SkillWait::Done(Some(outcome)) = wait else {
                             let _ = db.finish_workflow_step_skill(&step_rec.id, "failed", None);
                             let _ = db.set_workflow_run_state(
                                 &run_id,
@@ -1214,6 +1544,180 @@ impl PipelineRunner {
 
                         match outcome.status {
                             TurnFinalStatus::Completed => {
+                                let assistant_text = db
+                                    .get_message_content(&started.assistant_message.id)
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or_default();
+
+                                // 1. Validate stdout output schema and write `$COCKPIT_OUT/<file>` if declared.
+                                if let Some(spec) = output {
+                                    match extract_and_validate_output(&assistant_text, spec) {
+                                        Ok(canonical) => {
+                                            let target = match validate_safe_rel_path(&spec.file) {
+                                                Ok(rel) => attempt_dir.join(rel),
+                                                Err(e) => {
+                                                    let _ = db.finish_workflow_step_check(
+                                                        &step_rec.id,
+                                                        "failed",
+                                                        None,
+                                                        &e,
+                                                    );
+                                                    park_escalation_gate(
+                                                        &db,
+                                                        &sink,
+                                                        &run_id,
+                                                        &session_id,
+                                                        step_idx,
+                                                        &format!("{id}_output_escalation"),
+                                                        &format!(
+                                                            "Escalation: {title} output invalid"
+                                                        ),
+                                                        attempt,
+                                                        Some(id.as_str()),
+                                                        GateForm::Approve,
+                                                        None,
+                                                        None,
+                                                        None,
+                                                        Some(&e),
+                                                    );
+                                                    return;
+                                                }
+                                            };
+                                            if let Err(e) =
+                                                write_file_atomic(&target, canonical.as_bytes())
+                                            {
+                                                let _ = db.finish_workflow_step_check(
+                                                    &step_rec.id,
+                                                    "failed",
+                                                    None,
+                                                    &e,
+                                                );
+                                                return;
+                                            }
+                                        }
+                                        Err(val_err) => {
+                                            let _ = db.finish_workflow_step_skill(
+                                                &step_rec.id,
+                                                "failed",
+                                                outcome.provider_session_id.as_deref(),
+                                            );
+                                            let _ = db.finish_workflow_step_check(
+                                                &step_rec.id,
+                                                "failed",
+                                                None,
+                                                &val_err,
+                                            );
+                                            let failed_count = db
+                                                .get_workflow_run(&run_id)
+                                                .ok()
+                                                .flatten()
+                                                .map(|r| {
+                                                    count_failed_steps_since_last_gate(
+                                                        &r, "skill", id,
+                                                    )
+                                                })
+                                                .unwrap_or(2);
+                                            if failed_count <= 1 {
+                                                pending_feedback =
+                                                    StepFeedback::SchemaValidationFailed {
+                                                        file: spec.file.clone(),
+                                                        schema: spec.schema.as_str().into(),
+                                                        error: val_err,
+                                                    };
+                                                continue;
+                                            }
+                                            let excerpt =
+                                                truncate_utf8_prefix(assistant_text.trim(), 1200);
+                                            let detail = format!(
+                                                "Output schema validation failed for '{}' ({}): {}\n\nRaw assistant excerpt:\n{}",
+                                                spec.file,
+                                                spec.schema.as_str(),
+                                                val_err,
+                                                excerpt
+                                            );
+                                            park_escalation_gate(
+                                                &db,
+                                                &sink,
+                                                &run_id,
+                                                &session_id,
+                                                step_idx,
+                                                &format!("{id}_output_escalation"),
+                                                &format!(
+                                                    "Escalation: {title} output validation failed"
+                                                ),
+                                                attempt,
+                                                Some(id.as_str()),
+                                                GateForm::Approve,
+                                                None,
+                                                None,
+                                                None,
+                                                Some(&detail),
+                                            );
+                                            return;
+                                        }
+                                    }
+                                }
+
+                                // 2. Verify required_artifacts exist and are non-empty.
+                                if !required_artifacts.is_empty() {
+                                    if let Err(art_err) =
+                                        verify_required_artifacts(&attempt_dir, required_artifacts)
+                                    {
+                                        let _ = db.finish_workflow_step_skill(
+                                            &step_rec.id,
+                                            "failed",
+                                            outcome.provider_session_id.as_deref(),
+                                        );
+                                        let _ = db.finish_workflow_step_check(
+                                            &step_rec.id,
+                                            "failed",
+                                            None,
+                                            &art_err,
+                                        );
+                                        let failed_count = db
+                                            .get_workflow_run(&run_id)
+                                            .ok()
+                                            .flatten()
+                                            .map(|r| {
+                                                count_failed_steps_since_last_gate(&r, "skill", id)
+                                            })
+                                            .unwrap_or(2);
+                                        if failed_count <= 1 {
+                                            pending_feedback =
+                                                StepFeedback::RequiredArtifactsMissing {
+                                                    error: art_err,
+                                                };
+                                            continue;
+                                        }
+                                        park_escalation_gate(
+                                            &db,
+                                            &sink,
+                                            &run_id,
+                                            &session_id,
+                                            step_idx,
+                                            &format!("{id}_artifact_escalation"),
+                                            &format!("Escalation: {title} missing artifacts"),
+                                            attempt,
+                                            Some(id.as_str()),
+                                            GateForm::Approve,
+                                            None,
+                                            None,
+                                            None,
+                                            Some(&art_err),
+                                        );
+                                        return;
+                                    }
+                                }
+
+                                // Promote attempt outputs to `steps/<step_id>/latest/` when present.
+                                if output.is_some()
+                                    || !required_artifacts.is_empty()
+                                    || dir_has_entries(&attempt_dir)
+                                {
+                                    let _ = promote_attempt_to_latest(&run_dir, id, &attempt_dir);
+                                }
+
                                 let _ = db.finish_workflow_step_skill(
                                     &step_rec.id,
                                     "completed",
@@ -1262,8 +1766,12 @@ impl PipelineRunner {
                         skipped,
                     } => {
                         let attempt = db.count_step_attempts(&run_id, id).unwrap_or(0) + 1;
+                        let attempt_dir = step_attempt_dir(&run_dir, id, attempt);
+                        let _ = std::fs::create_dir_all(&attempt_dir);
+                        let attempt_dir_str = attempt_dir.display().to_string();
+
                         if *skipped {
-                            let Ok(skip_rec) = db.create_workflow_step_run(
+                            let Ok(skip_rec) = db.create_workflow_step_run_full(
                                 &run_id,
                                 &session_id,
                                 step_idx,
@@ -1277,6 +1785,10 @@ impl PipelineRunner {
                                 Some(command.as_str()),
                                 None,
                                 Some("Skipped by user for this run."),
+                                None,
+                                None,
+                                Some(&attempt_dir_str),
+                                false,
                             ) else {
                                 return;
                             };
@@ -1301,7 +1813,7 @@ impl PipelineRunner {
                             step_idx += 1;
                             continue;
                         }
-                        let Ok(check_rec) = db.create_workflow_step_run(
+                        let Ok(check_rec) = db.create_workflow_step_run_full(
                             &run_id,
                             &session_id,
                             step_idx,
@@ -1315,6 +1827,10 @@ impl PipelineRunner {
                             Some(command.as_str()),
                             None,
                             None,
+                            None,
+                            None,
+                            Some(&attempt_dir_str),
+                            false,
                         ) else {
                             return;
                         };
@@ -1323,10 +1839,19 @@ impl PipelineRunner {
                             sink.on_workflow_event(WorkflowEvent::RunUpdated { run: r });
                         }
 
+                        let envs = build_step_env(
+                            &run_id,
+                            id,
+                            attempt,
+                            &run_dir,
+                            &attempt_dir,
+                            &workspace_root,
+                        );
                         let check_res = run_shell_check(
                             &workspace_root,
                             command,
                             Duration::from_secs(*timeout_secs),
+                            &envs,
                             &mut cancel_rx,
                         )
                         .await;
@@ -1339,6 +1864,9 @@ impl PipelineRunner {
                         }
 
                         if check_res.exit_code == Some(0) {
+                            if dir_has_entries(&attempt_dir) {
+                                let _ = promote_attempt_to_latest(&run_dir, id, &attempt_dir);
+                            }
                             let _ = db.finish_workflow_step_check(
                                 &check_rec.id,
                                 "completed",
@@ -1381,7 +1909,7 @@ impl PipelineRunner {
                             });
 
                             let failed_since_gate =
-                                count_failed_checks_since_last_gate(&run_after_fail, id);
+                                count_failed_steps_since_last_gate(&run_after_fail, "check", id);
 
                             if failed_since_gate <= *max_auto_fix_attempts {
                                 let Some(fix_idx) =
@@ -1397,39 +1925,354 @@ impl PipelineRunner {
                                 };
                                 step_idx = fix_idx;
                             } else {
-                                // Auto-fix budget exhausted: pause at an explicit escalation gate.
-                                let esc_title = format!("Escalation: {title} failed");
-                                let Ok(esc_gate) = db.create_workflow_step_run(
+                                park_escalation_gate(
+                                    &db,
+                                    &sink,
                                     &run_id,
                                     &session_id,
                                     step_idx,
                                     &format!("{id}_escalation"),
-                                    &esc_title,
-                                    "gate",
+                                    &format!("Escalation: {title} failed"),
                                     attempt,
-                                    true,
                                     Some(fix_step.as_str()),
-                                    "awaiting_decision",
+                                    GateForm::Approve,
+                                    None,
                                     Some(command.as_str()),
                                     check_res.exit_code,
                                     Some(check_res.output.as_str()),
-                                ) else {
-                                    return;
-                                };
-                                let _ = db.set_workflow_run_state(
-                                    &run_id,
-                                    "awaiting_decision",
-                                    step_idx,
-                                    None,
-                                    None,
                                 );
-                                if let Ok(Some(parked)) = db.get_workflow_run(&run_id) {
-                                    sink.on_workflow_event(WorkflowEvent::GateAwaitingDecision {
-                                        run: parked,
-                                        gate: esc_gate,
+                                return;
+                            }
+                        }
+                    }
+
+                    WorkflowStepDef::Script {
+                        id,
+                        title,
+                        command,
+                        timeout_secs,
+                        side_effecting,
+                        capture_stdout_as,
+                        output,
+                        required_artifacts,
+                        revise_to,
+                    } => {
+                        let attempt = db.count_step_attempts(&run_id, id).unwrap_or(0) + 1;
+                        let attempt_dir = step_attempt_dir(&run_dir, id, attempt);
+                        let _ = std::fs::create_dir_all(&attempt_dir);
+                        let attempt_dir_str = attempt_dir.display().to_string();
+
+                        let Ok(script_rec) = db.create_workflow_step_run_full(
+                            &run_id,
+                            &session_id,
+                            step_idx,
+                            id,
+                            title,
+                            "script",
+                            attempt,
+                            false,
+                            revise_to.as_deref(),
+                            "running",
+                            Some(command.as_str()),
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(&attempt_dir_str),
+                            *side_effecting,
+                        ) else {
+                            return;
+                        };
+
+                        if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
+                            sink.on_workflow_event(WorkflowEvent::RunUpdated { run: r });
+                        }
+
+                        let envs = build_step_env(
+                            &run_id,
+                            id,
+                            attempt,
+                            &run_dir,
+                            &attempt_dir,
+                            &workspace_root,
+                        );
+                        let res = run_shell_check(
+                            &workspace_root,
+                            command,
+                            Duration::from_secs(*timeout_secs),
+                            &envs,
+                            &mut cancel_rx,
+                        )
+                        .await;
+
+                        if res.cancelled || *cancel_rx.borrow() {
+                            if let Ok(Some(aborted)) = db.abort_workflow_run_in_db(&run_id, None) {
+                                sink.on_workflow_event(WorkflowEvent::RunUpdated { run: aborted });
+                            }
+                            return;
+                        }
+
+                        let mut failure_reason: Option<String> = None;
+                        if res.exit_code != Some(0) || res.timed_out {
+                            failure_reason = Some(res.output.clone());
+                        } else {
+                            if let Some(cap_file) = capture_stdout_as
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                match validate_safe_rel_path(cap_file).and_then(|rel| {
+                                    write_file_atomic(&attempt_dir.join(rel), &res.raw_stdout)
+                                }) {
+                                    Ok(()) => {}
+                                    Err(e) => failure_reason = Some(e),
+                                }
+                            }
+                            if failure_reason.is_none() && !required_artifacts.is_empty() {
+                                if let Err(e) =
+                                    verify_required_artifacts(&attempt_dir, required_artifacts)
+                                {
+                                    failure_reason = Some(format!("{}\n{e}", res.output));
+                                }
+                            }
+                            if failure_reason.is_none() {
+                                if let Some(spec) = output {
+                                    if let Err(e) = validate_artifact_file(&attempt_dir, spec) {
+                                        failure_reason = Some(format!("{}\n{e}", res.output));
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some(err_out) = failure_reason {
+                            let _ = db.finish_workflow_step_check(
+                                &script_rec.id,
+                                "failed",
+                                res.exit_code,
+                                &err_out,
+                            );
+                            if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
+                                let updated_step = r
+                                    .steps
+                                    .iter()
+                                    .find(|s| s.id == script_rec.id)
+                                    .cloned()
+                                    .unwrap_or(script_rec);
+                                sink.on_workflow_event(WorkflowEvent::CheckCompleted {
+                                    run: r,
+                                    step: updated_step,
+                                });
+                            }
+                            let target = revise_to.as_deref().or(Some(id.as_str()));
+                            park_escalation_gate(
+                                &db,
+                                &sink,
+                                &run_id,
+                                &session_id,
+                                step_idx,
+                                &format!("{id}_escalation"),
+                                &format!("Escalation: {title} failed"),
+                                attempt,
+                                target,
+                                GateForm::Approve,
+                                None,
+                                Some(command.as_str()),
+                                res.exit_code,
+                                Some(err_out.as_str()),
+                            );
+                            return;
+                        }
+
+                        if dir_has_entries(&attempt_dir) {
+                            let _ = promote_attempt_to_latest(&run_dir, id, &attempt_dir);
+                        }
+                        let _ = db.finish_workflow_step_check(
+                            &script_rec.id,
+                            "completed",
+                            Some(0),
+                            &res.output,
+                        );
+                        if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
+                            let updated_step = r
+                                .steps
+                                .iter()
+                                .find(|s| s.id == script_rec.id)
+                                .cloned()
+                                .unwrap_or(script_rec);
+                            sink.on_workflow_event(WorkflowEvent::CheckCompleted {
+                                run: r,
+                                step: updated_step,
+                            });
+                        }
+                        step_idx += 1;
+                    }
+
+                    WorkflowStepDef::Count {
+                        id,
+                        title,
+                        source_step,
+                        file,
+                        items_field,
+                        filter,
+                        max_count,
+                        max_auto_fix_attempts,
+                        fix_step,
+                    } => {
+                        let attempt = db.count_step_attempts(&run_id, id).unwrap_or(0) + 1;
+                        let Ok(count_rec) = db.create_workflow_step_run_full(
+                            &run_id,
+                            &session_id,
+                            step_idx,
+                            id,
+                            title,
+                            "count",
+                            attempt,
+                            false,
+                            Some(fix_step.as_str()),
+                            "running",
+                            Some(&format!("{source_step}/{file}#{items_field}")),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            false,
+                        ) else {
+                            return;
+                        };
+
+                        match evaluate_count_step(
+                            &run_dir,
+                            source_step,
+                            file,
+                            items_field,
+                            filter.as_ref(),
+                        ) {
+                            Err(err) => {
+                                let _ = db.finish_workflow_step_check(
+                                    &count_rec.id,
+                                    "failed",
+                                    Some(-1),
+                                    &err,
+                                );
+                                park_escalation_gate(
+                                    &db,
+                                    &sink,
+                                    &run_id,
+                                    &session_id,
+                                    step_idx,
+                                    &format!("{id}_escalation"),
+                                    &format!("Escalation: {title} evaluation failed"),
+                                    attempt,
+                                    Some(fix_step.as_str()),
+                                    GateForm::Approve,
+                                    None,
+                                    Some(&format!("{source_step}/{file}")),
+                                    Some(-1),
+                                    Some(&err),
+                                );
+                                return;
+                            }
+                            Ok(eval) if eval.matched_count <= *max_count => {
+                                let summary = format!(
+                                    "Matched {}/{} item(s) (max allowed: {max_count}).",
+                                    eval.matched_count, eval.total_count
+                                );
+                                let _ = db.finish_workflow_step_check(
+                                    &count_rec.id,
+                                    "completed",
+                                    Some(0),
+                                    &summary,
+                                );
+                                if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
+                                    let updated_step = r
+                                        .steps
+                                        .iter()
+                                        .find(|s| s.id == count_rec.id)
+                                        .cloned()
+                                        .unwrap_or(count_rec);
+                                    sink.on_workflow_event(WorkflowEvent::CheckCompleted {
+                                        run: r,
+                                        step: updated_step,
                                     });
                                 }
-                                return;
+                                step_idx += 1;
+                            }
+                            Ok(eval) => {
+                                let items_json = serde_json::to_string_pretty(&eval.matched_items)
+                                    .unwrap_or_else(|_| "[]".into());
+                                let out_text = format!(
+                                    "Matched {}/{} item(s) (max allowed: {max_count}):\n{items_json}",
+                                    eval.matched_count, eval.total_count
+                                );
+                                let _ = db.finish_workflow_step_check(
+                                    &count_rec.id,
+                                    "failed",
+                                    Some(eval.matched_count as i32),
+                                    &out_text,
+                                );
+
+                                let Ok(Some(run_after_fail)) = db.get_workflow_run(&run_id) else {
+                                    return;
+                                };
+                                let updated_step = run_after_fail
+                                    .steps
+                                    .iter()
+                                    .find(|s| s.id == count_rec.id)
+                                    .cloned()
+                                    .unwrap_or(count_rec);
+                                sink.on_workflow_event(WorkflowEvent::CheckCompleted {
+                                    run: run_after_fail.clone(),
+                                    step: updated_step,
+                                });
+
+                                let failed_since_gate = count_failed_steps_since_last_gate(
+                                    &run_after_fail,
+                                    "count",
+                                    id,
+                                );
+                                if failed_since_gate <= *max_auto_fix_attempts {
+                                    let Some(fix_idx) =
+                                        def.steps.iter().position(|s| s.id() == fix_step)
+                                    else {
+                                        return;
+                                    };
+                                    pending_feedback = StepFeedback::CountRuleFailed {
+                                        step_title: title.clone(),
+                                        matched_count: eval.matched_count,
+                                        max_count: *max_count,
+                                        items_json,
+                                    };
+                                    step_idx = fix_idx;
+                                } else {
+                                    let triage_payload = build_count_escalation_payload(
+                                        title,
+                                        eval.matched_count,
+                                        *max_count,
+                                        &eval.matched_items,
+                                    );
+                                    let payload_json = serde_json::to_string(&triage_payload).ok();
+                                    park_escalation_gate(
+                                        &db,
+                                        &sink,
+                                        &run_id,
+                                        &session_id,
+                                        step_idx,
+                                        &format!("{id}_escalation"),
+                                        &format!(
+                                            "Escalation: {title} ({} remaining)",
+                                            eval.matched_count
+                                        ),
+                                        attempt,
+                                        Some(fix_step.as_str()),
+                                        GateForm::TriageList,
+                                        payload_json.as_deref(),
+                                        Some(&format!("{source_step}/{file}")),
+                                        Some(eval.matched_count as i32),
+                                        Some(&out_text),
+                                    );
+                                    return;
+                                }
                             }
                         }
                     }
@@ -1438,13 +2281,8 @@ impl PipelineRunner {
 
             // Completed all steps!
             let now = now_iso();
-            let _ = db.set_workflow_run_state(
-                &run_id,
-                "completed",
-                def.steps.len(),
-                None,
-                Some(&now),
-            );
+            let _ =
+                db.set_workflow_run_state(&run_id, "completed", def.steps.len(), None, Some(&now));
             if let Ok(Some(completed)) = db.get_workflow_run(&run_id) {
                 sink.on_workflow_event(WorkflowEvent::RunUpdated { run: completed });
             }
@@ -1454,16 +2292,99 @@ impl PipelineRunner {
     }
 }
 
-pub(crate) fn count_failed_checks_since_last_gate(
+#[allow(clippy::too_many_arguments)]
+fn park_escalation_gate(
+    db: &CockpitDb,
+    sink: &Arc<dyn WorkflowEventSink>,
+    run_id: &str,
+    session_id: &str,
+    step_idx: usize,
+    gate_step_id: &str,
+    gate_title: &str,
+    attempt: u32,
+    revise_to: Option<&str>,
+    form: GateForm,
+    payload_json: Option<&str>,
+    check_command: Option<&str>,
+    check_exit_code: Option<i32>,
+    check_output: Option<&str>,
+) {
+    let Ok(esc_gate) = db.create_workflow_step_run_full(
+        run_id,
+        session_id,
+        step_idx,
+        gate_step_id,
+        gate_title,
+        "gate",
+        attempt,
+        true,
+        revise_to,
+        "awaiting_decision",
+        check_command,
+        check_exit_code,
+        check_output,
+        Some(form.as_str()),
+        payload_json,
+        None,
+        false,
+    ) else {
+        return;
+    };
+    let _ = db.set_workflow_run_state(run_id, "awaiting_decision", step_idx, None, None);
+    if let Ok(Some(parked)) = db.get_workflow_run(run_id) {
+        sink.on_workflow_event(WorkflowEvent::GateAwaitingDecision {
+            run: parked,
+            gate: esc_gate,
+        });
+    }
+}
+
+fn build_step_env(
+    run_id: &str,
+    step_id: &str,
+    attempt: u32,
+    run_dir: &Path,
+    attempt_dir: &Path,
+    workspace_root: &Path,
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    env.insert("COCKPIT_RUN_ID".into(), run_id.to_string());
+    env.insert("COCKPIT_STEP_ID".into(), step_id.to_string());
+    env.insert("COCKPIT_ATTEMPT".into(), attempt.to_string());
+    env.insert("COCKPIT_RUN_DIR".into(), run_dir.display().to_string());
+    env.insert("COCKPIT_OUT".into(), attempt_dir.display().to_string());
+    env.insert(
+        "COCKPIT_WORKSPACE_ROOT".into(),
+        workspace_root.display().to_string(),
+    );
+    let trigger_json = run_dir.join("trigger.json");
+    if trigger_json.is_file() {
+        env.insert(
+            "COCKPIT_TRIGGER_JSON".into(),
+            trigger_json.display().to_string(),
+        );
+    }
+    env
+}
+
+fn dir_has_entries(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .ok()
+        .and_then(|mut it| it.next())
+        .is_some()
+}
+
+pub(crate) fn count_failed_steps_since_last_gate(
     run: &WorkflowRunRecord,
-    check_step_id: &str,
+    step_kind: &str,
+    step_id: &str,
 ) -> u32 {
     let mut count = 0u32;
     for s in run.steps.iter().rev() {
         if s.step_kind == "gate" && s.status == "completed" {
             break;
         }
-        if s.step_kind == "check" && s.step_id == check_step_id && s.status == "failed" {
+        if s.step_kind == step_kind && s.step_id == step_id && s.status == "failed" {
             count += 1;
         }
     }

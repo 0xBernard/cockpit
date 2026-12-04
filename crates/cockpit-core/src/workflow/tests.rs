@@ -1,6 +1,4 @@
-use super::{
-    skills::resolve_skill_markdown, *,
-};
+use super::{skills::resolve_skill_markdown, *};
 use crate::{
     config::Config,
     store::{new_id, WorkflowRunRecord},
@@ -248,10 +246,22 @@ revise_to = "implement"
 
 fn write_test_skills(dir: &Path) {
     for (name, desc, body) in [
-        ("plan", "Draft a read-only plan.", "Draft a plan without editing files."),
-        ("implement", "Apply approved edits.", "Implement the approved plan."),
+        (
+            "plan",
+            "Draft a read-only plan.",
+            "Draft a plan without editing files.",
+        ),
+        (
+            "implement",
+            "Apply approved edits.",
+            "Implement the approved plan.",
+        ),
         ("review", "Audit the diff.", "Review the workspace diff."),
-        ("pr-description", "Write PR summary.", "Draft a PR description only."),
+        (
+            "pr-description",
+            "Write PR summary.",
+            "Draft a PR description only.",
+        ),
     ] {
         let sdir = dir.join(name);
         std::fs::create_dir_all(&sdir).unwrap();
@@ -617,7 +627,10 @@ async fn gate_revise_resumes_plan_readonly_thread_and_gate2_revise_resumes_write
         .decide_gate(&run.id, GateDecision::Approve { note: None })
         .unwrap();
     let at_gate2 = wait_for_run_status(&db, &sink, &run.id, "awaiting_decision").await;
-    assert_eq!(at_gate2.approved_plan_md.as_deref(), Some("Revised plan v2"));
+    assert_eq!(
+        at_gate2.approved_plan_md.as_deref(),
+        Some("Revised plan v2")
+    );
 
     // Revise at Gate 2 -> jumps back to `implement` resuming `write_sid_1`!
     runner
@@ -938,7 +951,11 @@ sandbox = "read_only"
         Box::pin(async move {
             let (handle, tx, _cancel) = TurnHandle::channel(8);
             tokio::spawn(async move {
-                let _ = tx.send(TurnEvent::TextDelta { text: "looks good".into() }).await;
+                let _ = tx
+                    .send(TurnEvent::TextDelta {
+                        text: "looks good".into(),
+                    })
+                    .await;
                 let _ = tx
                     .send(TurnEvent::TurnComplete {
                         stop_reason: Some("end_turn".into()),
@@ -994,7 +1011,11 @@ async fn autonomous_start_idempotency_and_checked_gate_revision_concurrency() {
         Box::pin(async move {
             let (handle, tx, _cancel) = TurnHandle::channel(8);
             tokio::spawn(async move {
-                let _ = tx.send(TurnEvent::TextDelta { text: "step output md".into() }).await;
+                let _ = tx
+                    .send(TurnEvent::TextDelta {
+                        text: "step output md".into(),
+                    })
+                    .await;
                 let _ = tx
                     .send(TurnEvent::TurnComplete {
                         stop_reason: Some("end_turn".into()),
@@ -1022,7 +1043,10 @@ async fn autonomous_start_idempotency_and_checked_gate_revision_concurrency() {
 
     let first = runner.start_run_idempotent(base_req.clone()).unwrap();
     assert!(!first.replayed);
-    assert_eq!(first.run.approved_plan_md.as_deref(), Some("# Initial plan"));
+    assert_eq!(
+        first.run.approved_plan_md.as_deref(),
+        Some("# Initial plan")
+    );
     assert_eq!(first.run.reasoning_effort.as_deref(), Some("medium"));
 
     // Identical idempotency_key replays without launching a second run.
@@ -1040,7 +1064,10 @@ async fn autonomous_start_idempotency_and_checked_gate_revision_concurrency() {
 
     // Wait for Gate 1 and verify list_open_gates + assistant_output_md hydration.
     let at_gate = wait_for_run_status(&db, &sink, &first.run.id, "awaiting_decision").await;
-    assert_eq!(at_gate.steps[0].assistant_output_md.as_deref(), Some("step output md"));
+    assert_eq!(
+        at_gate.steps[0].assistant_output_md.as_deref(),
+        Some("step output md")
+    );
     let open = db.list_open_gates().unwrap();
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].run_id, first.run.id);
@@ -1077,7 +1104,11 @@ async fn autonomous_start_idempotency_and_checked_gate_revision_concurrency() {
             GateDecision::Approve { note: None },
         )
         .unwrap();
-    let resolved_gate = approved.steps.iter().find(|s| s.id == open[0].gate_id).unwrap();
+    let resolved_gate = approved
+        .steps
+        .iter()
+        .find(|s| s.id == open[0].gate_id)
+        .unwrap();
     assert_eq!(resolved_gate.gate_revision, 2);
     assert!(matches!(
         runner.decide_gate_checked(
@@ -1097,4 +1128,983 @@ async fn autonomous_start_idempotency_and_checked_gate_revision_concurrency() {
     assert_eq!(reqs[1].reasoning_effort.as_deref(), Some("medium"));
 
     let _ = std::fs::remove_dir_all(&tmp_ws);
+}
+
+fn write_test_script(dir: &Path, name: &str, win_body: &str, unix_body: &str) -> String {
+    #[cfg(windows)]
+    {
+        let _ = unix_body;
+        let path = dir.join(format!("{name}.cmd"));
+        std::fs::write(&path, format!("@echo off\r\n{win_body}\r\n")).unwrap();
+        format!("\"{}\"", path.display())
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = win_body;
+        let path = dir.join(format!("{name}.sh"));
+        std::fs::write(&path, format!("#!/bin/sh\n{unix_body}\n")).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        format!("\"{}\"", path.display())
+    }
+}
+
+#[test]
+fn extract_and_validate_output_covers_raw_fenced_and_schema_errors() {
+    let triage_spec = OutputSpec {
+        file: "verdicts.json".into(),
+        schema: OutputSchema::TriageItems,
+    };
+    let raw_ok = r#"{"items":[{"id":"t1","title":"Check null","default":"fix"}]}"#;
+    assert!(extract_and_validate_output(raw_ok, &triage_spec).is_ok());
+
+    let fenced_ok = "Here are my findings:\n```json\n{\"items\":[{\"id\":\"t1\",\"title\":\"Use helper\"}]}\n```\nDone!";
+    let out = extract_and_validate_output(fenced_ok, &triage_spec).unwrap();
+    assert!(out.contains("\"Use helper\""));
+
+    // Duplicate IDs rejected.
+    let dup_ids = r#"{"items":[{"id":"t1","title":"A"},{"id":"t1","title":"B"}]}"#;
+    assert!(extract_and_validate_output(dup_ids, &triage_spec)
+        .unwrap_err()
+        .contains("Duplicate"));
+
+    // Missing JSON rejected.
+    assert!(extract_and_validate_output("Just prose, no JSON.", &triage_spec).is_err());
+
+    // Findings invalid severity rejected.
+    let findings_spec = OutputSpec {
+        file: "findings.json".into(),
+        schema: OutputSchema::Findings,
+    };
+    let bad_sev = r#"{"items":[{"id":"f1","severity":"URGENT","title":"Oops"}]}"#;
+    assert!(extract_and_validate_output(bad_sev, &findings_spec)
+        .unwrap_err()
+        .contains("severity"));
+
+    // PickOptions default must match an option ID.
+    let pick_spec = OutputSpec {
+        file: "opts.json".into(),
+        schema: OutputSchema::PickOptions,
+    };
+    let bad_default = r#"{"options":[{"id":"a","label":"Option A"}],"default":"missing"}"#;
+    assert!(extract_and_validate_output(bad_default, &pick_spec)
+        .unwrap_err()
+        .contains("default"));
+}
+
+#[tokio::test]
+async fn skill_output_validation_retries_once_then_succeeds_and_escalates_on_second_failure() {
+    // Case 1: Bad output on attempt 1 -> auto-retry -> valid fenced JSON on attempt 2 -> completes!
+    let (backend_ok, reqs_ok) = ScriptedBackend::new("codex", |idx, _req| {
+        Box::pin(async move {
+            let (handle, tx, _cancel) = TurnHandle::channel(8);
+            let reply = if idx == 0 {
+                "Sorry, forgot the JSON block!"
+            } else {
+                "Retried:\n```json\n{\"items\":[{\"id\":\"c1\",\"title\":\"Fix bug\",\"default\":\"fix\"}]}\n```"
+            };
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(TurnEvent::SessionBound {
+                        provider_session_id: "ro_sid".into(),
+                    })
+                    .await;
+                let _ = tx.send(TurnEvent::TextDelta { text: reply.into() }).await;
+                let _ = tx
+                    .send(TurnEvent::TurnComplete {
+                        stop_reason: Some("end_turn".into()),
+                    })
+                    .await;
+            });
+            Ok(handle)
+        })
+    });
+    let (db, _turns, runner, sink, tmp_ws, session_id) = setup_harness(backend_ok);
+    let def = WorkflowDefinition::parse_toml(
+        r#"
+id = "out-retry"
+title = "Output Retry"
+
+[[steps]]
+kind = "skill"
+id = "validate"
+title = "Validate"
+sandbox = "read_only"
+prompt = "Produce triage items"
+output = { file = "verdicts.json", schema = "triage_items" }
+"#,
+    )
+    .unwrap();
+
+    let run = runner
+        .start_custom_definition(
+            def.clone(),
+            StartWorkflowRequest {
+                session_id,
+                workflow_id: "out-retry".into(),
+                provider_id: "codex".into(),
+                model_id: "gpt-5.3-codex".into(),
+                user_goal: "Validate threads".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let finished = wait_for_run_status(&db, &sink, &run.id, "completed").await;
+    assert_eq!(finished.steps.len(), 2);
+    assert_eq!(finished.steps[0].status, "failed");
+    assert_eq!(finished.steps[1].status, "completed");
+    let run_dir = PathBuf::from(finished.run_dir.unwrap());
+    let persisted =
+        std::fs::read_to_string(run_dir.join("steps/validate/latest/verdicts.json")).unwrap();
+    assert!(persisted.contains("\"Fix bug\""));
+    let captured_reqs = reqs_ok.lock().unwrap();
+    assert_eq!(captured_reqs.len(), 2);
+    assert!(captured_reqs[1]
+        .context_delta
+        .as_deref()
+        .unwrap()
+        .contains("output_schema_validation_failed"));
+    assert_eq!(
+        captured_reqs[1].provider_session_id.as_deref(),
+        Some("ro_sid")
+    );
+    let _ = std::fs::remove_dir_all(&tmp_ws);
+
+    // Case 2: Both attempts fail -> parks at `{id}_output_escalation` gate!
+    let (backend_fail, _) = ScriptedBackend::new("codex", |_idx, _req| {
+        Box::pin(async move {
+            let (handle, tx, _cancel) = TurnHandle::channel(8);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(TurnEvent::TextDelta {
+                        text: "still no json".into(),
+                    })
+                    .await;
+                let _ = tx
+                    .send(TurnEvent::TurnComplete {
+                        stop_reason: Some("end_turn".into()),
+                    })
+                    .await;
+            });
+            Ok(handle)
+        })
+    });
+    let (db2, _turns2, runner2, sink2, tmp_ws2, session_id2) = setup_harness(backend_fail);
+    let run2 = runner2
+        .start_custom_definition(
+            def,
+            StartWorkflowRequest {
+                session_id: session_id2,
+                workflow_id: "out-retry".into(),
+                provider_id: "codex".into(),
+                model_id: "gpt-5.3-codex".into(),
+                user_goal: "Trigger escalation".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let esc = wait_for_run_status(&db2, &sink2, &run2.id, "awaiting_decision").await;
+    let last = esc.steps.last().unwrap();
+    assert!(last.is_escalation);
+    assert_eq!(last.step_id, "validate_output_escalation");
+    assert!(last
+        .check_output
+        .as_deref()
+        .unwrap()
+        .contains("still no json"));
+    let _ = std::fs::remove_dir_all(&tmp_ws2);
+}
+
+#[tokio::test]
+async fn script_step_exports_env_checks_required_artifacts_and_handles_timeouts() {
+    let (backend, _) = ScriptedBackend::new("codex", |_idx, _req| {
+        Box::pin(async move {
+            let (handle, tx, _cancel) = TurnHandle::channel(4);
+            let _ = tx
+                .send(TurnEvent::TurnComplete {
+                    stop_reason: Some("end_turn".into()),
+                })
+                .await;
+            Ok(handle)
+        })
+    });
+    let (db, _turns, runner, sink, tmp_ws, session_id) = setup_harness(backend);
+
+    // 1. Script writes env vars into $COCKPIT_OUT/env.txt and captures stdout as out.json.
+    let ok_cmd = write_test_script(
+        &tmp_ws,
+        "emit_artifacts",
+        "echo %COCKPIT_RUN_ID%:%COCKPIT_STEP_ID%:%COCKPIT_ATTEMPT% > \"%COCKPIT_OUT%\\env.txt\"\r\necho {\"ok\":true}",
+        "printf '%s:%s:%s\\n' \"$COCKPIT_RUN_ID\" \"$COCKPIT_STEP_ID\" \"$COCKPIT_ATTEMPT\" > \"$COCKPIT_OUT/env.txt\"\nprintf '{\"ok\":true}\\n'",
+    );
+    let ok_def = WorkflowDefinition {
+        id: "script-ok".into(),
+        title: "Script OK".into(),
+        description: String::new(),
+        trigger: None,
+        steps: vec![WorkflowStepDef::Script {
+            id: "fetch".into(),
+            title: "Fetch".into(),
+            command: ok_cmd,
+            timeout_secs: 30,
+            side_effecting: false,
+            capture_stdout_as: Some("out.json".into()),
+            output: Some(OutputSpec {
+                file: "out.json".into(),
+                schema: OutputSchema::JsonObject,
+            }),
+            required_artifacts: vec!["env.txt".into(), "out.json".into()],
+            revise_to: None,
+        }],
+    };
+    let run = runner
+        .start_custom_definition(
+            ok_def,
+            StartWorkflowRequest {
+                session_id: session_id.clone(),
+                workflow_id: "script-ok".into(),
+                provider_id: "codex".into(),
+                model_id: "gpt-5.3-codex".into(),
+                user_goal: "Run script".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let done = wait_for_run_status(&db, &sink, &run.id, "completed").await;
+    let run_dir = PathBuf::from(done.run_dir.unwrap());
+    let env_txt = std::fs::read_to_string(run_dir.join("steps/fetch/latest/env.txt")).unwrap();
+    assert!(env_txt.contains(&format!("{}:fetch:1", run.id)));
+    let out_json = std::fs::read_to_string(run_dir.join("steps/fetch/latest/out.json")).unwrap();
+    assert!(out_json.contains("\"ok\":true"));
+
+    // 2. Exit-0 script that forgets a required artifact must FAIL verification & park at escalation!
+    let missing_art_def = WorkflowDefinition {
+        id: "script-missing-art".into(),
+        title: "Missing Artifact".into(),
+        description: String::new(),
+        trigger: None,
+        steps: vec![WorkflowStepDef::Script {
+            id: "noop".into(),
+            title: "Noop Exit 0".into(),
+            command: "exit 0".into(),
+            timeout_secs: 30,
+            side_effecting: false,
+            capture_stdout_as: None,
+            output: None,
+            required_artifacts: vec!["must_exist.json".into()],
+            revise_to: None,
+        }],
+    };
+    let run2 = runner
+        .start_custom_definition(
+            missing_art_def,
+            StartWorkflowRequest {
+                session_id: session_id.clone(),
+                workflow_id: "script-missing-art".into(),
+                provider_id: "codex".into(),
+                model_id: "gpt-5.3-codex".into(),
+                user_goal: "Verify missing artifact fails".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let esc = wait_for_run_status(&db, &sink, &run2.id, "awaiting_decision").await;
+    assert!(esc.steps.last().unwrap().is_escalation);
+    assert!(esc
+        .steps
+        .last()
+        .unwrap()
+        .check_output
+        .as_deref()
+        .unwrap()
+        .contains("must_exist.json"));
+    runner.abort_run(&run2.id, None).unwrap();
+
+    // 3. Timeout kills slow script and parks at escalation gate.
+    let slow_cmd = write_test_script(
+        &tmp_ws,
+        "slow_script",
+        "ping -n 6 127.0.0.1 >nul",
+        "sleep 5",
+    );
+    let timeout_def = WorkflowDefinition {
+        id: "script-timeout".into(),
+        title: "Script Timeout".into(),
+        description: String::new(),
+        trigger: None,
+        steps: vec![WorkflowStepDef::Script {
+            id: "hang".into(),
+            title: "Hang".into(),
+            command: slow_cmd,
+            timeout_secs: 1,
+            side_effecting: false,
+            capture_stdout_as: None,
+            output: None,
+            required_artifacts: Vec::new(),
+            revise_to: None,
+        }],
+    };
+    let run3 = runner
+        .start_custom_definition(
+            timeout_def,
+            StartWorkflowRequest {
+                session_id,
+                workflow_id: "script-timeout".into(),
+                provider_id: "codex".into(),
+                model_id: "gpt-5.3-codex".into(),
+                user_goal: "Timeout test".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let esc_to = wait_for_run_status(&db, &sink, &run3.id, "awaiting_decision").await;
+    assert!(esc_to
+        .steps
+        .last()
+        .unwrap()
+        .check_output
+        .as_deref()
+        .unwrap()
+        .contains("timed out"));
+
+    let _ = std::fs::remove_dir_all(&tmp_ws);
+}
+
+#[tokio::test]
+async fn count_step_loops_to_fix_step_and_escalates_to_triage_list_after_budget() {
+    // 2 rounds with MAJOR finding -> auto-fix loop -> still 1 MAJOR finding -> escalates to triage_list!
+    let (backend, requests) = ScriptedBackend::new("codex", |idx, _req| {
+        Box::pin(async move {
+            let (handle, tx, _cancel) = TurnHandle::channel(8);
+            // idx 0: implement, idx 1: review #1 (1 MAJOR + 1 NIT), idx 2: fix #1, idx 3: review #2 (still 1 MAJOR)
+            let reply = match idx {
+                0 => "Initial implementation complete.",
+                1 => {
+                    r#"{"items":[{"id":"f1","severity":"MAJOR","file":"src/lib.rs","line":10,"title":"Unchecked unwrap"},{"id":"f2","severity":"NIT","title":"Rename var"}]}"#
+                }
+                2 => "Attempted fix.",
+                _ => {
+                    r#"{"items":[{"id":"f1","severity":"MAJOR","file":"src/lib.rs","line":10,"title":"Unchecked unwrap still present"}]}"#
+                }
+            };
+            tokio::spawn(async move {
+                let _ = tx.send(TurnEvent::TextDelta { text: reply.into() }).await;
+                let _ = tx
+                    .send(TurnEvent::TurnComplete {
+                        stop_reason: Some("end_turn".into()),
+                    })
+                    .await;
+            });
+            Ok(handle)
+        })
+    });
+
+    let (db, _turns, runner, sink, tmp_ws, session_id) = setup_harness(backend);
+    let def = WorkflowDefinition::parse_toml(
+        r#"
+id = "review-loop"
+title = "Review Loop"
+
+[[steps]]
+kind = "skill"
+id = "fix"
+title = "Implement / Fix"
+sandbox = "workspace_write"
+prompt = "Implement or fix issues."
+
+[[steps]]
+kind = "skill"
+id = "review"
+title = "Review"
+sandbox = "read_only"
+fresh_context = true
+prompt = "Review diff"
+output = { file = "findings.json", schema = "findings" }
+
+[[steps]]
+kind = "count"
+id = "review_clean"
+title = "Zero CRITICAL/MAJOR/MINOR findings"
+source_step = "review"
+file = "findings.json"
+items_field = "items"
+filter = { field = "severity", in = ["CRITICAL", "MAJOR", "MINOR"] }
+max_count = 0
+max_auto_fix_attempts = 1
+fix_step = "fix"
+"#,
+    )
+    .unwrap();
+
+    let run = runner
+        .start_custom_definition(
+            def,
+            StartWorkflowRequest {
+                session_id,
+                workflow_id: "review-loop".into(),
+                provider_id: "codex".into(),
+                model_id: "gpt-5.3-codex".into(),
+                user_goal: "Clean review".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let esc = wait_for_run_status(&db, &sink, &run.id, "awaiting_decision").await;
+    let gate = esc.steps.last().unwrap();
+    assert!(gate.is_escalation);
+    assert_eq!(gate.gate_form.as_deref(), Some("triage_list"));
+    let payload: GatePayload =
+        serde_json::from_str(gate.gate_payload_json.as_deref().unwrap()).unwrap();
+    assert_eq!(payload.choices, vec!["fix", "ignore"]);
+    assert_eq!(payload.items.len(), 1);
+    assert!(payload.items[0].title.contains("[MAJOR]"));
+
+    // Verify auto-fix turn received `<count_rule_failed>` with the MAJOR finding (and NOT the NIT).
+    let reqs = requests.lock().unwrap();
+    assert_eq!(reqs.len(), 4);
+    let fix_delta = reqs[2].context_delta.as_deref().unwrap();
+    assert!(fix_delta.contains("<count_rule_failed"));
+    assert!(fix_delta.contains("Unchecked unwrap"));
+    assert!(!fix_delta.contains("Rename var"));
+
+    // Answering the escalated triage_list gate with invalid choice fails validation (422).
+    assert!(matches!(
+        runner.decide_gate_with_answer(
+            &run.id,
+            &gate.id,
+            1,
+            GateAnswer {
+                action: "approve".into(),
+                note: None,
+                choice: None,
+                drafts: None,
+                items: Some(vec![GateTriageAnswer {
+                    id: "f1".into(),
+                    choice: "bogus".into(),
+                    note: None,
+                }]),
+            },
+        ),
+        Err(WorkflowError::InvalidGateAnswer(_))
+    ));
+
+    // Valid answer completes the run and writes decision.json!
+    let done = runner
+        .decide_gate_with_answer(
+            &run.id,
+            &gate.id,
+            1,
+            GateAnswer {
+                action: "approve".into(),
+                note: None,
+                choice: None,
+                drafts: None,
+                items: Some(vec![GateTriageAnswer {
+                    id: "f1".into(),
+                    choice: "ignore".into(),
+                    note: Some("acceptable in test".into()),
+                }]),
+            },
+        )
+        .unwrap();
+    assert_eq!(done.status, "completed");
+
+    let _ = std::fs::remove_dir_all(&tmp_ws);
+}
+
+#[tokio::test]
+async fn typed_gates_validate_422_write_decision_json_and_support_skip_when() {
+    let (backend, requests) = ScriptedBackend::new("codex", |idx, _req| {
+        Box::pin(async move {
+            let (handle, tx, _cancel) = TurnHandle::channel(8);
+            let reply = match idx {
+                0 => {
+                    r#"{"options":[{"id":"opt_a","label":"Option A"},{"id":"opt_b","label":"Option B"}],"default":"opt_b"}"#
+                }
+                1 => r#"{"drafts":[{"id":"d1","title":"Reply 1","text":"Original text"}]}"#,
+                _ => "Used decision.json and trigger.json!",
+            };
+            tokio::spawn(async move {
+                let _ = tx.send(TurnEvent::TextDelta { text: reply.into() }).await;
+                let _ = tx
+                    .send(TurnEvent::TurnComplete {
+                        stop_reason: Some("end_turn".into()),
+                    })
+                    .await;
+            });
+            Ok(handle)
+        })
+    });
+
+    let (db, _turns, runner, sink, tmp_ws, session_id) = setup_harness(backend);
+    let def = WorkflowDefinition::parse_toml(
+        r#"
+id = "typed-gates"
+title = "Typed Gates"
+
+[[steps]]
+kind = "skill"
+id = "propose"
+title = "Propose Options"
+sandbox = "read_only"
+prompt = "Propose options"
+output = { file = "options.json", schema = "pick_options" }
+
+[[steps]]
+kind = "gate"
+id = "choose"
+title = "Choose One"
+form = "pick_one"
+items_from = "propose/options.json"
+skip_when = { source = "trigger.json", field = "questions_mode", equals = "auto" }
+
+[[steps]]
+kind = "skill"
+id = "draft"
+title = "Draft Replies"
+sandbox = "read_only"
+inputs = ["trigger.json", "choose/decision.json"]
+prompt = "Draft replies"
+output = { file = "drafts.json", schema = "edit_drafts" }
+
+[[steps]]
+kind = "gate"
+id = "approve_drafts"
+title = "Edit Drafts"
+form = "edit_text"
+items_from = "draft/drafts.json"
+revise_to = "draft"
+
+[[steps]]
+kind = "skill"
+id = "consume"
+title = "Consume Decision"
+sandbox = "read_only"
+inputs = ["approve_drafts/decision.json"]
+prompt = "Finish"
+"#,
+    )
+    .unwrap();
+
+    // Start with trigger payload `questions_mode = "auto"` -> `choose` gate auto-skips!
+    let run = runner
+        .start_custom_definition(
+            def,
+            StartWorkflowRequest {
+                session_id,
+                workflow_id: "typed-gates".into(),
+                provider_id: "codex".into(),
+                model_id: "gpt-5.3-codex".into(),
+                user_goal: "Test typed gates".into(),
+                trigger_payload_json: Some(r#"{"questions_mode":"auto","pr":42}"#.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Should auto-skip `choose` (picking default `opt_b`) and pause at `approve_drafts` (`edit_text`)!
+    let at_edit = wait_for_run_status(&db, &sink, &run.id, "awaiting_decision").await;
+    let skipped_gate = at_edit
+        .steps
+        .iter()
+        .find(|s| s.step_id == "choose")
+        .unwrap();
+    assert_eq!(skipped_gate.status, "skipped");
+    let run_dir = PathBuf::from(at_edit.run_dir.clone().unwrap());
+    let choose_dec =
+        std::fs::read_to_string(run_dir.join("steps/choose/latest/decision.json")).unwrap();
+    assert!(choose_dec.contains("\"auto_skipped\": true"));
+    assert!(choose_dec.contains("\"choice\": \"opt_b\""));
+
+    // Verify `draft` step received both `trigger.json` and `choose/decision.json` via `inputs`.
+    {
+        let reqs = requests.lock().unwrap();
+        let draft_delta = reqs[1].context_delta.as_deref().unwrap();
+        assert!(draft_delta.contains("<cockpit_step_input path=\"trigger.json\">"));
+        assert!(draft_delta.contains("\"pr\":42"));
+        assert!(draft_delta.contains("<cockpit_step_input path=\"choose/decision.json\">"));
+        assert!(draft_delta.contains("\"opt_b\""));
+    }
+
+    let edit_gate = at_edit.steps.last().unwrap();
+    assert_eq!(edit_gate.step_id, "approve_drafts");
+    assert_eq!(edit_gate.gate_form.as_deref(), Some("edit_text"));
+
+    // Missing draft ID returns 422 InvalidGateAnswer.
+    assert!(matches!(
+        runner.decide_gate_with_answer(
+            &run.id,
+            &edit_gate.id,
+            1,
+            GateAnswer {
+                action: "approve".into(),
+                note: None,
+                choice: None,
+                drafts: Some(vec![]),
+                items: None,
+            },
+        ),
+        Err(WorkflowError::InvalidGateAnswer(_))
+    ));
+
+    // Unknown draft ID returns 422 InvalidGateAnswer.
+    assert!(matches!(
+        runner.decide_gate_with_answer(
+            &run.id,
+            &edit_gate.id,
+            1,
+            GateAnswer {
+                action: "approve".into(),
+                note: None,
+                choice: None,
+                drafts: Some(vec![GateDraftAnswer {
+                    id: "unknown".into(),
+                    text: "x".into(),
+                }]),
+                items: None,
+            },
+        ),
+        Err(WorkflowError::InvalidGateAnswer(_))
+    ));
+
+    // Exact edited draft persists byte-for-byte in decision.json and feeds `consume` step!
+    runner
+        .decide_gate_with_answer(
+            &run.id,
+            &edit_gate.id,
+            1,
+            GateAnswer {
+                action: "approve".into(),
+                note: None,
+                choice: None,
+                drafts: Some(vec![GateDraftAnswer {
+                    id: "d1".into(),
+                    text: "Edited reply byte-for-byte!".into(),
+                }]),
+                items: None,
+            },
+        )
+        .unwrap();
+
+    let finished = wait_for_run_status(&db, &sink, &run.id, "completed").await;
+    assert_eq!(finished.status, "completed");
+    let edit_dec =
+        std::fs::read_to_string(run_dir.join("steps/approve_drafts/latest/decision.json")).unwrap();
+    assert!(edit_dec.contains("Edited reply byte-for-byte!"));
+    let reqs = requests.lock().unwrap();
+    assert!(reqs[2]
+        .context_delta
+        .as_deref()
+        .unwrap()
+        .contains("Edited reply byte-for-byte!"));
+
+    let _ = std::fs::remove_dir_all(&tmp_ws);
+}
+
+#[tokio::test]
+async fn unknown_crash_recovery_requires_explicit_confirm_unknown_on_resume() {
+    let (backend, _) = ScriptedBackend::new("codex", |_idx, _req| {
+        Box::pin(async move {
+            let (handle, tx, _cancel) = TurnHandle::channel(4);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(TurnEvent::TextDelta {
+                        text: "resumed".into(),
+                    })
+                    .await;
+                let _ = tx
+                    .send(TurnEvent::TurnComplete {
+                        stop_reason: Some("end_turn".into()),
+                    })
+                    .await;
+            });
+            Ok(handle)
+        })
+    });
+    let (db, _turns, runner, sink, tmp_ws, session_id) = setup_harness(backend);
+    let ws = db.list_workspaces().unwrap().into_iter().next().unwrap();
+
+    let def = WorkflowDefinition::parse_toml(
+        r#"
+id = "side-fx"
+title = "Side Effecting"
+
+[[steps]]
+kind = "script"
+id = "push"
+title = "Push"
+command = "exit 0"
+side_effecting = true
+"#,
+    )
+    .unwrap();
+    let def_json = serde_json::to_string(&def).unwrap();
+    let run = db
+        .create_workflow_run(
+            &session_id,
+            &ws.id,
+            &def.id,
+            &def.title,
+            &def_json,
+            "sha",
+            "Push",
+        )
+        .unwrap();
+    let _step = db
+        .create_workflow_step_run_full(
+            &run.id,
+            &session_id,
+            0,
+            "push",
+            "Push",
+            "script",
+            1,
+            false,
+            None,
+            "running",
+            Some("exit 0"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+
+    assert_eq!(db.recover_interrupted_workflow_runs().unwrap(), 1);
+    assert_eq!(
+        db.get_workflow_run(&run.id).unwrap().unwrap().status,
+        "unknown"
+    );
+
+    // Resume without confirm_unknown MUST fail with UnknownRequiresConfirmation!
+    assert!(matches!(
+        runner.resume_run(&run.id, false),
+        Err(WorkflowError::UnknownRequiresConfirmation { .. })
+    ));
+
+    // Resume WITH confirm_unknown = true succeeds and finishes the run!
+    let resumed = runner.resume_run(&run.id, true).unwrap();
+    assert_eq!(resumed.status, "running");
+    let done = wait_for_run_status(&db, &sink, &run.id, "completed").await;
+    assert_eq!(done.status, "completed");
+
+    let _ = std::fs::remove_dir_all(&tmp_ws);
+}
+
+#[tokio::test]
+async fn trigger_evaluator_enforces_noop_dedupe_caps_watermarks_and_routed_triggers() {
+    let (backend, _) = ScriptedBackend::new("codex", |_idx, _req| {
+        Box::pin(async move {
+            let (handle, tx, _cancel) = TurnHandle::channel(8);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(TurnEvent::TextDelta {
+                        text: "handled".into(),
+                    })
+                    .await;
+                let _ = tx
+                    .send(TurnEvent::TurnComplete {
+                        stop_reason: Some("end_turn".into()),
+                    })
+                    .await;
+            });
+            Ok(handle)
+        })
+    });
+    let (db, turns, _runner, sink, tmp_ws, _session_id) = setup_harness(backend.clone());
+    let root = tmp_ws.parent().unwrap().to_path_buf();
+    let wf_dir = root.join("workflows-trig");
+    let triggers_dir = wf_dir.join("triggers");
+    std::fs::create_dir_all(&triggers_dir).unwrap();
+
+    // JSON payload file swapped between ticks so trigger script stays simple and cross-platform.
+    let out_file = tmp_ws.join("trigger_out.json");
+    let trigger_cmd = write_test_script(
+        &tmp_ws,
+        "emit_trigger",
+        &format!("type \"{}\"", out_file.display()),
+        &format!("cat \"{}\"", out_file.display()),
+    );
+
+    // Inline triggered workflow with gated step + max_runs_per_window = 2.
+    let wf_toml = format!(
+        r#"
+id = "pr-watch"
+title = "PR Watch"
+
+[trigger]
+kind = "script"
+command = {cmd}
+every_minutes = 5
+workspace_path = {ws}
+provider = "codex"
+model = "gpt-5.3-codex"
+max_concurrent_runs = 1
+max_runs_per_window = 2
+window_hours = 24
+enabled = true
+
+[[steps]]
+kind = "skill"
+id = "validate"
+title = "Validate"
+sandbox = "read_only"
+prompt = "Validate"
+
+[[steps]]
+kind = "gate"
+id = "approve"
+title = "Approve"
+revise_to = "validate"
+"#,
+        cmd = serde_json::to_string(&trigger_cmd).unwrap(),
+        ws = serde_json::to_string(&tmp_ws.display().to_string()).unwrap(),
+    );
+    std::fs::write(wf_dir.join("pr-watch.toml"), wf_toml).unwrap();
+
+    // Standalone routed trigger targeting `pr-watch` via `allowed_workflows`.
+    let routed_toml = format!(
+        r#"
+id = "unified-poller"
+title = "Unified Poller"
+
+[trigger]
+kind = "script"
+command = {cmd}
+every_minutes = 5
+workspace_path = {ws}
+provider = "codex"
+model = "gpt-5.3-codex"
+allowed_workflows = ["pr-watch"]
+max_concurrent_runs = 1
+enabled = true
+"#,
+        cmd = serde_json::to_string(&trigger_cmd).unwrap(),
+        ws = serde_json::to_string(&tmp_ws.display().to_string()).unwrap(),
+    );
+    std::fs::write(triggers_dir.join("unified.toml"), routed_toml).unwrap();
+
+    let cfg = Arc::new(RwLock::new(Config::default_providers()));
+    let mut reg = BackendRegistry::new();
+    reg.register(backend);
+    let runner = PipelineRunner::new(
+        db.clone(),
+        turns,
+        cfg,
+        Arc::new(RwLock::new(reg)),
+        root.clone(),
+        Some(wf_dir),
+    )
+    .with_data_dir(root.join("data"))
+    .with_event_sink(sink.clone());
+
+    // Standalone trigger does NOT pollute list_available workflows!
+    assert_eq!(runner.list_available().len(), 1);
+    assert_eq!(runner.list_triggers().len(), 2);
+
+    // 1. {"fire": false} creates zero runs and updates last_checked_at.
+    std::fs::write(&out_file, r#"{"fire": false}"#).unwrap();
+    let t0 = runner.tick_trigger("pr-watch").await.unwrap();
+    assert!(t0.fired_run_ids.is_empty());
+    assert!(t0.error.is_none());
+    assert!(db.list_workflow_runs().unwrap().is_empty());
+
+    // 2. {"fire": true, "dedupe_key": "pr:1"} launches 1 run and writes trigger.json.
+    std::fs::write(
+        &out_file,
+        r#"{"fire": true, "dedupe_key": "pr:1", "watermark": {"comment_id": 10}, "user_goal": "Handle PR 1", "payload": {"pr": 1}}"#,
+    )
+    .unwrap();
+    let t1 = runner.tick_trigger("pr-watch").await.unwrap();
+    assert_eq!(t1.fired_run_ids.len(), 1);
+    let run1_id = t1.fired_run_ids[0].clone();
+    let at_gate = wait_for_run_status(&db, &sink, &run1_id, "awaiting_decision").await;
+    let trigger_json_path = PathBuf::from(at_gate.run_dir.unwrap()).join("trigger.json");
+    assert!(std::fs::read_to_string(trigger_json_path)
+        .unwrap()
+        .contains("\"pr\": 1"));
+
+    // 3. Second tick while active skips cleanly without advancing watermark!
+    std::fs::write(
+        &out_file,
+        r#"{"fire": true, "dedupe_key": "pr:1", "watermark": {"comment_id": 11}, "user_goal": "Handle PR 1 again"}"#,
+    )
+    .unwrap();
+    let t2 = runner.tick_trigger("pr-watch").await.unwrap();
+    assert!(t2.fired_run_ids.is_empty());
+    assert!(t2
+        .skipped_reasons
+        .iter()
+        .any(|s| s.contains("dedupe_active")));
+    let st_before = db
+        .list_trigger_states(Some("pr-watch"))
+        .unwrap()
+        .into_iter()
+        .find(|s| s.dedupe_key == "pr:1")
+        .unwrap();
+    assert!(st_before.watermark_json.as_deref().unwrap().contains("10"));
+
+    // 4. Complete run1 -> tick with new watermark launches run2!
+    runner
+        .decide_gate(&run1_id, GateDecision::Approve { note: None })
+        .unwrap();
+    wait_for_run_status(&db, &sink, &run1_id, "completed").await;
+
+    let t3 = runner.tick_trigger("pr-watch").await.unwrap();
+    assert_eq!(t3.fired_run_ids.len(), 1);
+    let run2_id = t3.fired_run_ids[0].clone();
+    wait_for_run_status(&db, &sink, &run2_id, "awaiting_decision").await;
+    runner
+        .decide_gate(&run2_id, GateDecision::Approve { note: None })
+        .unwrap();
+    wait_for_run_status(&db, &sink, &run2_id, "completed").await;
+
+    // 5. Third run within 24h window is blocked by max_runs_per_window = 2 without advancing watermark!
+    std::fs::write(
+        &out_file,
+        r#"{"fire": true, "dedupe_key": "pr:1", "watermark": {"comment_id": 12}, "user_goal": "Over cap"}"#,
+    )
+    .unwrap();
+    let t4 = runner.tick_trigger("pr-watch").await.unwrap();
+    assert!(t4.fired_run_ids.is_empty());
+    assert!(t4.skipped_reasons.iter().any(|s| s.contains("cap_window")));
+    let st_after_cap = db
+        .list_trigger_states(Some("pr-watch"))
+        .unwrap()
+        .into_iter()
+        .find(|s| s.dedupe_key == "pr:1")
+        .unwrap();
+    assert!(st_after_cap
+        .watermark_json
+        .as_deref()
+        .unwrap()
+        .contains("11"));
+
+    // 6. Standalone routed trigger rejects disallowed workflow_id, accepts allowed workflow_id.
+    std::fs::write(
+        &out_file,
+        r#"{"fire": true, "workflow_id": "forbidden-wf", "dedupe_key": "x:1", "user_goal": "Nope"}"#,
+    )
+    .unwrap();
+    let t_bad = runner.tick_trigger("unified-poller").await.unwrap();
+    assert!(t_bad.fired_run_ids.is_empty());
+    assert!(t_bad
+        .skipped_reasons
+        .iter()
+        .any(|s| s.contains("disallowed workflow")));
+
+    std::fs::write(
+        &out_file,
+        r#"{"fire": true, "workflow_id": "pr-watch", "dedupe_key": "routed:1", "watermark": 1, "user_goal": "Routed run"}"#,
+    )
+    .unwrap();
+    let t_routed = runner.tick_trigger("unified-poller").await.unwrap();
+    assert_eq!(t_routed.fired_run_ids.len(), 1);
+
+    let _ = std::fs::remove_dir_all(&root);
 }

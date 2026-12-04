@@ -1,4 +1,10 @@
-use super::{checks::truncate_utf8_prefix, schema::WorkflowDefinition, skills::resolve_skill_markdown, StepFeedback};
+use super::{
+    artifacts::{output_contract_prompt, resolve_input_ref, DEFAULT_INPUT_MAX_BYTES},
+    checks::truncate_utf8_prefix,
+    schema::{OutputSpec, WorkflowDefinition},
+    skills::resolve_skill_markdown,
+    StepFeedback,
+};
 use crate::{store::WorkflowRunRecord, CockpitDb, Mode, SandboxPolicy, TurnInput};
 use std::{
     path::{Path, PathBuf},
@@ -17,6 +23,8 @@ pub(crate) async fn build_skill_turn_input(
     workspace_root: &Path,
     skill_dirs: &[PathBuf],
     run: &WorkflowRunRecord,
+    run_dir: Option<&Path>,
+    attempt_dir: Option<&Path>,
     def: &WorkflowDefinition,
     step_id: &str,
     step_title: &str,
@@ -26,13 +34,16 @@ pub(crate) async fn build_skill_turn_input(
     fresh_context: bool,
     captures_plan: bool,
     include_diff: bool,
+    inputs: &[String],
+    output: Option<&OutputSpec>,
+    required_artifacts: &[String],
     attempt: u32,
     provider_id: &str,
     transport_kind: &str,
     model_id: &str,
     reasoning_effort: Option<String>,
     feedback: &StepFeedback,
-) -> TurnInput {
+) -> Result<TurnInput, String> {
     let skill_body = resolve_skill_markdown(
         workspace_root,
         home_dir,
@@ -64,13 +75,17 @@ pub(crate) async fn build_skill_turn_input(
 
     // Determine binding strategy:
     // - ReadOnly steps NEVER touch `session_bindings` (`resume_binding = false`).
-    //   If `captures_plan && !fresh_context && attempt > 1`, resume the plan step's own
-    //   ReadOnly `provider_session_id` via `explicit_provider_session_id`.
+    //   If `(!fresh_context && (captures_plan || matches!(feedback, StepFeedback::SchemaValidationFailed { .. } | StepFeedback::RequiredArtifactsMissing { .. })) && attempt > 1)`,
+    //   resume this step's own ReadOnly `provider_session_id` via `explicit_provider_session_id`.
     // - WorkspaceWrite steps with `!fresh_context` use `resume_binding = true` so
     //   `implement -> auto-fix -> post-review revise` share one cached write thread.
+    let retry_same_step = matches!(
+        feedback,
+        StepFeedback::SchemaValidationFailed { .. } | StepFeedback::RequiredArtifactsMissing { .. }
+    );
     let (resume_binding, explicit_remote_id, has_existing_remote) = match sandbox {
         SandboxPolicy::ReadOnly => {
-            if !fresh_context && captures_plan && attempt > 1 {
+            if !fresh_context && (captures_plan || retry_same_step) && attempt > 1 {
                 let prev_sid = db
                     .latest_step_provider_session_id(&run.id, step_id)
                     .ok()
@@ -114,6 +129,38 @@ pub(crate) async fn build_skill_turn_input(
         }
     }
 
+    // Inject declared artifact inputs (`trigger.json` or `<step_id>/<file>`).
+    if !inputs.is_empty() {
+        let dir = run_dir.ok_or_else(|| {
+            format!("Step '{step_id}' declares inputs, but run has no artifact directory.")
+        })?;
+        for inp in inputs {
+            let path = resolve_input_ref(dir, inp)?;
+            let raw = std::fs::read_to_string(&path).map_err(|e| {
+                format!("Step '{step_id}' required input '{inp}' could not be read: {e}")
+            })?;
+            let capped = truncate_utf8_prefix(raw.trim(), DEFAULT_INPUT_MAX_BYTES);
+            delta_parts.push(format!(
+                "<cockpit_step_input path=\"{inp}\">\n{capped}\n</cockpit_step_input>"
+            ));
+        }
+    }
+
+    // Surface artifact output directory to workspace_write skills or skills with required_artifacts.
+    if !required_artifacts.is_empty() {
+        if let Some(out_dir) = attempt_dir {
+            delta_parts.push(format!(
+                "<cockpit_required_artifacts out_dir=\"{}\">\nWrite non-empty files for: {}\n</cockpit_required_artifacts>",
+                out_dir.display(),
+                required_artifacts.join(", ")
+            ));
+        }
+    }
+
+    if let Some(spec) = output {
+        delta_parts.push(output_contract_prompt(spec));
+    }
+
     match feedback {
         StepFeedback::None => {}
         StepFeedback::HumanRevision {
@@ -143,6 +190,37 @@ pub(crate) async fn build_skill_turn_input(
             delta_parts.push(format!(
                 "<verification_check_failed title=\"{check_title}\" command=\"{command}\" exit_code=\"{code_label}\">\n{}\n</verification_check_failed>",
                 output.trim()
+            ));
+        }
+        StepFeedback::SchemaValidationFailed {
+            file,
+            schema,
+            error,
+        } => {
+            delta_parts.push(format!(
+                "<output_schema_validation_failed file=\"{file}\" schema=\"{schema}\">\n\
+                 Your previous response failed validation: {error}\n\
+                 Reply again with valid output conforming strictly to the `<cockpit_output_contract>` schema.\n\
+                 </output_schema_validation_failed>"
+            ));
+        }
+        StepFeedback::RequiredArtifactsMissing { error } => {
+            delta_parts.push(format!(
+                "<required_artifacts_missing>\n\
+                 {error}\n\
+                 Ensure every required non-empty file is written before finishing.\n\
+                 </required_artifacts_missing>"
+            ));
+        }
+        StepFeedback::CountRuleFailed {
+            step_title: count_title,
+            matched_count,
+            max_count,
+            items_json,
+        } => {
+            delta_parts.push(format!(
+                "<count_rule_failed title=\"{count_title}\" matched=\"{matched_count}\" max_allowed=\"{max_count}\">\n{}\n</count_rule_failed>",
+                items_json.trim()
             ));
         }
     }
@@ -193,6 +271,29 @@ pub(crate) async fn build_skill_turn_input(
                 def.title, step_title, skill_tag
             )
         }
+        StepFeedback::SchemaValidationFailed { file, schema, .. } => {
+            format!(
+                "[Workflow: {} · {}{} (Output Retry #{attempt})]\nPrevious output for `{file}` failed `{schema}` validation. Return valid output matching the schema.",
+                def.title, step_title, skill_tag
+            )
+        }
+        StepFeedback::RequiredArtifactsMissing { .. } => {
+            format!(
+                "[Workflow: {} · {}{} (Artifact Retry #{attempt})]\nOne or more required output artifacts were missing or empty. Produce them now.",
+                def.title, step_title, skill_tag
+            )
+        }
+        StepFeedback::CountRuleFailed {
+            step_title: count_title,
+            matched_count,
+            max_count,
+            ..
+        } => {
+            format!(
+                "[Workflow: {} · {}{} (Auto-Fix #{attempt})]\nRule '{count_title}' matched {matched_count} item(s) (max allowed: {max_count}). Fix the reported items in `<count_rule_failed>`.",
+                def.title, step_title, skill_tag
+            )
+        }
     };
 
     let mut input = TurnInput::new(
@@ -209,7 +310,7 @@ pub(crate) async fn build_skill_turn_input(
     input.context_delta = context_delta;
     input.resume_binding = resume_binding;
     input.explicit_provider_session_id = explicit_remote_id;
-    input
+    Ok(input)
 }
 
 fn read_repo_instructions_fallback(workspace_root: &Path) -> Option<String> {

@@ -1,24 +1,42 @@
-//! Linear supervised skill-chain runner (`PipelineRunner`) built atop `TurnExecutor`.
+//! Deterministic supervised workflow runner (`PipelineRunner`) built atop `TurnExecutor`.
 //!
 //! Keeps skills as plain read-only Markdown files while enforcing step order, per-step
-//! `SandboxPolicy` (`ReadOnly` vs `WorkspaceWrite`), deterministic shell `check` exit codes,
-//! bounded auto-fix retries, and crash-durable human decision gates in SQLite.
+//! `SandboxPolicy` (`ReadOnly` vs `WorkspaceWrite`), `$COCKPIT_RUN_DIR` artifacts,
+//! stdout-validated output schemas, `script` & `count` primitives, four typed human
+//! decision gates, opt-in `[trigger]` polling, and honest crash recovery in SQLite.
 
+pub mod artifacts;
 mod checks;
+pub mod gates;
 mod prompt;
 mod runner;
 mod schema;
 mod skills;
 #[cfg(test)]
 mod tests;
+pub mod triggers;
 
+pub use artifacts::{
+    extract_and_validate_output, resolve_run_artifact_path, run_dir_for, step_attempt_dir,
+    step_latest_dir, validate_json_schema, validate_safe_rel_path, verify_required_artifacts,
+};
 pub use checks::{detect_workspace_check_command, tail_biased_truncate, truncate_utf8_prefix};
+pub use gates::{
+    build_gate_payload, validate_gate_answer, write_decision_json, GateAnswer, GateDraftAnswer,
+    GateEditDraft, GateImage, GateLink, GatePayload, GatePickOption, GateTriageAnswer,
+    GateTriageItem,
+};
 pub use runner::PipelineRunner;
 pub use schema::{
-    default_workflows_dir, load_workflows, WorkflowDefinition, WorkflowStepDef,
-    WorkflowStepSummary, WorkflowSummary,
+    default_workflows_dir, load_triggers, load_workflows, CountFilter, GateForm, GateSkipCondition,
+    OutputSchema, OutputSpec, ResolvedTriggerDef, StandaloneTriggerDef, TriggerDef,
+    WorkflowDefinition, WorkflowStepDef, WorkflowStepSummary, WorkflowSummary,
 };
 pub use skills::{discover_skills, SkillSummary};
+pub use triggers::{
+    evaluate_trigger_tick, parse_trigger_stdout, TriggerEventItem, TriggerSummary,
+    TriggerTickOutcome,
+};
 
 use crate::{
     store::{MessageRecord, WorkflowRunRecord, WorkflowStepRunRecord},
@@ -97,6 +115,10 @@ pub struct StartWorkflowRequest {
     pub check_commands: HashMap<String, String>,
     /// Optional `check` step IDs to skip for this run.
     pub skip_checks: Vec<String>,
+    /// Optional trigger deduplication key persisted on `workflow_runs.trigger_dedupe_key`.
+    pub trigger_dedupe_key: Option<String>,
+    /// Optional JSON payload written to `<run_dir>/trigger.json` at run start.
+    pub trigger_payload_json: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -118,6 +140,10 @@ pub enum WorkflowError {
         message: String,
         current_run: Box<WorkflowRunRecord>,
     },
+    UnknownRequiresConfirmation {
+        message: String,
+        current_run: Box<WorkflowRunRecord>,
+    },
     IdempotencyConflict(String),
     ProviderUnavailable(String),
     Storage(String),
@@ -136,7 +162,8 @@ impl fmt::Display for WorkflowError {
             | Self::IdempotencyConflict(msg)
             | Self::ProviderUnavailable(msg)
             | Self::Storage(msg) => write!(f, "{msg}"),
-            Self::GateConflict { message, .. } => write!(f, "{message}"),
+            Self::GateConflict { message, .. }
+            | Self::UnknownRequiresConfirmation { message, .. } => write!(f, "{message}"),
         }
     }
 }
@@ -155,5 +182,19 @@ pub(crate) enum StepFeedback {
         command: String,
         exit_code: Option<i32>,
         output: String,
+    },
+    SchemaValidationFailed {
+        file: String,
+        schema: String,
+        error: String,
+    },
+    RequiredArtifactsMissing {
+        error: String,
+    },
+    CountRuleFailed {
+        step_title: String,
+        matched_count: usize,
+        max_count: usize,
+        items_json: String,
     },
 }

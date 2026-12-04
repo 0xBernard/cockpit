@@ -1,5 +1,5 @@
 use crate::adapters::kill_process_tree;
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{collections::BTreeMap, path::Path, process::Stdio, time::Duration};
 use tokio::{io::AsyncReadExt, process::Command, sync::watch};
 
 const MAX_CHECK_OUTPUT_HEAD_BYTES: usize = 2 * 1024;
@@ -13,7 +13,8 @@ pub fn detect_workspace_check_command(workspace_root: &Path) -> Option<String> {
     if workspace_root.join("package.json").is_file() {
         return Some("npm test".into());
     }
-    if workspace_root.join("pyproject.toml").is_file() || workspace_root.join("pytest.ini").is_file()
+    if workspace_root.join("pyproject.toml").is_file()
+        || workspace_root.join("pytest.ini").is_file()
     {
         return Some("pytest".into());
     }
@@ -39,6 +40,8 @@ pub fn detect_workspace_check_command(workspace_root: &Path) -> Option<String> {
 pub(crate) struct ShellCheckResult {
     pub exit_code: Option<i32>,
     pub output: String,
+    pub raw_stdout: Vec<u8>,
+    pub timed_out: bool,
     pub cancelled: bool,
 }
 
@@ -46,15 +49,23 @@ pub(crate) async fn run_shell_check(
     workspace_root: &Path,
     command: &str,
     timeout: Duration,
+    envs: &BTreeMap<String, String>,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> ShellCheckResult {
     #[cfg(windows)]
     let mut cmd = {
-        let mut c = Command::new("cmd.exe");
-        c.arg("/D").arg("/S").arg("/C").arg(command);
+        use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
-        c.creation_flags(CREATE_NO_WINDOW);
-        c
+        let mut std_cmd = std::process::Command::new("cmd.exe");
+        // `/S` strips exactly one outer pair of quotes and executes `command` verbatim,
+        // avoiding Rust's default `\"` escaping which cmd.exe does not unescape.
+        std_cmd
+            .arg("/D")
+            .arg("/S")
+            .arg("/C")
+            .raw_arg(format!("\"{command}\""))
+            .creation_flags(CREATE_NO_WINDOW);
+        Command::from(std_cmd)
     };
 
     #[cfg(not(windows))]
@@ -63,8 +74,8 @@ pub(crate) async fn run_shell_check(
         c.arg("-c").arg(command);
         #[cfg(unix)]
         {
-            // Isolate check subprocesses in their own process group so timeouts/aborts
-            // terminate spawned test binaries as well as the shell wrapper.
+            // Isolate check/script subprocesses in their own process group so timeouts/aborts
+            // terminate spawned child binaries as well as the shell wrapper.
             c.process_group(0);
         }
         c
@@ -75,13 +86,18 @@ pub(crate) async fn run_shell_check(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
             return ShellCheckResult {
                 exit_code: Some(-1),
-                output: format!("Failed to spawn check command '{command}': {err}"),
+                output: format!("Failed to spawn command '{command}': {err}"),
+                raw_stdout: Vec::new(),
+                timed_out: false,
                 cancelled: false,
             };
         }
@@ -120,13 +136,15 @@ pub(crate) async fn run_shell_check(
             kill_process_tree(&mut child, child_pid).await;
             ShellCheckResult {
                 exit_code: None,
-                output: "Check cancelled.".into(),
+                output: "Command cancelled.".into(),
+                raw_stdout: Vec::new(),
+                timed_out: false,
                 cancelled: true,
             }
         }
         WaitOutcome::TimedOut => {
             kill_process_tree(&mut child, child_pid).await;
-            let combined = join_check_streams(stdout_task, stderr_task).await;
+            let (raw_stdout, combined) = join_check_streams(stdout_task, stderr_task).await;
             let body = tail_biased_truncate(
                 &combined,
                 MAX_CHECK_OUTPUT_HEAD_BYTES,
@@ -134,17 +152,15 @@ pub(crate) async fn run_shell_check(
             );
             ShellCheckResult {
                 exit_code: None,
-                output: format!(
-                    "[Check timed out after {}s]\n{}",
-                    timeout.as_secs(),
-                    body
-                ),
+                output: format!("[Command timed out after {}s]\n{}", timeout.as_secs(), body),
+                raw_stdout,
+                timed_out: true,
                 cancelled: false,
             }
         }
         WaitOutcome::Exited(status_res) => {
             let code = status_res.ok().and_then(|s| s.code()).or(Some(-1));
-            let combined = join_check_streams(stdout_task, stderr_task).await;
+            let (raw_stdout, combined) = join_check_streams(stdout_task, stderr_task).await;
             let output = tail_biased_truncate(
                 &combined,
                 MAX_CHECK_OUTPUT_HEAD_BYTES,
@@ -153,6 +169,8 @@ pub(crate) async fn run_shell_check(
             ShellCheckResult {
                 exit_code: code,
                 output,
+                raw_stdout,
+                timed_out: false,
                 cancelled: false,
             }
         }
@@ -162,7 +180,7 @@ pub(crate) async fn run_shell_check(
 async fn join_check_streams(
     stdout_task: Option<tokio::task::JoinHandle<Vec<u8>>>,
     stderr_task: Option<tokio::task::JoinHandle<Vec<u8>>>,
-) -> String {
+) -> (Vec<u8>, String) {
     let stdout_bytes = match stdout_task {
         Some(h) => tokio::time::timeout(Duration::from_millis(500), h)
             .await
@@ -182,12 +200,17 @@ async fn join_check_streams(
 
     let out_str = String::from_utf8_lossy(&stdout_bytes);
     let err_str = String::from_utf8_lossy(&stderr_bytes);
-    match (out_str.trim().is_empty(), err_str.trim().is_empty()) {
+    let combined = match (out_str.trim().is_empty(), err_str.trim().is_empty()) {
         (true, true) => "(no output)".into(),
         (false, true) => out_str.into_owned(),
         (true, false) => err_str.into_owned(),
-        (false, false) => format!("{}\n--- stderr ---\n{}", out_str.trim_end(), err_str.trim_end()),
-    }
+        (false, false) => format!(
+            "{}\n--- stderr ---\n{}",
+            out_str.trim_end(),
+            err_str.trim_end()
+        ),
+    };
+    (stdout_bytes, combined)
 }
 
 pub fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> String {

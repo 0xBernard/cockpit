@@ -119,7 +119,9 @@ fn parse_skill_frontmatter(raw: &str, fallback_name: &str) -> (String, String) {
     let mut description = String::new();
 
     if let Some(rest) = trimmed.strip_prefix("---") {
-        let rest = rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix('\n'));
+        let rest = rest
+            .strip_prefix("\r\n")
+            .or_else(|| rest.strip_prefix('\n'));
         if let Some(body) = rest {
             for line in body.lines() {
                 let line_trimmed = line.trim();

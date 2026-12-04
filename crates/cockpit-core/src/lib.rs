@@ -15,13 +15,16 @@ pub use adapters::BackendRegistry;
 pub use backend::*;
 pub use config::{default_data_dir, DaemonConfig, WebhookConfig};
 pub use quota::{ProviderQuota, QuotaStatus, QuotaWindow, QuotaWindowKind};
-pub use store::{CockpitDb, OpenGateRecord};
+pub use store::{CockpitDb, OpenGateRecord, TriggerStateRecord};
 pub use turn::{
     StartedTurn, TurnEventEnvelope, TurnExecutor, TurnFinalStatus, TurnInput, TurnOutcome,
     TurnStartError,
 };
 pub use workflow::{
-    discover_skills, GateDecision, PipelineRunner, SkillSummary, StartRunResult,
-    StartWorkflowRequest, WorkflowDefinition, WorkflowError, WorkflowEvent, WorkflowEventSink,
-    WorkflowStepDef, WorkflowStepSummary, WorkflowSummary,
+    discover_skills, resolve_run_artifact_path, CountFilter, GateAnswer, GateDecision,
+    GateDraftAnswer, GateEditDraft, GateForm, GateImage, GateLink, GatePayload, GatePickOption,
+    GateSkipCondition, GateTriageAnswer, GateTriageItem, OutputSchema, OutputSpec, PipelineRunner,
+    ResolvedTriggerDef, SkillSummary, StartRunResult, StartWorkflowRequest, TriggerDef,
+    TriggerSummary, TriggerTickOutcome, WorkflowDefinition, WorkflowError, WorkflowEvent,
+    WorkflowEventSink, WorkflowStepDef, WorkflowStepSummary, WorkflowSummary,
 };
