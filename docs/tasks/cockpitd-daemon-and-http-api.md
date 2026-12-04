@@ -251,6 +251,6 @@ Add `crates/cockpitd` to root `Cargo.toml` in both `members` and `default-member
 ## Explicit Non-Goals (Out of Scope for Slice 2)
 
 - No new workflow step kinds (`script`, `count`), output schemas, 4 rich gate form renderers, or `[trigger]` scheduler (Slice 3).
-- No per-run `git worktree` / workspace `env` or `hermes` adapter (Slice 4).
+- No per-run `git worktree` or workspace `env` maps (Slice 4).
 - No external-orchestrator-specific fields, custom card types, or domain-specific concepts anywhere in `cockpitd` (keep the HTTP/SSE API generic).
 - No built-in TLS termination in `cockpitd` (loopback HTTP locally; Tailscale Serve handles HTTPS termination for remote access).

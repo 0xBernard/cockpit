@@ -312,7 +312,6 @@ enabled = true
 ## Explicit Non-Goals (Out of Scope for Slice 3)
 
 - No per-run `git worktree` management or workspace `env` maps (Slice 4).
-- No `hermes` (`POST /v1/runs`) adapter (Slice 4).
 - No built-in PR-stacking engine or Azure DevOps/GitHub SDKs in `cockpit-core` (those stay in user scripts invoked by `script` steps).
 - No personal workflow presets committed to the repository.
 - No external-orchestrator-specific schemas or custom card names anywhere in `cockpit`.
