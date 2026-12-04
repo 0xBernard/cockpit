@@ -1,19 +1,26 @@
+use crate::tools::{self, ToolOutput};
 use crate::{
     config::ProviderConfig, Backend, BackendCapabilities, BackendFuture, BackendHealth,
-    BackendResult, HistoryRole, ModelSpec, ProviderId, TurnEvent, TurnHandle, TurnRequest,
-    UsageGranularity,
+    BackendResult, HistoryRole, ModelSpec, ProviderId, SandboxPolicy, TurnEvent, TurnHandle,
+    TurnRequest, UsageGranularity,
 };
-use futures_util::StreamExt;
+use futures_util::{future::join_all, StreamExt};
 use reqwest::{
     header::{HeaderValue, AUTHORIZATION},
     Client, Method, RequestBuilder, Response, StatusCode,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{path::PathBuf, time::Duration};
-use tokio::sync::mpsc;
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc, watch};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const TOOL_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_ROUNDS: usize = 16;
 
 pub struct OpenAiCompatAdapter {
     provider_id: ProviderId,
@@ -227,13 +234,14 @@ impl Backend for OpenAiCompatAdapter {
             let (request, credential) = self.request(Method::POST, "chat/completions").await?;
             let (handle, events, mut cancel) = TurnHandle::channel(128);
             tokio::spawn(async move {
+                let round_cancel = cancel.clone();
                 let terminal = tokio::select! {
                     biased;
                     _ = cancel.wait_for(|cancelled| *cancelled) => TurnEvent::TurnComplete {
                         stop_reason: Some("cancelled".into()),
                     },
                     _ = events.closed() => return,
-                    result = stream_turn(request, req, credential.as_ref(), &events) => match result {
+                    result = stream_turn(request, req, credential.as_ref(), &events, &round_cancel) => match result {
                         Ok(stop_reason) => TurnEvent::TurnComplete { stop_reason },
                         Err(error) => error,
                     },
@@ -369,9 +377,131 @@ async fn stream_turn(
     req: TurnRequest,
     credential: Option<&Credential>,
     events: &mpsc::Sender<TurnEvent>,
+    cancel: &watch::Receiver<bool>,
 ) -> Result<Option<String>, TurnEvent> {
-    let body = request_body(req, events).await?;
-    let response = request.json(&body).send().await.map_err(|error| {
+    let mut messages = initial_messages(&req, events).await?;
+    for _ in 0..MAX_ROUNDS {
+        if *cancel.borrow() {
+            return Ok(Some("cancelled".into()));
+        }
+        // Only the body changes between rounds. The template has no streaming body.
+        let post = request.try_clone().ok_or_else(|| {
+            turn_error(
+                "request_failed",
+                "OpenAI-compatible HTTP request failed",
+                false,
+            )
+        })?;
+        let round = stream_round(
+            post.json(&request_body(&req, &messages)),
+            credential,
+            events,
+        )
+        .await?;
+        if round.stop_reason.as_deref() != Some("tool_calls") || round.calls.is_empty() {
+            return Ok(round.stop_reason.map(|reason| redact(&reason, credential)));
+        }
+        dispatch_tools(round, &req, credential, events, &mut messages).await;
+    }
+    let _ = events
+        .send(TurnEvent::Warning {
+            code: "tool_round_limit".into(),
+            message: format!("Stopped after {MAX_ROUNDS} rounds of tool calls"),
+        })
+        .await;
+    Ok(Some("tool_round_limit".into()))
+}
+
+#[derive(Default)]
+struct StreamedCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+#[derive(Default)]
+struct Round {
+    content: Option<String>,
+    calls: BTreeMap<u64, StreamedCall>,
+    stop_reason: Option<String>,
+}
+
+async fn dispatch_tools(
+    round: Round,
+    req: &TurnRequest,
+    credential: Option<&Credential>,
+    events: &mpsc::Sender<TurnEvent>,
+    messages: &mut Vec<Value>,
+) {
+    let mut assistant_calls = Vec::with_capacity(round.calls.len());
+    let mut pending = Vec::with_capacity(round.calls.len());
+    for call in round.calls.into_values() {
+        let args = serde_json::from_str(&call.arguments)
+            .unwrap_or_else(|_| json!({"_raw_arguments": call.arguments}));
+        let args_json = match credential {
+            Some(credential) => redact_json(args.clone(), credential),
+            None => args.clone(),
+        };
+        let _ = events
+            .send(TurnEvent::ToolCallStart {
+                call_id: redact(&call.id, credential),
+                name: redact(&call.name, credential),
+                args_json,
+                is_subagent: false,
+            })
+            .await;
+        assistant_calls.push(json!({
+            "id": call.id, "type": "function",
+            "function": {"name": call.name, "arguments": call.arguments}
+        }));
+        pending.push(async move {
+            let started = Instant::now();
+            let result = execute_call(&call.name, &args, req).await;
+            (call.id, result, started.elapsed().as_millis() as u64)
+        });
+    }
+
+    messages.push(json!({
+        "role": "assistant",
+        "content": round.content.map(|text| redact(&text, credential)),
+        "tool_calls": assistant_calls,
+    }));
+    // join_all polls the batch concurrently and yields results in input order.
+    for (id, result, duration_ms) in join_all(pending).await {
+        let output = redact(&result.output, credential);
+        messages.push(json!({"role": "tool", "tool_call_id": id, "content": output}));
+        let _ = events
+            .send(TurnEvent::ToolCallResult {
+                call_id: redact(&id, credential),
+                output,
+                is_error: result.is_error,
+                duration_ms: Some(duration_ms),
+            })
+            .await;
+    }
+}
+
+async fn execute_call(name: &str, args: &Value, req: &TurnRequest) -> ToolOutput {
+    let Some(root) = req.workspace_root.as_deref() else {
+        return ToolOutput::error("workspace root required");
+    };
+    if !req.tools.iter().any(|spec| spec.name == name) {
+        return ToolOutput::error(format!("tool was not offered: {name}"));
+    }
+    if req.sandbox_policy == Some(SandboxPolicy::ReadOnly) && matches!(name, "Write" | "Edit") {
+        return ToolOutput::error("workspace is read-only for this turn");
+    }
+    tokio::time::timeout(TOOL_TIMEOUT, tools::execute(name, args, root))
+        .await
+        .unwrap_or_else(|_| ToolOutput::error("tool timed out after 60 seconds"))
+}
+
+async fn stream_round(
+    request: RequestBuilder,
+    credential: Option<&Credential>,
+    events: &mpsc::Sender<TurnEvent>,
+) -> Result<Round, TurnEvent> {
+    let response = request.send().await.map_err(|error| {
         turn_error(
             "request_failed",
             transport_message(&error),
@@ -384,30 +514,30 @@ async fn stream_turn(
 
     let mut stream = response.bytes_stream();
     let mut pending = Vec::new();
-    let mut stop_reason = None;
+    let mut round = Round::default();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk
             .map_err(|_| turn_error("stream_error", "Could not read the response stream", true))?;
         for line in chunk.split_inclusive(|byte| *byte == b'\n') {
             pending.extend_from_slice(line);
             if line.ends_with(b"\n") {
-                if process_line(&pending, credential, &mut stop_reason, events).await? {
-                    return Ok(stop_reason);
+                if process_line(&pending, credential, &mut round, events).await? {
+                    return Ok(round);
                 }
                 pending.clear();
             }
         }
     }
     if !pending.is_empty() {
-        process_line(&pending, credential, &mut stop_reason, events).await?;
+        process_line(&pending, credential, &mut round, events).await?;
     }
-    Ok(stop_reason)
+    Ok(round)
 }
 
 async fn process_line(
     line: &[u8],
     credential: Option<&Credential>,
-    stop_reason: &mut Option<String>,
+    round: &mut Round,
     events: &mpsc::Sender<TurnEvent>,
 ) -> Result<bool, TurnEvent> {
     let Some(data) = line.strip_prefix(b"data:") else {
@@ -440,11 +570,26 @@ async fn process_line(
     let choice = &chunk["choices"][0];
     let delta = &choice["delta"];
     if let Some(text) = delta["content"].as_str() {
+        round.content.get_or_insert_with(String::new).push_str(text);
         let _ = events
             .send(TurnEvent::TextDelta {
                 text: redact(text, credential),
             })
             .await;
+    }
+    if let Some(updates) = delta["tool_calls"].as_array() {
+        for update in updates {
+            let Some(index) = update["index"].as_u64() else {
+                continue;
+            };
+            let call = round.calls.entry(index).or_default();
+            call.id.push_str(update["id"].as_str().unwrap_or_default());
+            let function = &update["function"];
+            call.name
+                .push_str(function["name"].as_str().unwrap_or_default());
+            call.arguments
+                .push_str(function["arguments"].as_str().unwrap_or_default());
+        }
     }
     if let Some(text) = delta["reasoning_content"]
         .as_str()
@@ -457,7 +602,7 @@ async fn process_line(
             .await;
     }
     if let Some(reason) = choice["finish_reason"].as_str() {
-        *stop_reason = Some(redact(reason, credential));
+        round.stop_reason = Some(reason.to_owned());
     }
     if let Some(usage) = chunk.get_mut("usage").filter(|usage| usage.is_object()) {
         let input = usage["prompt_tokens"].as_u64();
@@ -483,15 +628,15 @@ async fn process_line(
     Ok(false)
 }
 
-async fn request_body(
-    req: TurnRequest,
+async fn initial_messages(
+    req: &TurnRequest,
     events: &mpsc::Sender<TurnEvent>,
-) -> Result<Value, TurnEvent> {
+) -> Result<Vec<Value>, TurnEvent> {
     let mut messages = Vec::new();
-    for content in [req.seed_prefix, req.context_delta].into_iter().flatten() {
+    for content in [&req.seed_prefix, &req.context_delta].into_iter().flatten() {
         messages.push(json!({"role": "system", "content": content}));
     }
-    for message in req.history {
+    for message in &req.history {
         let role = match message.role {
             HistoryRole::User => "user",
             HistoryRole::Assistant => "assistant",
@@ -499,9 +644,10 @@ async fn request_body(
         messages.push(json!({"role": role, "content": message.content}));
     }
     let mut images = Vec::new();
-    for attachment in req.attachments {
+    for attachment in &req.attachments {
         let Some(mime) = attachment
             .media_type
+            .as_deref()
             .filter(|mime| mime.starts_with("image/"))
         else {
             let _ = events
@@ -512,35 +658,50 @@ async fn request_body(
                 .await;
             continue;
         };
-        let encoded = tokio::task::spawn_blocking(move || {
-            std::fs::read(attachment.path).map(|bytes| base64(&bytes))
-        })
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .ok_or_else(|| {
-            turn_error(
-                "attachment_read_error",
-                "Could not read an image attachment",
-                false,
-            )
-        })?;
+        let path = attachment.path.clone();
+        let encoded =
+            tokio::task::spawn_blocking(move || std::fs::read(path).map(|bytes| base64(&bytes)))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .ok_or_else(|| {
+                    turn_error(
+                        "attachment_read_error",
+                        "Could not read an image attachment",
+                        false,
+                    )
+                })?;
         images.push(json!({"type": "image_url", "image_url": {"url": format!("data:{mime};base64,{encoded}")}}));
     }
     let content = if images.is_empty() {
-        Value::String(req.user_text)
+        Value::String(req.user_text.clone())
     } else {
         let mut parts = vec![json!({"type": "text", "text": req.user_text})];
         parts.append(&mut images);
         Value::Array(parts)
     };
     messages.push(json!({"role": "user", "content": content}));
-    Ok(json!({
+    Ok(messages)
+}
+
+fn request_body(req: &TurnRequest, messages: &[Value]) -> Value {
+    let mut body = json!({
         "model": req.model_id,
         "messages": messages,
         "stream": true,
         "stream_options": {"include_usage": true},
-    }))
+    });
+    if !req.tools.is_empty() {
+        body["tools"] = Value::Array(
+            req.tools
+                .iter()
+                .map(|spec| json!({"type": "function", "function": spec}))
+                .collect(),
+        );
+        body["tool_choice"] = json!("auto");
+        body["parallel_tool_calls"] = json!(true);
+    }
+    body
 }
 
 fn base64(bytes: &[u8]) -> String {

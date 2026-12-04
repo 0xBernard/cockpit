@@ -359,6 +359,7 @@ impl TurnExecutor {
             history.reverse();
         }
 
+        let workspace_tools = input.mode == Mode::Work && workspace_root.is_some();
         let req = TurnRequest {
             session_id: SessionId(input.session_id.clone()),
             provider_session_id: initial_remote_id.clone(),
@@ -373,7 +374,11 @@ impl TurnExecutor {
             user_text: input.user_text.clone(),
             attachments: input.attachments.clone(),
             mcp_binding: None,
-            tools: Vec::new(),
+            tools: if workspace_tools {
+                crate::tools::builtin_specs()
+            } else {
+                Vec::new()
+            },
             reasoning_effort: input.reasoning_effort.clone(),
         };
 

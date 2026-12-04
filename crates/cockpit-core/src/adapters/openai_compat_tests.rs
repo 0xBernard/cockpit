@@ -1,7 +1,7 @@
 use super::OpenAiCompatAdapter;
 use crate::{
     config::ProviderConfig, store::new_id, Attachment, Backend, HistoryMessage, HistoryRole, Mode,
-    SessionId, ToolSpec, TurnEvent, TurnHandle, TurnRequest,
+    SessionId, TurnEvent, TurnHandle, TurnRequest,
 };
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, future::Future, path::PathBuf, time::Duration};
@@ -27,42 +27,54 @@ async fn stub<F>(
 where
     F: Future<Output = ()> + Send,
 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base_url = format!("http://{}/v1///", listener.local_addr().unwrap());
-    let task = tokio::spawn(async move {
-        timeout(TEST_TIMEOUT, async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut reader = BufReader::new(socket);
-            let mut request_line = String::new();
-            reader.read_line(&mut request_line).await.unwrap();
-            let mut headers = BTreeMap::new();
-            loop {
-                let mut line = String::new();
-                assert!(reader.read_line(&mut line).await.unwrap() > 0);
-                if line == "\r\n" {
-                    break;
-                }
-                let (name, value) = line.split_once(':').unwrap();
-                headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
-            }
-            let mut body = vec![
-                0;
-                headers
-                    .get("content-length")
-                    .map_or(0, |value| value.parse().unwrap())
-            ];
-            reader.read_exact(&mut body).await.unwrap();
-            respond(reader.into_inner()).await;
-            HttpRequest {
-                request_line: request_line.trim_end().to_owned(),
-                headers,
-                body,
-            }
-        })
-        .await
-        .expect("HTTP stub timed out")
-    });
+    let (base_url, listener) = stub_listener().await;
+    let task = tokio::spawn(async move { stub_request(&listener, respond).await });
     (base_url, task)
+}
+
+async fn stub_listener() -> (String, TcpListener) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    (
+        format!("http://{}/v1///", listener.local_addr().unwrap()),
+        listener,
+    )
+}
+
+async fn stub_request<F: Future<Output = ()>>(
+    listener: &TcpListener,
+    respond: impl FnOnce(TcpStream) -> F,
+) -> HttpRequest {
+    timeout(TEST_TIMEOUT, async {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line).await.unwrap();
+        let mut headers = BTreeMap::new();
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            let (name, value) = line.split_once(':').unwrap();
+            headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+        }
+        let mut body = vec![
+            0;
+            headers
+                .get("content-length")
+                .map_or(0, |value| value.parse().unwrap())
+        ];
+        reader.read_exact(&mut body).await.unwrap();
+        respond(reader.into_inner()).await;
+        HttpRequest {
+            request_line: request_line.trim_end().to_owned(),
+            headers,
+            body,
+        }
+    })
+    .await
+    .expect("HTTP stub timed out")
 }
 
 async fn respond(mut socket: TcpStream, status: &str, content_type: &str, body: &str) {
@@ -83,6 +95,16 @@ async fn start_sse(socket: &mut TcpStream) {
 async fn sse_chunk(socket: &mut TcpStream, payload: &str) {
     let chunk = format!("{:x}\r\n{payload}\r\n", payload.len());
     socket.write_all(chunk.as_bytes()).await.unwrap();
+}
+
+async fn sse_choices(mut socket: TcpStream, choices: impl IntoIterator<Item = Value>) {
+    start_sse(&mut socket).await;
+    for choice in choices {
+        let data = json!({"choices": [choice]});
+        sse_chunk(&mut socket, &format!("data: {data}\n\n")).await;
+    }
+    sse_chunk(&mut socket, "data: [DONE]\n\n").await;
+    socket.write_all(b"0\r\n\r\n").await.unwrap();
 }
 
 fn config(base_url: String) -> ProviderConfig {
@@ -252,11 +274,6 @@ async fn sends_ordered_messages_and_image_with_only_supported_request_fields() {
             display_name: None,
         },
     ];
-    turn.tools = vec![ToolSpec {
-        name: "sample_tool".into(),
-        description: None,
-        parameters: json!({}),
-    }];
     turn.reasoning_effort = Some("high".into());
 
     let handle = adapter(&config(base_url)).send_turn(turn).await.unwrap();
@@ -289,6 +306,147 @@ async fn sends_ordered_messages_and_image_with_only_supported_request_fields() {
             "stream": true,
             "stream_options": { "include_usage": true },
         })
+    );
+}
+
+#[tokio::test]
+async fn streams_two_reads_then_replies_with_their_ordered_results() {
+    let (base_url, listener) = stub_listener().await;
+    let server = tokio::spawn(async move {
+        // The provider interleaves fragments and sends index 1 first.
+        let first = stub_request(&listener, |socket| sse_choices(socket, [
+            json!({"delta": {"tool_calls": [
+                {"index": 1, "id": "call_b", "function": {"name": "Read", "arguments": r#"{ "file_path":"#}},
+                {"index": 0, "id": "call_a", "function": {"name": "Re", "arguments": r#"{"file_path":"a"#}}
+            ]}}),
+            json!({"delta": {"tool_calls": [
+                {"index": 0, "function": {"name": "ad", "arguments": r#".txt"}"#}},
+                {"index": 1, "function": {"arguments": r#" "b.txt" }"#}}
+            ]}, "finish_reason": "tool_calls"}),
+        ])).await;
+        let second = stub_request(&listener, |socket| {
+            sse_choices(
+                socket,
+                [json!({"delta": {"content": "Read both files."}, "finish_reason": "stop"})],
+            )
+        })
+        .await;
+        [first, second].map(|request| serde_json::from_slice::<Value>(&request.body).unwrap())
+    });
+
+    let root = std::env::temp_dir().join(format!("cockpit-openai-tools-{}", new_id()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("a.txt"), "first").unwrap();
+    std::fs::write(root.join("b.txt"), "second includes test-api-key").unwrap();
+    let key = TestFile::with_contents(b"test-api-key");
+    let mut cfg = config(base_url);
+    cfg.api_key_file = Some(key.0.to_str().unwrap().into());
+    let mut turn = request();
+    turn.mode = Mode::Work;
+    turn.workspace_root = Some(root.clone());
+    turn.tools = crate::tools::builtin_specs();
+    turn.seed_prefix = Some("workspace instructions".into());
+    let expected_specs: Vec<_> = turn.tools.iter().map(|spec| json!({
+        "type":"function", "function":{"name":spec.name,"description":spec.description,"parameters":spec.parameters}
+    })).collect();
+    let recorded = events(adapter(&cfg).send_turn(turn).await.unwrap()).await;
+    std::fs::remove_dir_all(root).unwrap();
+    let [first, second] = server.await.unwrap();
+    assert_eq!(first["tools"], json!(expected_specs));
+    assert_eq!(first["parallel_tool_calls"], true);
+    assert_eq!(first["tool_choice"], "auto");
+    let raw_args = [r#"{"file_path":"a.txt"}"#, r#"{ "file_path": "b.txt" }"#];
+    let ids = ["call_a", "call_b"];
+    let outputs = ["1\tfirst", "1\tsecond includes [redacted]"];
+    let mut expected_messages = first["messages"].as_array().unwrap().clone();
+    let mut calls = Vec::new();
+    let mut replies = Vec::new();
+    for i in 0..2 {
+        assert_eq!(
+            recorded[i],
+            TurnEvent::ToolCallStart {
+                call_id: ids[i].into(),
+                name: "Read".into(),
+                args_json: serde_json::from_str(raw_args[i]).unwrap(),
+                is_subagent: false,
+            }
+        );
+        assert!(matches!(&recorded[2+i], TurnEvent::ToolCallResult {
+            call_id, output, is_error: false, duration_ms: Some(_)
+        } if call_id == ids[i] && output == outputs[i]));
+        calls.push(json!({"id":ids[i], "type":"function",
+            "function":{"name":"Read","arguments":raw_args[i]}}));
+        replies.push(json!({"role":"tool","tool_call_id":ids[i],"content":outputs[i]}));
+    }
+    assert_eq!(
+        &recorded[4..],
+        &[
+            TurnEvent::TextDelta {
+                text: "Read both files.".into()
+            },
+            TurnEvent::TurnComplete {
+                stop_reason: Some("stop".into())
+            },
+        ]
+    );
+    expected_messages.push(json!({"role":"assistant", "content":null, "tool_calls":calls}));
+    expected_messages.extend(replies);
+    let mut expected_body = first;
+    expected_body["messages"] = json!(expected_messages);
+    assert_eq!(second, expected_body);
+}
+
+#[tokio::test]
+async fn read_only_work_turns_reject_offered_writes_and_edits() {
+    let file = TestFile::with_contents(b"original");
+    let mut turn = request();
+    turn.mode = Mode::Work;
+    turn.sandbox_policy = Some(crate::SandboxPolicy::ReadOnly);
+    turn.workspace_root = Some(file.0.parent().unwrap().to_owned());
+    turn.tools = crate::tools::builtin_specs();
+    let args = json!({"file_path": file.0, "content": "changed", "old_string": "original", "new_string": "changed"});
+    for name in ["Write", "Edit"] {
+        let result = super::execute_call(name, &args, &turn).await;
+        assert!(result.is_error);
+        assert!(result.output.contains("read-only"));
+    }
+    assert_eq!(std::fs::read(file.0.as_path()).unwrap(), b"original");
+}
+
+#[tokio::test]
+async fn repeated_tool_requests_stop_at_sixteen_rounds() {
+    let (base_url, listener) = stub_listener().await;
+    let server = tokio::spawn(async move {
+        for _ in 0..16 {
+            stub_request(&listener, |socket| sse_choices(socket, [json!({
+                "delta": {"tool_calls": [{
+                    "index": 0, "id": "r", "function": {"name": "Read", "arguments": "invalid"}
+                }]},
+                "finish_reason": "tool_calls"
+            })])).await;
+        }
+    });
+    let mut turn = request();
+    turn.tools = crate::tools::builtin_specs();
+    let recorded = events(adapter(&config(base_url)).send_turn(turn).await.unwrap()).await;
+    server.await.unwrap();
+    assert_eq!(recorded.len(), 34);
+    for pair in recorded[..32].chunks_exact(2) {
+        assert!(
+            matches!(&pair[0], TurnEvent::ToolCallStart { args_json, .. }
+            if args_json == &json!({"_raw_arguments":"invalid"}))
+        );
+        assert!(
+            matches!(&pair[1], TurnEvent::ToolCallResult { is_error: true, output, .. }
+            if output == "workspace root required")
+        );
+    }
+    assert!(matches!(&recorded[32], TurnEvent::Warning { code, .. } if code == "tool_round_limit"));
+    assert_eq!(
+        recorded[33],
+        TurnEvent::TurnComplete {
+            stop_reason: Some("tool_round_limit".into())
+        }
     );
 }
 
