@@ -750,15 +750,48 @@ export class CockpitTransport {
     gateRevision: number,
     decision: GateDecisionPayload
   ): Promise<WorkflowRun> {
+    const body: Record<string, unknown> = {
+      gate_revision: gateRevision,
+      action: decision.action,
+      note: 'note' in decision ? (decision.note ?? null) : null
+    };
+    if (decision.action === 'approve') {
+      if (decision.choice !== undefined && decision.choice !== null) {
+        body.choice = decision.choice;
+      }
+      if (decision.drafts !== undefined && decision.drafts !== null) {
+        body.drafts = decision.drafts;
+      }
+      if (decision.items !== undefined && decision.items !== null) {
+        body.items = decision.items;
+      }
+    }
     return await this.requestJson<WorkflowRun>(
       'POST',
       `/api/runs/${encodeURIComponent(runId)}/gates/${encodeURIComponent(gateId)}`,
-      {
-        gate_revision: gateRevision,
-        action: decision.action,
-        note: 'note' in decision ? (decision.note ?? null) : null
-      }
+      body
     );
+  }
+
+  async fetchArtifactBlobUrl(apiPath: string): Promise<string | null> {
+    if (!this.isDesktop) return null;
+    const conn = await this.getConnection();
+    if (!conn) return null;
+    const isDaemonRelative = apiPath.startsWith('/');
+    const isSameOrigin = apiPath.startsWith(`${conn.base_url}/`);
+    if (!isDaemonRelative && !isSameOrigin) {
+      return null;
+    }
+    const url = isDaemonRelative ? `${conn.base_url}${apiPath}` : apiPath;
+    const resp = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${conn.token}`
+      }
+    });
+    if (!resp.ok) return null;
+    const blob = await resp.blob();
+    return URL.createObjectURL(blob);
   }
 
   async abortWorkflowRun(runId: string, note?: string | null): Promise<WorkflowRun> {
@@ -771,10 +804,13 @@ export class CockpitTransport {
     );
   }
 
-  async resumeWorkflowRun(runId: string): Promise<WorkflowRun> {
+  async resumeWorkflowRun(runId: string, confirmUnknown = false): Promise<WorkflowRun> {
     return await this.requestJson<WorkflowRun>(
       'POST',
-      `/api/runs/${encodeURIComponent(runId)}/resume`
+      `/api/runs/${encodeURIComponent(runId)}/resume`,
+      {
+        confirm_unknown: confirmUnknown
+      }
     );
   }
 }

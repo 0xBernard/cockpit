@@ -28,7 +28,8 @@
     if (
       activeRun.status !== 'running' &&
       activeRun.status !== 'awaiting_decision' &&
-      activeRun.status !== 'interrupted'
+      activeRun.status !== 'interrupted' &&
+      activeRun.status !== 'unknown'
     ) {
       return null;
     }
@@ -85,35 +86,37 @@
       <div class="mx-auto flex w-full max-w-[780px] flex-wrap items-center justify-between gap-2">
         <div class="flex min-w-0 flex-wrap items-center gap-2">
           <span
-            class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[0.68rem] font-semibold {activeRun.status ===
+            class="font-mono-code inline-flex items-center gap-1.5 rounded-[2px] border px-2 py-0.5 text-[10.5px] font-semibold uppercase tracking-[0.06em] {activeRun.status ===
             'awaiting_decision'
-              ? 'border-[var(--accent-amber)]/40 bg-[var(--accent-amber-soft)] text-[var(--accent-amber)]'
+              ? 'border-[var(--accent-amber)]/45 bg-[var(--accent-amber-soft)] text-[var(--accent-amber)]'
               : activeRun.status === 'running'
-                ? 'border-[var(--accent-blue)]/40 bg-[var(--accent-blue-soft)] text-[var(--accent-blue)]'
+                ? 'border-[var(--accent-blue)]/45 bg-[var(--accent-blue-soft)] text-[var(--accent-blue)]'
                 : activeRun.status === 'completed'
-                  ? 'border-[var(--accent-green)]/40 bg-[var(--accent-green)]/10 text-[var(--accent-green)]'
-                  : activeRun.status === 'interrupted'
-                    ? 'border-[var(--accent-amber)]/40 bg-[var(--bg-elevated)] text-[var(--accent-amber)]'
-                    : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-muted)]'}"
+                  ? 'border-[var(--accent-green)]/45 bg-[var(--accent-green-soft)] text-[var(--accent-green)]'
+                  : activeRun.status === 'unknown'
+                    ? 'border-[var(--accent-red)]/50 bg-[var(--accent-red-soft)] text-[var(--accent-red)]'
+                    : activeRun.status === 'interrupted'
+                      ? 'border-[var(--accent-amber)]/45 bg-[var(--bg-elevated)] text-[var(--accent-amber)]'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-muted)]'}"
           >
             <Icon
               name={activeRun.status === 'awaiting_decision'
                 ? 'shield'
                 : activeRun.status === 'completed'
                   ? 'check'
-                  : activeRun.status === 'interrupted'
+                  : activeRun.status === 'interrupted' || activeRun.status === 'unknown'
                     ? 'alert'
                     : 'layers'}
               size={11}
             />
             <span>{activeRun.workflow_title}</span>
-            <span>·</span>
-            <span class="capitalize">{activeRun.status.replace('_', ' ')}</span>
+            <span class="opacity-60">·</span>
+            <span>{activeRun.status.replace('_', ' ')}</span>
           </span>
 
           {#if currentActiveSkill}
             <span
-              class="font-mono-code inline-flex items-center gap-1 rounded-md border border-[var(--accent-blue)]/30 bg-[var(--accent-blue-soft)] px-2 py-0.5 text-[0.66rem] font-medium text-[var(--accent-blue)]"
+              class="font-mono-code inline-flex items-center gap-1 rounded-[2px] border border-[var(--accent-blue)]/35 bg-[var(--accent-blue-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent-blue)]"
               title="Active workflow skill"
             >
               <Icon name="terminal" size={10} />
@@ -127,19 +130,22 @@
                 {@const isCurrent =
                   (activeRun.status === 'running' ||
                     activeRun.status === 'awaiting_decision' ||
-                    activeRun.status === 'interrupted') &&
+                    activeRun.status === 'interrupted' ||
+                    activeRun.status === 'unknown') &&
                   activeRun.current_step_idx === idx}
                 {@const isDone =
                   activeRun.status === 'completed' || idx < activeRun.current_step_idx}
                 <span
-                  class="rounded px-1.5 py-0.5 text-[0.64rem] font-medium {isCurrent
-                    ? 'bg-[var(--bg-active)] text-[var(--text-primary)] ring-1 ring-[var(--border-strong)]'
+                  class="font-mono-code tabular-nums rounded-[2px] border px-1.5 py-0.5 text-[10px] {isCurrent
+                    ? activeRun.status === 'unknown'
+                      ? 'border-[var(--accent-red)]/50 bg-[var(--accent-red-soft)] font-semibold text-[var(--accent-red)]'
+                      : 'border-[var(--border-strong)] bg-[var(--bg-elevated)] font-semibold text-[var(--text-primary)]'
                     : isDone
-                      ? 'text-[var(--accent-green)]'
-                      : 'text-[var(--text-muted)]'}"
+                      ? 'border-transparent text-[var(--accent-green)]'
+                      : 'border-transparent text-[var(--text-muted)]'}"
                   title={defStep.skill ? `Skill: ${defStep.skill}` : defStep.title}
                 >
-                  {idx + 1}. {defStep.title}
+                  {String(idx + 1).padStart(2, '0')} {defStep.title}
                 </span>
               {/each}
             </div>
@@ -147,29 +153,45 @@
         </div>
 
         <div class="flex shrink-0 items-center gap-1.5">
-          {#if activeRun.status === 'interrupted'}
+          {#if activeRun.status === 'unknown'}
             <button
               type="button"
-              class="flex items-center gap-1 rounded-md bg-[var(--accent-blue)] px-2.5 py-1 text-[0.68rem] font-semibold text-white hover:opacity-90"
-              onclick={() => cockpit.resumeWorkflow(activeRun.id)}
+              class="font-mono-code flex items-center gap-1 rounded-[2px] border border-[var(--accent-amber)]/50 bg-[var(--accent-amber-soft)] px-2.5 py-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--accent-amber)] transition-colors duration-100 ease-out hover:border-[var(--accent-amber)]"
+              onclick={() => cockpit.resumeWorkflow(activeRun.id, true)}
             >
               <Icon name="refresh" size={11} />
-              <span>Resume</span>
+              <span>CONFIRM RESUME</span>
             </button>
             <button
               type="button"
-              class="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-[0.68rem] text-[var(--text-secondary)] hover:text-[var(--accent-red)]"
+              class="font-mono-code rounded-[2px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:border-[var(--accent-red)]/50 hover:text-[var(--accent-red)]"
               onclick={() => cockpit.abortWorkflow(activeRun.id)}
             >
-              Abort
+              ABORT
+            </button>
+          {:else if activeRun.status === 'interrupted'}
+            <button
+              type="button"
+              class="font-mono-code flex items-center gap-1 rounded-[2px] bg-[var(--accent-blue)] px-2.5 py-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--text-inverse)] transition-opacity duration-100 ease-out hover:opacity-90"
+              onclick={() => cockpit.resumeWorkflow(activeRun.id)}
+            >
+              <Icon name="refresh" size={11} />
+              <span>RESUME</span>
+            </button>
+            <button
+              type="button"
+              class="font-mono-code rounded-[2px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:border-[var(--accent-red)]/50 hover:text-[var(--accent-red)]"
+              onclick={() => cockpit.abortWorkflow(activeRun.id)}
+            >
+              ABORT
             </button>
           {:else if activeRun.status === 'running' || activeRun.status === 'awaiting_decision'}
             <button
               type="button"
-              class="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-[0.68rem] font-medium text-[var(--text-secondary)] hover:border-[var(--accent-red)]/40 hover:text-[var(--accent-red)]"
+              class="font-mono-code rounded-[2px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:border-[var(--accent-red)]/50 hover:text-[var(--accent-red)]"
               onclick={() => cockpit.abortWorkflow(activeRun.id)}
             >
-              Abort
+              ABORT
             </button>
           {/if}
         </div>

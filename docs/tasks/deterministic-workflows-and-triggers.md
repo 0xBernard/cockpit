@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-03
 - **Author:** Mitchell / Antigravity
-- **Status:** Implemented (Backend & `cockpitd` complete; `DecisionGateCard.svelte` 4-form UI deferred until after `ui/mission-control-rework` merge — Slice 3 of [003-daemon-and-workflows-roadmap.md](../design/003-daemon-and-workflows-roadmap.md))
+- **Status:** Implemented (Slice 3 of [003-daemon-and-workflows-roadmap.md](../design/003-daemon-and-workflows-roadmap.md))
 - **Repo:** root of `cockpit`
 
 ---

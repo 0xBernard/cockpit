@@ -1202,7 +1202,7 @@ class CockpitStore {
       this.workflowRuns.find(
         (r) =>
           r.session_id === sessionId &&
-          (r.status === 'running' || r.status === 'awaiting_decision')
+          (r.status === 'running' || r.status === 'awaiting_decision' || r.status === 'unknown')
       ) ?? null
     );
   }
@@ -1308,7 +1308,8 @@ class CockpitStore {
           session &&
           (ev.run.status === 'completed' ||
             ev.run.status === 'aborted' ||
-            ev.run.status === 'interrupted')
+            ev.run.status === 'interrupted' ||
+            ev.run.status === 'unknown')
         ) {
           if (session.status === 'streaming') session.status = 'idle';
         }
@@ -1475,12 +1476,17 @@ class CockpitStore {
     }
   }
 
-  async resumeWorkflow(runId: string) {
+  async resumeWorkflow(runId: string, confirmUnknown = false) {
     try {
-      const resumed = await transport.resumeWorkflowRun(runId);
+      const resumed = await transport.resumeWorkflowRun(runId, confirmUnknown);
       this.upsertWorkflowRun(resumed);
     } catch (error: unknown) {
-      this.pushToast(String(error), 'error');
+      if (error instanceof GateConflictError) {
+        this.upsertWorkflowRun(error.run);
+        this.pushToast(error.message, 'warning');
+      } else {
+        this.pushToast(String(error), 'error');
+      }
     }
   }
 }
