@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::{future::Future, path::PathBuf, pin::Pin};
+use std::{collections::BTreeMap, future::Future, path::PathBuf, pin::Pin};
 use tokio::sync::{mpsc, watch};
 
 macro_rules! identifier {
@@ -111,6 +111,8 @@ pub struct TurnRequest {
     pub mcp_binding: Option<McpBinding>,
     pub tools: Vec<ToolSpec>,
     pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
 }
 
 /// IPC and persistence vocabulary, independent of any provider's wire schema.

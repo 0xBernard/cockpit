@@ -144,6 +144,7 @@ fn request() -> TurnRequest {
         mcp_binding: None,
         tools: Vec::new(),
         reasoning_effort: None,
+        env: std::collections::BTreeMap::new(),
     }
 }
 

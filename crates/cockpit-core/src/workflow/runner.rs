@@ -24,8 +24,12 @@ use super::{
     WorkflowEvent, WorkflowEventSink,
 };
 use crate::{
-    config::{Config, ProviderConfig},
-    store::{new_id, now_iso, sha256_hex, WorkflowRunRecord},
+    config::{resolve_workspace_env, Config, ProviderConfig},
+    store::{new_id, now_iso, sha256_hex, SessionMeta, WorkflowRunRecord, WorkspaceRecord},
+    worktree::{
+        ResolvedWorktreePlan, WorktreeCleanupOptions, WorktreeCleanupOutcome, WorktreeManager,
+        WorktreeSpec,
+    },
     BackendRegistry, CockpitDb, Mode, SandboxPolicy, TurnEvent, TurnEventEnvelope, TurnExecutor,
     TurnFinalStatus,
 };
@@ -69,6 +73,7 @@ pub struct PipelineRunner {
     turns: Arc<TurnExecutor>,
     config: Arc<RwLock<Config>>,
     registry: Arc<RwLock<BackendRegistry>>,
+    worktrees: WorktreeManager,
     home_dir: PathBuf,
     data_dir: PathBuf,
     workflows_dir: Option<PathBuf>,
@@ -91,6 +96,7 @@ impl PipelineRunner {
             turns,
             config,
             registry,
+            worktrees: WorktreeManager::new(),
             home_dir,
             data_dir: default_data,
             workflows_dir,
@@ -104,6 +110,11 @@ impl PipelineRunner {
         self
     }
 
+    pub fn with_worktree_manager(mut self, worktrees: WorktreeManager) -> Self {
+        self.worktrees = worktrees;
+        self
+    }
+
     pub fn with_event_sink(mut self, sink: Arc<dyn WorkflowEventSink>) -> Self {
         self.sink = sink;
         self
@@ -111,6 +122,25 @@ impl PipelineRunner {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub fn worktrees(&self) -> &WorktreeManager {
+        &self.worktrees
+    }
+
+    pub fn resolve_workspace_env_for(
+        &self,
+        workspace: &WorkspaceRecord,
+        effective_root: &Path,
+    ) -> BTreeMap<String, String> {
+        let cfg = self.config.read().unwrap();
+        resolve_workspace_env(
+            &cfg,
+            workspace,
+            &self.home_dir,
+            &self.data_dir,
+            effective_root,
+        )
     }
 
     pub fn list_available(&self) -> Vec<WorkflowSummary> {
@@ -237,91 +267,92 @@ impl PipelineRunner {
         self.resolve_provider(&req.provider_id)?;
 
         // Resolve workspace & session (auto-create Work session when session_id is empty).
-        let (session_id, workspace_id, workspace) = if !req.session_id.trim().is_empty() {
-            let sid = req.session_id.trim().to_string();
-            let session = self
-                .db
-                .get_session_meta(&sid)
-                .map_err(|e| WorkflowError::Storage(e.to_string()))?
-                .ok_or_else(|| {
-                    WorkflowError::SessionNotFound(format!("Session '{sid}' not found"))
-                })?;
-
-            if session.mode != "work" {
-                return Err(WorkflowError::WorkModeRequired(
-                    "Workflows require Work mode attached to a workspace.".into(),
-                ));
-            }
-            let Some(ws_id) = session.workspace_id else {
-                return Err(WorkflowError::WorkModeRequired(
-                    "Attach a workspace before starting a workflow.".into(),
-                ));
-            };
-            let ws = self
-                .db
-                .get_workspace(&ws_id)
-                .map_err(|e| WorkflowError::Storage(e.to_string()))?
-                .ok_or_else(|| {
-                    WorkflowError::WorkModeRequired(format!("Workspace '{ws_id}' not found"))
-                })?;
-            (sid, ws_id, ws)
-        } else {
-            let ws_id = req
-                .workspace_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    WorkflowError::WorkModeRequired(
-                        "Provide either session_id or workspace_id to start a workflow.".into(),
-                    )
-                })?
-                .to_string();
-            let ws = self
-                .db
-                .get_workspace(&ws_id)
-                .map_err(|e| WorkflowError::Storage(e.to_string()))?
-                .ok_or_else(|| {
-                    WorkflowError::WorkModeRequired(format!("Workspace '{ws_id}' not found"))
-                })?;
-
-            // Check idempotency BEFORE creating a new session so retries don't leave empty sessions.
-            if let Some(ref key) = clean_idempotency {
-                if let Some(existing) = self
+        let (session_id, workspace_id, workspace, existing_session_meta) =
+            if !req.session_id.trim().is_empty() {
+                let sid = req.session_id.trim().to_string();
+                let session = self
                     .db
-                    .get_workflow_run_by_idempotency_key(key)
+                    .get_session_meta(&sid)
                     .map_err(|e| WorkflowError::Storage(e.to_string()))?
-                {
-                    if existing.workspace_id == ws_id
-                        && existing.workflow_id == def.id
-                        && existing.user_goal == goal
-                        && existing.approved_plan_md == clean_plan
+                    .ok_or_else(|| {
+                        WorkflowError::SessionNotFound(format!("Session '{sid}' not found"))
+                    })?;
+
+                if session.mode != "work" {
+                    return Err(WorkflowError::WorkModeRequired(
+                        "Workflows require Work mode attached to a workspace.".into(),
+                    ));
+                }
+                let Some(ws_id) = session.workspace_id.clone() else {
+                    return Err(WorkflowError::WorkModeRequired(
+                        "Attach a workspace before starting a workflow.".into(),
+                    ));
+                };
+                let ws = self
+                    .db
+                    .get_workspace(&ws_id)
+                    .map_err(|e| WorkflowError::Storage(e.to_string()))?
+                    .ok_or_else(|| {
+                        WorkflowError::WorkModeRequired(format!("Workspace '{ws_id}' not found"))
+                    })?;
+                (sid, ws_id, ws, Some(session))
+            } else {
+                let ws_id = req
+                    .workspace_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        WorkflowError::WorkModeRequired(
+                            "Provide either session_id or workspace_id to start a workflow.".into(),
+                        )
+                    })?
+                    .to_string();
+                let ws = self
+                    .db
+                    .get_workspace(&ws_id)
+                    .map_err(|e| WorkflowError::Storage(e.to_string()))?
+                    .ok_or_else(|| {
+                        WorkflowError::WorkModeRequired(format!("Workspace '{ws_id}' not found"))
+                    })?;
+
+                // Check idempotency BEFORE creating a new session so retries don't leave empty sessions.
+                if let Some(ref key) = clean_idempotency {
+                    if let Some(existing) = self
+                        .db
+                        .get_workflow_run_by_idempotency_key(key)
+                        .map_err(|e| WorkflowError::Storage(e.to_string()))?
                     {
-                        return Ok(StartRunResult {
-                            run: existing,
-                            replayed: true,
-                        });
-                    }
-                    return Err(WorkflowError::IdempotencyConflict(format!(
+                        if existing.workspace_id == ws_id
+                            && existing.workflow_id == def.id
+                            && existing.user_goal == goal
+                            && existing.approved_plan_md == clean_plan
+                        {
+                            return Ok(StartRunResult {
+                                run: existing,
+                                replayed: true,
+                            });
+                        }
+                        return Err(WorkflowError::IdempotencyConflict(format!(
                         "Idempotency key '{key}' already exists for a different workflow request."
                     )));
+                    }
                 }
-            }
 
-            let short_goal = truncate_utf8_prefix(&goal, 48).replace('\n', " ");
-            let auto_title = format!("{}: {short_goal}", def.title);
-            let created = self
-                .db
-                .create_session(
-                    Some(&ws_id),
-                    Mode::Work,
-                    &auto_title,
-                    Some(&req.provider_id),
-                    Some(&req.model_id),
-                )
-                .map_err(|e| WorkflowError::Storage(e.to_string()))?;
-            (created.id, ws_id, ws)
-        };
+                let short_goal = truncate_utf8_prefix(&goal, 48).replace('\n', " ");
+                let auto_title = format!("{}: {short_goal}", def.title);
+                let created = self
+                    .db
+                    .create_session(
+                        Some(&ws_id),
+                        Mode::Work,
+                        &auto_title,
+                        Some(&req.provider_id),
+                        Some(&req.model_id),
+                    )
+                    .map_err(|e| WorkflowError::Storage(e.to_string()))?;
+                (created.id, ws_id, ws, None)
+            };
 
         // Check idempotency for session-scoped requests as well.
         if let Some(ref key) = clean_idempotency {
@@ -346,28 +377,144 @@ impl PipelineRunner {
             }
         }
 
-        let workspace_root = PathBuf::from(&workspace.root_path);
-        if !workspace_root.is_dir() {
+        let base_workspace_root = PathBuf::from(&workspace.root_path);
+        if !base_workspace_root.is_dir() {
             return Err(WorkflowError::WorkModeRequired(format!(
                 "Workspace directory '{}' does not exist on disk.",
                 workspace.root_path
             )));
         }
 
-        let skill_dirs = self.config.read().unwrap().skill_dirs.clone();
+        if self.turns.active_turn_id(&session_id).is_some()
+            || self
+                .db
+                .has_blocking_workflow_run(&session_id)
+                .map_err(|e| WorkflowError::Storage(e.to_string()))?
+        {
+            return Err(WorkflowError::SessionBusy(format!(
+                "Session '{session_id}' already has an active turn or workflow run.",
+            )));
+        }
+
+        let run_id = new_id();
+        let (worktrees_cfg, skill_dirs) = {
+            let cfg = self.config.read().unwrap();
+            (cfg.worktrees.clone(), cfg.skill_dirs.clone())
+        };
+
+        // Decide effective working directory:
+        // 1. If the session already owns an active worktree and the request didn't ask for a
+        //    fresh run worktree, reuse the session worktree (and leave run.worktree_path = None).
+        // 2. Otherwise evaluate `[worktree]` + per-run override.
+        let session_owns_wt = existing_session_meta.as_ref().and_then(|s| {
+            let path = s.worktree_path.as_deref()?;
+            if s.worktree_status.as_deref() == Some("cleaned") {
+                None
+            } else {
+                Some(path.to_string())
+            }
+        });
+        let explicit_run_wt = req.worktree.as_ref().and_then(|w| w.enabled) == Some(true);
+
+        let mut provisioned_run_wt: Option<(
+            crate::worktree::ProvisionedWorktree,
+            ResolvedWorktreePlan,
+        )> = None;
+        let workspace_root: PathBuf = if let (Some(sess_wt), false) =
+            (session_owns_wt.as_ref(), explicit_run_wt)
+        {
+            let p = PathBuf::from(sess_wt);
+            if !p.is_dir() {
+                return Err(WorkflowError::InvalidState(format!(
+                    "Session '{}' worktree '{}' no longer exists on disk.",
+                    session_id, sess_wt
+                )));
+            }
+            p
+        } else {
+            let plan = ResolvedWorktreePlan::resolve(
+                def.worktree.as_ref(),
+                req.worktree.as_ref(),
+                &worktrees_cfg,
+            );
+            if plan.enabled {
+                let wt_root = worktrees_cfg.resolve_root_dir(&self.data_dir, &self.home_dir);
+                let target_path =
+                    WorktreeManager::run_worktree_path(&wt_root, &workspace_id, &run_id)
+                        .map_err(|e| WorkflowError::InvalidState(e.to_string()))?;
+                let branch = if plan.detached {
+                    None
+                } else {
+                    Some(plan.branch.clone().unwrap_or_else(|| {
+                        WorktreeManager::default_run_branch(&plan.branch_prefix, &def.id, &run_id)
+                    }))
+                };
+                let prov = self
+                    .worktrees
+                    .create_worktree_sync(
+                        &base_workspace_root,
+                        &wt_root,
+                        &target_path,
+                        &plan.base_ref,
+                        branch.as_deref(),
+                        plan.detached,
+                        plan.fetch_before_create,
+                    )
+                    .map_err(|e| WorkflowError::InvalidState(e.to_string()))?;
+                // Freeze resolved worktree policy into persisted definition snapshot.
+                def.worktree = Some(WorktreeSpec {
+                    enabled: true,
+                    base_ref: Some(plan.base_ref.clone()),
+                    fetch_before_create: plan.fetch_before_create,
+                    branch_prefix: Some(plan.branch_prefix.clone()),
+                    detached: plan.detached,
+                    cleanup: Some(plan.cleanup),
+                    ttl_hours: Some(plan.ttl_hours),
+                    force_cleanup_dirty: plan.force_cleanup_dirty,
+                    delete_branch_on_cleanup: plan.delete_branch_on_cleanup,
+                });
+                let path = prov.path.clone();
+                provisioned_run_wt = Some((prov, plan));
+                path
+            } else {
+                base_workspace_root.clone()
+            }
+        };
+
+        let rollback_wt =
+            |prov: &Option<(crate::worktree::ProvisionedWorktree, ResolvedWorktreePlan)>| {
+                if let Some((wt, plan)) = prov {
+                    let _ = self.worktrees.cleanup_worktree_sync(
+                        &base_workspace_root,
+                        &wt.path,
+                        wt.branch.as_deref(),
+                        Some(&plan.base_ref),
+                        WorktreeCleanupOptions {
+                            check_dirty: false,
+                            delete_branch: true,
+                            delete_if_unmodified: true,
+                        },
+                    );
+                }
+            };
+
         for step in &def.steps {
             if let WorkflowStepDef::Skill {
                 id, skill, prompt, ..
             } = step
             {
-                resolve_skill_markdown(
+                if let Err(msg) = resolve_skill_markdown(
                     &workspace_root,
                     &self.home_dir,
                     &skill_dirs,
                     skill.as_deref(),
                     prompt,
-                )
-                .map_err(|msg| WorkflowError::InvalidDefinition(format!("Step '{id}': {msg}")))?;
+                ) {
+                    rollback_wt(&provisioned_run_wt);
+                    return Err(WorkflowError::InvalidDefinition(format!(
+                        "Step '{id}': {msg}"
+                    )));
+                }
             }
         }
 
@@ -395,64 +542,96 @@ impl PipelineRunner {
                 {
                     *command = ovr.to_string();
                 } else if command.trim() == "auto" {
-                    *command = detect_workspace_check_command(&workspace_root).ok_or_else(|| {
-                        WorkflowError::InvalidDefinition(format!(
+                    let Some(detected) = detect_workspace_check_command(&workspace_root) else {
+                        rollback_wt(&provisioned_run_wt);
+                        return Err(WorkflowError::InvalidDefinition(format!(
                             "Check step '{id}' is set to 'auto', but no Cargo.toml, package.json, pyproject.toml, go.mod, or .NET project was found in '{}'. Supply a command for '{id}' or mark it skipped.",
-                            workspace.root_path
-                        ))
-                    })?;
+                            workspace_root.display()
+                        )));
+                    };
+                    *command = detected;
                 }
             }
         }
 
-        if self.turns.active_turn_id(&session_id).is_some()
-            || self
-                .db
-                .has_blocking_workflow_run(&session_id)
-                .map_err(|e| WorkflowError::Storage(e.to_string()))?
+        if let Err(e) = self
+            .db
+            .update_session_model(&session_id, &req.provider_id, &req.model_id)
         {
-            return Err(WorkflowError::SessionBusy(format!(
-                "Session '{session_id}' already has an active turn or workflow run.",
-            )));
+            rollback_wt(&provisioned_run_wt);
+            return Err(WorkflowError::Storage(e.to_string()));
         }
 
-        self.db
-            .update_session_model(&session_id, &req.provider_id, &req.model_id)
-            .map_err(|e| WorkflowError::Storage(e.to_string()))?;
-
-        let def_json = serde_json::to_string(&def)
-            .map_err(|e| WorkflowError::InvalidDefinition(e.to_string()))?;
+        let def_json = match serde_json::to_string(&def) {
+            Ok(j) => j,
+            Err(e) => {
+                rollback_wt(&provisioned_run_wt);
+                return Err(WorkflowError::InvalidDefinition(e.to_string()));
+            }
+        };
         let def_sha = sha256_hex(def_json.as_bytes());
 
-        let run_id = new_id();
         let run_dir = run_dir_for(&self.data_dir, &run_id);
-        std::fs::create_dir_all(run_dir.join("steps"))
-            .map_err(|e| WorkflowError::Storage(format!("Failed to create run_dir: {e}")))?;
+        if let Err(e) = std::fs::create_dir_all(run_dir.join("steps")) {
+            rollback_wt(&provisioned_run_wt);
+            return Err(WorkflowError::Storage(format!(
+                "Failed to create run_dir: {e}"
+            )));
+        }
         if let Some(ref payload_json) = clean_trigger_payload {
-            write_file_atomic(&run_dir.join("trigger.json"), payload_json.as_bytes())
-                .map_err(WorkflowError::Storage)?;
+            if let Err(e) =
+                write_file_atomic(&run_dir.join("trigger.json"), payload_json.as_bytes())
+            {
+                rollback_wt(&provisioned_run_wt);
+                return Err(WorkflowError::Storage(e));
+            }
         }
         let run_dir_str = run_dir.display().to_string();
 
-        let run = self
-            .db
-            .create_workflow_run_with_meta(
-                Some(&run_id),
-                &session_id,
-                &workspace_id,
-                &def.id,
-                &def.title,
-                &def_json,
-                &def_sha,
-                &goal,
-                clean_plan.as_deref(),
-                clean_idempotency.as_deref(),
-                clean_effort.as_deref(),
-                Some(&run_dir_str),
-                clean_dedupe.as_deref(),
-                clean_trigger_payload.as_deref(),
-            )
-            .map_err(|e| WorkflowError::Storage(e.to_string()))?;
+        let mut run = match self.db.create_workflow_run_with_meta(
+            Some(&run_id),
+            &session_id,
+            &workspace_id,
+            &def.id,
+            &def.title,
+            &def_json,
+            &def_sha,
+            &goal,
+            clean_plan.as_deref(),
+            clean_idempotency.as_deref(),
+            clean_effort.as_deref(),
+            Some(&run_dir_str),
+            clean_dedupe.as_deref(),
+            clean_trigger_payload.as_deref(),
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                rollback_wt(&provisioned_run_wt);
+                return Err(WorkflowError::Storage(e.to_string()));
+            }
+        };
+
+        if let Some((ref wt, ref plan)) = provisioned_run_wt {
+            let wt_path_str = wt.path.display().to_string();
+            if let Err(e) = self.db.set_workflow_run_worktree(
+                &run.id,
+                &wt_path_str,
+                wt.branch.as_deref(),
+                &plan.base_ref,
+                plan.cleanup.as_str(),
+                plan.ttl_hours,
+                "active",
+            ) {
+                rollback_wt(&provisioned_run_wt);
+                return Err(WorkflowError::Storage(e.to_string()));
+            }
+            run.worktree_path = Some(wt_path_str);
+            run.worktree_branch = wt.branch.clone();
+            run.worktree_base_ref = Some(plan.base_ref.clone());
+            run.worktree_cleanup = Some(plan.cleanup.as_str().into());
+            run.worktree_ttl_hours = Some(plan.ttl_hours);
+            run.worktree_status = Some("active".into());
+        }
 
         self.sink
             .on_workflow_event(WorkflowEvent::RunUpdated { run: run.clone() });
@@ -460,6 +639,8 @@ impl PipelineRunner {
         self.spawn_driver(
             run.clone(),
             def.clone(),
+            workspace,
+            existing_session_meta,
             workspace_root,
             req.provider_id,
             req.model_id,
@@ -598,13 +779,15 @@ impl PipelineRunner {
             .get_workspace(&run.workspace_id)
             .map_err(|e| WorkflowError::Storage(e.to_string()))?
             .ok_or_else(|| WorkflowError::WorkModeRequired(run.workspace_id.clone()))?;
-        let workspace_root = PathBuf::from(&workspace.root_path);
+        let workspace_root = resolve_effective_run_workspace(&run, &session_meta, &workspace)?;
 
         let base_provider = session_meta
             .active_provider
+            .clone()
             .unwrap_or_else(|| "codex".into());
         let base_model = session_meta
             .active_model
+            .clone()
             .unwrap_or_else(|| "default".into());
         let effort = run.reasoning_effort.clone().or_else(|| {
             self.config
@@ -653,11 +836,22 @@ impl PipelineRunner {
                 }
                 let _ =
                     write_decision_json(&run_dir, &gate_step.step_id, gate_form, &answer, false);
-                let updated = self
+                let mut updated = self
                     .db
                     .get_workflow_run(&run.id)
                     .map_err(|e| WorkflowError::Storage(e.to_string()))?
                     .unwrap();
+                cleanup_run_worktree_on_terminal_sync(
+                    &self.db,
+                    &self.worktrees,
+                    &updated,
+                    &def,
+                    Path::new(&workspace.root_path),
+                    true,
+                );
+                if let Ok(Some(reloaded)) = self.db.get_workflow_run(&run.id) {
+                    updated = reloaded;
+                }
                 self.sink.on_workflow_event(WorkflowEvent::RunUpdated {
                     run: updated.clone(),
                 });
@@ -728,6 +922,8 @@ impl PipelineRunner {
                 self.spawn_driver(
                     updated.clone(),
                     def,
+                    workspace,
+                    Some(session_meta),
                     workspace_root,
                     base_provider,
                     base_model,
@@ -782,11 +978,25 @@ impl PipelineRunner {
                 let _ =
                     write_decision_json(&run_dir, &gate_step.step_id, gate_form, &answer, false);
 
-                let updated = self
+                let mut updated = self
                     .db
                     .get_workflow_run(&run.id)
                     .map_err(|e| WorkflowError::Storage(e.to_string()))?
                     .unwrap();
+
+                if finished {
+                    cleanup_run_worktree_on_terminal_sync(
+                        &self.db,
+                        &self.worktrees,
+                        &updated,
+                        &def,
+                        Path::new(&workspace.root_path),
+                        false,
+                    );
+                    if let Ok(Some(reloaded)) = self.db.get_workflow_run(&run.id) {
+                        updated = reloaded;
+                    }
+                }
 
                 self.sink.on_workflow_event(WorkflowEvent::RunUpdated {
                     run: updated.clone(),
@@ -803,6 +1013,8 @@ impl PipelineRunner {
                     self.spawn_driver(
                         updated.clone(),
                         def,
+                        workspace,
+                        Some(session_meta),
                         workspace_root,
                         base_provider,
                         base_model,
@@ -880,6 +1092,7 @@ impl PipelineRunner {
             .get_workspace(&run.workspace_id)
             .map_err(|e| WorkflowError::Storage(e.to_string()))?
             .ok_or_else(|| WorkflowError::WorkModeRequired(run.workspace_id.clone()))?;
+        let workspace_root = resolve_effective_run_workspace(&run, &session_meta, &workspace)?;
 
         self.db
             .set_workflow_run_state(&run.id, "running", run.current_step_idx, None, None)
@@ -897,9 +1110,11 @@ impl PipelineRunner {
 
         let base_provider = session_meta
             .active_provider
+            .clone()
             .unwrap_or_else(|| "codex".into());
         let base_model = session_meta
             .active_model
+            .clone()
             .unwrap_or_else(|| "default".into());
         let effort = run.reasoning_effort.clone().or_else(|| {
             self.config
@@ -913,7 +1128,9 @@ impl PipelineRunner {
         self.spawn_driver(
             updated.clone(),
             def,
-            PathBuf::from(workspace.root_path),
+            workspace,
+            Some(session_meta),
+            workspace_root,
             base_provider,
             base_model,
             effort,
@@ -943,11 +1160,33 @@ impl PipelineRunner {
         }
         self.turns.cancel_session(&run.session_id);
 
-        let aborted = self
+        let mut aborted = self
             .db
             .abort_workflow_run_in_db(run_id, note)
             .map_err(|e| WorkflowError::Storage(e.to_string()))?
             .ok_or_else(|| WorkflowError::NotFound(format!("Workflow run '{run_id}' not found")))?;
+
+        if aborted.worktree_path.is_some()
+            && aborted.worktree_cleanup.as_deref() == Some("on_finish")
+            && aborted.worktree_status.as_deref() != Some("cleaned")
+        {
+            if let (Ok(def), Ok(Some(ws))) = (
+                serde_json::from_str::<WorkflowDefinition>(&aborted.definition_json),
+                self.db.get_workspace(&aborted.workspace_id),
+            ) {
+                cleanup_run_worktree_on_terminal_sync(
+                    &self.db,
+                    &self.worktrees,
+                    &aborted,
+                    &def,
+                    Path::new(&ws.root_path),
+                    true,
+                );
+                if let Ok(Some(reloaded)) = self.db.get_workflow_run(run_id) {
+                    aborted = reloaded;
+                }
+            }
+        }
 
         self.sink.on_workflow_event(WorkflowEvent::RunUpdated {
             run: aborted.clone(),
@@ -1044,6 +1283,8 @@ impl PipelineRunner {
         &self,
         initial_run: WorkflowRunRecord,
         def: WorkflowDefinition,
+        workspace: WorkspaceRecord,
+        session_meta: Option<SessionMeta>,
         workspace_root: PathBuf,
         base_provider: String,
         base_model: String,
@@ -1082,6 +1323,7 @@ impl PipelineRunner {
         let turns = self.turns.clone();
         let config = self.config.clone();
         let registry = self.registry.clone();
+        let worktrees = self.worktrees.clone();
         let home_dir = self.home_dir.clone();
         let data_dir = self.data_dir.clone();
         let sink = self.sink.clone();
@@ -1090,6 +1332,19 @@ impl PipelineRunner {
             let _guard = guard;
             let run_id = initial_run.id.clone();
             let session_id = initial_run.session_id.clone();
+            let base_repo_root = PathBuf::from(&workspace.root_path);
+            let base_env = {
+                let cfg = config.read().unwrap();
+                build_run_base_env(
+                    &cfg,
+                    &workspace,
+                    &home_dir,
+                    &data_dir,
+                    &workspace_root,
+                    &initial_run,
+                    session_meta.as_ref(),
+                )
+            };
             let run_dir = initial_run
                 .run_dir
                 .as_deref()
@@ -1102,7 +1357,19 @@ impl PipelineRunner {
 
             while step_idx < def.steps.len() {
                 if *cancel_rx.borrow() {
-                    if let Ok(Some(aborted)) = db.abort_workflow_run_in_db(&run_id, None) {
+                    if let Ok(Some(mut aborted)) = db.abort_workflow_run_in_db(&run_id, None) {
+                        cleanup_run_worktree_on_terminal_async(
+                            &db,
+                            &worktrees,
+                            &aborted,
+                            &def,
+                            &base_repo_root,
+                            true,
+                        )
+                        .await;
+                        if let Ok(Some(reloaded)) = db.get_workflow_run(&run_id) {
+                            aborted = reloaded;
+                        }
                         sink.on_workflow_event(WorkflowEvent::RunUpdated { run: aborted });
                     }
                     return;
@@ -1391,6 +1658,16 @@ impl PipelineRunner {
                         };
                         turn_input.network_access =
                             *network && *sandbox == SandboxPolicy::WorkspaceWrite;
+                        turn_input.workspace_root_override = Some(workspace_root.clone());
+                        turn_input.env = build_step_env(
+                            &base_env,
+                            &run_id,
+                            id,
+                            attempt,
+                            &run_dir,
+                            &attempt_dir,
+                            &workspace_root,
+                        );
 
                         let warns_unsandboxed_readonly = *sandbox == SandboxPolicy::ReadOnly
                             && !backend.capabilities().supports_readonly_sandbox;
@@ -1840,6 +2117,7 @@ impl PipelineRunner {
                         }
 
                         let envs = build_step_env(
+                            &base_env,
                             &run_id,
                             id,
                             attempt,
@@ -1857,7 +2135,21 @@ impl PipelineRunner {
                         .await;
 
                         if check_res.cancelled || *cancel_rx.borrow() {
-                            if let Ok(Some(aborted)) = db.abort_workflow_run_in_db(&run_id, None) {
+                            if let Ok(Some(mut aborted)) =
+                                db.abort_workflow_run_in_db(&run_id, None)
+                            {
+                                cleanup_run_worktree_on_terminal_async(
+                                    &db,
+                                    &worktrees,
+                                    &aborted,
+                                    &def,
+                                    &base_repo_root,
+                                    true,
+                                )
+                                .await;
+                                if let Ok(Some(reloaded)) = db.get_workflow_run(&run_id) {
+                                    aborted = reloaded;
+                                }
                                 sink.on_workflow_event(WorkflowEvent::RunUpdated { run: aborted });
                             }
                             return;
@@ -1989,6 +2281,7 @@ impl PipelineRunner {
                         }
 
                         let envs = build_step_env(
+                            &base_env,
                             &run_id,
                             id,
                             attempt,
@@ -2006,7 +2299,21 @@ impl PipelineRunner {
                         .await;
 
                         if res.cancelled || *cancel_rx.borrow() {
-                            if let Ok(Some(aborted)) = db.abort_workflow_run_in_db(&run_id, None) {
+                            if let Ok(Some(mut aborted)) =
+                                db.abort_workflow_run_in_db(&run_id, None)
+                            {
+                                cleanup_run_worktree_on_terminal_async(
+                                    &db,
+                                    &worktrees,
+                                    &aborted,
+                                    &def,
+                                    &base_repo_root,
+                                    true,
+                                )
+                                .await;
+                                if let Ok(Some(reloaded)) = db.get_workflow_run(&run_id) {
+                                    aborted = reloaded;
+                                }
                                 sink.on_workflow_event(WorkflowEvent::RunUpdated { run: aborted });
                             }
                             return;
@@ -2279,7 +2586,19 @@ impl PipelineRunner {
                 }
             }
 
-            // Completed all steps!
+            // Completed all steps! Clean up `on_finish` worktree BEFORE marking the run
+            // `completed` so observers polling `status == "completed"` always see final `worktree_status`.
+            if let Ok(Some(pre_complete)) = db.get_workflow_run(&run_id) {
+                cleanup_run_worktree_on_terminal_async(
+                    &db,
+                    &worktrees,
+                    &pre_complete,
+                    &def,
+                    &base_repo_root,
+                    false,
+                )
+                .await;
+            }
             let now = now_iso();
             let _ =
                 db.set_workflow_run_state(&run_id, "completed", def.steps.len(), None, Some(&now));
@@ -2339,7 +2658,167 @@ fn park_escalation_gate(
     }
 }
 
+fn resolve_effective_run_workspace(
+    run: &WorkflowRunRecord,
+    session_meta: &SessionMeta,
+    workspace: &WorkspaceRecord,
+) -> Result<PathBuf, WorkflowError> {
+    if let Some(ref wt_path) = run.worktree_path {
+        if run.worktree_status.as_deref() == Some("cleaned") {
+            return Err(WorkflowError::InvalidState(format!(
+                "Worktree directory '{wt_path}' for run '{}' was already cleaned up.",
+                run.id
+            )));
+        }
+        let p = PathBuf::from(wt_path);
+        if !p.is_dir() {
+            return Err(WorkflowError::InvalidState(format!(
+                "Worktree directory '{wt_path}' no longer exists on disk; abort the run or recreate it."
+            )));
+        }
+        return Ok(p);
+    }
+    if let Some(ref sess_wt) = session_meta.worktree_path {
+        if session_meta.worktree_status.as_deref() == Some("cleaned") {
+            return Err(WorkflowError::InvalidState(format!(
+                "Session '{}' worktree '{}' was already cleaned up.",
+                session_meta.id, sess_wt
+            )));
+        }
+        let p = PathBuf::from(sess_wt);
+        if !p.is_dir() {
+            return Err(WorkflowError::InvalidState(format!(
+                "Session '{}' worktree '{}' no longer exists on disk.",
+                session_meta.id, sess_wt
+            )));
+        }
+        return Ok(p);
+    }
+    Ok(PathBuf::from(&workspace.root_path))
+}
+
+fn cleanup_opts_for_run(def: &WorkflowDefinition, is_aborted: bool) -> WorktreeCleanupOptions {
+    let spec = def.worktree.as_ref();
+    let force_dirty = spec.is_some_and(|s| s.force_cleanup_dirty);
+    let delete_branch = spec.is_some_and(|s| s.delete_branch_on_cleanup);
+    WorktreeCleanupOptions {
+        check_dirty: !is_aborted && !force_dirty,
+        delete_branch,
+        delete_if_unmodified: is_aborted,
+    }
+}
+
+fn persist_cleanup_outcome(db: &CockpitDb, run_id: &str, outcome: WorktreeCleanupOutcome) {
+    match outcome {
+        WorktreeCleanupOutcome::Cleaned => {
+            let cleaned_at = now_iso();
+            let _ = db.update_workflow_run_worktree_status(run_id, "cleaned", Some(&cleaned_at));
+        }
+        WorktreeCleanupOutcome::RetainedDirty => {
+            let _ = db.update_workflow_run_worktree_status(run_id, "retained_dirty", None);
+        }
+        WorktreeCleanupOutcome::Failed(_) => {
+            let _ = db.update_workflow_run_worktree_status(run_id, "cleanup_failed", None);
+        }
+    }
+}
+
+fn cleanup_run_worktree_on_terminal_sync(
+    db: &CockpitDb,
+    worktrees: &WorktreeManager,
+    run: &WorkflowRunRecord,
+    def: &WorkflowDefinition,
+    base_repo_root: &Path,
+    is_aborted: bool,
+) {
+    let Some(ref wt_path) = run.worktree_path else {
+        return;
+    };
+    if run.worktree_cleanup.as_deref() != Some("on_finish")
+        || run.worktree_status.as_deref() == Some("cleaned")
+    {
+        return;
+    }
+    let opts = cleanup_opts_for_run(def, is_aborted);
+    let outcome = worktrees.cleanup_worktree_sync(
+        base_repo_root,
+        Path::new(wt_path),
+        run.worktree_branch.as_deref(),
+        run.worktree_base_ref.as_deref(),
+        opts,
+    );
+    persist_cleanup_outcome(db, &run.id, outcome);
+}
+
+async fn cleanup_run_worktree_on_terminal_async(
+    db: &CockpitDb,
+    worktrees: &WorktreeManager,
+    run: &WorkflowRunRecord,
+    def: &WorkflowDefinition,
+    base_repo_root: &Path,
+    is_aborted: bool,
+) {
+    let Some(ref wt_path) = run.worktree_path else {
+        return;
+    };
+    if run.worktree_cleanup.as_deref() != Some("on_finish")
+        || run.worktree_status.as_deref() == Some("cleaned")
+    {
+        return;
+    }
+    let opts = cleanup_opts_for_run(def, is_aborted);
+    let outcome = worktrees
+        .cleanup_worktree(
+            base_repo_root.to_path_buf(),
+            PathBuf::from(wt_path),
+            run.worktree_branch.clone(),
+            run.worktree_base_ref.clone(),
+            opts,
+        )
+        .await;
+    persist_cleanup_outcome(db, &run.id, outcome);
+}
+
+fn build_run_base_env(
+    config: &Config,
+    workspace: &WorkspaceRecord,
+    home_dir: &Path,
+    data_dir: &Path,
+    effective_root: &Path,
+    run: &WorkflowRunRecord,
+    session_meta: Option<&SessionMeta>,
+) -> BTreeMap<String, String> {
+    let mut env = resolve_workspace_env(config, workspace, home_dir, data_dir, effective_root);
+    env.insert("COCKPIT_BASE_REPO_ROOT".into(), workspace.root_path.clone());
+    let (wt_path, wt_branch, wt_base) = if let Some(ref p) = run.worktree_path {
+        (
+            Some(p.as_str()),
+            run.worktree_branch.as_deref(),
+            run.worktree_base_ref.as_deref(),
+        )
+    } else if let Some(s) = session_meta {
+        (
+            s.worktree_path.as_deref(),
+            s.worktree_branch.as_deref(),
+            s.worktree_base_ref.as_deref(),
+        )
+    } else {
+        (None, None, None)
+    };
+    if let Some(p) = wt_path {
+        env.insert("COCKPIT_WORKTREE_PATH".into(), p.to_string());
+    }
+    if let Some(b) = wt_branch {
+        env.insert("COCKPIT_WORKTREE_BRANCH".into(), b.to_string());
+    }
+    if let Some(base) = wt_base {
+        env.insert("COCKPIT_WORKTREE_BASE_REF".into(), base.to_string());
+    }
+    env
+}
+
 fn build_step_env(
+    base_env: &BTreeMap<String, String>,
     run_id: &str,
     step_id: &str,
     attempt: u32,
@@ -2347,7 +2826,7 @@ fn build_step_env(
     attempt_dir: &Path,
     workspace_root: &Path,
 ) -> BTreeMap<String, String> {
-    let mut env = BTreeMap::new();
+    let mut env = base_env.clone();
     env.insert("COCKPIT_RUN_ID".into(), run_id.to_string());
     env.insert("COCKPIT_STEP_ID".into(), step_id.to_string());
     env.insert("COCKPIT_ATTEMPT".into(), attempt.to_string());

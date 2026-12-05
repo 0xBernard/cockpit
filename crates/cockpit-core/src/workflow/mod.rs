@@ -40,6 +40,7 @@ pub use triggers::{
 
 use crate::{
     store::{MessageRecord, WorkflowRunRecord, WorkflowStepRunRecord},
+    worktree::WorktreeRunOverride,
     TurnEventEnvelope,
 };
 use serde::{Deserialize, Serialize};
@@ -119,6 +120,8 @@ pub struct StartWorkflowRequest {
     pub trigger_dedupe_key: Option<String>,
     /// Optional JSON payload written to `<run_dir>/trigger.json` at run start.
     pub trigger_payload_json: Option<String>,
+    /// Optional per-run git worktree override (merges over workflow `[worktree]` and global defaults).
+    pub worktree: Option<WorktreeRunOverride>,
 }
 
 #[derive(Clone, Debug)]

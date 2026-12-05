@@ -1344,6 +1344,7 @@ async fn script_step_exports_env_checks_required_artifacts_and_handles_timeouts(
         title: "Script OK".into(),
         description: String::new(),
         trigger: None,
+        worktree: None,
         steps: vec![WorkflowStepDef::Script {
             id: "fetch".into(),
             title: "Fetch".into(),
@@ -1385,6 +1386,7 @@ async fn script_step_exports_env_checks_required_artifacts_and_handles_timeouts(
         title: "Missing Artifact".into(),
         description: String::new(),
         trigger: None,
+        worktree: None,
         steps: vec![WorkflowStepDef::Script {
             id: "noop".into(),
             title: "Noop Exit 0".into(),
@@ -1434,6 +1436,7 @@ async fn script_step_exports_env_checks_required_artifacts_and_handles_timeouts(
         title: "Script Timeout".into(),
         description: String::new(),
         trigger: None,
+        worktree: None,
         steps: vec![WorkflowStepDef::Script {
             id: "hang".into(),
             title: "Hang".into(),
@@ -2105,6 +2108,378 @@ enabled = true
     .unwrap();
     let t_routed = runner.tick_trigger("unified-poller").await.unwrap();
     assert_eq!(t_routed.fired_run_ids.len(), 1);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn init_temp_git_repo(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init"]);
+    run(&["config", "user.email", "test@cockpit.dev"]);
+    run(&["config", "user.name", "Cockpit Test"]);
+    std::fs::write(dir.join("shared.txt"), "base\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-m", "initial"]);
+}
+
+#[tokio::test]
+async fn slice4_concurrent_worktree_runs_isolate_edits_and_propagate_workspace_env() {
+    let root = std::env::temp_dir().join(format!("cockpit-slice4-wf-{}", new_id()));
+    let repo = root.join("repo");
+    let data_dir = root.join("data");
+    init_temp_git_repo(&repo);
+
+    let db = Arc::new(CockpitDb::open_in_memory().unwrap());
+    let mut ws_env = std::collections::BTreeMap::new();
+    ws_env.insert(
+        "CARGO_TARGET_DIR".into(),
+        "${COCKPIT_DATA_DIR}/shared-target".into(),
+    );
+    let ws = db
+        .upsert_workspace_with_env(
+            "demo",
+            &repo.display().to_string(),
+            None,
+            None,
+            Some(&ws_env),
+        )
+        .unwrap();
+
+    let turns = Arc::new(TurnExecutor::new(db.clone()));
+    let mut cfg = Config::default_providers();
+    cfg.workspace_defaults
+        .env
+        .insert("SCCACHE_DIR".into(), "~/sccache".into());
+    let config = Arc::new(RwLock::new(cfg));
+
+    let (backend, requests) = ScriptedBackend::new("codex", |_idx, _req| {
+        Box::pin(async {
+            let (handle, tx, _cancel) = TurnHandle::channel(8);
+            tokio::spawn(async move {
+                let _ = tx.send(TurnEvent::TextDelta { text: "ok".into() }).await;
+                let _ = tx
+                    .send(TurnEvent::TurnComplete {
+                        stop_reason: Some("end_turn".into()),
+                    })
+                    .await;
+            });
+            Ok(handle)
+        })
+    });
+    let mut reg = BackendRegistry::new();
+    reg.register(backend.clone());
+    let registry = Arc::new(RwLock::new(reg));
+
+    let sink = RecordingSink::new();
+    let runner = PipelineRunner::new(db.clone(), turns, config, registry, root.clone(), None)
+        .with_data_dir(data_dir.clone())
+        .with_event_sink(sink.clone());
+
+    let script_cmd = write_test_script(
+        &repo,
+        "edit_shared",
+        "@echo off\r\necho %COCKPIT_RUN_ID% > shared.txt\r\necho %CARGO_TARGET_DIR% > \"%COCKPIT_OUT%\\env.txt\"\r\n",
+        "printf '%s\\n' \"$COCKPIT_RUN_ID\" > shared.txt\nprintf '%s|%s|%s\\n' \"$CARGO_TARGET_DIR\" \"$COCKPIT_WORKTREE_PATH\" \"$COCKPIT_BASE_REPO_ROOT\" > \"$COCKPIT_OUT/env.txt\"\n",
+    );
+    // Commit helper script so both worktrees inherit it.
+    let _ = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args(["add", "."])
+        .status();
+    let _ = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args(["commit", "-m", "add script"])
+        .status();
+
+    let def = WorkflowDefinition {
+        id: "wt-iso".into(),
+        title: "Worktree Isolation".into(),
+        description: String::new(),
+        trigger: None,
+        worktree: Some(crate::WorktreeSpec {
+            enabled: true,
+            cleanup: Some(crate::WorktreeCleanupPolicy::OnFinish),
+            force_cleanup_dirty: false,
+            ..Default::default()
+        }),
+        steps: vec![
+            WorkflowStepDef::Skill {
+                id: "plan".into(),
+                title: "Plan".into(),
+                skill: None,
+                prompt: "Inspect repo".into(),
+                sandbox: SandboxPolicy::ReadOnly,
+                fresh_context: false,
+                captures_plan: false,
+                include_diff: false,
+                provider: None,
+                model: None,
+                verify: None,
+                network: false,
+                inputs: Vec::new(),
+                output: None,
+                required_artifacts: Vec::new(),
+                timeout_secs: 30,
+                side_effecting: false,
+            },
+            WorkflowStepDef::Script {
+                id: "edit".into(),
+                title: "Edit".into(),
+                command: script_cmd,
+                timeout_secs: 30,
+                side_effecting: false,
+                capture_stdout_as: None,
+                output: None,
+                required_artifacts: vec!["env.txt".into()],
+                revise_to: None,
+            },
+        ],
+    };
+
+    // Start two concurrent runs on the SAME workspace; each gets its own worktree!
+    let r1 = runner
+        .start_custom_definition(
+            def.clone(),
+            StartWorkflowRequest {
+                workspace_id: Some(ws.id.clone()),
+                workflow_id: "wt-iso".into(),
+                provider_id: "codex".into(),
+                model_id: "m".into(),
+                user_goal: "Run 1".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let r2 = runner
+        .start_custom_definition(
+            def,
+            StartWorkflowRequest {
+                workspace_id: Some(ws.id.clone()),
+                workflow_id: "wt-iso".into(),
+                provider_id: "codex".into(),
+                model_id: "m".into(),
+                user_goal: "Run 2".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    assert_ne!(r1.worktree_path, r2.worktree_path);
+    assert!(r1.worktree_path.is_some());
+    assert!(r2.worktree_path.is_some());
+
+    let d1 = wait_for_run_status(&db, &sink, &r1.id, "completed").await;
+    let d2 = wait_for_run_status(&db, &sink, &r2.id, "completed").await;
+
+    // Because each script dirtied `shared.txt` and `force_cleanup_dirty = false`, both are retained_dirty!
+    assert_eq!(d1.worktree_status.as_deref(), Some("retained_dirty"));
+    assert_eq!(d2.worktree_status.as_deref(), Some("retained_dirty"));
+
+    // Primary checkout was NEVER touched.
+    assert_eq!(
+        std::fs::read_to_string(repo.join("shared.txt")).unwrap(),
+        "base\n"
+    );
+    assert!(std::fs::read_to_string(
+        PathBuf::from(d1.worktree_path.as_ref().unwrap()).join("shared.txt")
+    )
+    .unwrap()
+    .contains(&r1.id));
+    assert!(std::fs::read_to_string(
+        PathBuf::from(d2.worktree_path.as_ref().unwrap()).join("shared.txt")
+    )
+    .unwrap()
+    .contains(&r2.id));
+
+    // Skill requests received the isolated worktree as workspace_root and expanded workspace env!
+    let seen = requests.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    for req in seen.iter() {
+        assert_ne!(req.workspace_root.as_deref(), Some(repo.as_path()));
+        assert_eq!(
+            req.env.get("CARGO_TARGET_DIR").map(String::as_str),
+            Some(
+                data_dir
+                    .join("shared-target")
+                    .display()
+                    .to_string()
+                    .as_str()
+            )
+        );
+        assert!(req.env.contains_key("COCKPIT_WORKTREE_PATH"));
+        assert_eq!(
+            req.env.get("COCKPIT_BASE_REPO_ROOT").map(String::as_str),
+            Some(repo.display().to_string().as_str())
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn slice4_session_worktree_inheritance_and_missing_worktree_fail_fast() {
+    let root = std::env::temp_dir().join(format!("cockpit-slice4-sess-{}", new_id()));
+    let repo = root.join("repo");
+    let data_dir = root.join("data");
+    init_temp_git_repo(&repo);
+
+    let db = Arc::new(CockpitDb::open_in_memory().unwrap());
+    let ws = db
+        .upsert_workspace("demo", &repo.display().to_string(), None, None)
+        .unwrap();
+    let sess = db
+        .create_session(
+            Some(&ws.id),
+            Mode::Work,
+            "Session WT",
+            Some("codex"),
+            Some("m"),
+        )
+        .unwrap();
+
+    let wt_mgr = crate::WorktreeManager::new();
+    let wt_root = data_dir.join("worktrees");
+    let sess_wt =
+        crate::WorktreeManager::session_worktree_path(&wt_root, &ws.id, &sess.id).unwrap();
+    let prov = wt_mgr
+        .create_worktree_sync(
+            &repo,
+            &wt_root,
+            &sess_wt,
+            "HEAD",
+            Some("cockpit/session/inherit"),
+            false,
+            false,
+        )
+        .unwrap();
+    db.set_session_worktree(
+        &sess.id,
+        &prov.path.display().to_string(),
+        prov.branch.as_deref(),
+        "HEAD",
+        "active",
+    )
+    .unwrap();
+
+    let turns = Arc::new(TurnExecutor::new(db.clone()));
+    let config = Arc::new(RwLock::new(Config::default_providers()));
+    let (backend, requests) = ScriptedBackend::new("codex", |_idx, _req| {
+        Box::pin(async {
+            let (handle, tx, _cancel) = TurnHandle::channel(8);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(TurnEvent::TextDelta {
+                        text: "done".into(),
+                    })
+                    .await;
+                let _ = tx
+                    .send(TurnEvent::TurnComplete {
+                        stop_reason: Some("end_turn".into()),
+                    })
+                    .await;
+            });
+            Ok(handle)
+        })
+    });
+    let mut reg = BackendRegistry::new();
+    reg.register(backend.clone());
+    let registry = Arc::new(RwLock::new(reg));
+    let sink = RecordingSink::new();
+
+    let runner = PipelineRunner::new(
+        db.clone(),
+        turns.clone(),
+        config,
+        registry,
+        root.clone(),
+        None,
+    )
+    .with_data_dir(data_dir.clone())
+    .with_worktree_manager(wt_mgr.clone())
+    .with_event_sink(sink.clone());
+
+    // Workflow started inside a session that already owns a worktree reuses it and leaves it intact!
+    let def = WorkflowDefinition {
+        id: "inherit-wt".into(),
+        title: "Inherit WT".into(),
+        description: String::new(),
+        trigger: None,
+        worktree: None,
+        steps: vec![WorkflowStepDef::Skill {
+            id: "s1".into(),
+            title: "S1".into(),
+            skill: None,
+            prompt: "Hello".into(),
+            sandbox: SandboxPolicy::ReadOnly,
+            fresh_context: false,
+            captures_plan: false,
+            include_diff: false,
+            provider: None,
+            model: None,
+            verify: None,
+            network: false,
+            inputs: Vec::new(),
+            output: None,
+            required_artifacts: Vec::new(),
+            timeout_secs: 30,
+            side_effecting: false,
+        }],
+    };
+    let run = runner
+        .start_custom_definition(
+            def,
+            StartWorkflowRequest {
+                session_id: sess.id.clone(),
+                workflow_id: "inherit-wt".into(),
+                provider_id: "codex".into(),
+                model_id: "m".into(),
+                user_goal: "Reuse session worktree".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(run.worktree_path, None);
+    let done = wait_for_run_status(&db, &sink, &run.id, "completed").await;
+    assert_eq!(done.status, "completed");
+    assert!(
+        prov.path.is_dir(),
+        "session worktree must remain untouched after workflow finishes"
+    );
+    {
+        let seen = requests.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].workspace_root.as_deref(), Some(prov.path.as_path()));
+    }
+
+    // Externally removing the session worktree causes the next turn to fail fast (no silent fallback!).
+    let _ = std::fs::remove_dir_all(&prov.path);
+    let mut ti = crate::TurnInput::new(
+        &sess.id,
+        "codex",
+        "codex_cli",
+        "m",
+        Mode::Work,
+        "after delete",
+    );
+    ti.workspace_root_override = None;
+    let err = turns
+        .start_turn(backend, ti)
+        .err()
+        .expect("turn must fail when worktree is gone");
+    assert!(err.to_string().contains("no longer exists"));
 
     let _ = std::fs::remove_dir_all(&root);
 }

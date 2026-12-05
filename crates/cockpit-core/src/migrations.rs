@@ -5,6 +5,10 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (2, include_str!("../migrations/002_workflows.sql")),
     (3, include_str!("../migrations/003_daemon_gates.sql")),
     (4, include_str!("../migrations/004_workflow_primitives.sql")),
+    (
+        5,
+        include_str!("../migrations/005_worktrees_and_workspace_env.sql"),
+    ),
 ];
 
 /// Applies each version atomically. Application storage location is owned by Tauri / cockpitd.
@@ -57,14 +61,14 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
                 .unwrap(),
-            4
+            5
         );
         assert_eq!(
             db.pragma_query_value(None, "foreign_keys", |r| r.get::<_, i32>(0))
                 .unwrap(),
             1
         );
-        db.execute_batch("INSERT INTO sessions VALUES ('s',NULL,'chat','Title','agy','model','idle','now','now');
+        db.execute_batch("INSERT INTO sessions(id,workspace_id,mode,title,active_provider,active_model,status,created_at,updated_at) VALUES ('s',NULL,'chat','Title','agy','model','idle','now','now');
             INSERT INTO usage_events(id,session_id,provider_id,model_id,role_kind,mode,usage_source,created_at)
             VALUES('u','s','agy','model','driver','chat','unavailable','now');").unwrap();
         assert_eq!(
@@ -79,7 +83,7 @@ mod tests {
     fn active_binding_uniqueness_allows_invalidated_history() {
         let mut db = Connection::open_in_memory().unwrap();
         migrate(&mut db).unwrap();
-        db.execute_batch("INSERT INTO sessions VALUES ('s',NULL,'chat','Title','agy','model','idle','now','now');
+        db.execute_batch("INSERT INTO sessions(id,workspace_id,mode,title,active_provider,active_model,status,created_at,updated_at) VALUES ('s',NULL,'chat','Title','agy','model','idle','now','now');
             INSERT INTO session_bindings VALUES ('a','s','agy','agy_cli','model','remote',0,NULL,'now','now',NULL);").unwrap();
         let insert = "INSERT INTO session_bindings VALUES ('b','s','agy','agy_cli','model','remote2',0,NULL,'now','now',NULL)";
         assert!(db.execute(insert, []).is_err());
@@ -116,7 +120,7 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
                 .unwrap(),
-            4
+            5
         );
         let rev: i64 = db
             .query_row(
@@ -165,7 +169,7 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
                 .unwrap(),
-            4
+            5
         );
 
         let (idem, effort): (Option<String>, Option<String>) = db
@@ -198,5 +202,61 @@ mod tests {
                 [],
             )
             .is_err());
+    }
+
+    #[test]
+    fn upgrades_v4_database_to_v5_adding_worktree_and_env_columns() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.pragma_update(None, "foreign_keys", true).unwrap();
+        for &(v, sql) in &MIGRATIONS[..4] {
+            db.execute_batch(sql).unwrap();
+            db.pragma_update(None, "user_version", v).unwrap();
+        }
+        db.execute_batch(
+            "INSERT INTO workspaces VALUES ('w','demo','/tmp/demo',NULL,'codex','m','now','now');
+             INSERT INTO sessions VALUES ('s1','w','work','T1','codex','m','idle','now','now');
+             INSERT INTO workflow_runs (
+                id, session_id, workspace_id, workflow_id, workflow_title,
+                definition_json, definition_sha256, user_goal, status, current_step_idx,
+                created_at, updated_at
+             ) VALUES ('r1','s1','w','wf','WF','{}','sha','goal','completed',1,'now','now');",
+        )
+        .unwrap();
+
+        migrate(&mut db).unwrap();
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
+                .unwrap(),
+            5
+        );
+
+        let env_json: String = db
+            .query_row("SELECT env_json FROM workspaces WHERE id = 'w'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(env_json, "{}");
+
+        let (s_wt, r_wt): (Option<String>, Option<String>) = db
+            .query_row(
+                "SELECT s.worktree_path, r.worktree_path
+                 FROM sessions s JOIN workflow_runs r ON r.session_id = s.id
+                 WHERE s.id = 's1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(s_wt, None);
+        assert_eq!(r_wt, None);
+
+        db.execute(
+            "UPDATE workflow_runs
+             SET worktree_path = '/tmp/wt', worktree_branch = 'cockpit/run/wf/1',
+                 worktree_base_ref = 'HEAD', worktree_cleanup = 'ttl',
+                 worktree_ttl_hours = 24, worktree_status = 'active'
+             WHERE id = 'r1'",
+            [],
+        )
+        .unwrap();
     }
 }

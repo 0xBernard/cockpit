@@ -2,11 +2,13 @@ use super::{
     artifacts::write_file_atomic, checks::run_shell_check, runner::PipelineRunner,
     schema::ResolvedTriggerDef, StartWorkflowRequest, WorkflowError,
 };
-use crate::store::{iso_hours_ago, new_id, now_iso, sha256_hex, CockpitDb};
+use crate::{
+    store::{iso_hours_ago, new_id, now_iso, sha256_hex, CockpitDb, WorkspaceRecord},
+    worktree::WorktreeRunOverride,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
-    collections::BTreeMap,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -26,6 +28,8 @@ pub struct TriggerEventItem {
     pub approved_plan_md: Option<String>,
     #[serde(default)]
     pub payload: Option<Value>,
+    #[serde(default)]
+    pub worktree: Option<WorktreeRunOverride>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -206,11 +210,11 @@ pub fn build_trigger_summaries(
         .collect()
 }
 
-/// Resolves the target workspace record (id, root_path) for a trigger config.
+/// Resolves the target workspace record for a trigger config.
 fn resolve_trigger_workspace(
     db: &CockpitDb,
     def: &ResolvedTriggerDef,
-) -> Result<(String, PathBuf), String> {
+) -> Result<(WorkspaceRecord, PathBuf), String> {
     if let Some(ws_id) = def
         .trigger
         .workspace_id
@@ -227,7 +231,8 @@ fn resolve_trigger_workspace(
                     def.trigger_id
                 )
             })?;
-        return Ok((ws.id, PathBuf::from(ws.root_path)));
+        let root = PathBuf::from(&ws.root_path);
+        return Ok((ws, root));
     }
     if let Some(ws_path) = def
         .trigger
@@ -256,7 +261,7 @@ fn resolve_trigger_workspace(
                 Some(&def.trigger.model),
             )
             .map_err(|e| e.to_string())?;
-        return Ok((ws.id, path));
+        return Ok((ws, path));
     }
     Err(format!(
         "Trigger '{}' requires workspace_id or workspace_path.",
@@ -280,7 +285,7 @@ pub async fn evaluate_trigger_tick(
         error: None,
     };
 
-    let (workspace_id, workspace_root) = match resolve_trigger_workspace(db, def) {
+    let (workspace, workspace_root) = match resolve_trigger_workspace(db, def) {
         Ok(pair) => pair,
         Err(err) => {
             let _ = db.upsert_trigger_state(
@@ -296,6 +301,7 @@ pub async fn evaluate_trigger_tick(
             return outcome;
         }
     };
+    let workspace_id = workspace.id.clone();
 
     // Materialize existing watermark map into a temp state file for the trigger script.
     let state_map: Map<String, Value> = db
@@ -333,7 +339,7 @@ pub async fn evaluate_trigger_tick(
         return outcome;
     }
 
-    let mut envs = BTreeMap::new();
+    let mut envs = runner.resolve_workspace_env_for(&workspace, &workspace_root);
     envs.insert("COCKPIT_TRIGGER_ID".into(), def.trigger_id.clone());
     if let Some(ref wf_id) = def.default_workflow_id {
         envs.insert("COCKPIT_WORKFLOW_ID".into(), wf_id.clone());
@@ -342,6 +348,7 @@ pub async fn evaluate_trigger_tick(
         "COCKPIT_WORKSPACE_ROOT".into(),
         workspace_root.display().to_string(),
     );
+    envs.insert("COCKPIT_BASE_REPO_ROOT".into(), workspace.root_path.clone());
     envs.insert(
         "COCKPIT_TRIGGER_STATE_FILE".into(),
         state_file.display().to_string(),
@@ -484,6 +491,7 @@ pub async fn evaluate_trigger_tick(
             reasoning_effort: def.trigger.reasoning_effort.clone(),
             trigger_dedupe_key: Some(event.dedupe_key.clone()),
             trigger_payload_json: payload_json,
+            worktree: event.worktree.clone(),
             ..Default::default()
         };
 

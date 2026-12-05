@@ -1322,3 +1322,405 @@ side_effecting = true
 
     daemon.shutdown().await.unwrap();
 }
+
+struct RecordingStubBackend {
+    id: String,
+    seen: Arc<Mutex<Vec<TurnRequest>>>,
+}
+
+impl RecordingStubBackend {
+    fn new(id: &str) -> Self {
+        Self {
+            id: id.into(),
+            seen: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl Backend for RecordingStubBackend {
+    fn id(&self) -> ProviderId {
+        ProviderId(self.id.clone())
+    }
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            supports_resume: true,
+            supports_streaming: true,
+            supports_native_tools: true,
+            supports_mcp_injection: false,
+            supports_attachments: false,
+            supports_tool_disable: true,
+            supports_readonly_sandbox: true,
+            usage_granularity: UsageGranularity::None,
+        }
+    }
+    fn health_check(&self) -> BackendFuture<'_, BackendHealth> {
+        Box::pin(async {
+            Ok(BackendHealth {
+                reachable: true,
+                authenticated: Some(true),
+                version: Some("rec-1".into()),
+                message: None,
+            })
+        })
+    }
+    fn list_models(&self) -> BackendFuture<'_, Vec<ModelSpec>> {
+        let id = self.id.clone();
+        Box::pin(async move {
+            Ok(vec![ModelSpec {
+                provider_id: ProviderId(id),
+                model_id: "stub-model".into(),
+                display_name: "Stub".into(),
+                context_window: None,
+                supports_reasoning: None,
+            }])
+        })
+    }
+    fn send_turn(&self, req: TurnRequest) -> BackendFuture<'_, TurnHandle> {
+        self.seen.lock().unwrap().push(req);
+        Box::pin(async move {
+            let (handle, tx, _cancel) = TurnHandle::channel(8);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(TurnEvent::TextDelta {
+                        text: "recorded".into(),
+                    })
+                    .await;
+                let _ = tx
+                    .send(TurnEvent::TurnComplete {
+                        stop_reason: Some("end_turn".into()),
+                    })
+                    .await;
+            });
+            Ok(handle)
+        })
+    }
+    fn close_session<'a>(&'a self, _sid: &'a str) -> BackendFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn init_git_repo_for_api(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init"]);
+    run(&["config", "user.email", "test@cockpit.dev"]);
+    run(&["config", "user.name", "Cockpit Test"]);
+    fs::write(dir.join("README.md"), "api test\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-m", "init"]);
+}
+
+#[tokio::test]
+async fn slice4_session_and_run_worktrees_workspace_env_and_prune() {
+    let tmp = TempDir::new("slice4-e2e");
+    let data_dir = tmp.path().join("data");
+    let home_dir = tmp.path().join("home");
+    let workflows_dir = tmp.path().join("workflows");
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::create_dir_all(&workflows_dir).unwrap();
+    init_git_repo_for_api(&repo_dir);
+
+    fs::write(
+        workflows_dir.join("wt-gate.toml"),
+        r#"
+id = "wt-gate"
+title = "Worktree Gate Test"
+
+[[steps]]
+kind = "skill"
+id = "plan"
+title = "Plan"
+prompt = "Write plan"
+sandbox = "read_only"
+
+[[steps]]
+kind = "gate"
+id = "confirm"
+title = "Confirm"
+form = "approve"
+"#,
+    )
+    .unwrap();
+
+    let mut cfg = Config::default_providers();
+    cfg.providers.insert(
+        "stub".into(),
+        ProviderConfig {
+            enabled: true,
+            transport: "codex_cli".into(),
+            binary: None,
+            base_url: None,
+            api_key_env: None,
+            api_key_file: None,
+            auth_source: None,
+            default_effort: Some("high".into()),
+            permission_mode: None,
+            allowed_tools: Vec::new(),
+            model_catalog: Vec::new(),
+        },
+    );
+    let rec_backend = Arc::new(RecordingStubBackend::new("stub"));
+    let mut reg = BackendRegistry::new();
+    reg.register(rec_backend.clone());
+
+    let daemon = RunningDaemon::start_with_config_and_registry(
+        DaemonOptions {
+            bind_addr: Some("127.0.0.1:0".into()),
+            data_dir: data_dir.clone(),
+            config_path: tmp.path().join("config.toml"),
+            home_dir,
+            workflows_dir: Some(workflows_dir),
+        },
+        cfg,
+        reg,
+    )
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::new();
+
+    // 1. Register workspace + PATCH workspace env (accepts CARGO_TARGET_DIR, rejects COCKPIT_*).
+    let ws: Value = client
+        .post(format!("{}/api/workspaces", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&json!({
+            "name": "repo",
+            "root_path": repo_dir.display().to_string(),
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_id = ws["id"].as_str().unwrap().to_string();
+
+    let bad_env = client
+        .patch(format!("{}/api/workspaces/{ws_id}", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&json!({ "env": { "COCKPIT_RUN_ID": "nope" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_env.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let patched_ws: Value = client
+        .patch(format!("{}/api/workspaces/{ws_id}", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&json!({
+            "env": { "CARGO_TARGET_DIR": "${COCKPIT_DATA_DIR}/shared-target" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        patched_ws["env"]["CARGO_TARGET_DIR"],
+        "${COCKPIT_DATA_DIR}/shared-target"
+    );
+
+    // 2. Session worktree: rejected in Chat mode (422), created in Work mode (201).
+    let chat_wt = client
+        .post(format!("{}/api/sessions", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&json!({
+            "workspace_id": ws_id,
+            "mode": "chat",
+            "title": "Nope",
+            "worktree": { "enabled": true }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat_wt.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let sess_res = client
+        .post(format!("{}/api/sessions", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&json!({
+            "workspace_id": ws_id,
+            "mode": "work",
+            "title": "Claude-style WT Session",
+            "worktree": { "enabled": true }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sess_res.status(), StatusCode::CREATED);
+    let sess: Value = sess_res.json().await.unwrap();
+    let sess_id = sess["id"].as_str().unwrap().to_string();
+    let sess_wt_path = PathBuf::from(sess["worktree_path"].as_str().unwrap());
+    assert!(sess_wt_path.join("README.md").is_file());
+    assert_eq!(sess["worktree_status"], "active");
+
+    // 3. Interactive Work turn inside session worktree forwards worktree root + expanded workspace env!
+    let turn_res = client
+        .post(format!("{}/api/sessions/{sess_id}/turns", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&json!({
+            "provider_id": "stub",
+            "model_id": "stub-model",
+            "mode": "work",
+            "user_text": "hello worktree"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(turn_res.status(), StatusCode::OK);
+    // Wait briefly for TurnExecutor spawn to invoke RecordingStubBackend::send_turn.
+    for _ in 0..40 {
+        if !rec_backend.seen.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    {
+        let seen = rec_backend.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            seen[0].workspace_root.as_deref(),
+            Some(sess_wt_path.as_path())
+        );
+        assert_eq!(
+            seen[0].env.get("CARGO_TARGET_DIR").map(String::as_str),
+            Some(
+                data_dir
+                    .join("shared-target")
+                    .display()
+                    .to_string()
+                    .as_str()
+            )
+        );
+        assert_eq!(
+            seen[0].env.get("COCKPIT_WORKTREE_PATH").map(String::as_str),
+            Some(sess_wt_path.display().to_string().as_str())
+        );
+    }
+
+    // 4. Dirty session worktree blocks DELETE /api/sessions/{id} with 409 unless force=true.
+    fs::write(sess_wt_path.join("wip.txt"), "uncommitted\n").unwrap();
+    let del_dirty = client
+        .delete(format!("{}/api/sessions/{sess_id}", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_dirty.status(), StatusCode::CONFLICT);
+    assert!(sess_wt_path.join("wip.txt").is_file());
+
+    // 5. Workflow run with TTL=0 worktree: 409 cleanup while at gate, then pruned after approval!
+    let run_res = client
+        .post(format!("{}/api/runs", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&json!({
+            "workspace_id": ws_id,
+            "workflow_id": "wt-gate",
+            "provider_id": "stub",
+            "model_id": "stub-model",
+            "user_goal": "Test worktree run",
+            "worktree": { "enabled": true, "cleanup": "ttl", "ttl_hours": 0 }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(run_res.status(), StatusCode::CREATED);
+    let run_body: Value = run_res.json().await.unwrap();
+    let run_id = run_body["id"].as_str().unwrap().to_string();
+    let run_wt_path = PathBuf::from(run_body["worktree_path"].as_str().unwrap());
+    assert!(run_wt_path.join("README.md").is_file());
+
+    let parked = wait_for_run_status(
+        &client,
+        &daemon.base_url,
+        &daemon.token,
+        &run_id,
+        "awaiting_decision",
+    )
+    .await;
+    let gate_id = parked["open_gate"]["gate_id"].as_str().unwrap().to_string();
+    let gate_rev = parked["open_gate"]["gate_revision"].as_i64().unwrap();
+
+    // GET /api/worktrees lists both the live session worktree and the active run worktree.
+    let wt_list: Value = client
+        .get(format!("{}/api/worktrees", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(wt_list["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(wt_list["runs"].as_array().unwrap().len(), 1);
+
+    // Cleanup rejected while run is parked at gate (409).
+    let early_clean = client
+        .post(format!(
+            "{}/api/runs/{run_id}/worktree/cleanup",
+            daemon.base_url
+        ))
+        .bearer_auth(&daemon.token)
+        .json(&json!({ "force": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(early_clean.status(), StatusCode::CONFLICT);
+
+    // Approve gate -> run completes -> POST /api/worktrees/prune reaps expired run worktree
+    // while leaving live session worktree untouched!
+    let approve = client
+        .post(format!(
+            "{}/api/runs/{run_id}/gates/{gate_id}",
+            daemon.base_url
+        ))
+        .bearer_auth(&daemon.token)
+        .json(&json!({ "gate_revision": gate_rev, "action": "approve" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approve.status(), StatusCode::OK);
+
+    let prune: Value = client
+        .post(format!("{}/api/worktrees/prune", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prune["cleaned_run_ids"], json!([run_id]));
+    assert!(!run_wt_path.exists());
+    assert!(sess_wt_path.join("wip.txt").is_file());
+
+    // Finally force-delete the dirty session -> removes worktree cleanly (204).
+    let del_force = client
+        .delete(format!(
+            "{}/api/sessions/{sess_id}?force=true",
+            daemon.base_url
+        ))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_force.status(), StatusCode::NO_CONTENT);
+    assert!(!sess_wt_path.exists());
+
+    daemon.shutdown().await.unwrap();
+}

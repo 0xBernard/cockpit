@@ -10,12 +10,17 @@ pub mod store;
 pub mod tools;
 pub mod turn;
 pub mod workflow;
+pub mod worktree;
 
 pub use adapters::BackendRegistry;
 pub use backend::*;
-pub use config::{default_data_dir, DaemonConfig, WebhookConfig};
+pub use config::{
+    default_data_dir, expand_env_value, resolve_workspace_env, validate_env_map, DaemonConfig,
+    WebhookConfig, WorkspaceDefaultsConfig, WorkspaceOverrideConfig, WorktreeCleanupPolicy,
+    WorktreesConfig,
+};
 pub use quota::{ProviderQuota, QuotaStatus, QuotaWindow, QuotaWindowKind};
-pub use store::{CockpitDb, OpenGateRecord, TriggerStateRecord};
+pub use store::{CockpitDb, OpenGateRecord, TriggerStateRecord, WorktreeEntryRecord};
 pub use turn::{
     StartedTurn, TurnEventEnvelope, TurnExecutor, TurnFinalStatus, TurnInput, TurnOutcome,
     TurnStartError,
@@ -27,4 +32,10 @@ pub use workflow::{
     ResolvedTriggerDef, SkillSummary, StartRunResult, StartWorkflowRequest, TriggerDef,
     TriggerSummary, TriggerTickOutcome, WorkflowDefinition, WorkflowError, WorkflowEvent,
     WorkflowEventSink, WorkflowStepDef, WorkflowStepSummary, WorkflowSummary,
+};
+pub use worktree::{
+    is_worktree_dirty, resolve_git_toplevel, ProvisionedWorktree, ResolvedWorktreePlan,
+    SessionWorktreeRequest, WorktreeCleanupOptions, WorktreeCleanupOutcome, WorktreeError,
+    WorktreeManager, WorktreeOrphanRecord, WorktreePruneSummary, WorktreeRunOverride, WorktreeSpec,
+    WorktreeStatusView,
 };

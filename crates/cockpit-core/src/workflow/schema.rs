@@ -1,5 +1,5 @@
 use super::artifacts::validate_safe_rel_path;
-use crate::SandboxPolicy;
+use crate::{worktree::WorktreeSpec, SandboxPolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -243,6 +243,8 @@ pub struct WorkflowDefinition {
     pub description: String,
     #[serde(default)]
     pub trigger: Option<TriggerDef>,
+    #[serde(default)]
+    pub worktree: Option<WorktreeSpec>,
     pub steps: Vec<WorkflowStepDef>,
 }
 

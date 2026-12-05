@@ -194,6 +194,7 @@ impl Backend for CodexCliAdapter {
                 args,
                 cwd,
                 Some(prompt),
+                req.env,
             ))
         })
     }
@@ -229,6 +230,7 @@ mod tests {
             mcp_binding: None,
             tools: Vec::new(),
             reasoning_effort: None,
+            env: std::collections::BTreeMap::new(),
         }
     }
 
