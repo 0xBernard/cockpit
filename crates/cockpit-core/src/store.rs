@@ -2,19 +2,76 @@ use crate::{migrations, Mode};
 use rusqlite::{params, Connection, OptionalExtension, Result as SqlResult};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     path::Path,
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
-pub fn now_iso() -> String {
-    // UTC ISO-8601 timestamp without external datetime crate overhead.
-    let secs = SystemTime::now()
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs();
+        .as_secs()
+}
+
+pub fn now_iso() -> String {
+    // UTC ISO-8601 timestamp without external datetime crate overhead.
+    format_unix_rfc3339(now_unix_secs())
+}
+
+pub fn iso_hours_ago(hours: u64) -> String {
+    let secs = now_unix_secs().saturating_sub(hours.saturating_mul(3600));
     format_unix_rfc3339(secs)
+}
+
+/// Parses a `YYYY-MM-DDTHH:MM:SSZ` UTC timestamp into Unix epoch seconds.
+pub fn parse_rfc3339_unix_secs(iso: &str) -> Option<u64> {
+    let s = iso.trim();
+    if s.len() < 20 || !s.ends_with('Z') {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || (bytes[10] != b'T' && bytes[10] != b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    let hour: u64 = s[11..13].parse().ok()?;
+    let minute: u64 = s[14..16].parse().ok()?;
+    let second: u64 = s[17..19].parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    // Howard Hinnant's days_from_civil algorithm (inverse of civil_from_days).
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
+fn parse_env_json(raw: Option<String>) -> BTreeMap<String, String> {
+    raw.and_then(|s| serde_json::from_str::<BTreeMap<String, String>>(&s).ok())
+        .unwrap_or_default()
 }
 
 fn format_unix_rfc3339(unix_secs: u64) -> String {
@@ -136,6 +193,8 @@ pub struct WorkspaceRecord {
     pub memory_rel_path: Option<String>,
     pub default_provider: Option<String>,
     pub default_model: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
     pub created_at: String,
     pub last_opened_at: Option<String>,
 }
@@ -223,6 +282,16 @@ pub struct SessionMeta {
     pub active_provider: Option<String>,
     pub active_model: Option<String>,
     pub message_count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_base_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_cleaned_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -234,6 +303,16 @@ pub struct SessionRecord {
     pub active_provider: Option<String>,
     pub active_model: Option<String>,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_base_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_cleaned_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     pub messages: Vec<MessageRecord>,
@@ -254,6 +333,16 @@ pub struct WorkflowStepRunRecord {
     pub revise_to_step_id: Option<String>,
     pub status: String,
     pub gate_revision: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_form: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_payload_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_answer_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_dir: Option<String>,
+    #[serde(default)]
+    pub side_effecting: bool,
     pub user_message_id: Option<String>,
     pub assistant_message_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -283,12 +372,58 @@ pub struct WorkflowRunRecord {
     pub idempotency_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_dedupe_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_payload_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_base_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_cleanup: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_ttl_hours: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_cleaned_at: Option<String>,
     pub status: String,
     pub current_step_idx: usize,
     pub created_at: String,
     pub updated_at: String,
     pub completed_at: Option<String>,
     pub steps: Vec<WorkflowStepRunRecord>,
+}
+
+/// Unified summary record for a tracked session or workflow-run worktree.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeEntryRecord {
+    pub owner_kind: String,
+    pub owner_id: String,
+    pub owner_status: String,
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub workspace_root: String,
+    pub worktree_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_base_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_cleanup: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_ttl_hours: Option<u64>,
+    pub worktree_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_cleaned_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
+    pub created_at: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -304,10 +439,27 @@ pub struct OpenGateRecord {
     pub step_title: String,
     pub is_escalation: bool,
     pub revise_to_step_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_form: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_payload_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_dir: Option<String>,
     pub check_command: Option<String>,
     pub check_exit_code: Option<i32>,
     pub check_output: Option<String>,
     pub started_at: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerStateRecord {
+    pub trigger_id: String,
+    pub dedupe_key: String,
+    pub watermark_json: Option<String>,
+    pub last_checked_at: String,
+    pub last_fired_at: Option<String>,
+    pub last_run_id: Option<String>,
+    pub last_error: Option<String>,
 }
 
 pub struct CockpitDb {
@@ -341,25 +493,28 @@ impl CockpitDb {
         conn.execute_batch(sql)
     }
 
+    fn map_workspace_row(r: &rusqlite::Row<'_>) -> SqlResult<WorkspaceRecord> {
+        Ok(WorkspaceRecord {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            root_path: r.get(2)?,
+            memory_rel_path: r.get(3)?,
+            default_provider: r.get(4)?,
+            default_model: r.get(5)?,
+            env: parse_env_json(r.get(6)?),
+            created_at: r.get(7)?,
+            last_opened_at: r.get(8)?,
+        })
+    }
+
     pub fn list_workspaces(&self) -> SqlResult<Vec<WorkspaceRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, name, root_path, memory_rel_path, default_provider, default_model, created_at, last_opened_at
+            "SELECT id, name, root_path, memory_rel_path, default_provider, default_model, env_json, created_at, last_opened_at
              FROM workspaces ORDER BY COALESCE(last_opened_at, created_at) DESC",
         )?;
         let rows = stmt
-            .query_map([], |r| {
-                Ok(WorkspaceRecord {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    root_path: r.get(2)?,
-                    memory_rel_path: r.get(3)?,
-                    default_provider: r.get(4)?,
-                    default_model: r.get(5)?,
-                    created_at: r.get(6)?,
-                    last_opened_at: r.get(7)?,
-                })
-            })?
+            .query_map([], Self::map_workspace_row)?
             .collect::<SqlResult<Vec<_>>>()?;
         Ok(rows)
     }
@@ -367,21 +522,10 @@ impl CockpitDb {
     pub fn get_workspace(&self, workspace_id: &str) -> SqlResult<Option<WorkspaceRecord>> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT id, name, root_path, memory_rel_path, default_provider, default_model, created_at, last_opened_at
+            "SELECT id, name, root_path, memory_rel_path, default_provider, default_model, env_json, created_at, last_opened_at
              FROM workspaces WHERE id = ?1",
             params![workspace_id],
-            |r| {
-                Ok(WorkspaceRecord {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    root_path: r.get(2)?,
-                    memory_rel_path: r.get(3)?,
-                    default_provider: r.get(4)?,
-                    default_model: r.get(5)?,
-                    created_at: r.get(6)?,
-                    last_opened_at: r.get(7)?,
-                })
-            },
+            Self::map_workspace_row,
         )
         .optional()
     }
@@ -390,7 +534,8 @@ impl CockpitDb {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
             "SELECT s.id, s.workspace_id, s.mode, s.title, s.status, s.active_provider, s.active_model,
-                    (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
+                    (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id),
+                    s.worktree_path, s.worktree_branch, s.worktree_base_ref, s.worktree_status, s.worktree_cleaned_at
              FROM sessions s
              WHERE s.id = ?1",
             params![session_id],
@@ -404,6 +549,11 @@ impl CockpitDb {
                     active_provider: r.get(5)?,
                     active_model: r.get(6)?,
                     message_count: r.get(7)?,
+                    worktree_path: r.get(8)?,
+                    worktree_branch: r.get(9)?,
+                    worktree_base_ref: r.get(10)?,
+                    worktree_status: r.get(11)?,
+                    worktree_cleaned_at: r.get(12)?,
                 })
             },
         )
@@ -439,6 +589,17 @@ impl CockpitDb {
         default_provider: Option<&str>,
         default_model: Option<&str>,
     ) -> SqlResult<WorkspaceRecord> {
+        self.upsert_workspace_with_env(name, root_path, default_provider, default_model, None)
+    }
+
+    pub fn upsert_workspace_with_env(
+        &self,
+        name: &str,
+        root_path: &str,
+        default_provider: Option<&str>,
+        default_model: Option<&str>,
+        env: Option<&BTreeMap<String, String>>,
+    ) -> SqlResult<WorkspaceRecord> {
         let conn = self.conn.lock().unwrap();
         let now = now_iso();
         if let Some(existing_id) = conn
@@ -449,34 +610,33 @@ impl CockpitDb {
             )
             .optional()?
         {
-            conn.execute(
-                "UPDATE workspaces SET name = ?1, last_opened_at = ?2 WHERE id = ?3",
-                params![name, &now, &existing_id],
-            )?;
+            if let Some(env_map) = env {
+                let env_json = serde_json::to_string(env_map).unwrap_or_else(|_| "{}".into());
+                conn.execute(
+                    "UPDATE workspaces SET name = ?1, env_json = ?2, last_opened_at = ?3 WHERE id = ?4",
+                    params![name, &env_json, &now, &existing_id],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE workspaces SET name = ?1, last_opened_at = ?2 WHERE id = ?3",
+                    params![name, &now, &existing_id],
+                )?;
+            }
             return conn.query_row(
-                "SELECT id, name, root_path, memory_rel_path, default_provider, default_model, created_at, last_opened_at
+                "SELECT id, name, root_path, memory_rel_path, default_provider, default_model, env_json, created_at, last_opened_at
                  FROM workspaces WHERE id = ?1",
                 params![existing_id],
-                |r| {
-                    Ok(WorkspaceRecord {
-                        id: r.get(0)?,
-                        name: r.get(1)?,
-                        root_path: r.get(2)?,
-                        memory_rel_path: r.get(3)?,
-                        default_provider: r.get(4)?,
-                        default_model: r.get(5)?,
-                        created_at: r.get(6)?,
-                        last_opened_at: r.get(7)?,
-                    })
-                },
+                Self::map_workspace_row,
             );
         }
 
         let id = new_id();
+        let env_map = env.cloned().unwrap_or_default();
+        let env_json = serde_json::to_string(&env_map).unwrap_or_else(|_| "{}".into());
         conn.execute(
-            "INSERT INTO workspaces (id, name, root_path, memory_rel_path, default_provider, default_model, created_at, last_opened_at)
-             VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?6)",
-            params![&id, name, root_path, default_provider, default_model, &now],
+            "INSERT INTO workspaces (id, name, root_path, memory_rel_path, default_provider, default_model, env_json, created_at, last_opened_at)
+             VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?7)",
+            params![&id, name, root_path, default_provider, default_model, &env_json, &now],
         )?;
         Ok(WorkspaceRecord {
             id,
@@ -485,9 +645,70 @@ impl CockpitDb {
             memory_rel_path: None,
             default_provider: default_provider.map(String::from),
             default_model: default_model.map(String::from),
+            env: env_map,
             created_at: now.clone(),
             last_opened_at: Some(now),
         })
+    }
+
+    pub fn update_workspace(
+        &self,
+        workspace_id: &str,
+        name: Option<&str>,
+        default_provider: Option<Option<&str>>,
+        default_model: Option<Option<&str>>,
+        env: Option<&BTreeMap<String, String>>,
+    ) -> SqlResult<Option<WorkspaceRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let Some(existing) = conn
+            .query_row(
+                "SELECT id, name, root_path, memory_rel_path, default_provider, default_model, env_json, created_at, last_opened_at
+                 FROM workspaces WHERE id = ?1",
+                params![workspace_id],
+                Self::map_workspace_row,
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let next_name = name.unwrap_or(&existing.name);
+        let next_provider = match default_provider {
+            Some(v) => v.map(String::from),
+            None => existing.default_provider,
+        };
+        let next_model = match default_model {
+            Some(v) => v.map(String::from),
+            None => existing.default_model,
+        };
+        let next_env = env.cloned().unwrap_or(existing.env);
+        let next_env_json = serde_json::to_string(&next_env).unwrap_or_else(|_| "{}".into());
+        conn.execute(
+            "UPDATE workspaces
+             SET name = ?1, default_provider = ?2, default_model = ?3, env_json = ?4
+             WHERE id = ?5",
+            params![
+                next_name,
+                next_provider.as_deref(),
+                next_model.as_deref(),
+                &next_env_json,
+                workspace_id
+            ],
+        )?;
+        conn.query_row(
+            "SELECT id, name, root_path, memory_rel_path, default_provider, default_model, env_json, created_at, last_opened_at
+             FROM workspaces WHERE id = ?1",
+            params![workspace_id],
+            Self::map_workspace_row,
+        )
+        .optional()
+    }
+
+    pub fn update_workspace_env(
+        &self,
+        workspace_id: &str,
+        env: &BTreeMap<String, String>,
+    ) -> SqlResult<Option<WorkspaceRecord>> {
+        self.update_workspace(workspace_id, None, None, None, Some(env))
     }
 
     pub fn create_session(
@@ -498,8 +719,27 @@ impl CockpitDb {
         active_provider: Option<&str>,
         active_model: Option<&str>,
     ) -> SqlResult<SessionRecord> {
+        self.create_session_with_id(
+            None,
+            workspace_id,
+            mode,
+            title,
+            active_provider,
+            active_model,
+        )
+    }
+
+    pub fn create_session_with_id(
+        &self,
+        id_override: Option<&str>,
+        workspace_id: Option<&str>,
+        mode: Mode,
+        title: &str,
+        active_provider: Option<&str>,
+        active_model: Option<&str>,
+    ) -> SqlResult<SessionRecord> {
         let conn = self.conn.lock().unwrap();
-        let id = new_id();
+        let id = id_override.map(String::from).unwrap_or_else(new_id);
         let now = now_iso();
         let mode_str = match mode {
             Mode::Chat => "chat",
@@ -518,11 +758,58 @@ impl CockpitDb {
             active_provider: active_provider.map(String::from),
             active_model: active_model.map(String::from),
             status: "idle".into(),
+            worktree_path: None,
+            worktree_branch: None,
+            worktree_base_ref: None,
+            worktree_status: None,
+            worktree_cleaned_at: None,
             created_at: now.clone(),
             updated_at: now,
             messages: Vec::new(),
             bindings: Vec::new(),
         })
+    }
+
+    pub fn set_session_worktree(
+        &self,
+        session_id: &str,
+        worktree_path: &str,
+        worktree_branch: Option<&str>,
+        worktree_base_ref: &str,
+        worktree_status: &str,
+    ) -> SqlResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE sessions
+             SET worktree_path = ?1, worktree_branch = ?2, worktree_base_ref = ?3,
+                 worktree_status = ?4, worktree_cleaned_at = NULL, updated_at = ?5
+             WHERE id = ?6",
+            params![
+                worktree_path,
+                worktree_branch,
+                worktree_base_ref,
+                worktree_status,
+                now_iso(),
+                session_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_session_worktree_status(
+        &self,
+        session_id: &str,
+        status: &str,
+        cleaned_at: Option<&str>,
+    ) -> SqlResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE sessions
+             SET worktree_status = ?1, worktree_cleaned_at = ?2, updated_at = ?3
+             WHERE id = ?4",
+            params![status, cleaned_at, now_iso(), session_id],
+        )?;
+        Ok(())
     }
 
     pub fn rename_session(&self, session_id: &str, title: &str) -> SqlResult<()> {
@@ -953,31 +1240,70 @@ impl CockpitDb {
         Ok(rows)
     }
 
+    fn map_session_row(r: &rusqlite::Row<'_>) -> SqlResult<SessionRecord> {
+        Ok(SessionRecord {
+            id: r.get(0)?,
+            workspace_id: r.get(1)?,
+            mode: r.get(2)?,
+            title: r.get(3)?,
+            active_provider: r.get(4)?,
+            active_model: r.get(5)?,
+            status: r.get(6)?,
+            worktree_path: r.get(7)?,
+            worktree_branch: r.get(8)?,
+            worktree_base_ref: r.get(9)?,
+            worktree_status: r.get(10)?,
+            worktree_cleaned_at: r.get(11)?,
+            created_at: r.get(12)?,
+            updated_at: r.get(13)?,
+            messages: Vec::new(),
+            bindings: Vec::new(),
+        })
+    }
+
+    pub fn get_session(&self, session_id: &str) -> SqlResult<Option<SessionRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let Some(mut session) = conn
+            .query_row(
+                "SELECT id, workspace_id, mode, title, active_provider, active_model, status,
+                        worktree_path, worktree_branch, worktree_base_ref, worktree_status, worktree_cleaned_at,
+                        created_at, updated_at
+                 FROM sessions WHERE id = ?1",
+                params![session_id],
+                Self::map_session_row,
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        Self::load_session_children_locked(&conn, &mut session)?;
+        Ok(Some(session))
+    }
+
     pub fn list_sessions(&self) -> SqlResult<Vec<SessionRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut s_stmt = conn.prepare(
-            "SELECT id, workspace_id, mode, title, active_provider, active_model, status, created_at, updated_at
+            "SELECT id, workspace_id, mode, title, active_provider, active_model, status,
+                    worktree_path, worktree_branch, worktree_base_ref, worktree_status, worktree_cleaned_at,
+                    created_at, updated_at
              FROM sessions ORDER BY updated_at DESC",
         )?;
         let mut sessions = s_stmt
-            .query_map([], |r| {
-                Ok(SessionRecord {
-                    id: r.get(0)?,
-                    workspace_id: r.get(1)?,
-                    mode: r.get(2)?,
-                    title: r.get(3)?,
-                    active_provider: r.get(4)?,
-                    active_model: r.get(5)?,
-                    status: r.get(6)?,
-                    created_at: r.get(7)?,
-                    updated_at: r.get(8)?,
-                    messages: Vec::new(),
-                    bindings: Vec::new(),
-                })
-            })?
+            .query_map([], Self::map_session_row)?
             .collect::<SqlResult<Vec<_>>>()?;
 
         for session in &mut sessions {
+            Self::load_session_children_locked(&conn, session)?;
+        }
+
+        Ok(sessions)
+    }
+
+    fn load_session_children_locked(
+        conn: &Connection,
+        session: &mut SessionRecord,
+    ) -> SqlResult<()> {
+        {
             // Load bindings
             let mut b_stmt = conn.prepare(
                 "SELECT id, session_id, provider_id, transport_kind, model_id, provider_session_id,
@@ -1095,7 +1421,7 @@ impl CockpitDb {
             session.messages = messages;
         }
 
-        Ok(sessions)
+        Ok(())
     }
 
     pub fn get_message_content(&self, message_id: &str) -> SqlResult<Option<String>> {
@@ -1108,7 +1434,8 @@ impl CockpitDb {
         .optional()
     }
 
-    /// Marks workflow runs left in `'running'` after an unexpected shutdown as `'interrupted'`,
+    /// Marks workflow runs left in `'running'` after an unexpected shutdown as `'interrupted'`
+    /// (for non-side-effecting steps) or `'unknown'` (when an in-flight step has `side_effecting = 1`),
     /// while leaving `'awaiting_decision'` gate runs untouched so mid-gate restarts lose nothing.
     pub fn recover_interrupted_workflow_runs(&self) -> SqlResult<usize> {
         let mut conn = self.conn.lock().unwrap();
@@ -1116,19 +1443,38 @@ impl CockpitDb {
         let tx = conn.transaction()?;
         tx.execute(
             "UPDATE workflow_step_runs
-             SET status = 'interrupted', ended_at = ?1
+             SET status = 'unknown', ended_at = ?1
              WHERE status = 'running'
+               AND side_effecting = 1
                AND run_id IN (SELECT id FROM workflow_runs WHERE status = 'running')",
             params![&now],
         )?;
-        let recovered = tx.execute(
+        tx.execute(
+            "UPDATE workflow_step_runs
+             SET status = 'interrupted', ended_at = ?1
+             WHERE status = 'running'
+               AND side_effecting = 0
+               AND run_id IN (SELECT id FROM workflow_runs WHERE status = 'running')",
+            params![&now],
+        )?;
+        let recovered_unknown = tx.execute(
+            "UPDATE workflow_runs
+             SET status = 'unknown', updated_at = ?1
+             WHERE status = 'running'
+               AND EXISTS (
+                   SELECT 1 FROM workflow_step_runs wsr
+                   WHERE wsr.run_id = workflow_runs.id AND wsr.status = 'unknown'
+               )",
+            params![&now],
+        )?;
+        let recovered_interrupted = tx.execute(
             "UPDATE workflow_runs
              SET status = 'interrupted', updated_at = ?1
              WHERE status = 'running'",
             params![&now],
         )?;
         tx.commit()?;
-        Ok(recovered)
+        Ok(recovered_unknown + recovered_interrupted)
     }
 
     pub fn has_blocking_workflow_run(&self, session_id: &str) -> SqlResult<bool> {
@@ -1136,9 +1482,29 @@ impl CockpitDb {
         let found: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM workflow_runs
-                 WHERE session_id = ?1 AND status IN ('running', 'awaiting_decision')
+                 WHERE session_id = ?1 AND status IN ('running', 'awaiting_decision', 'unknown')
                  LIMIT 1",
                 params![session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn has_blocking_workflow_run_excluding(
+        &self,
+        session_id: &str,
+        exclude_run_id: &str,
+    ) -> SqlResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM workflow_runs
+                 WHERE session_id = ?1
+                   AND id != ?2
+                   AND status IN ('running', 'awaiting_decision', 'unknown')
+                 LIMIT 1",
+                params![session_id, exclude_run_id],
                 |r| r.get(0),
             )
             .optional()?;
@@ -1184,16 +1550,53 @@ impl CockpitDb {
         idempotency_key: Option<&str>,
         reasoning_effort: Option<&str>,
     ) -> SqlResult<WorkflowRunRecord> {
+        self.create_workflow_run_with_meta(
+            None,
+            session_id,
+            workspace_id,
+            workflow_id,
+            workflow_title,
+            definition_json,
+            definition_sha256,
+            user_goal,
+            approved_plan_md,
+            idempotency_key,
+            reasoning_effort,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_workflow_run_with_meta(
+        &self,
+        id_override: Option<&str>,
+        session_id: &str,
+        workspace_id: &str,
+        workflow_id: &str,
+        workflow_title: &str,
+        definition_json: &str,
+        definition_sha256: &str,
+        user_goal: &str,
+        approved_plan_md: Option<&str>,
+        idempotency_key: Option<&str>,
+        reasoning_effort: Option<&str>,
+        run_dir: Option<&str>,
+        trigger_dedupe_key: Option<&str>,
+        trigger_payload_json: Option<&str>,
+    ) -> SqlResult<WorkflowRunRecord> {
         let conn = self.conn.lock().unwrap();
-        let id = new_id();
+        let id = id_override.map(String::from).unwrap_or_else(new_id);
         let now = now_iso();
         conn.execute(
             "INSERT INTO workflow_runs (
                 id, session_id, workspace_id, workflow_id, workflow_title,
                 definition_json, definition_sha256, user_goal, approved_plan_md,
                 idempotency_key, reasoning_effort,
+                run_dir, trigger_dedupe_key, trigger_payload_json,
                 status, current_step_idx, created_at, updated_at, completed_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'running', 0, ?12, ?12, NULL)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'running', 0, ?15, ?15, NULL)",
             params![
                 &id,
                 session_id,
@@ -1206,6 +1609,9 @@ impl CockpitDb {
                 approved_plan_md,
                 idempotency_key,
                 reasoning_effort,
+                run_dir,
+                trigger_dedupe_key,
+                trigger_payload_json,
                 &now
             ],
         )?;
@@ -1221,6 +1627,16 @@ impl CockpitDb {
             approved_plan_md: approved_plan_md.map(String::from),
             idempotency_key: idempotency_key.map(String::from),
             reasoning_effort: reasoning_effort.map(String::from),
+            run_dir: run_dir.map(String::from),
+            trigger_dedupe_key: trigger_dedupe_key.map(String::from),
+            trigger_payload_json: trigger_payload_json.map(String::from),
+            worktree_path: None,
+            worktree_branch: None,
+            worktree_base_ref: None,
+            worktree_cleanup: None,
+            worktree_ttl_hours: None,
+            worktree_status: None,
+            worktree_cleaned_at: None,
             status: "running".into(),
             current_step_idx: 0,
             created_at: now.clone(),
@@ -1228,6 +1644,66 @@ impl CockpitDb {
             completed_at: None,
             steps: Vec::new(),
         })
+    }
+
+    pub fn set_workflow_run_dir(&self, run_id: &str, run_dir: &str) -> SqlResult<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = now_iso();
+        conn.execute(
+            "UPDATE workflow_runs SET run_dir = ?1, updated_at = ?2 WHERE id = ?3",
+            params![run_dir, &now, run_id],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_workflow_run_worktree(
+        &self,
+        run_id: &str,
+        worktree_path: &str,
+        worktree_branch: Option<&str>,
+        worktree_base_ref: &str,
+        worktree_cleanup: &str,
+        worktree_ttl_hours: u64,
+        worktree_status: &str,
+    ) -> SqlResult<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = now_iso();
+        conn.execute(
+            "UPDATE workflow_runs
+             SET worktree_path = ?1, worktree_branch = ?2, worktree_base_ref = ?3,
+                 worktree_cleanup = ?4, worktree_ttl_hours = ?5, worktree_status = ?6,
+                 worktree_cleaned_at = NULL, updated_at = ?7
+             WHERE id = ?8",
+            params![
+                worktree_path,
+                worktree_branch,
+                worktree_base_ref,
+                worktree_cleanup,
+                worktree_ttl_hours as i64,
+                worktree_status,
+                &now,
+                run_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_workflow_run_worktree_status(
+        &self,
+        run_id: &str,
+        status: &str,
+        cleaned_at: Option<&str>,
+    ) -> SqlResult<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = now_iso();
+        conn.execute(
+            "UPDATE workflow_runs
+             SET worktree_status = ?1, worktree_cleaned_at = ?2, updated_at = ?3
+             WHERE id = ?4",
+            params![status, cleaned_at, &now, run_id],
+        )?;
+        Ok(())
     }
 
     pub fn set_workflow_run_state(
@@ -1277,6 +1753,48 @@ impl CockpitDb {
         check_exit_code: Option<i32>,
         check_output: Option<&str>,
     ) -> SqlResult<WorkflowStepRunRecord> {
+        self.create_workflow_step_run_full(
+            run_id,
+            session_id,
+            step_idx,
+            step_id,
+            step_title,
+            step_kind,
+            attempt,
+            is_escalation,
+            revise_to_step_id,
+            status,
+            check_command,
+            check_exit_code,
+            check_output,
+            None,
+            None,
+            None,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_workflow_step_run_full(
+        &self,
+        run_id: &str,
+        session_id: &str,
+        step_idx: usize,
+        step_id: &str,
+        step_title: &str,
+        step_kind: &str,
+        attempt: u32,
+        is_escalation: bool,
+        revise_to_step_id: Option<&str>,
+        status: &str,
+        check_command: Option<&str>,
+        check_exit_code: Option<i32>,
+        check_output: Option<&str>,
+        gate_form: Option<&str>,
+        gate_payload_json: Option<&str>,
+        artifact_dir: Option<&str>,
+        side_effecting: bool,
+    ) -> SqlResult<WorkflowStepRunRecord> {
         let conn = self.conn.lock().unwrap();
         let id = new_id();
         let now = now_iso();
@@ -1286,13 +1804,15 @@ impl CockpitDb {
                 attempt, is_escalation, revise_to_step_id, status,
                 user_message_id, assistant_message_id, provider_session_id,
                 decision, decision_note, check_command, check_exit_code, check_output,
-                started_at, ended_at
+                started_at, ended_at,
+                gate_form, gate_payload_json, gate_answer_json, artifact_dir, side_effecting
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11,
                 NULL, NULL, NULL,
                 NULL, NULL, ?12, ?13, ?14,
-                ?15, NULL
+                ?15, NULL,
+                ?16, ?17, NULL, ?18, ?19
              )",
             params![
                 &id,
@@ -1309,7 +1829,11 @@ impl CockpitDb {
                 check_command,
                 check_exit_code,
                 check_output,
-                &now
+                &now,
+                gate_form,
+                gate_payload_json,
+                artifact_dir,
+                if side_effecting { 1 } else { 0 },
             ],
         )?;
         conn.execute(
@@ -1329,6 +1853,11 @@ impl CockpitDb {
             revise_to_step_id: revise_to_step_id.map(String::from),
             status: status.into(),
             gate_revision: 1,
+            gate_form: gate_form.map(String::from),
+            gate_payload_json: gate_payload_json.map(String::from),
+            gate_answer_json: None,
+            artifact_dir: artifact_dir.map(String::from),
+            side_effecting,
             user_message_id: None,
             assistant_message_id: None,
             assistant_output_md: None,
@@ -1341,6 +1870,40 @@ impl CockpitDb {
             started_at: now,
             ended_at: None,
         })
+    }
+
+    pub fn set_workflow_step_artifact_dir(
+        &self,
+        step_run_id: &str,
+        artifact_dir: &str,
+    ) -> SqlResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE workflow_step_runs SET artifact_dir = ?1 WHERE id = ?2",
+            params![artifact_dir, step_run_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn finish_skipped_gate(
+        &self,
+        step_run_id: &str,
+        decision_note: Option<&str>,
+        gate_answer_json: Option<&str>,
+    ) -> SqlResult<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = now_iso();
+        conn.execute(
+            "UPDATE workflow_step_runs
+             SET status = 'skipped',
+                 decision = 'approved',
+                 decision_note = ?1,
+                 gate_answer_json = ?2,
+                 ended_at = ?3
+             WHERE id = ?4",
+            params![decision_note, gate_answer_json, &now, step_run_id],
+        )?;
+        Ok(())
     }
 
     pub fn attach_workflow_step_messages(
@@ -1436,6 +1999,34 @@ impl CockpitDb {
         note: Option<&str>,
         approved_plan_md: Option<&str>,
     ) -> SqlResult<bool> {
+        self.resolve_workflow_gate_with_answer(
+            run_id,
+            step_run_id,
+            expected_gate_revision,
+            next_run_status,
+            next_step_idx,
+            step_status,
+            decision,
+            note,
+            None,
+            approved_plan_md,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_workflow_gate_with_answer(
+        &self,
+        run_id: &str,
+        step_run_id: &str,
+        expected_gate_revision: Option<i64>,
+        next_run_status: &str,
+        next_step_idx: usize,
+        step_status: &str,
+        decision: &str,
+        note: Option<&str>,
+        gate_answer_json: Option<&str>,
+        approved_plan_md: Option<&str>,
+    ) -> SqlResult<bool> {
         let mut conn = self.conn.lock().unwrap();
         let now = now_iso();
         let completed_at = if matches!(next_run_status, "completed" | "aborted") {
@@ -1449,16 +2040,18 @@ impl CockpitDb {
              SET status = ?1,
                  decision = ?2,
                  decision_note = ?3,
+                 gate_answer_json = ?4,
                  gate_revision = gate_revision + 1,
-                 ended_at = ?4
-             WHERE id = ?5
-               AND run_id = ?6
+                 ended_at = ?5
+             WHERE id = ?6
+               AND run_id = ?7
                AND status = 'awaiting_decision'
-               AND (?7 IS NULL OR gate_revision = ?7)",
+               AND (?8 IS NULL OR gate_revision = ?8)",
             params![
                 step_status,
                 decision,
                 note,
+                gate_answer_json,
                 &now,
                 step_run_id,
                 run_id,
@@ -1504,13 +2097,13 @@ impl CockpitDb {
                      decision = CASE WHEN step_kind = 'gate' THEN 'aborted' ELSE decision END,
                      decision_note = COALESCE(?1, decision_note),
                      ended_at = ?2
-                 WHERE run_id = ?3 AND status IN ('running', 'awaiting_decision')",
+                 WHERE run_id = ?3 AND status IN ('running', 'awaiting_decision', 'unknown')",
                 params![note, &now, run_id],
             )?;
             tx.execute(
                 "UPDATE workflow_runs
                  SET status = 'aborted', updated_at = ?1, completed_at = COALESCE(completed_at, ?1)
-                 WHERE id = ?2 AND status IN ('running', 'awaiting_decision', 'interrupted')",
+                 WHERE id = ?2 AND status IN ('running', 'awaiting_decision', 'interrupted', 'unknown')",
                 params![&now, run_id],
             )?;
             tx.commit()?;
@@ -1570,9 +2163,121 @@ impl CockpitDb {
         let conn = self.conn.lock().unwrap();
         Self::query_workflow_run_locked(
             &conn,
-            "WHERE session_id = ?1 AND status IN ('running', 'awaiting_decision') LIMIT 1",
+            "WHERE session_id = ?1 AND status IN ('running', 'awaiting_decision', 'unknown') LIMIT 1",
             params![session_id],
         )
+    }
+
+    pub fn has_active_trigger_run(
+        &self,
+        workflow_id: &str,
+        trigger_dedupe_key: &str,
+    ) -> SqlResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM workflow_runs
+                 WHERE workflow_id = ?1
+                   AND trigger_dedupe_key = ?2
+                   AND status IN ('running', 'awaiting_decision', 'unknown')
+                 LIMIT 1",
+                params![workflow_id, trigger_dedupe_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn count_running_workflow_runs(&self, workflow_id: Option<&str>) -> SqlResult<usize> {
+        let conn = self.conn.lock().unwrap();
+        let cnt: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM workflow_runs
+             WHERE status = 'running'
+               AND (?1 IS NULL OR workflow_id = ?1)",
+            params![workflow_id],
+            |r| r.get(0),
+        )?;
+        Ok(cnt as usize)
+    }
+
+    pub fn count_workflow_runs_since(
+        &self,
+        workflow_id: Option<&str>,
+        since_iso: &str,
+    ) -> SqlResult<usize> {
+        let conn = self.conn.lock().unwrap();
+        let cnt: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM workflow_runs
+             WHERE created_at >= ?1
+               AND (?2 IS NULL OR workflow_id = ?2)",
+            params![since_iso, workflow_id],
+            |r| r.get(0),
+        )?;
+        Ok(cnt as usize)
+    }
+
+    pub fn list_trigger_states(
+        &self,
+        trigger_id: Option<&str>,
+    ) -> SqlResult<Vec<TriggerStateRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT trigger_id, dedupe_key, watermark_json, last_checked_at,
+                    last_fired_at, last_run_id, last_error
+             FROM trigger_states
+             WHERE (?1 IS NULL OR trigger_id = ?1)
+             ORDER BY trigger_id ASC, dedupe_key ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![trigger_id], |r| {
+                Ok(TriggerStateRecord {
+                    trigger_id: r.get(0)?,
+                    dedupe_key: r.get(1)?,
+                    watermark_json: r.get(2)?,
+                    last_checked_at: r.get(3)?,
+                    last_fired_at: r.get(4)?,
+                    last_run_id: r.get(5)?,
+                    last_error: r.get(6)?,
+                })
+            })?
+            .collect::<SqlResult<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_trigger_state(
+        &self,
+        trigger_id: &str,
+        dedupe_key: &str,
+        watermark_json: Option<&str>,
+        last_checked_at: &str,
+        last_fired_at: Option<&str>,
+        last_run_id: Option<&str>,
+        last_error: Option<&str>,
+    ) -> SqlResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO trigger_states (
+                trigger_id, dedupe_key, watermark_json, last_checked_at,
+                last_fired_at, last_run_id, last_error
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(trigger_id, dedupe_key) DO UPDATE SET
+                watermark_json = COALESCE(excluded.watermark_json, trigger_states.watermark_json),
+                last_checked_at = excluded.last_checked_at,
+                last_fired_at = COALESCE(excluded.last_fired_at, trigger_states.last_fired_at),
+                last_run_id = COALESCE(excluded.last_run_id, trigger_states.last_run_id),
+                last_error = excluded.last_error",
+            params![
+                trigger_id,
+                dedupe_key,
+                watermark_json,
+                last_checked_at,
+                last_fired_at,
+                last_run_id,
+                last_error
+            ],
+        )?;
+        Ok(())
     }
 
     pub fn list_open_gates(&self) -> SqlResult<Vec<OpenGateRecord>> {
@@ -1582,7 +2287,9 @@ impl CockpitDb {
                     wr.workflow_id, wr.workflow_title,
                     wr.workspace_id, w.name,
                     wsr.step_id, wsr.step_title, wsr.is_escalation,
-                    wsr.revise_to_step_id, wsr.check_command, wsr.check_exit_code,
+                    wsr.revise_to_step_id,
+                    wsr.gate_form, wsr.gate_payload_json, wsr.artifact_dir,
+                    wsr.check_command, wsr.check_exit_code,
                     wsr.check_output, wsr.started_at
              FROM workflow_step_runs wsr
              JOIN workflow_runs wr ON wr.id = wsr.run_id
@@ -1606,10 +2313,13 @@ impl CockpitDb {
                     step_title: r.get(8)?,
                     is_escalation: r.get::<_, i64>(9)? != 0,
                     revise_to_step_id: r.get(10)?,
-                    check_command: r.get(11)?,
-                    check_exit_code: r.get(12)?,
-                    check_output: r.get(13)?,
-                    started_at: r.get(14)?,
+                    gate_form: r.get(11)?,
+                    gate_payload_json: r.get(12)?,
+                    artifact_dir: r.get(13)?,
+                    check_command: r.get(14)?,
+                    check_exit_code: r.get(15)?,
+                    check_output: r.get(16)?,
+                    started_at: r.get(17)?,
                 })
             })?
             .collect::<SqlResult<Vec<_>>>()?;
@@ -1630,6 +2340,9 @@ impl CockpitDb {
             "SELECT id, session_id, workspace_id, workflow_id, workflow_title,
                     definition_json, definition_sha256, user_goal, approved_plan_md,
                     idempotency_key, reasoning_effort,
+                    run_dir, trigger_dedupe_key, trigger_payload_json,
+                    worktree_path, worktree_branch, worktree_base_ref,
+                    worktree_cleanup, worktree_ttl_hours, worktree_status, worktree_cleaned_at,
                     status, current_step_idx, created_at, updated_at, completed_at
              FROM workflow_runs
              WHERE (?1 IS NULL OR status = ?1)
@@ -1655,6 +2368,9 @@ impl CockpitDb {
             "SELECT id, session_id, workspace_id, workflow_id, workflow_title,
                     definition_json, definition_sha256, user_goal, approved_plan_md,
                     idempotency_key, reasoning_effort,
+                    run_dir, trigger_dedupe_key, trigger_payload_json,
+                    worktree_path, worktree_branch, worktree_base_ref,
+                    worktree_cleanup, worktree_ttl_hours, worktree_status, worktree_cleaned_at,
                     status, current_step_idx, created_at, updated_at, completed_at
              FROM workflow_runs {where_clause}"
         );
@@ -1681,13 +2397,163 @@ impl CockpitDb {
             approved_plan_md: r.get(8)?,
             idempotency_key: r.get(9)?,
             reasoning_effort: r.get(10)?,
-            status: r.get(11)?,
-            current_step_idx: r.get::<_, i64>(12)? as usize,
-            created_at: r.get(13)?,
-            updated_at: r.get(14)?,
-            completed_at: r.get(15)?,
+            run_dir: r.get(11)?,
+            trigger_dedupe_key: r.get(12)?,
+            trigger_payload_json: r.get(13)?,
+            worktree_path: r.get(14)?,
+            worktree_branch: r.get(15)?,
+            worktree_base_ref: r.get(16)?,
+            worktree_cleanup: r.get(17)?,
+            worktree_ttl_hours: r.get::<_, Option<i64>>(18)?.map(|v| v.max(0) as u64),
+            worktree_status: r.get(19)?,
+            worktree_cleaned_at: r.get(20)?,
+            status: r.get(21)?,
+            current_step_idx: r.get::<_, i64>(22)? as usize,
+            created_at: r.get(23)?,
+            updated_at: r.get(24)?,
+            completed_at: r.get(25)?,
             steps: Vec::new(),
         })
+    }
+
+    pub fn list_session_worktrees(&self) -> SqlResult<Vec<WorktreeEntryRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.status, w.id, w.name, w.root_path,
+                    s.worktree_path, s.worktree_branch, s.worktree_base_ref,
+                    COALESCE(s.worktree_status, 'active'), s.worktree_cleaned_at, s.created_at
+             FROM sessions s
+             JOIN workspaces w ON w.id = s.workspace_id
+             WHERE s.worktree_path IS NOT NULL
+             ORDER BY s.updated_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(WorktreeEntryRecord {
+                    owner_kind: "session".into(),
+                    owner_id: r.get(0)?,
+                    owner_status: r.get(1)?,
+                    workspace_id: r.get(2)?,
+                    workspace_name: r.get(3)?,
+                    workspace_root: r.get(4)?,
+                    worktree_path: r.get(5)?,
+                    worktree_branch: r.get(6)?,
+                    worktree_base_ref: r.get(7)?,
+                    worktree_cleanup: Some("keep".into()),
+                    worktree_ttl_hours: None,
+                    worktree_status: r.get(8)?,
+                    worktree_cleaned_at: r.get(9)?,
+                    completed_at: None,
+                    created_at: r.get(10)?,
+                })
+            })?
+            .collect::<SqlResult<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_run_worktrees(&self) -> SqlResult<Vec<WorktreeEntryRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT r.id, r.status, w.id, w.name, w.root_path,
+                    r.worktree_path, r.worktree_branch, r.worktree_base_ref,
+                    r.worktree_cleanup, r.worktree_ttl_hours,
+                    COALESCE(r.worktree_status, 'active'), r.worktree_cleaned_at,
+                    r.completed_at, r.created_at
+             FROM workflow_runs r
+             JOIN workspaces w ON w.id = r.workspace_id
+             WHERE r.worktree_path IS NOT NULL
+             ORDER BY r.updated_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(WorktreeEntryRecord {
+                    owner_kind: "run".into(),
+                    owner_id: r.get(0)?,
+                    owner_status: r.get(1)?,
+                    workspace_id: r.get(2)?,
+                    workspace_name: r.get(3)?,
+                    workspace_root: r.get(4)?,
+                    worktree_path: r.get(5)?,
+                    worktree_branch: r.get(6)?,
+                    worktree_base_ref: r.get(7)?,
+                    worktree_cleanup: r.get(8)?,
+                    worktree_ttl_hours: r.get::<_, Option<i64>>(9)?.map(|v| v.max(0) as u64),
+                    worktree_status: r.get(10)?,
+                    worktree_cleaned_at: r.get(11)?,
+                    completed_at: r.get(12)?,
+                    created_at: r.get(13)?,
+                })
+            })?
+            .collect::<SqlResult<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_reapable_worktree_runs(&self) -> SqlResult<Vec<WorktreeEntryRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT r.id, r.status, w.id, w.name, w.root_path,
+                    r.worktree_path, r.worktree_branch, r.worktree_base_ref,
+                    r.worktree_cleanup, r.worktree_ttl_hours,
+                    COALESCE(r.worktree_status, 'active'), r.worktree_cleaned_at,
+                    r.completed_at, r.created_at
+             FROM workflow_runs r
+             JOIN workspaces w ON w.id = r.workspace_id
+             WHERE r.worktree_path IS NOT NULL
+               AND r.status IN ('completed', 'aborted')
+               AND COALESCE(r.worktree_cleanup, 'on_finish') != 'keep'
+               AND COALESCE(r.worktree_status, 'active') IN ('active', 'retained_dirty', 'cleanup_failed')
+             ORDER BY COALESCE(r.completed_at, r.updated_at) ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(WorktreeEntryRecord {
+                    owner_kind: "run".into(),
+                    owner_id: r.get(0)?,
+                    owner_status: r.get(1)?,
+                    workspace_id: r.get(2)?,
+                    workspace_name: r.get(3)?,
+                    workspace_root: r.get(4)?,
+                    worktree_path: r.get(5)?,
+                    worktree_branch: r.get(6)?,
+                    worktree_base_ref: r.get(7)?,
+                    worktree_cleanup: r.get(8)?,
+                    worktree_ttl_hours: r.get::<_, Option<i64>>(9)?.map(|v| v.max(0) as u64),
+                    worktree_status: r.get(10)?,
+                    worktree_cleaned_at: r.get(11)?,
+                    completed_at: r.get(12)?,
+                    created_at: r.get(13)?,
+                })
+            })?
+            .collect::<SqlResult<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn session_has_active_worktree(&self, session_id: &str) -> SqlResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM sessions
+                 WHERE id = ?1 AND worktree_path IS NOT NULL
+                   AND COALESCE(worktree_status, 'active') != 'cleaned'",
+                params![session_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    pub fn workflow_run_has_non_cleaned_worktree(&self, run_id: &str) -> SqlResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM workflow_runs
+                 WHERE id = ?1 AND worktree_path IS NOT NULL
+                   AND COALESCE(worktree_status, 'active') != 'cleaned'",
+                params![run_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
     }
 
     fn load_workflow_steps_locked(
@@ -1698,6 +2564,8 @@ impl CockpitDb {
             "SELECT wsr.id, wsr.run_id, wsr.session_id, wsr.step_idx, wsr.step_id,
                     wsr.step_title, wsr.step_kind, wsr.attempt, wsr.is_escalation,
                     wsr.revise_to_step_id, wsr.status, wsr.gate_revision,
+                    wsr.gate_form, wsr.gate_payload_json, wsr.gate_answer_json,
+                    wsr.artifact_dir, wsr.side_effecting,
                     wsr.user_message_id, wsr.assistant_message_id, m.content_md,
                     wsr.provider_session_id, wsr.decision, wsr.decision_note,
                     wsr.check_command, wsr.check_exit_code, wsr.check_output,
@@ -1722,17 +2590,22 @@ impl CockpitDb {
                     revise_to_step_id: r.get(9)?,
                     status: r.get(10)?,
                     gate_revision: r.get(11)?,
-                    user_message_id: r.get(12)?,
-                    assistant_message_id: r.get(13)?,
-                    assistant_output_md: r.get(14)?,
-                    provider_session_id: r.get(15)?,
-                    decision: r.get(16)?,
-                    decision_note: r.get(17)?,
-                    check_command: r.get(18)?,
-                    check_exit_code: r.get(19)?,
-                    check_output: r.get(20)?,
-                    started_at: r.get(21)?,
-                    ended_at: r.get(22)?,
+                    gate_form: r.get(12)?,
+                    gate_payload_json: r.get(13)?,
+                    gate_answer_json: r.get(14)?,
+                    artifact_dir: r.get(15)?,
+                    side_effecting: r.get::<_, i64>(16)? != 0,
+                    user_message_id: r.get(17)?,
+                    assistant_message_id: r.get(18)?,
+                    assistant_output_md: r.get(19)?,
+                    provider_session_id: r.get(20)?,
+                    decision: r.get(21)?,
+                    decision_note: r.get(22)?,
+                    check_command: r.get(23)?,
+                    check_exit_code: r.get(24)?,
+                    check_output: r.get(25)?,
+                    started_at: r.get(26)?,
+                    ended_at: r.get(27)?,
                 })
             })?
             .collect::<SqlResult<Vec<_>>>()?;
@@ -1950,5 +2823,63 @@ mod tests {
         // Deleting s1 must delete workflow_step_runs and workflow_runs without FK violation.
         db.delete_session(&s1.id).unwrap();
         assert!(db.get_workflow_run(&r1.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn side_effecting_in_flight_step_recovers_as_unknown_and_blocks_session() {
+        let db = CockpitDb::open_in_memory().unwrap();
+        let ws = db
+            .upsert_workspace("cockpit", "/tmp/ws", Some("codex"), Some("gpt-5.3-codex"))
+            .unwrap();
+        let s1 = db
+            .create_session(
+                Some(&ws.id),
+                Mode::Work,
+                "SideEffect",
+                Some("codex"),
+                Some("gpt-5.3-codex"),
+            )
+            .unwrap();
+
+        let run = db
+            .create_workflow_run(&s1.id, &ws.id, "push", "Push", "{}", "sha", "Push branch")
+            .unwrap();
+        let _step = db
+            .create_workflow_step_run_full(
+                &run.id,
+                &s1.id,
+                0,
+                "push",
+                "Push PR",
+                "script",
+                1,
+                false,
+                None,
+                "running",
+                Some("git push"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                true,
+            )
+            .unwrap();
+
+        assert_eq!(db.recover_interrupted_workflow_runs().unwrap(), 1);
+        let after = db.get_workflow_run(&run.id).unwrap().unwrap();
+        assert_eq!(after.status, "unknown");
+        assert_eq!(after.steps[0].status, "unknown");
+        assert!(after.steps[0].side_effecting);
+        assert!(db.has_blocking_workflow_run(&s1.id).unwrap());
+
+        // Aborting an unknown run unblocks the session cleanly.
+        let aborted = db
+            .abort_workflow_run_in_db(&run.id, Some("Manual abort"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(aborted.status, "aborted");
+        assert_eq!(aborted.steps[0].status, "aborted");
+        assert!(!db.has_blocking_workflow_run(&s1.id).unwrap());
     }
 }

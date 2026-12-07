@@ -1,8 +1,9 @@
 use crate::lock::now_iso_utc;
 use cockpit_core::{
     config::{Config, WebhookConfig},
-    store::{WorkflowRunRecord, WorkflowStepRunRecord},
-    CockpitDb, TurnEventEnvelope, WorkflowEvent, WorkflowEventSink,
+    store::{OpenGateRecord, WorkflowRunRecord, WorkflowStepRunRecord},
+    CockpitDb, GateEditDraft, GateImage, GateLink, GatePayload, GatePickOption, GateTriageItem,
+    TurnEventEnvelope, WorkflowEvent, WorkflowEventSink,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -37,8 +38,8 @@ pub struct GateAnswerTarget {
     pub path: String,
 }
 
-/// Forward-compatible gate envelope (Slice 2 always sets `form = "approve"`;
-/// Slice 3 adds `"pick_one" | "edit_text" | "triage_list"` and optional payload fields).
+/// Forward-compatible gate envelope across all four Slice 3 gate forms
+/// (`approve`, `pick_one`, `edit_text`, `triage_list`).
 #[derive(Clone, Debug, Serialize)]
 pub struct OpenGateEnvelope {
     pub gate_id: String,
@@ -50,6 +51,21 @@ pub struct OpenGateEnvelope {
     pub title: String,
     pub summary: String,
     pub is_escalation: bool,
+    pub can_revise: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<GateLink>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<GateImage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<GatePickOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drafts: Vec<GateEditDraft>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<GateTriageItem>,
     pub answer: GateAnswerTarget,
 }
 
@@ -99,6 +115,23 @@ pub fn open_gate_envelope_from_run(
     gate: &WorkflowStepRunRecord,
     workspace_name: String,
 ) -> OpenGateEnvelope {
+    let payload: GatePayload = gate
+        .gate_payload_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    let form = gate
+        .gate_form
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("approve")
+        .to_string();
+    let summary = payload
+        .summary
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| build_gate_summary(run, gate));
+
     OpenGateEnvelope {
         gate_id: gate.id.clone(),
         gate_revision: gate.gate_revision,
@@ -111,13 +144,71 @@ pub fn open_gate_envelope_from_run(
             id: run.workspace_id.clone(),
             name: workspace_name,
         },
-        form: "approve".into(),
+        form,
         title: gate.step_title.clone(),
-        summary: build_gate_summary(run, gate),
+        summary,
         is_escalation: gate.is_escalation,
+        can_revise: gate.revise_to_step_id.is_some(),
+        links: payload.links,
+        images: payload.images,
+        options: payload.options,
+        default: payload.default,
+        drafts: payload.drafts,
+        choices: payload.choices,
+        items: payload.items,
         answer: GateAnswerTarget {
             method: "POST".into(),
             path: format!("/api/runs/{}/gates/{}", run.id, gate.id),
+        },
+    }
+}
+
+pub fn open_gate_envelope_from_record(rec: &OpenGateRecord) -> OpenGateEnvelope {
+    let payload: GatePayload = rec
+        .gate_payload_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    let form = rec
+        .gate_form
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("approve")
+        .to_string();
+    let summary = payload
+        .summary
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| rec.check_output.clone())
+        .unwrap_or_else(|| rec.step_title.clone());
+
+    OpenGateEnvelope {
+        gate_id: rec.gate_id.clone(),
+        gate_revision: rec.gate_revision,
+        run_id: rec.run_id.clone(),
+        workflow: GateWorkflowRef {
+            id: rec.workflow_id.clone(),
+            title: rec.workflow_title.clone(),
+        },
+        workspace: GateWorkspaceRef {
+            id: rec.workspace_id.clone(),
+            name: rec.workspace_name.clone(),
+        },
+        form,
+        title: rec.step_title.clone(),
+        summary,
+        is_escalation: rec.is_escalation,
+        can_revise: rec.revise_to_step_id.is_some(),
+        links: payload.links,
+        images: payload.images,
+        options: payload.options,
+        default: payload.default,
+        drafts: payload.drafts,
+        choices: payload.choices,
+        items: payload.items,
+        answer: GateAnswerTarget {
+            method: "POST".into(),
+            path: format!("/api/runs/{}/gates/{}", rec.run_id, rec.gate_id),
         },
     }
 }

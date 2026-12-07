@@ -58,3 +58,22 @@ base_url = "http://localhost:11434/v1"
 # events = ["gate_waiting", "run_finished"]
 # secret_env = "COCKPIT_WEBHOOK_SECRET"
 # timeout_secs = 5
+
+# Optional per-session and per-run git worktree storage & reaper settings.
+# [worktrees]
+# root_dir = "/Volumes/ssd/cockpit-worktrees"   # defaults to <data_dir>/worktrees
+# branch_prefix = "cockpit"
+# default_cleanup = "on_finish"                 # "on_finish" | "ttl" | "keep"
+# default_ttl_hours = 24
+# reaper_interval_mins = 15
+
+# Optional machine-wide environment variables applied to every workspace
+# (useful for shared build caches across concurrent git worktrees on small SSDs).
+# [workspace_defaults.env]
+# CARGO_TARGET_DIR = "${COCKPIT_DATA_DIR}/shared-target"
+# SCCACHE_DIR = "~/.cache/sccache"
+# RUSTC_WRAPPER = "sccache"
+
+# Optional per-workspace environment overrides (keyed by workspace id, name, or root_path).
+# [workspaces.cockpit.env]
+# RUST_LOG = "info"

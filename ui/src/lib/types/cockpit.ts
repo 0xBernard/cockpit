@@ -273,9 +273,67 @@ export type WorkflowRunStatus =
   | 'awaiting_decision'
   | 'completed'
   | 'aborted'
-  | 'interrupted';
+  | 'interrupted'
+  | 'unknown';
 
-export type WorkflowStepKind = 'skill' | 'gate' | 'check';
+export type WorkflowStepKind = 'skill' | 'gate' | 'check' | 'script' | 'count';
+
+export type GateForm = 'approve' | 'pick_one' | 'edit_text' | 'triage_list';
+
+export interface GateLink {
+  label: string;
+  url: string;
+}
+
+export interface GateImage {
+  path: string;
+  caption?: string | null;
+  url?: string | null;
+}
+
+export interface GatePickOption {
+  id: string;
+  label: string;
+  description?: string | null;
+}
+
+export interface GateEditDraft {
+  id: string;
+  title?: string | null;
+  text: string;
+  link?: string | null;
+}
+
+export interface GateTriageItem {
+  id: string;
+  title: string;
+  body?: string | null;
+  default?: string | null;
+  link?: string | null;
+  meta?: Record<string, unknown> | null;
+}
+
+export interface GatePayload {
+  summary?: string | null;
+  links?: GateLink[];
+  images?: GateImage[];
+  options?: GatePickOption[];
+  default?: string | null;
+  drafts?: GateEditDraft[];
+  choices?: string[];
+  items?: GateTriageItem[];
+}
+
+export interface GateDraftAnswer {
+  id: string;
+  text: string;
+}
+
+export interface GateTriageAnswer {
+  id: string;
+  choice: string;
+  note?: string | null;
+}
 
 export interface WorkflowStepSummary {
   id: string;
@@ -308,6 +366,11 @@ export interface WorkflowStepRun {
   revise_to_step_id: string | null;
   status: string;
   gate_revision?: number;
+  gate_form?: GateForm | null;
+  gate_payload_json?: string | null;
+  gate_answer_json?: string | null;
+  artifact_dir?: string | null;
+  side_effecting?: boolean;
   user_message_id: string | null;
   assistant_message_id: string | null;
   assistant_output_md?: string | null;
@@ -333,6 +396,9 @@ export interface WorkflowRun {
   approved_plan_md: string | null;
   idempotency_key?: string | null;
   reasoning_effort?: string | null;
+  run_dir?: string | null;
+  trigger_dedupe_key?: string | null;
+  trigger_payload_json?: string | null;
   status: WorkflowRunStatus;
   current_step_idx: number;
   created_at: string;
@@ -342,7 +408,13 @@ export interface WorkflowRun {
 }
 
 export type GateDecisionPayload =
-  | { action: 'approve'; note?: string | null }
+  | {
+      action: 'approve';
+      note?: string | null;
+      choice?: string | null;
+      drafts?: GateDraftAnswer[] | null;
+      items?: GateTriageAnswer[] | null;
+    }
   | { action: 'revise'; note: string }
   | { action: 'abort'; note?: string | null };
 

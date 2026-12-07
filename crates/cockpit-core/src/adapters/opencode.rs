@@ -1,11 +1,11 @@
+#[cfg(windows)]
+use crate::{adapters::MAX_WINDOWS_ARGV_PROMPT_BYTES, TurnEvent};
 use crate::{
     adapters::{build_command, probe_cli_version, resolve_binary, select_cwd, spawn_streaming_cli},
     parsers::Cli,
     Backend, BackendCapabilities, BackendFuture, BackendHealth, ModelSpec, ProviderId, TurnHandle,
     TurnRequest, UsageGranularity,
 };
-#[cfg(windows)]
-use crate::{adapters::MAX_WINDOWS_ARGV_PROMPT_BYTES, TurnEvent};
 use std::{path::PathBuf, process::Stdio, time::Duration};
 
 pub struct OpenCodeCliAdapter {
@@ -152,7 +152,14 @@ impl Backend for OpenCodeCliAdapter {
             args.push(prompt);
 
             let cwd = select_cwd(req.mode, req.workspace_root.as_ref());
-            Ok(spawn_streaming_cli(Cli::OpenCode, resolved, args, cwd, None))
+            Ok(spawn_streaming_cli(
+                Cli::OpenCode,
+                resolved,
+                args,
+                cwd,
+                None,
+                req.env,
+            ))
         })
     }
 

@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-03
 - **Author:** Mitchell / Antigravity
-- **Status:** Proposed (Slice 3 of [003-daemon-and-workflows-roadmap.md](../design/003-daemon-and-workflows-roadmap.md); depends on Slice 2 [`cockpitd-daemon-and-http-api.md`](cockpitd-daemon-and-http-api.md))
+- **Status:** Implemented (Slice 3 of [003-daemon-and-workflows-roadmap.md](../design/003-daemon-and-workflows-roadmap.md))
 - **Repo:** root of `cockpit`
 
 ---
@@ -42,16 +42,24 @@ All existing `cargo test -p cockpit-core` tests must pass unchanged after the sp
 
 ### 1. Migration `004_workflow_primitives.sql` (`migrations/004_workflow_primitives.sql`, `migrations.rs`)
 
-```sql
-ALTER TABLE workflow_runs ADD COLUMN run_dir TEXT;
-ALTER TABLE workflow_runs ADD COLUMN trigger_dedupe_key TEXT;
-ALTER TABLE workflow_runs ADD COLUMN trigger_payload_json TEXT;
+Because `002_workflows.sql` defines table-level `CHECK` constraints on `workflow_runs.status` and `workflow_step_runs.{step_kind, status}` (which SQLite cannot widen with `ALTER TABLE`), migration `004` atomically rebuilds both tables (preserving all existing rows and verifying `PRAGMA foreign_key_check`) to:
+- Widen `workflow_runs.status` and `workflow_step_runs.status` to include `'unknown'` alongside `'running' | 'awaiting_decision' | 'completed' | 'aborted' | 'interrupted'` (plus `'failed' | 'skipped'` on step runs).
+- Widen `workflow_step_runs.step_kind` to include `'script'` and `'count'` alongside `'skill' | 'gate' | 'check'`.
+- Update `active_workflow_runs_per_session` so `WHERE status IN ('running', 'awaiting_decision', 'unknown')` also blocks concurrent turns on the same session until explicitly resumed or aborted.
+- Add Slice 3 columns and `trigger_states`:
 
-ALTER TABLE workflow_step_runs ADD COLUMN gate_form TEXT;
-ALTER TABLE workflow_step_runs ADD COLUMN gate_payload_json TEXT;
-ALTER TABLE workflow_step_runs ADD COLUMN gate_answer_json TEXT;
-ALTER TABLE workflow_step_runs ADD COLUMN artifact_dir TEXT;
-ALTER TABLE workflow_step_runs ADD COLUMN side_effecting INTEGER NOT NULL DEFAULT 0;
+```sql
+-- New columns on workflow_runs:
+--   run_dir TEXT
+--   trigger_dedupe_key TEXT
+--   trigger_payload_json TEXT
+--
+-- New columns on workflow_step_runs:
+--   gate_form TEXT
+--   gate_payload_json TEXT
+--   gate_answer_json TEXT
+--   artifact_dir TEXT
+--   side_effecting INTEGER NOT NULL DEFAULT 0
 
 CREATE UNIQUE INDEX IF NOT EXISTS workflow_runs_active_trigger_dedupe
     ON workflow_runs(workflow_id, trigger_dedupe_key)
@@ -59,19 +67,19 @@ CREATE UNIQUE INDEX IF NOT EXISTS workflow_runs_active_trigger_dedupe
       AND status IN ('running', 'awaiting_decision', 'unknown');
 
 CREATE TABLE IF NOT EXISTS trigger_states (
-    workflow_id TEXT NOT NULL,
+    trigger_id TEXT NOT NULL,
     dedupe_key TEXT NOT NULL,
     watermark_json TEXT,
     last_checked_at TEXT NOT NULL,
     last_fired_at TEXT,
     last_run_id TEXT REFERENCES workflow_runs(id) ON DELETE SET NULL,
     last_error TEXT,
-    PRIMARY KEY (workflow_id, dedupe_key)
+    PRIMARY KEY (trigger_id, dedupe_key)
 );
 ```
 
 - Bump `MIGRATIONS` to version `4`.
-- Note: `workflow_runs.status` and `workflow_step_runs.status` now include `'unknown'` alongside `'running' | 'awaiting_decision' | 'completed' | 'aborted' | 'interrupted'`. Update `has_blocking_workflow_run` and `active_workflow_runs_per_session` semantics so `'unknown'` also blocks concurrent turns on the same session until explicitly resumed or aborted.
+- Update `has_blocking_workflow_run` so `'unknown'` also blocks concurrent turns on the same session until explicitly resumed or aborted.
 
 ---
 
@@ -129,7 +137,7 @@ output = { file = "verdicts.json", schema = "triage_items" }
 4. On failure (missing JSON, invalid JSON, schema mismatch): automatically retries the `skill` step **once** with `StepFeedback::SchemaValidationFailed { file, schema, error }` (reusing the step's binding if available). If the retry also fails, parks at a synthetic escalation gate (`{id}_output_escalation`, form `approve`, `revise_to = id`) displaying the exact validation error and raw assistant excerpt.
 
 **Step `inputs` injection:**
-- Any `skill` step can declare `inputs = ["fetch/threads.json", "triage/decision.json"]` referencing earlier step files under `<run_dir>/steps/<step_id>/latest/<file>`.
+- Any `skill` step can declare `inputs = ["trigger.json", "fetch/threads.json", "triage/decision.json"]` referencing either `<run_dir>/trigger.json` (the trigger payload) or earlier step files under `<run_dir>/steps/<step_id>/latest/<file>`.
 - `build_skill_turn_input` injects each referenced file inside `<cockpit_step_input path="...">...</cockpit_step_input>` in `context_delta` (with a configurable byte cap, default 64 KB per input). Missing required inputs fail validation at parse/start time or fail the step cleanly.
 
 ---
@@ -203,8 +211,8 @@ choices = ["fix", "push_back", "ignore"]
 revise_to = "validate"
 ```
 
-#### 4.1 Gate Envelopes (`GET /api/gates?status=open` & `GET /api/runs/{id}`)
-Extends Slice 2's envelope additively:
+#### 4.1 Gate Envelopes (`GET /api/gates?status=open` & Run Responses)
+Extends Slice 2's envelope additively, and attaches `open_gate` consistently via `WorkflowRunDetail` across `GET /api/runs/{id}`, `POST /api/runs`, `POST /api/runs/{id}/gates/{gate_id}` (including `409 Conflict`'s `"run"` payload), `POST /api/runs/{id}/abort`, and `POST /api/runs/{id}/resume` so clients always receive the full typed gate envelope without an extra GET:
 
 | Form | Source schema (`items_from`) | Additional envelope fields |
 |---|---|---|
@@ -212,6 +220,9 @@ Extends Slice 2's envelope additively:
 | `pick_one` | `pick_options` | `options: [{ id, label, description? }]`, `default?` |
 | `edit_text` | `edit_drafts` (or single `markdown` file) | `drafts: [{ id, title?, text, link? }]` |
 | `triage_list` | `triage_items` (or `findings`) | `choices: string[]`, `items: [{ id, title, body?, default?, link? }]` |
+
+**Optional conditional skip (`skip_when`):**
+A `gate` step may declare `skip_when = { source = "trigger.json", field = "questions_mode", equals = "auto" }` (where `source` is `"trigger.json"` or `"<step_id>/<file>"`, and `field` is a dot-separated JSON path). When the condition evaluates true at gate entry, Cockpit records the step as `skipped`, auto-writes `<run_dir>/steps/<gate_id>/latest/decision.json` (`auto_skipped: true`, selecting `default` or first option for `pick_one` / `action: "approve"` for `approve`), and advances immediately without waiting for a human click.
 
 #### 4.2 Answer Payloads & `422` Validation (`POST /api/runs/{id}/gates/{gate_id}`)
 Every form accepts `action: "approve" | "revise" | "abort"` + `gate_revision` + optional `note`:
@@ -239,7 +250,7 @@ Extend `DecisionGateCard.svelte` to render all four forms cleanly in `cockpit-de
 
 ### 5. Interval `[trigger]` Scheduler (`workflow/triggers.rs`, `cockpitd`)
 
-Workflows may declare an opt-in `[trigger]` block:
+Triggers can be declared either **inline** inside a workflow TOML (`[trigger]` — defaults to launching that workflow, `trigger_id = workflow.id`) or as **standalone routed triggers** in `<workflows_dir>/triggers/*.toml` (for a single unified poller that routes each fired event to a named workflow in `allowed_workflows`, without polluting `GET /api/workflows`):
 
 ```toml
 [trigger]
@@ -250,27 +261,30 @@ timeout_secs = 30
 workspace_path = "C:/Users/me/repos/orders-api"   # or workspace_id
 provider = "claude"
 model = "sonnet"
+# Optional allowlist when a trigger event routes to multiple workflows via event.workflow_id:
+# allowed_workflows = ["research", "draft-plan"]
 max_concurrent_runs = 1                           # optional: defaults to 1 (also bounded by daemon-level cap)
 max_runs_per_window = 4                           # optional manual envelope cap (unbounded if omitted)
 window_hours = 24                                 # rolling window for max_runs_per_window (default 24)
 enabled = true
 ```
 
-- **Zero-token polling:** `cockpitd` runs a background ticker for loaded workflows with `[trigger]` (`enabled == true`). On each interval, it executes `command` (no model) with:
-  - `COCKPIT_WORKFLOW_ID`
+- **Zero-token polling:** `cockpitd` runs a background ticker for loaded triggers (`enabled == true`). On each interval, it executes `command` (no model) with:
+  - `COCKPIT_TRIGGER_ID` (and `COCKPIT_WORKFLOW_ID` when inline)
   - `COCKPIT_WORKSPACE_ROOT`
-  - `COCKPIT_TRIGGER_STATE_FILE` (path to JSON map of existing `dedupe_key -> watermark_json` for this workflow)
+  - `COCKPIT_TRIGGER_STATE_FILE` (path to JSON map of existing `dedupe_key -> watermark_json` for this trigger)
 - **Trigger stdout contract (JSON):**
   - No-op: `{"fire": false}` or `{"events": []}` → updates `last_checked_at`, does nothing.
-  - Single event: `{"fire": true, "dedupe_key": "pr:1234", "watermark": {...}, "user_goal": "...", "approved_plan_md"?: "...", "payload"?: {...}}`.
-  - Multi-event batch: `{"events": [{ "dedupe_key": "...", "watermark": {...}, "user_goal": "...", "payload"?: {...} }]}`.
+  - Single event: `{"fire": true, "dedupe_key": "pr:1234", "workflow_id"?: "...", "watermark": {...}, "user_goal": "...", "approved_plan_md"?: "...", "payload"?: {...}}`.
+  - Multi-event batch: `{"events": [{ "dedupe_key": "...", "workflow_id"?: "...", "watermark": {...}, "user_goal": "...", "payload"?: {...} }]}`.
+  - When `event.workflow_id` is provided, Cockpit validates it against `allowed_workflows` (or rejects it if outside the allowlist / unknown workflow); for standalone triggers without a default `workflow_id`, `event.workflow_id` is required.
 - **Deduplication, watermarks & manual admission caps:**
-  - Before launching a triggered run, `cockpitd` enforces simple deterministic admission caps (avoiding fragile subscription-quota guessing): `max_concurrent_runs` (defaults to `1` active `running` run for the workflow / daemon unless raised) and optional rolling `max_runs_per_window` over `window_hours` (counted from `workflow_runs.created_at`). If at cap, skip firing cleanly without advancing `watermark_json`.
+  - Before launching a triggered run, `cockpitd` enforces simple deterministic admission caps (avoiding fragile subscription-quota guessing): `max_concurrent_runs` (defaults to `1` active `running` run for the target workflow / daemon unless raised) and optional rolling `max_runs_per_window` over `window_hours` (counted from `workflow_runs.created_at`). If at cap, skip firing cleanly without advancing `watermark_json`.
   - For each event, `cockpitd` checks `workflow_runs_active_trigger_dedupe`. If an active (`running | awaiting_decision | unknown`) run already exists for `(workflow_id, dedupe_key)`, skip firing and leave `watermark_json` untouched.
-  - Otherwise, start a Work-mode run via `PipelineRunner::start_run` with `idempotency_key = "trigger:<workflow_id>:<dedupe_key>:<sha256(watermark)>"`, write `payload` to `<run_dir>/trigger.json`, and upsert `trigger_states` with the new `watermark_json` and `last_run_id`.
+  - Otherwise, start a Work-mode run via `PipelineRunner::start_run` with `idempotency_key = "trigger:<trigger_id>:<workflow_id>:<dedupe_key>:<sha256(watermark)>"`, write `payload` to `<run_dir>/trigger.json`, and upsert `trigger_states` with the new `watermark_json` and `last_run_id`.
 - **Observability & manual poke endpoints (`cockpitd`):**
-  - `GET /api/triggers` → list configured triggers with `last_checked_at`, `last_fired_at`, `last_error`, and active dedupe keys.
-  - `POST /api/triggers/{workflow_id}/tick` → runs one immediate trigger check on demand (handy for debugging and external "Run now" pokes).
+  - `GET /api/triggers` → list configured triggers (both inline and standalone) with `trigger_id`, `workflow_id`, `allowed_workflows`, `last_checked_at`, `last_fired_at`, `last_error`, and active dedupe keys.
+  - `POST /api/triggers/{trigger_id}/tick` → runs one immediate trigger check on demand (handy for debugging and external "Run now" pokes).
 
 ---
 
@@ -298,7 +312,6 @@ enabled = true
 ## Explicit Non-Goals (Out of Scope for Slice 3)
 
 - No per-run `git worktree` management or workspace `env` maps (Slice 4).
-- No `hermes` (`POST /v1/runs`) adapter (Slice 4).
 - No built-in PR-stacking engine or Azure DevOps/GitHub SDKs in `cockpit-core` (those stay in user scripts invoked by `script` steps).
 - No personal workflow presets committed to the repository.
 - No external-orchestrator-specific schemas or custom card names anywhere in `cockpit`.

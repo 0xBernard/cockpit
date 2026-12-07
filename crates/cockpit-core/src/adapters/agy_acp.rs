@@ -1,11 +1,12 @@
 use crate::{
     adapters::{build_command, chat_scratch_dir, resolve_binary, select_cwd},
+    store::sha256_hex,
     Backend, BackendCapabilities, BackendFuture, BackendHealth, Mode, ModelSpec, ProviderId,
     SandboxPolicy, TurnEvent, TurnHandle, TurnRequest, UsageGranularity,
 };
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::PathBuf,
     process::Stdio,
     sync::{
@@ -40,9 +41,13 @@ struct AcpClient {
 }
 
 impl AcpClient {
-    async fn spawn(resolved_binary: &PathBuf) -> Result<Arc<Self>, String> {
+    async fn spawn(
+        resolved_binary: &PathBuf,
+        env: &BTreeMap<String, String>,
+    ) -> Result<Arc<Self>, String> {
         let mut cmd = build_command(resolved_binary, &["acp".into(), "--stdio".into()]);
-        cmd.stdin(Stdio::piped())
+        cmd.envs(env)
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
 
@@ -100,7 +105,10 @@ impl AcpClient {
                                         .to_string();
                                     let _ = tx.send(Err(err_msg));
                                 } else {
-                                    let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
+                                    let _ = tx.send(Ok(msg
+                                        .get("result")
+                                        .cloned()
+                                        .unwrap_or(Value::Null)));
                                 }
                             }
                         }
@@ -109,8 +117,7 @@ impl AcpClient {
                         let req_id = msg["id"].clone();
                         let method_name = method.unwrap_or("");
                         let params = msg.get("params").cloned().unwrap_or(Value::Null);
-                        let response =
-                            handle_agent_request(method_name, &params, &turns_bg).await;
+                        let response = handle_agent_request(method_name, &params, &turns_bg).await;
                         let reply = json!({
                             "jsonrpc": "2.0",
                             "id": req_id,
@@ -279,10 +286,8 @@ fn evaluate_acp_permission(
         Mode::Chat => (false, None),
         Mode::Work => match sandbox_policy {
             Some(SandboxPolicy::ReadOnly) => {
-                let is_readonly_kind = matches!(
-                    tool_kind.as_deref(),
-                    Some("read" | "search" | "think")
-                );
+                let is_readonly_kind =
+                    matches!(tool_kind.as_deref(), Some("read" | "search" | "think"));
                 if is_readonly_kind {
                     (true, None)
                 } else {
@@ -330,17 +335,17 @@ fn evaluate_acp_permission(
         })
     };
 
-    let response = if let Some(opt) = desired.and_then(|o| o.get("optionId").and_then(Value::as_str))
-    {
-        json!({
-            "outcome": {
-                "outcome": "selected",
-                "optionId": opt
-            }
-        })
-    } else {
-        json!({ "outcome": { "outcome": "cancelled" } })
-    };
+    let response =
+        if let Some(opt) = desired.and_then(|o| o.get("optionId").and_then(Value::as_str)) {
+            json!({
+                "outcome": {
+                    "outcome": "selected",
+                    "optionId": opt
+                }
+            })
+        } else {
+            json!({ "outcome": { "outcome": "cancelled" } })
+        };
 
     (response, denial_warning)
 }
@@ -351,11 +356,19 @@ async fn handle_agent_request(
     active_turns: &Arc<Mutex<HashMap<String, ActiveSessionSink>>>,
 ) -> Value {
     if method == "session/request_permission" {
-        let sid = params.get("sessionId").and_then(Value::as_str).unwrap_or("");
+        let sid = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let (mode, sandbox_policy, network_access, tx) = {
             let guard = active_turns.lock().await;
             match guard.get(sid) {
-                Some(s) => (s.mode, s.sandbox_policy, s.network_access, Some(s.tx.clone())),
+                Some(s) => (
+                    s.mode,
+                    s.sandbox_policy,
+                    s.network_access,
+                    Some(s.tx.clone()),
+                ),
                 None => (Mode::Chat, None, false, None),
             }
         };
@@ -417,8 +430,8 @@ pub fn parse_acp_session_update(params: &Value) -> Vec<TurnEvent> {
                 .unwrap_or("tool")
                 .to_string();
             let raw_kind = update.get("kind").and_then(Value::as_str).unwrap_or("");
-            let is_subagent = raw_kind.contains("subagent")
-                || title.to_ascii_lowercase().contains("subagent");
+            let is_subagent =
+                raw_kind.contains("subagent") || title.to_ascii_lowercase().contains("subagent");
             let args_json = update
                 .get("rawInput")
                 .cloned()
@@ -613,11 +626,27 @@ pub fn parse_acp_models(provider_id: &ProviderId, session_new_result: &Value) ->
     Vec::new()
 }
 
+const MAX_ACP_CLIENT_POOL: usize = 4;
+
+fn env_fingerprint(env: &BTreeMap<String, String>) -> String {
+    if env.is_empty() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    for (k, v) in env {
+        buf.extend_from_slice(k.as_bytes());
+        buf.push(b'=');
+        buf.extend_from_slice(v.as_bytes());
+        buf.push(0);
+    }
+    sha256_hex(&buf)
+}
+
 pub struct AgyAcpAdapter {
     provider_id: ProviderId,
     binary: PathBuf,
     default_effort: Option<String>,
-    client: Mutex<Option<Arc<AcpClient>>>,
+    clients: Mutex<Vec<(String, Arc<AcpClient>)>>,
     cached_models: Mutex<Option<Vec<ModelSpec>>>,
 }
 
@@ -627,17 +656,20 @@ impl AgyAcpAdapter {
             provider_id: ProviderId(provider_id),
             binary,
             default_effort,
-            client: Mutex::new(None),
+            clients: Mutex::new(Vec::new()),
             cached_models: Mutex::new(None),
         }
     }
 
-    async fn get_client(&self) -> Result<Arc<AcpClient>, String> {
-        let mut guard = self.client.lock().await;
-        if let Some(existing) = guard.as_ref() {
-            if existing.is_alive() {
-                return Ok(existing.clone());
-            }
+    async fn get_client(&self, env: &BTreeMap<String, String>) -> Result<Arc<AcpClient>, String> {
+        let key = env_fingerprint(env);
+        let mut guard = self.clients.lock().await;
+        guard.retain(|(_, c)| c.is_alive());
+        if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
+            let entry = guard.remove(pos);
+            let client = entry.1.clone();
+            guard.push(entry);
+            return Ok(client);
         }
         let resolved = resolve_binary(&self.binary).ok_or_else(|| {
             format!(
@@ -645,8 +677,11 @@ impl AgyAcpAdapter {
                 self.binary.display()
             )
         })?;
-        let spawned = AcpClient::spawn(&resolved).await?;
-        *guard = Some(spawned.clone());
+        let spawned = AcpClient::spawn(&resolved, env).await?;
+        if guard.len() >= MAX_ACP_CLIENT_POOL {
+            guard.remove(0);
+        }
+        guard.push((key, spawned.clone()));
         Ok(spawned)
     }
 
@@ -704,7 +739,7 @@ impl Backend for AgyAcpAdapter {
 
     fn health_check(&self) -> BackendFuture<'_, BackendHealth> {
         Box::pin(async move {
-            match self.get_client().await {
+            match self.get_client(&BTreeMap::new()).await {
                 Ok(client) => {
                     let version = match (&client.agent_name, &client.agent_version) {
                         (Some(name), Some(ver)) => Some(format!("{name} {ver}")),
@@ -735,7 +770,7 @@ impl Backend for AgyAcpAdapter {
                     return Ok(cached);
                 }
             }
-            if let Ok(client) = self.get_client().await {
+            if let Ok(client) = self.get_client(&BTreeMap::new()).await {
                 let cwd = chat_scratch_dir().display().to_string();
                 if let Ok(res) = client
                     .request(
@@ -767,7 +802,10 @@ impl Backend for AgyAcpAdapter {
 
     fn send_turn(&self, req: TurnRequest) -> BackendFuture<'_, TurnHandle> {
         Box::pin(async move {
-            let client = self.get_client().await.map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+            let client = self
+                .get_client(&req.env)
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
             let default_effort = self.default_effort.clone();
             let (handle, events_tx, mut cancel_rx) = TurnHandle::channel(128);
 
@@ -802,8 +840,9 @@ impl Backend for AgyAcpAdapter {
                             let _ = events_tx
                                 .send(TurnEvent::Warning {
                                     code: "stale_acp_session".into(),
-                                    message: "Previous ACP session expired; started a fresh binding."
-                                        .into(),
+                                    message:
+                                        "Previous ACP session expired; started a fresh binding."
+                                            .into(),
                                 })
                                 .await;
                         }
@@ -983,7 +1022,7 @@ impl Backend for AgyAcpAdapter {
 
     fn close_session<'a>(&'a self, provider_session_id: &'a str) -> BackendFuture<'a, ()> {
         Box::pin(async move {
-            if let Ok(client) = self.get_client().await {
+            if let Ok(client) = self.get_client(&BTreeMap::new()).await {
                 let _ = client
                     .request(
                         "session/close",
@@ -1133,7 +1172,8 @@ mod tests {
         };
 
         // Chat mode rejects everything including read.
-        let (resp, warn) = evaluate_acp_permission(Mode::Chat, None, false, &make_params(Some("read")));
+        let (resp, warn) =
+            evaluate_acp_permission(Mode::Chat, None, false, &make_params(Some("read")));
         assert_eq!(resp["outcome"]["optionId"], "reject");
         assert!(warn.is_none());
 
@@ -1145,7 +1185,10 @@ mod tests {
                 false,
                 &make_params(Some(allowed)),
             );
-            assert_eq!(resp["outcome"]["optionId"], "allow", "expected {allowed} allowed");
+            assert_eq!(
+                resp["outcome"]["optionId"], "allow",
+                "expected {allowed} allowed"
+            );
             assert!(warn.is_none());
         }
 
@@ -1165,7 +1208,10 @@ mod tests {
                 false,
                 &make_params(blocked),
             );
-            assert_eq!(resp["outcome"]["optionId"], "reject", "expected {blocked:?} rejected");
+            assert_eq!(
+                resp["outcome"]["optionId"], "reject",
+                "expected {blocked:?} rejected"
+            );
             assert!(warn.is_some());
         }
 

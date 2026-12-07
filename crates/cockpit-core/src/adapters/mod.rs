@@ -93,7 +93,9 @@ pub fn build_backend_for_config(
         ))),
         "claude_cli" => Some(Arc::new(claude::ClaudeCliAdapter::new(
             provider_id.to_string(),
-            cfg.binary.clone().unwrap_or_else(|| PathBuf::from("claude")),
+            cfg.binary
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("claude")),
             cfg.default_effort.clone(),
             cfg.permission_mode.clone(),
             cfg.allowed_tools.clone(),
@@ -340,6 +342,7 @@ pub fn spawn_streaming_cli(
     args: Vec<String>,
     cwd: PathBuf,
     stdin_payload: Option<String>,
+    envs: BTreeMap<String, String>,
 ) -> TurnHandle {
     let (handle, events_tx, mut cancel_rx) = TurnHandle::channel(128);
 
@@ -350,6 +353,7 @@ pub fn spawn_streaming_cli(
             cmd.process_group(0);
         }
         cmd.current_dir(&cwd)
+            .envs(&envs)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .stdin(if stdin_payload.is_some() {
@@ -533,7 +537,14 @@ mod tests {
         #[cfg(not(windows))]
         let (bin, args) = (PathBuf::from("sh"), vec!["-c".into(), "sleep 30".into()]);
 
-        let mut handle = spawn_streaming_cli(Cli::Codex, bin, args, chat_scratch_dir(), None);
+        let mut handle = spawn_streaming_cli(
+            Cli::Codex,
+            bin,
+            args,
+            chat_scratch_dir(),
+            None,
+            BTreeMap::new(),
+        );
         tokio::time::sleep(Duration::from_millis(60)).await;
         handle.cancel();
 

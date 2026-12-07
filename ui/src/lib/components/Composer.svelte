@@ -223,8 +223,10 @@
         rows="1"
         placeholder={blockingWorkflow
           ? blockingWorkflow.status === 'awaiting_decision'
-            ? 'Workflow paused at decision gate above — Approve, Revise, or Abort to continue…'
-            : `Workflow "${blockingWorkflow.workflow_title}" is running…`
+            ? 'HOLD GATE — decide above to continue'
+            : blockingWorkflow.status === 'unknown'
+              ? 'UNKNOWN STATE — confirm resume or abort above'
+              : `RUNNING · ${blockingWorkflow.workflow_title}`
           : 'Message…'}
         class="block max-h-[220px] w-full resize-none bg-transparent px-4 pt-3 pb-2 text-[0.92rem] leading-relaxed text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)] disabled:cursor-not-allowed disabled:opacity-60"
       ></textarea>

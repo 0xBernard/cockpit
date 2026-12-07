@@ -1,0 +1,2871 @@
+use super::{
+    artifacts::{
+        evaluate_count_step, extract_and_validate_output, promote_attempt_to_latest, run_dir_for,
+        step_attempt_dir, step_latest_dir, validate_artifact_file, validate_safe_rel_path,
+        verify_required_artifacts, write_file_atomic,
+    },
+    checks::{
+        detect_workspace_check_command, run_shell_check, truncate_utf8_prefix, wait_cancelled,
+    },
+    gates::{
+        build_auto_skip_answer, build_count_escalation_payload, build_gate_payload,
+        should_skip_gate, validate_gate_answer, write_decision_json, GateAnswer, GatePayload,
+    },
+    prompt::build_skill_turn_input,
+    schema::{
+        load_triggers, load_workflows, GateForm, ResolvedTriggerDef, WorkflowDefinition,
+        WorkflowStepDef, WorkflowSummary,
+    },
+    skills::{discover_skills, resolve_skill_markdown, SkillSummary},
+    triggers::{
+        build_trigger_summaries, evaluate_trigger_tick, TriggerSummary, TriggerTickOutcome,
+    },
+    GateDecision, NoopEventSink, StartRunResult, StartWorkflowRequest, StepFeedback, WorkflowError,
+    WorkflowEvent, WorkflowEventSink,
+};
+use crate::{
+    config::{resolve_workspace_env, Config, ProviderConfig},
+    store::{new_id, now_iso, sha256_hex, SessionMeta, WorkflowRunRecord, WorkspaceRecord},
+    worktree::{
+        ResolvedWorktreePlan, WorktreeCleanupOptions, WorktreeCleanupOutcome, WorktreeManager,
+        WorktreeSpec,
+    },
+    BackendRegistry, CockpitDb, Mode, SandboxPolicy, TurnEvent, TurnEventEnvelope, TurnExecutor,
+    TurnFinalStatus,
+};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, RwLock},
+    time::Duration,
+};
+use tokio::sync::{watch, Notify};
+
+struct ActiveRunEntry {
+    run_id: String,
+    cancel_tx: watch::Sender<bool>,
+    done: Arc<Notify>,
+}
+
+struct ActiveRunGuard {
+    active_runs: Arc<Mutex<HashMap<String, ActiveRunEntry>>>,
+    session_id: String,
+    run_id: String,
+    done: Arc<Notify>,
+}
+
+impl Drop for ActiveRunGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.active_runs.lock() {
+            if map
+                .get(&self.session_id)
+                .is_some_and(|e| e.run_id == self.run_id)
+            {
+                map.remove(&self.session_id);
+            }
+        }
+        self.done.notify_waiters();
+    }
+}
+
+pub struct PipelineRunner {
+    db: Arc<CockpitDb>,
+    turns: Arc<TurnExecutor>,
+    config: Arc<RwLock<Config>>,
+    registry: Arc<RwLock<BackendRegistry>>,
+    worktrees: WorktreeManager,
+    home_dir: PathBuf,
+    data_dir: PathBuf,
+    workflows_dir: Option<PathBuf>,
+    sink: Arc<dyn WorkflowEventSink>,
+    active_runs: Arc<Mutex<HashMap<String, ActiveRunEntry>>>,
+}
+
+impl PipelineRunner {
+    pub fn new(
+        db: Arc<CockpitDb>,
+        turns: Arc<TurnExecutor>,
+        config: Arc<RwLock<Config>>,
+        registry: Arc<RwLock<BackendRegistry>>,
+        home_dir: PathBuf,
+        workflows_dir: Option<PathBuf>,
+    ) -> Self {
+        let default_data = home_dir.join("data");
+        Self {
+            db,
+            turns,
+            config,
+            registry,
+            worktrees: WorktreeManager::new(),
+            home_dir,
+            data_dir: default_data,
+            workflows_dir,
+            sink: Arc::new(NoopEventSink),
+            active_runs: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
+        self.data_dir = data_dir;
+        self
+    }
+
+    pub fn with_worktree_manager(mut self, worktrees: WorktreeManager) -> Self {
+        self.worktrees = worktrees;
+        self
+    }
+
+    pub fn with_event_sink(mut self, sink: Arc<dyn WorkflowEventSink>) -> Self {
+        self.sink = sink;
+        self
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn worktrees(&self) -> &WorktreeManager {
+        &self.worktrees
+    }
+
+    pub fn resolve_workspace_env_for(
+        &self,
+        workspace: &WorkspaceRecord,
+        effective_root: &Path,
+    ) -> BTreeMap<String, String> {
+        let cfg = self.config.read().unwrap();
+        resolve_workspace_env(
+            &cfg,
+            workspace,
+            &self.home_dir,
+            &self.data_dir,
+            effective_root,
+        )
+    }
+
+    pub fn list_available(&self) -> Vec<WorkflowSummary> {
+        load_workflows(self.workflows_dir.as_deref())
+            .into_iter()
+            .map(|(def, source)| def.to_summary(source))
+            .collect()
+    }
+
+    pub fn list_skills(&self, workspace_root: Option<&Path>) -> Vec<SkillSummary> {
+        let skill_dirs = self.config.read().unwrap().skill_dirs.clone();
+        discover_skills(workspace_root, &self.home_dir, &skill_dirs)
+    }
+
+    pub fn find_definition(&self, workflow_id: &str) -> Option<WorkflowDefinition> {
+        load_workflows(self.workflows_dir.as_deref())
+            .into_iter()
+            .find(|(def, _)| def.id == workflow_id)
+            .map(|(def, _)| def)
+    }
+
+    pub fn list_triggers(&self) -> Vec<ResolvedTriggerDef> {
+        load_triggers(self.workflows_dir.as_deref())
+    }
+
+    pub fn list_trigger_summaries(&self) -> Vec<TriggerSummary> {
+        let defs = self.list_triggers();
+        build_trigger_summaries(&self.db, &defs)
+    }
+
+    pub async fn tick_trigger(
+        &self,
+        trigger_id: &str,
+    ) -> Result<TriggerTickOutcome, WorkflowError> {
+        let def = self
+            .list_triggers()
+            .into_iter()
+            .find(|t| t.trigger_id == trigger_id)
+            .ok_or_else(|| WorkflowError::NotFound(format!("Trigger '{trigger_id}' not found.")))?;
+        Ok(evaluate_trigger_tick(&self.db, self, &self.data_dir, &def).await)
+    }
+
+    pub fn start_run(&self, req: StartWorkflowRequest) -> Result<WorkflowRunRecord, WorkflowError> {
+        self.start_run_idempotent(req).map(|r| r.run)
+    }
+
+    pub fn start_run_idempotent(
+        &self,
+        req: StartWorkflowRequest,
+    ) -> Result<StartRunResult, WorkflowError> {
+        let mut def = self.find_definition(&req.workflow_id).ok_or_else(|| {
+            WorkflowError::NotFound(format!("Workflow '{}' not found", req.workflow_id))
+        })?;
+        self.start_with_definition(def.clone(), &mut def, req)
+    }
+
+    pub fn start_custom_definition(
+        &self,
+        mut def: WorkflowDefinition,
+        req: StartWorkflowRequest,
+    ) -> Result<WorkflowRunRecord, WorkflowError> {
+        let base = def.clone();
+        self.start_with_definition(base, &mut def, req)
+            .map(|r| r.run)
+    }
+
+    pub fn start_custom_definition_idempotent(
+        &self,
+        mut def: WorkflowDefinition,
+        req: StartWorkflowRequest,
+    ) -> Result<StartRunResult, WorkflowError> {
+        let base = def.clone();
+        self.start_with_definition(base, &mut def, req)
+    }
+
+    fn start_with_definition(
+        &self,
+        _original: WorkflowDefinition,
+        def: &mut WorkflowDefinition,
+        req: StartWorkflowRequest,
+    ) -> Result<StartRunResult, WorkflowError> {
+        let goal = req.user_goal.trim().to_string();
+        if goal.is_empty() {
+            return Err(WorkflowError::InvalidState(
+                "Workflow goal must not be empty.".into(),
+            ));
+        }
+
+        let clean_idempotency = req
+            .idempotency_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let clean_plan = req
+            .approved_plan_md
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let clean_effort = req
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let clean_dedupe = req
+            .trigger_dedupe_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let clean_trigger_payload = req
+            .trigger_payload_json
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        def.validate(Some(&req.provider_id))
+            .map_err(WorkflowError::InvalidDefinition)?;
+
+        // Ensure target base provider is enabled and registered.
+        self.resolve_provider(&req.provider_id)?;
+
+        // Resolve workspace & session (auto-create Work session when session_id is empty).
+        let (session_id, workspace_id, workspace, existing_session_meta) =
+            if !req.session_id.trim().is_empty() {
+                let sid = req.session_id.trim().to_string();
+                let session = self
+                    .db
+                    .get_session_meta(&sid)
+                    .map_err(|e| WorkflowError::Storage(e.to_string()))?
+                    .ok_or_else(|| {
+                        WorkflowError::SessionNotFound(format!("Session '{sid}' not found"))
+                    })?;
+
+                if session.mode != "work" {
+                    return Err(WorkflowError::WorkModeRequired(
+                        "Workflows require Work mode attached to a workspace.".into(),
+                    ));
+                }
+                let Some(ws_id) = session.workspace_id.clone() else {
+                    return Err(WorkflowError::WorkModeRequired(
+                        "Attach a workspace before starting a workflow.".into(),
+                    ));
+                };
+                let ws = self
+                    .db
+                    .get_workspace(&ws_id)
+                    .map_err(|e| WorkflowError::Storage(e.to_string()))?
+                    .ok_or_else(|| {
+                        WorkflowError::WorkModeRequired(format!("Workspace '{ws_id}' not found"))
+                    })?;
+                (sid, ws_id, ws, Some(session))
+            } else {
+                let ws_id = req
+                    .workspace_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        WorkflowError::WorkModeRequired(
+                            "Provide either session_id or workspace_id to start a workflow.".into(),
+                        )
+                    })?
+                    .to_string();
+                let ws = self
+                    .db
+                    .get_workspace(&ws_id)
+                    .map_err(|e| WorkflowError::Storage(e.to_string()))?
+                    .ok_or_else(|| {
+                        WorkflowError::WorkModeRequired(format!("Workspace '{ws_id}' not found"))
+                    })?;
+
+                // Check idempotency BEFORE creating a new session so retries don't leave empty sessions.
+                if let Some(ref key) = clean_idempotency {
+                    if let Some(existing) = self
+                        .db
+                        .get_workflow_run_by_idempotency_key(key)
+                        .map_err(|e| WorkflowError::Storage(e.to_string()))?
+                    {
+                        if existing.workspace_id == ws_id
+                            && existing.workflow_id == def.id
+                            && existing.user_goal == goal
+                            && existing.approved_plan_md == clean_plan
+                        {
+                            return Ok(StartRunResult {
+                                run: existing,
+                                replayed: true,
+                            });
+                        }
+                        return Err(WorkflowError::IdempotencyConflict(format!(
+                        "Idempotency key '{key}' already exists for a different workflow request."
+                    )));
+                    }
+                }
+
+                let short_goal = truncate_utf8_prefix(&goal, 48).replace('\n', " ");
+                let auto_title = format!("{}: {short_goal}", def.title);
+                let created = self
+                    .db
+                    .create_session(
+                        Some(&ws_id),
+                        Mode::Work,
+                        &auto_title,
+                        Some(&req.provider_id),
+                        Some(&req.model_id),
+                    )
+                    .map_err(|e| WorkflowError::Storage(e.to_string()))?;
+                (created.id, ws_id, ws, None)
+            };
+
+        // Check idempotency for session-scoped requests as well.
+        if let Some(ref key) = clean_idempotency {
+            if let Some(existing) = self
+                .db
+                .get_workflow_run_by_idempotency_key(key)
+                .map_err(|e| WorkflowError::Storage(e.to_string()))?
+            {
+                if existing.workspace_id == workspace_id
+                    && existing.workflow_id == def.id
+                    && existing.user_goal == goal
+                    && existing.approved_plan_md == clean_plan
+                {
+                    return Ok(StartRunResult {
+                        run: existing,
+                        replayed: true,
+                    });
+                }
+                return Err(WorkflowError::IdempotencyConflict(format!(
+                    "Idempotency key '{key}' already exists for a different workflow request."
+                )));
+            }
+        }
+
+        let base_workspace_root = PathBuf::from(&workspace.root_path);
+        if !base_workspace_root.is_dir() {
+            return Err(WorkflowError::WorkModeRequired(format!(
+                "Workspace directory '{}' does not exist on disk.",
+                workspace.root_path
+            )));
+        }
+
+        if self.turns.active_turn_id(&session_id).is_some()
+            || self
+                .db
+                .has_blocking_workflow_run(&session_id)
+                .map_err(|e| WorkflowError::Storage(e.to_string()))?
+        {
+            return Err(WorkflowError::SessionBusy(format!(
+                "Session '{session_id}' already has an active turn or workflow run.",
+            )));
+        }
+
+        let run_id = new_id();
+        let (worktrees_cfg, skill_dirs) = {
+            let cfg = self.config.read().unwrap();
+            (cfg.worktrees.clone(), cfg.skill_dirs.clone())
+        };
+
+        // Decide effective working directory:
+        // 1. If the session already owns an active worktree and the request didn't ask for a
+        //    fresh run worktree, reuse the session worktree (and leave run.worktree_path = None).
+        // 2. Otherwise evaluate `[worktree]` + per-run override.
+        let session_owns_wt = existing_session_meta.as_ref().and_then(|s| {
+            let path = s.worktree_path.as_deref()?;
+            if s.worktree_status.as_deref() == Some("cleaned") {
+                None
+            } else {
+                Some(path.to_string())
+            }
+        });
+        let explicit_run_wt = req.worktree.as_ref().and_then(|w| w.enabled) == Some(true);
+
+        let mut provisioned_run_wt: Option<(
+            crate::worktree::ProvisionedWorktree,
+            ResolvedWorktreePlan,
+        )> = None;
+        let workspace_root: PathBuf = if let (Some(sess_wt), false) =
+            (session_owns_wt.as_ref(), explicit_run_wt)
+        {
+            let p = PathBuf::from(sess_wt);
+            if !p.is_dir() {
+                return Err(WorkflowError::InvalidState(format!(
+                    "Session '{}' worktree '{}' no longer exists on disk.",
+                    session_id, sess_wt
+                )));
+            }
+            p
+        } else {
+            let plan = ResolvedWorktreePlan::resolve(
+                def.worktree.as_ref(),
+                req.worktree.as_ref(),
+                &worktrees_cfg,
+            );
+            if plan.enabled {
+                let wt_root = worktrees_cfg.resolve_root_dir(&self.data_dir, &self.home_dir);
+                let target_path =
+                    WorktreeManager::run_worktree_path(&wt_root, &workspace_id, &run_id)
+                        .map_err(|e| WorkflowError::InvalidState(e.to_string()))?;
+                let branch = if plan.detached {
+                    None
+                } else {
+                    Some(plan.branch.clone().unwrap_or_else(|| {
+                        WorktreeManager::default_run_branch(&plan.branch_prefix, &def.id, &run_id)
+                    }))
+                };
+                let prov = self
+                    .worktrees
+                    .create_worktree_sync(
+                        &base_workspace_root,
+                        &wt_root,
+                        &target_path,
+                        &plan.base_ref,
+                        branch.as_deref(),
+                        plan.detached,
+                        plan.fetch_before_create,
+                    )
+                    .map_err(|e| WorkflowError::InvalidState(e.to_string()))?;
+                // Freeze resolved worktree policy into persisted definition snapshot.
+                def.worktree = Some(WorktreeSpec {
+                    enabled: true,
+                    base_ref: Some(plan.base_ref.clone()),
+                    fetch_before_create: plan.fetch_before_create,
+                    branch_prefix: Some(plan.branch_prefix.clone()),
+                    detached: plan.detached,
+                    cleanup: Some(plan.cleanup),
+                    ttl_hours: Some(plan.ttl_hours),
+                    force_cleanup_dirty: plan.force_cleanup_dirty,
+                    delete_branch_on_cleanup: plan.delete_branch_on_cleanup,
+                });
+                let path = prov.path.clone();
+                provisioned_run_wt = Some((prov, plan));
+                path
+            } else {
+                base_workspace_root.clone()
+            }
+        };
+
+        let rollback_wt =
+            |prov: &Option<(crate::worktree::ProvisionedWorktree, ResolvedWorktreePlan)>| {
+                if let Some((wt, plan)) = prov {
+                    let _ = self.worktrees.cleanup_worktree_sync(
+                        &base_workspace_root,
+                        &wt.path,
+                        wt.branch.as_deref(),
+                        Some(&plan.base_ref),
+                        WorktreeCleanupOptions {
+                            check_dirty: false,
+                            delete_branch: true,
+                            delete_if_unmodified: true,
+                        },
+                    );
+                }
+            };
+
+        for step in &def.steps {
+            if let WorkflowStepDef::Skill {
+                id, skill, prompt, ..
+            } = step
+            {
+                if let Err(msg) = resolve_skill_markdown(
+                    &workspace_root,
+                    &self.home_dir,
+                    &skill_dirs,
+                    skill.as_deref(),
+                    prompt,
+                ) {
+                    rollback_wt(&provisioned_run_wt);
+                    return Err(WorkflowError::InvalidDefinition(format!(
+                        "Step '{id}': {msg}"
+                    )));
+                }
+            }
+        }
+
+        // Freeze per-step verification commands & skip flags into the persisted definition
+        // snapshot so restarts preserve exact per-stage behavior.
+        let skip_set: HashSet<&str> = req.skip_checks.iter().map(String::as_str).collect();
+
+        for step in &mut def.steps {
+            if let WorkflowStepDef::Check {
+                id,
+                command,
+                skipped,
+                ..
+            } = step
+            {
+                if skip_set.contains(id.as_str()) {
+                    *skipped = true;
+                    continue;
+                }
+                if let Some(ovr) = req
+                    .check_commands
+                    .get(id)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    *command = ovr.to_string();
+                } else if command.trim() == "auto" {
+                    let Some(detected) = detect_workspace_check_command(&workspace_root) else {
+                        rollback_wt(&provisioned_run_wt);
+                        return Err(WorkflowError::InvalidDefinition(format!(
+                            "Check step '{id}' is set to 'auto', but no Cargo.toml, package.json, pyproject.toml, go.mod, or .NET project was found in '{}'. Supply a command for '{id}' or mark it skipped.",
+                            workspace_root.display()
+                        )));
+                    };
+                    *command = detected;
+                }
+            }
+        }
+
+        if let Err(e) = self
+            .db
+            .update_session_model(&session_id, &req.provider_id, &req.model_id)
+        {
+            rollback_wt(&provisioned_run_wt);
+            return Err(WorkflowError::Storage(e.to_string()));
+        }
+
+        let def_json = match serde_json::to_string(&def) {
+            Ok(j) => j,
+            Err(e) => {
+                rollback_wt(&provisioned_run_wt);
+                return Err(WorkflowError::InvalidDefinition(e.to_string()));
+            }
+        };
+        let def_sha = sha256_hex(def_json.as_bytes());
+
+        let run_dir = run_dir_for(&self.data_dir, &run_id);
+        if let Err(e) = std::fs::create_dir_all(run_dir.join("steps")) {
+            rollback_wt(&provisioned_run_wt);
+            return Err(WorkflowError::Storage(format!(
+                "Failed to create run_dir: {e}"
+            )));
+        }
+        if let Some(ref payload_json) = clean_trigger_payload {
+            if let Err(e) =
+                write_file_atomic(&run_dir.join("trigger.json"), payload_json.as_bytes())
+            {
+                rollback_wt(&provisioned_run_wt);
+                return Err(WorkflowError::Storage(e));
+            }
+        }
+        let run_dir_str = run_dir.display().to_string();
+
+        let mut run = match self.db.create_workflow_run_with_meta(
+            Some(&run_id),
+            &session_id,
+            &workspace_id,
+            &def.id,
+            &def.title,
+            &def_json,
+            &def_sha,
+            &goal,
+            clean_plan.as_deref(),
+            clean_idempotency.as_deref(),
+            clean_effort.as_deref(),
+            Some(&run_dir_str),
+            clean_dedupe.as_deref(),
+            clean_trigger_payload.as_deref(),
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                rollback_wt(&provisioned_run_wt);
+                return Err(WorkflowError::Storage(e.to_string()));
+            }
+        };
+
+        if let Some((ref wt, ref plan)) = provisioned_run_wt {
+            let wt_path_str = wt.path.display().to_string();
+            if let Err(e) = self.db.set_workflow_run_worktree(
+                &run.id,
+                &wt_path_str,
+                wt.branch.as_deref(),
+                &plan.base_ref,
+                plan.cleanup.as_str(),
+                plan.ttl_hours,
+                "active",
+            ) {
+                rollback_wt(&provisioned_run_wt);
+                return Err(WorkflowError::Storage(e.to_string()));
+            }
+            run.worktree_path = Some(wt_path_str);
+            run.worktree_branch = wt.branch.clone();
+            run.worktree_base_ref = Some(plan.base_ref.clone());
+            run.worktree_cleanup = Some(plan.cleanup.as_str().into());
+            run.worktree_ttl_hours = Some(plan.ttl_hours);
+            run.worktree_status = Some("active".into());
+        }
+
+        self.sink
+            .on_workflow_event(WorkflowEvent::RunUpdated { run: run.clone() });
+
+        self.spawn_driver(
+            run.clone(),
+            def.clone(),
+            workspace,
+            existing_session_meta,
+            workspace_root,
+            req.provider_id,
+            req.model_id,
+            clean_effort,
+            StepFeedback::None,
+        )?;
+
+        Ok(StartRunResult {
+            run,
+            replayed: false,
+        })
+    }
+
+    pub fn decide_gate(
+        &self,
+        run_id: &str,
+        decision: GateDecision,
+    ) -> Result<WorkflowRunRecord, WorkflowError> {
+        self.decide_gate_inner(run_id, None, None, GateAnswer::from(decision))
+    }
+
+    pub fn decide_gate_checked(
+        &self,
+        run_id: &str,
+        gate_id: &str,
+        expected_revision: i64,
+        decision: GateDecision,
+    ) -> Result<WorkflowRunRecord, WorkflowError> {
+        self.decide_gate_inner(
+            run_id,
+            Some(gate_id),
+            Some(expected_revision),
+            GateAnswer::from(decision),
+        )
+    }
+
+    pub fn decide_gate_with_answer(
+        &self,
+        run_id: &str,
+        gate_id: &str,
+        expected_revision: i64,
+        answer: GateAnswer,
+    ) -> Result<WorkflowRunRecord, WorkflowError> {
+        self.decide_gate_inner(run_id, Some(gate_id), Some(expected_revision), answer)
+    }
+
+    fn decide_gate_inner(
+        &self,
+        run_id: &str,
+        expected_gate_id: Option<&str>,
+        expected_revision: Option<i64>,
+        answer: GateAnswer,
+    ) -> Result<WorkflowRunRecord, WorkflowError> {
+        let run = self
+            .db
+            .get_workflow_run(run_id)
+            .map_err(|e| WorkflowError::Storage(e.to_string()))?
+            .ok_or_else(|| WorkflowError::NotFound(format!("Workflow run '{run_id}' not found")))?;
+
+        if run.status != "awaiting_decision" {
+            if expected_gate_id.is_some() || expected_revision.is_some() {
+                return Err(WorkflowError::GateConflict {
+                    message: format!(
+                        "Workflow run '{run_id}' is '{}', not awaiting_decision.",
+                        run.status
+                    ),
+                    current_run: Box::new(run),
+                });
+            }
+            return Err(WorkflowError::InvalidState(format!(
+                "Workflow run '{run_id}' is '{}', not awaiting_decision.",
+                run.status
+            )));
+        }
+
+        let def: WorkflowDefinition = serde_json::from_str(&run.definition_json)
+            .map_err(|e| WorkflowError::InvalidDefinition(e.to_string()))?;
+
+        let gate_step = run
+            .steps
+            .iter()
+            .rev()
+            .find(|s| s.step_kind == "gate" && s.status == "awaiting_decision")
+            .cloned()
+            .ok_or_else(|| WorkflowError::GateConflict {
+                message: format!("Workflow run '{run_id}' has no awaiting_decision gate step."),
+                current_run: Box::new(run.clone()),
+            })?;
+
+        if let Some(gid) = expected_gate_id {
+            if gate_step.id != gid {
+                return Err(WorkflowError::GateConflict {
+                    message: format!(
+                        "Gate '{gid}' is not the currently open gate (active gate is '{}').",
+                        gate_step.id
+                    ),
+                    current_run: Box::new(run),
+                });
+            }
+        }
+        if let Some(rev) = expected_revision {
+            if gate_step.gate_revision != rev {
+                return Err(WorkflowError::GateConflict {
+                    message: format!(
+                        "Stale gate_revision {rev} (current revision is {}).",
+                        gate_step.gate_revision
+                    ),
+                    current_run: Box::new(run),
+                });
+            }
+        }
+
+        let gate_form = GateForm::from_str_lossy(gate_step.gate_form.as_deref());
+        let gate_payload: GatePayload = gate_step
+            .gate_payload_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+
+        validate_gate_answer(
+            gate_form,
+            &gate_payload,
+            gate_step.revise_to_step_id.is_some(),
+            &answer,
+        )
+        .map_err(WorkflowError::InvalidGateAnswer)?;
+
+        let session_meta = self
+            .db
+            .get_session_meta(&run.session_id)
+            .map_err(|e| WorkflowError::Storage(e.to_string()))?
+            .ok_or_else(|| WorkflowError::SessionNotFound(run.session_id.clone()))?;
+
+        let workspace = self
+            .db
+            .get_workspace(&run.workspace_id)
+            .map_err(|e| WorkflowError::Storage(e.to_string()))?
+            .ok_or_else(|| WorkflowError::WorkModeRequired(run.workspace_id.clone()))?;
+        let workspace_root = resolve_effective_run_workspace(&run, &session_meta, &workspace)?;
+
+        let base_provider = session_meta
+            .active_provider
+            .clone()
+            .unwrap_or_else(|| "codex".into());
+        let base_model = session_meta
+            .active_model
+            .clone()
+            .unwrap_or_else(|| "default".into());
+        let effort = run.reasoning_effort.clone().or_else(|| {
+            self.config
+                .read()
+                .unwrap()
+                .providers
+                .get(&base_provider)
+                .and_then(|p| p.default_effort.clone())
+        });
+
+        let answer_json = serde_json::to_string(&answer).ok();
+        let run_dir = run
+            .run_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| run_dir_for(&self.data_dir, &run.id));
+
+        let action = answer.action.trim().to_ascii_lowercase();
+        match action.as_str() {
+            "abort" => {
+                let applied = self
+                    .db
+                    .resolve_workflow_gate_with_answer(
+                        &run.id,
+                        &gate_step.id,
+                        expected_revision,
+                        "aborted",
+                        run.current_step_idx,
+                        "aborted",
+                        "aborted",
+                        answer.note.as_deref(),
+                        answer_json.as_deref(),
+                        None,
+                    )
+                    .map_err(|e| WorkflowError::Storage(e.to_string()))?;
+                if !applied {
+                    let latest = self
+                        .db
+                        .get_workflow_run(&run.id)
+                        .map_err(|e| WorkflowError::Storage(e.to_string()))?
+                        .unwrap_or(run);
+                    return Err(WorkflowError::GateConflict {
+                        message: "Gate was already resolved concurrently.".into(),
+                        current_run: Box::new(latest),
+                    });
+                }
+                let _ =
+                    write_decision_json(&run_dir, &gate_step.step_id, gate_form, &answer, false);
+                let mut updated = self
+                    .db
+                    .get_workflow_run(&run.id)
+                    .map_err(|e| WorkflowError::Storage(e.to_string()))?
+                    .unwrap();
+                cleanup_run_worktree_on_terminal_sync(
+                    &self.db,
+                    &self.worktrees,
+                    &updated,
+                    &def,
+                    Path::new(&workspace.root_path),
+                    true,
+                );
+                if let Ok(Some(reloaded)) = self.db.get_workflow_run(&run.id) {
+                    updated = reloaded;
+                }
+                self.sink.on_workflow_event(WorkflowEvent::RunUpdated {
+                    run: updated.clone(),
+                });
+                Ok(updated)
+            }
+            "revise" => {
+                let clean_note = answer
+                    .note
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let target_id = gate_step.revise_to_step_id.as_deref().ok_or_else(|| {
+                    WorkflowError::InvalidGateAnswer(format!(
+                        "Gate '{}' has no revise_to target.",
+                        gate_step.step_id
+                    ))
+                })?;
+                let target_idx = def
+                    .steps
+                    .iter()
+                    .position(|s| s.id() == target_id)
+                    .ok_or_else(|| {
+                        WorkflowError::InvalidDefinition(format!(
+                            "Gate revise_to step '{target_id}' not found in definition."
+                        ))
+                    })?;
+
+                let applied = self
+                    .db
+                    .resolve_workflow_gate_with_answer(
+                        &run.id,
+                        &gate_step.id,
+                        expected_revision,
+                        "running",
+                        target_idx,
+                        "completed",
+                        "revise",
+                        Some(&clean_note),
+                        answer_json.as_deref(),
+                        None,
+                    )
+                    .map_err(|e| WorkflowError::Storage(e.to_string()))?;
+                if !applied {
+                    let latest = self
+                        .db
+                        .get_workflow_run(&run.id)
+                        .map_err(|e| WorkflowError::Storage(e.to_string()))?
+                        .unwrap_or(run);
+                    return Err(WorkflowError::GateConflict {
+                        message: "Gate was already resolved concurrently.".into(),
+                        current_run: Box::new(latest),
+                    });
+                }
+                let _ =
+                    write_decision_json(&run_dir, &gate_step.step_id, gate_form, &answer, false);
+
+                let updated = self
+                    .db
+                    .get_workflow_run(&run.id)
+                    .map_err(|e| WorkflowError::Storage(e.to_string()))?
+                    .unwrap();
+
+                self.sink.on_workflow_event(WorkflowEvent::RunUpdated {
+                    run: updated.clone(),
+                });
+
+                self.spawn_driver(
+                    updated.clone(),
+                    def,
+                    workspace,
+                    Some(session_meta),
+                    workspace_root,
+                    base_provider,
+                    base_model,
+                    effort,
+                    StepFeedback::HumanRevision {
+                        note: clean_note,
+                        prior_check_output: gate_step.check_output,
+                    },
+                )?;
+                Ok(updated)
+            }
+            "approve" => {
+                let clean_note = answer
+                    .note
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+
+                let captured_plan =
+                    self.capture_latest_plan_before_gate(&run, &def, gate_step.step_idx)?;
+                let next_idx = gate_step.step_idx + 1;
+                let finished = next_idx >= def.steps.len();
+                let next_status = if finished { "completed" } else { "running" };
+
+                let applied = self
+                    .db
+                    .resolve_workflow_gate_with_answer(
+                        &run.id,
+                        &gate_step.id,
+                        expected_revision,
+                        next_status,
+                        next_idx,
+                        "completed",
+                        "approved",
+                        clean_note.as_deref(),
+                        answer_json.as_deref(),
+                        captured_plan.as_deref(),
+                    )
+                    .map_err(|e| WorkflowError::Storage(e.to_string()))?;
+                if !applied {
+                    let latest = self
+                        .db
+                        .get_workflow_run(&run.id)
+                        .map_err(|e| WorkflowError::Storage(e.to_string()))?
+                        .unwrap_or(run);
+                    return Err(WorkflowError::GateConflict {
+                        message: "Gate was already resolved concurrently.".into(),
+                        current_run: Box::new(latest),
+                    });
+                }
+                let _ =
+                    write_decision_json(&run_dir, &gate_step.step_id, gate_form, &answer, false);
+
+                let mut updated = self
+                    .db
+                    .get_workflow_run(&run.id)
+                    .map_err(|e| WorkflowError::Storage(e.to_string()))?
+                    .unwrap();
+
+                if finished {
+                    cleanup_run_worktree_on_terminal_sync(
+                        &self.db,
+                        &self.worktrees,
+                        &updated,
+                        &def,
+                        Path::new(&workspace.root_path),
+                        false,
+                    );
+                    if let Ok(Some(reloaded)) = self.db.get_workflow_run(&run.id) {
+                        updated = reloaded;
+                    }
+                }
+
+                self.sink.on_workflow_event(WorkflowEvent::RunUpdated {
+                    run: updated.clone(),
+                });
+
+                if !finished {
+                    let feedback = match clean_note {
+                        Some(n) => StepFeedback::HumanRevision {
+                            note: n,
+                            prior_check_output: None,
+                        },
+                        None => StepFeedback::None,
+                    };
+                    self.spawn_driver(
+                        updated.clone(),
+                        def,
+                        workspace,
+                        Some(session_meta),
+                        workspace_root,
+                        base_provider,
+                        base_model,
+                        effort,
+                        feedback,
+                    )?;
+                }
+
+                Ok(updated)
+            }
+            other => Err(WorkflowError::InvalidGateAnswer(format!(
+                "Unsupported gate action '{other}'."
+            ))),
+        }
+    }
+
+    pub fn resume_interrupted_run(&self, run_id: &str) -> Result<WorkflowRunRecord, WorkflowError> {
+        self.resume_run(run_id, false)
+    }
+
+    /// Resumes an `interrupted` run, or an `unknown` run only when `confirm_unknown` is `true`.
+    pub fn resume_run(
+        &self,
+        run_id: &str,
+        confirm_unknown: bool,
+    ) -> Result<WorkflowRunRecord, WorkflowError> {
+        let run = self
+            .db
+            .get_workflow_run(run_id)
+            .map_err(|e| WorkflowError::Storage(e.to_string()))?
+            .ok_or_else(|| WorkflowError::NotFound(format!("Workflow run '{run_id}' not found")))?;
+
+        match run.status.as_str() {
+            "interrupted" => {}
+            "unknown" => {
+                if !confirm_unknown {
+                    return Err(WorkflowError::UnknownRequiresConfirmation {
+                        message: format!(
+                            "Workflow run '{run_id}' was interrupted during a side-effecting step and is in 'unknown' state. Reconcile external state and resend with confirm_unknown=true to resume."
+                        ),
+                        current_run: Box::new(run),
+                    });
+                }
+            }
+            other => {
+                return Err(WorkflowError::InvalidState(format!(
+                    "Workflow run '{run_id}' is '{other}', not interrupted or unknown."
+                )));
+            }
+        }
+
+        if self.turns.active_turn_id(&run.session_id).is_some()
+            || self
+                .db
+                .has_blocking_workflow_run_excluding(&run.session_id, &run.id)
+                .map_err(|e| WorkflowError::Storage(e.to_string()))?
+        {
+            return Err(WorkflowError::SessionBusy(format!(
+                "Session '{}' already has an active turn or workflow run.",
+                run.session_id
+            )));
+        }
+
+        let def: WorkflowDefinition = serde_json::from_str(&run.definition_json)
+            .map_err(|e| WorkflowError::InvalidDefinition(e.to_string()))?;
+
+        let session_meta = self
+            .db
+            .get_session_meta(&run.session_id)
+            .map_err(|e| WorkflowError::Storage(e.to_string()))?
+            .ok_or_else(|| WorkflowError::SessionNotFound(run.session_id.clone()))?;
+
+        let workspace = self
+            .db
+            .get_workspace(&run.workspace_id)
+            .map_err(|e| WorkflowError::Storage(e.to_string()))?
+            .ok_or_else(|| WorkflowError::WorkModeRequired(run.workspace_id.clone()))?;
+        let workspace_root = resolve_effective_run_workspace(&run, &session_meta, &workspace)?;
+
+        self.db
+            .set_workflow_run_state(&run.id, "running", run.current_step_idx, None, None)
+            .map_err(|e| WorkflowError::Storage(e.to_string()))?;
+
+        let updated = self
+            .db
+            .get_workflow_run(&run.id)
+            .map_err(|e| WorkflowError::Storage(e.to_string()))?
+            .unwrap();
+
+        self.sink.on_workflow_event(WorkflowEvent::RunUpdated {
+            run: updated.clone(),
+        });
+
+        let base_provider = session_meta
+            .active_provider
+            .clone()
+            .unwrap_or_else(|| "codex".into());
+        let base_model = session_meta
+            .active_model
+            .clone()
+            .unwrap_or_else(|| "default".into());
+        let effort = run.reasoning_effort.clone().or_else(|| {
+            self.config
+                .read()
+                .unwrap()
+                .providers
+                .get(&base_provider)
+                .and_then(|p| p.default_effort.clone())
+        });
+
+        self.spawn_driver(
+            updated.clone(),
+            def,
+            workspace,
+            Some(session_meta),
+            workspace_root,
+            base_provider,
+            base_model,
+            effort,
+            StepFeedback::None,
+        )?;
+
+        Ok(updated)
+    }
+
+    pub fn abort_run(
+        &self,
+        run_id: &str,
+        note: Option<&str>,
+    ) -> Result<WorkflowRunRecord, WorkflowError> {
+        let run = self
+            .db
+            .get_workflow_run(run_id)
+            .map_err(|e| WorkflowError::Storage(e.to_string()))?
+            .ok_or_else(|| WorkflowError::NotFound(format!("Workflow run '{run_id}' not found")))?;
+
+        if let Ok(map) = self.active_runs.lock() {
+            if let Some(active) = map.get(&run.session_id) {
+                if active.run_id == run.id {
+                    active.cancel_tx.send_replace(true);
+                }
+            }
+        }
+        self.turns.cancel_session(&run.session_id);
+
+        let mut aborted = self
+            .db
+            .abort_workflow_run_in_db(run_id, note)
+            .map_err(|e| WorkflowError::Storage(e.to_string()))?
+            .ok_or_else(|| WorkflowError::NotFound(format!("Workflow run '{run_id}' not found")))?;
+
+        if aborted.worktree_path.is_some()
+            && aborted.worktree_cleanup.as_deref() == Some("on_finish")
+            && aborted.worktree_status.as_deref() != Some("cleaned")
+        {
+            if let (Ok(def), Ok(Some(ws))) = (
+                serde_json::from_str::<WorkflowDefinition>(&aborted.definition_json),
+                self.db.get_workspace(&aborted.workspace_id),
+            ) {
+                cleanup_run_worktree_on_terminal_sync(
+                    &self.db,
+                    &self.worktrees,
+                    &aborted,
+                    &def,
+                    Path::new(&ws.root_path),
+                    true,
+                );
+                if let Ok(Some(reloaded)) = self.db.get_workflow_run(run_id) {
+                    aborted = reloaded;
+                }
+            }
+        }
+
+        self.sink.on_workflow_event(WorkflowEvent::RunUpdated {
+            run: aborted.clone(),
+        });
+        Ok(aborted)
+    }
+
+    /// Cancels and awaits teardown of any active workflow driver on `session_id` before deletion.
+    pub async fn stop_session_for_delete(&self, session_id: &str) {
+        let maybe_done = {
+            let map = self.active_runs.lock().unwrap();
+            map.get(session_id).map(|entry| {
+                entry.cancel_tx.send_replace(true);
+                entry.done.clone()
+            })
+        };
+        self.turns.cancel_session(session_id);
+        if let Some(done) = maybe_done {
+            let _ = tokio::time::timeout(Duration::from_millis(750), done.notified()).await;
+        }
+    }
+
+    fn capture_latest_plan_before_gate(
+        &self,
+        run: &WorkflowRunRecord,
+        def: &WorkflowDefinition,
+        gate_idx: usize,
+    ) -> Result<Option<String>, WorkflowError> {
+        let plan_step_ids: HashSet<&str> = def
+            .steps
+            .iter()
+            .take(gate_idx)
+            .filter_map(|s| match s {
+                WorkflowStepDef::Skill {
+                    id,
+                    captures_plan: true,
+                    ..
+                } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+
+        if plan_step_ids.is_empty() {
+            return Ok(None);
+        }
+
+        let Some(latest_plan_step) = run.steps.iter().rev().find(|sr| {
+            sr.status == "completed"
+                && plan_step_ids.contains(sr.step_id.as_str())
+                && sr.assistant_message_id.is_some()
+        }) else {
+            return Ok(None);
+        };
+
+        let msg_id = latest_plan_step.assistant_message_id.as_deref().unwrap();
+        self.db
+            .get_message_content(msg_id)
+            .map_err(|e| WorkflowError::Storage(e.to_string()))
+    }
+
+    fn resolve_provider(
+        &self,
+        provider_id: &str,
+    ) -> Result<(Arc<dyn crate::Backend>, String, Option<ProviderConfig>), WorkflowError> {
+        let pcfg = {
+            let cfg = self.config.read().unwrap();
+            let found = cfg.providers.get(provider_id).cloned();
+            if let Some(ref p) = found {
+                if !p.enabled {
+                    return Err(WorkflowError::ProviderUnavailable(format!(
+                        "Provider '{provider_id}' is currently disabled."
+                    )));
+                }
+            }
+            found
+        };
+        let backend = {
+            let reg = self.registry.read().unwrap();
+            reg.get(provider_id).ok_or_else(|| {
+                WorkflowError::ProviderUnavailable(format!(
+                    "Provider '{provider_id}' is not registered in BackendRegistry."
+                ))
+            })?
+        };
+        let transport_kind = pcfg
+            .as_ref()
+            .map(|p| p.transport.clone())
+            .unwrap_or_else(|| provider_id.to_string());
+        Ok((backend, transport_kind, pcfg))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_driver(
+        &self,
+        initial_run: WorkflowRunRecord,
+        def: WorkflowDefinition,
+        workspace: WorkspaceRecord,
+        session_meta: Option<SessionMeta>,
+        workspace_root: PathBuf,
+        base_provider: String,
+        base_model: String,
+        default_effort: Option<String>,
+        initial_feedback: StepFeedback,
+    ) -> Result<(), WorkflowError> {
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let done = Arc::new(Notify::new());
+
+        {
+            let mut map = self.active_runs.lock().unwrap();
+            if map.contains_key(&initial_run.session_id) {
+                return Err(WorkflowError::SessionBusy(format!(
+                    "Session '{}' already has an active workflow driver.",
+                    initial_run.session_id
+                )));
+            }
+            map.insert(
+                initial_run.session_id.clone(),
+                ActiveRunEntry {
+                    run_id: initial_run.id.clone(),
+                    cancel_tx,
+                    done: done.clone(),
+                },
+            );
+        }
+
+        let guard = ActiveRunGuard {
+            active_runs: self.active_runs.clone(),
+            session_id: initial_run.session_id.clone(),
+            run_id: initial_run.id.clone(),
+            done,
+        };
+
+        let db = self.db.clone();
+        let turns = self.turns.clone();
+        let config = self.config.clone();
+        let registry = self.registry.clone();
+        let worktrees = self.worktrees.clone();
+        let home_dir = self.home_dir.clone();
+        let data_dir = self.data_dir.clone();
+        let sink = self.sink.clone();
+
+        tokio::spawn(async move {
+            let _guard = guard;
+            let run_id = initial_run.id.clone();
+            let session_id = initial_run.session_id.clone();
+            let base_repo_root = PathBuf::from(&workspace.root_path);
+            let base_env = {
+                let cfg = config.read().unwrap();
+                build_run_base_env(
+                    &cfg,
+                    &workspace,
+                    &home_dir,
+                    &data_dir,
+                    &workspace_root,
+                    &initial_run,
+                    session_meta.as_ref(),
+                )
+            };
+            let run_dir = initial_run
+                .run_dir
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| run_dir_for(&data_dir, &run_id));
+            let _ = std::fs::create_dir_all(run_dir.join("steps"));
+
+            let mut step_idx = initial_run.current_step_idx;
+            let mut pending_feedback = initial_feedback;
+
+            while step_idx < def.steps.len() {
+                if *cancel_rx.borrow() {
+                    if let Ok(Some(mut aborted)) = db.abort_workflow_run_in_db(&run_id, None) {
+                        cleanup_run_worktree_on_terminal_async(
+                            &db,
+                            &worktrees,
+                            &aborted,
+                            &def,
+                            &base_repo_root,
+                            true,
+                        )
+                        .await;
+                        if let Ok(Some(reloaded)) = db.get_workflow_run(&run_id) {
+                            aborted = reloaded;
+                        }
+                        sink.on_workflow_event(WorkflowEvent::RunUpdated { run: aborted });
+                    }
+                    return;
+                }
+
+                let _ = db.set_workflow_run_state(&run_id, "running", step_idx, None, None);
+                let step = &def.steps[step_idx];
+
+                match step {
+                    WorkflowStepDef::Gate {
+                        id,
+                        title,
+                        description,
+                        form,
+                        items_from,
+                        choices,
+                        revise_to,
+                        skip_when,
+                    } => {
+                        let attempt = db.count_step_attempts(&run_id, id).unwrap_or(0) + 1;
+                        let payload = match build_gate_payload(
+                            &run_id,
+                            Some(&run_dir),
+                            title,
+                            *form,
+                            items_from.as_deref(),
+                            choices,
+                            description.as_deref(),
+                        ) {
+                            Ok(p) => p,
+                            Err(err) => {
+                                park_escalation_gate(
+                                    &db,
+                                    &sink,
+                                    &run_id,
+                                    &session_id,
+                                    step_idx,
+                                    &format!("{id}_payload_escalation"),
+                                    &format!("Escalation: {title} payload invalid"),
+                                    attempt,
+                                    revise_to.as_deref(),
+                                    GateForm::Approve,
+                                    None,
+                                    None,
+                                    None,
+                                    Some(&err),
+                                );
+                                return;
+                            }
+                        };
+
+                        let payload_json = serde_json::to_string(&payload).ok();
+                        let latest_dir = step_latest_dir(&run_dir, id);
+                        let latest_dir_str = latest_dir.display().to_string();
+
+                        // Evaluate optional `skip_when` condition.
+                        if skip_when
+                            .as_ref()
+                            .is_some_and(|cond| should_skip_gate(Some(&run_dir), cond))
+                        {
+                            let auto_answer = build_auto_skip_answer(*form, &payload);
+                            let answer_json = serde_json::to_string(&auto_answer).ok();
+                            let _ = write_decision_json(&run_dir, id, *form, &auto_answer, true);
+                            let Ok(gate_rec) = db.create_workflow_step_run_full(
+                                &run_id,
+                                &session_id,
+                                step_idx,
+                                id,
+                                title,
+                                "gate",
+                                attempt,
+                                false,
+                                revise_to.as_deref(),
+                                "skipped",
+                                None,
+                                None,
+                                None,
+                                Some(form.as_str()),
+                                payload_json.as_deref(),
+                                Some(&latest_dir_str),
+                                false,
+                            ) else {
+                                return;
+                            };
+                            let _ = db.finish_skipped_gate(
+                                &gate_rec.id,
+                                auto_answer.note.as_deref(),
+                                answer_json.as_deref(),
+                            );
+                            if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
+                                sink.on_workflow_event(WorkflowEvent::RunUpdated { run: r });
+                            }
+                            step_idx += 1;
+                            continue;
+                        }
+
+                        let Ok(gate_rec) = db.create_workflow_step_run_full(
+                            &run_id,
+                            &session_id,
+                            step_idx,
+                            id,
+                            title,
+                            "gate",
+                            attempt,
+                            false,
+                            revise_to.as_deref(),
+                            "awaiting_decision",
+                            None,
+                            None,
+                            None,
+                            Some(form.as_str()),
+                            payload_json.as_deref(),
+                            Some(&latest_dir_str),
+                            false,
+                        ) else {
+                            return;
+                        };
+                        let _ = db.set_workflow_run_state(
+                            &run_id,
+                            "awaiting_decision",
+                            step_idx,
+                            None,
+                            None,
+                        );
+                        if let Ok(Some(parked)) = db.get_workflow_run(&run_id) {
+                            sink.on_workflow_event(WorkflowEvent::GateAwaitingDecision {
+                                run: parked,
+                                gate: gate_rec,
+                            });
+                        }
+                        // Park cleanly in SQLite; `decide_gate` spawns the next segment.
+                        return;
+                    }
+
+                    WorkflowStepDef::Skill {
+                        id,
+                        title,
+                        skill,
+                        prompt,
+                        sandbox,
+                        fresh_context,
+                        captures_plan,
+                        include_diff,
+                        provider,
+                        model,
+                        verify: _,
+                        network,
+                        inputs,
+                        output,
+                        required_artifacts,
+                        timeout_secs,
+                        side_effecting,
+                    } => {
+                        let attempt = db.count_step_attempts(&run_id, id).unwrap_or(0) + 1;
+                        let attempt_dir = step_attempt_dir(&run_dir, id, attempt);
+                        let _ = std::fs::create_dir_all(&attempt_dir);
+                        let attempt_dir_str = attempt_dir.display().to_string();
+
+                        let eff_provider = provider
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(&base_provider)
+                            .to_string();
+                        let eff_model = model
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(&base_model)
+                            .to_string();
+
+                        let backend_and_transport = {
+                            let pcfg = config.read().unwrap().providers.get(&eff_provider).cloned();
+                            if pcfg.as_ref().is_some_and(|p| !p.enabled) {
+                                None
+                            } else {
+                                let b = registry.read().unwrap().get(&eff_provider);
+                                b.map(|backend| {
+                                    let transport = pcfg
+                                        .as_ref()
+                                        .map(|p| p.transport.clone())
+                                        .unwrap_or_else(|| eff_provider.clone());
+                                    let effort = default_effort
+                                        .clone()
+                                        .or_else(|| pcfg.and_then(|p| p.default_effort));
+                                    (backend, transport, effort)
+                                })
+                            }
+                        };
+
+                        let Some((backend, transport_kind, effort)) = backend_and_transport else {
+                            let _ = db.set_workflow_run_state(
+                                &run_id,
+                                "interrupted",
+                                step_idx,
+                                None,
+                                None,
+                            );
+                            if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
+                                sink.on_workflow_event(WorkflowEvent::RunUpdated { run: r });
+                            }
+                            return;
+                        };
+
+                        let Ok(Some(current_run)) = db.get_workflow_run(&run_id) else {
+                            return;
+                        };
+
+                        let Ok(mut step_rec) = db.create_workflow_step_run_full(
+                            &run_id,
+                            &session_id,
+                            step_idx,
+                            id,
+                            title,
+                            "skill",
+                            attempt,
+                            false,
+                            None,
+                            "running",
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(&attempt_dir_str),
+                            *side_effecting,
+                        ) else {
+                            return;
+                        };
+
+                        let feedback = std::mem::replace(&mut pending_feedback, StepFeedback::None);
+                        let skill_dirs = config.read().unwrap().skill_dirs.clone();
+                        let mut turn_input = match build_skill_turn_input(
+                            &db,
+                            &home_dir,
+                            &workspace_root,
+                            &skill_dirs,
+                            &current_run,
+                            Some(&run_dir),
+                            Some(&attempt_dir),
+                            &def,
+                            id,
+                            title,
+                            skill.as_deref(),
+                            prompt,
+                            *sandbox,
+                            *fresh_context,
+                            *captures_plan,
+                            *include_diff,
+                            inputs,
+                            output.as_ref(),
+                            required_artifacts,
+                            attempt,
+                            &eff_provider,
+                            &transport_kind,
+                            &eff_model,
+                            effort,
+                            &feedback,
+                        )
+                        .await
+                        {
+                            Ok(ti) => ti,
+                            Err(err) => {
+                                let _ = db.finish_workflow_step_check(
+                                    &step_rec.id,
+                                    "failed",
+                                    None,
+                                    &err,
+                                );
+                                park_escalation_gate(
+                                    &db,
+                                    &sink,
+                                    &run_id,
+                                    &session_id,
+                                    step_idx,
+                                    &format!("{id}_input_escalation"),
+                                    &format!("Escalation: {title} input missing"),
+                                    attempt,
+                                    Some(id.as_str()),
+                                    GateForm::Approve,
+                                    None,
+                                    None,
+                                    None,
+                                    Some(&err),
+                                );
+                                return;
+                            }
+                        };
+                        turn_input.network_access =
+                            *network && *sandbox == SandboxPolicy::WorkspaceWrite;
+                        turn_input.workspace_root_override = Some(workspace_root.clone());
+                        turn_input.env = build_step_env(
+                            &base_env,
+                            &run_id,
+                            id,
+                            attempt,
+                            &run_dir,
+                            &attempt_dir,
+                            &workspace_root,
+                        );
+
+                        let warns_unsandboxed_readonly = *sandbox == SandboxPolicy::ReadOnly
+                            && !backend.capabilities().supports_readonly_sandbox;
+
+                        let mut started = match turns.start_turn(backend, turn_input) {
+                            Ok(s) => s,
+                            Err(_) => {
+                                let _ = db.finish_workflow_step_skill(&step_rec.id, "failed", None);
+                                let _ = db.set_workflow_run_state(
+                                    &run_id,
+                                    "interrupted",
+                                    step_idx,
+                                    None,
+                                    None,
+                                );
+                                if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
+                                    sink.on_workflow_event(WorkflowEvent::RunUpdated { run: r });
+                                }
+                                return;
+                            }
+                        };
+
+                        let _ = db.attach_workflow_step_messages(
+                            &step_rec.id,
+                            &started.user_message.id,
+                            &started.assistant_message.id,
+                        );
+                        step_rec.user_message_id = Some(started.user_message.id.clone());
+                        step_rec.assistant_message_id = Some(started.assistant_message.id.clone());
+
+                        // Strictly emit StepTurnStarted BEFORE forwarding streaming turn events
+                        // so UI listeners register the placeholder messages before deltas arrive.
+                        if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
+                            sink.on_workflow_event(WorkflowEvent::StepTurnStarted {
+                                run: r,
+                                step: step_rec.clone(),
+                                session_title: started.session_title.clone(),
+                                user_message: started.user_message.clone(),
+                                assistant_message: started.assistant_message.clone(),
+                            });
+                        }
+
+                        if warns_unsandboxed_readonly {
+                            sink.on_turn_event(TurnEventEnvelope {
+                                session_id: session_id.clone(),
+                                message_id: started.assistant_message.id.clone(),
+                                event: TurnEvent::Warning {
+                                    code: "sandbox_not_enforced".into(),
+                                    message: format!(
+                                        "Provider '{}' ({}) does not enforce read_only sandboxing; review any workspace changes carefully.",
+                                        eff_provider, transport_kind
+                                    ),
+                                },
+                            });
+                        }
+
+                        let sink_for_events = sink.clone();
+                        let events_forwarder = tokio::spawn(async move {
+                            while let Some(env) = started.events.recv().await {
+                                sink_for_events.on_turn_event(env);
+                            }
+                        });
+
+                        enum SkillWait {
+                            Done(Option<crate::TurnOutcome>),
+                            TimedOut,
+                            Cancelled,
+                        }
+
+                        let wait = tokio::select! {
+                            res = &mut started.completion => SkillWait::Done(res.ok()),
+                            _ = tokio::time::sleep(Duration::from_secs(*timeout_secs)) => {
+                                turns.cancel_session(&session_id);
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    &mut started.completion,
+                                )
+                                .await;
+                                SkillWait::TimedOut
+                            }
+                            _ = wait_cancelled(&mut cancel_rx) => {
+                                turns.cancel_session(&session_id);
+                                let _ = started.completion.await;
+                                SkillWait::Cancelled
+                            }
+                        };
+                        let _ = events_forwarder.await;
+
+                        if matches!(wait, SkillWait::Cancelled) || *cancel_rx.borrow() {
+                            if let Ok(Some(aborted)) = db.abort_workflow_run_in_db(&run_id, None) {
+                                sink.on_workflow_event(WorkflowEvent::RunUpdated { run: aborted });
+                            }
+                            return;
+                        }
+
+                        if matches!(wait, SkillWait::TimedOut) {
+                            let timeout_msg =
+                                format!("Skill step '{id}' timed out after {timeout_secs}s.");
+                            let _ = db.finish_workflow_step_check(
+                                &step_rec.id,
+                                "failed",
+                                None,
+                                &timeout_msg,
+                            );
+                            if *side_effecting {
+                                park_escalation_gate(
+                                    &db,
+                                    &sink,
+                                    &run_id,
+                                    &session_id,
+                                    step_idx,
+                                    &format!("{id}_timeout_escalation"),
+                                    &format!("Escalation: {title} timed out"),
+                                    attempt,
+                                    Some(id.as_str()),
+                                    GateForm::Approve,
+                                    None,
+                                    None,
+                                    None,
+                                    Some(&timeout_msg),
+                                );
+                            } else {
+                                let _ = db.set_workflow_run_state(
+                                    &run_id,
+                                    "interrupted",
+                                    step_idx,
+                                    None,
+                                    None,
+                                );
+                                if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
+                                    sink.on_workflow_event(WorkflowEvent::RunUpdated { run: r });
+                                }
+                            }
+                            return;
+                        }
+
+                        let SkillWait::Done(Some(outcome)) = wait else {
+                            let _ = db.finish_workflow_step_skill(&step_rec.id, "failed", None);
+                            let _ = db.set_workflow_run_state(
+                                &run_id,
+                                "interrupted",
+                                step_idx,
+                                None,
+                                None,
+                            );
+                            if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
+                                sink.on_workflow_event(WorkflowEvent::RunUpdated { run: r });
+                            }
+                            return;
+                        };
+
+                        match outcome.status {
+                            TurnFinalStatus::Completed => {
+                                let assistant_text = db
+                                    .get_message_content(&started.assistant_message.id)
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or_default();
+
+                                // 1. Validate stdout output schema and write `$COCKPIT_OUT/<file>` if declared.
+                                if let Some(spec) = output {
+                                    match extract_and_validate_output(&assistant_text, spec) {
+                                        Ok(canonical) => {
+                                            let target = match validate_safe_rel_path(&spec.file) {
+                                                Ok(rel) => attempt_dir.join(rel),
+                                                Err(e) => {
+                                                    let _ = db.finish_workflow_step_check(
+                                                        &step_rec.id,
+                                                        "failed",
+                                                        None,
+                                                        &e,
+                                                    );
+                                                    park_escalation_gate(
+                                                        &db,
+                                                        &sink,
+                                                        &run_id,
+                                                        &session_id,
+                                                        step_idx,
+                                                        &format!("{id}_output_escalation"),
+                                                        &format!(
+                                                            "Escalation: {title} output invalid"
+                                                        ),
+                                                        attempt,
+                                                        Some(id.as_str()),
+                                                        GateForm::Approve,
+                                                        None,
+                                                        None,
+                                                        None,
+                                                        Some(&e),
+                                                    );
+                                                    return;
+                                                }
+                                            };
+                                            if let Err(e) =
+                                                write_file_atomic(&target, canonical.as_bytes())
+                                            {
+                                                let _ = db.finish_workflow_step_check(
+                                                    &step_rec.id,
+                                                    "failed",
+                                                    None,
+                                                    &e,
+                                                );
+                                                return;
+                                            }
+                                        }
+                                        Err(val_err) => {
+                                            let _ = db.finish_workflow_step_skill(
+                                                &step_rec.id,
+                                                "failed",
+                                                outcome.provider_session_id.as_deref(),
+                                            );
+                                            let _ = db.finish_workflow_step_check(
+                                                &step_rec.id,
+                                                "failed",
+                                                None,
+                                                &val_err,
+                                            );
+                                            let failed_count = db
+                                                .get_workflow_run(&run_id)
+                                                .ok()
+                                                .flatten()
+                                                .map(|r| {
+                                                    count_failed_steps_since_last_gate(
+                                                        &r, "skill", id,
+                                                    )
+                                                })
+                                                .unwrap_or(2);
+                                            if failed_count <= 1 {
+                                                pending_feedback =
+                                                    StepFeedback::SchemaValidationFailed {
+                                                        file: spec.file.clone(),
+                                                        schema: spec.schema.as_str().into(),
+                                                        error: val_err,
+                                                    };
+                                                continue;
+                                            }
+                                            let excerpt =
+                                                truncate_utf8_prefix(assistant_text.trim(), 1200);
+                                            let detail = format!(
+                                                "Output schema validation failed for '{}' ({}): {}\n\nRaw assistant excerpt:\n{}",
+                                                spec.file,
+                                                spec.schema.as_str(),
+                                                val_err,
+                                                excerpt
+                                            );
+                                            park_escalation_gate(
+                                                &db,
+                                                &sink,
+                                                &run_id,
+                                                &session_id,
+                                                step_idx,
+                                                &format!("{id}_output_escalation"),
+                                                &format!(
+                                                    "Escalation: {title} output validation failed"
+                                                ),
+                                                attempt,
+                                                Some(id.as_str()),
+                                                GateForm::Approve,
+                                                None,
+                                                None,
+                                                None,
+                                                Some(&detail),
+                                            );
+                                            return;
+                                        }
+                                    }
+                                }
+
+                                // 2. Verify required_artifacts exist and are non-empty.
+                                if !required_artifacts.is_empty() {
+                                    if let Err(art_err) =
+                                        verify_required_artifacts(&attempt_dir, required_artifacts)
+                                    {
+                                        let _ = db.finish_workflow_step_skill(
+                                            &step_rec.id,
+                                            "failed",
+                                            outcome.provider_session_id.as_deref(),
+                                        );
+                                        let _ = db.finish_workflow_step_check(
+                                            &step_rec.id,
+                                            "failed",
+                                            None,
+                                            &art_err,
+                                        );
+                                        let failed_count = db
+                                            .get_workflow_run(&run_id)
+                                            .ok()
+                                            .flatten()
+                                            .map(|r| {
+                                                count_failed_steps_since_last_gate(&r, "skill", id)
+                                            })
+                                            .unwrap_or(2);
+                                        if failed_count <= 1 {
+                                            pending_feedback =
+                                                StepFeedback::RequiredArtifactsMissing {
+                                                    error: art_err,
+                                                };
+                                            continue;
+                                        }
+                                        park_escalation_gate(
+                                            &db,
+                                            &sink,
+                                            &run_id,
+                                            &session_id,
+                                            step_idx,
+                                            &format!("{id}_artifact_escalation"),
+                                            &format!("Escalation: {title} missing artifacts"),
+                                            attempt,
+                                            Some(id.as_str()),
+                                            GateForm::Approve,
+                                            None,
+                                            None,
+                                            None,
+                                            Some(&art_err),
+                                        );
+                                        return;
+                                    }
+                                }
+
+                                // Promote attempt outputs to `steps/<step_id>/latest/` when present.
+                                if output.is_some()
+                                    || !required_artifacts.is_empty()
+                                    || dir_has_entries(&attempt_dir)
+                                {
+                                    let _ = promote_attempt_to_latest(&run_dir, id, &attempt_dir);
+                                }
+
+                                let _ = db.finish_workflow_step_skill(
+                                    &step_rec.id,
+                                    "completed",
+                                    outcome.provider_session_id.as_deref(),
+                                );
+                                step_idx += 1;
+                            }
+                            TurnFinalStatus::Cancelled => {
+                                if let Ok(Some(aborted)) =
+                                    db.abort_workflow_run_in_db(&run_id, None)
+                                {
+                                    sink.on_workflow_event(WorkflowEvent::RunUpdated {
+                                        run: aborted,
+                                    });
+                                }
+                                return;
+                            }
+                            TurnFinalStatus::Failed => {
+                                let _ = db.finish_workflow_step_skill(
+                                    &step_rec.id,
+                                    "failed",
+                                    outcome.provider_session_id.as_deref(),
+                                );
+                                let _ = db.set_workflow_run_state(
+                                    &run_id,
+                                    "interrupted",
+                                    step_idx,
+                                    None,
+                                    None,
+                                );
+                                if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
+                                    sink.on_workflow_event(WorkflowEvent::RunUpdated { run: r });
+                                }
+                                return;
+                            }
+                        }
+                    }
+
+                    WorkflowStepDef::Check {
+                        id,
+                        title,
+                        command,
+                        timeout_secs,
+                        max_auto_fix_attempts,
+                        fix_step,
+                        skipped,
+                    } => {
+                        let attempt = db.count_step_attempts(&run_id, id).unwrap_or(0) + 1;
+                        let attempt_dir = step_attempt_dir(&run_dir, id, attempt);
+                        let _ = std::fs::create_dir_all(&attempt_dir);
+                        let attempt_dir_str = attempt_dir.display().to_string();
+
+                        if *skipped {
+                            let Ok(skip_rec) = db.create_workflow_step_run_full(
+                                &run_id,
+                                &session_id,
+                                step_idx,
+                                id,
+                                title,
+                                "check",
+                                attempt,
+                                false,
+                                Some(fix_step.as_str()),
+                                "skipped",
+                                Some(command.as_str()),
+                                None,
+                                Some("Skipped by user for this run."),
+                                None,
+                                None,
+                                Some(&attempt_dir_str),
+                                false,
+                            ) else {
+                                return;
+                            };
+                            let _ = db.finish_workflow_step_check(
+                                &skip_rec.id,
+                                "skipped",
+                                None,
+                                "Skipped by user for this run.",
+                            );
+                            if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
+                                let updated_step = r
+                                    .steps
+                                    .iter()
+                                    .find(|s| s.id == skip_rec.id)
+                                    .cloned()
+                                    .unwrap_or(skip_rec);
+                                sink.on_workflow_event(WorkflowEvent::CheckCompleted {
+                                    run: r,
+                                    step: updated_step,
+                                });
+                            }
+                            step_idx += 1;
+                            continue;
+                        }
+                        let Ok(check_rec) = db.create_workflow_step_run_full(
+                            &run_id,
+                            &session_id,
+                            step_idx,
+                            id,
+                            title,
+                            "check",
+                            attempt,
+                            false,
+                            Some(fix_step.as_str()),
+                            "running",
+                            Some(command.as_str()),
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(&attempt_dir_str),
+                            false,
+                        ) else {
+                            return;
+                        };
+
+                        if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
+                            sink.on_workflow_event(WorkflowEvent::RunUpdated { run: r });
+                        }
+
+                        let envs = build_step_env(
+                            &base_env,
+                            &run_id,
+                            id,
+                            attempt,
+                            &run_dir,
+                            &attempt_dir,
+                            &workspace_root,
+                        );
+                        let check_res = run_shell_check(
+                            &workspace_root,
+                            command,
+                            Duration::from_secs(*timeout_secs),
+                            &envs,
+                            &mut cancel_rx,
+                        )
+                        .await;
+
+                        if check_res.cancelled || *cancel_rx.borrow() {
+                            if let Ok(Some(mut aborted)) =
+                                db.abort_workflow_run_in_db(&run_id, None)
+                            {
+                                cleanup_run_worktree_on_terminal_async(
+                                    &db,
+                                    &worktrees,
+                                    &aborted,
+                                    &def,
+                                    &base_repo_root,
+                                    true,
+                                )
+                                .await;
+                                if let Ok(Some(reloaded)) = db.get_workflow_run(&run_id) {
+                                    aborted = reloaded;
+                                }
+                                sink.on_workflow_event(WorkflowEvent::RunUpdated { run: aborted });
+                            }
+                            return;
+                        }
+
+                        if check_res.exit_code == Some(0) {
+                            if dir_has_entries(&attempt_dir) {
+                                let _ = promote_attempt_to_latest(&run_dir, id, &attempt_dir);
+                            }
+                            let _ = db.finish_workflow_step_check(
+                                &check_rec.id,
+                                "completed",
+                                Some(0),
+                                &check_res.output,
+                            );
+                            if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
+                                let updated_step = r
+                                    .steps
+                                    .iter()
+                                    .find(|s| s.id == check_rec.id)
+                                    .cloned()
+                                    .unwrap_or(check_rec);
+                                sink.on_workflow_event(WorkflowEvent::CheckCompleted {
+                                    run: r,
+                                    step: updated_step,
+                                });
+                            }
+                            step_idx += 1;
+                        } else {
+                            let _ = db.finish_workflow_step_check(
+                                &check_rec.id,
+                                "failed",
+                                check_res.exit_code,
+                                &check_res.output,
+                            );
+
+                            let Ok(Some(run_after_fail)) = db.get_workflow_run(&run_id) else {
+                                return;
+                            };
+                            let updated_step = run_after_fail
+                                .steps
+                                .iter()
+                                .find(|s| s.id == check_rec.id)
+                                .cloned()
+                                .unwrap_or(check_rec);
+                            sink.on_workflow_event(WorkflowEvent::CheckCompleted {
+                                run: run_after_fail.clone(),
+                                step: updated_step,
+                            });
+
+                            let failed_since_gate =
+                                count_failed_steps_since_last_gate(&run_after_fail, "check", id);
+
+                            if failed_since_gate <= *max_auto_fix_attempts {
+                                let Some(fix_idx) =
+                                    def.steps.iter().position(|s| s.id() == fix_step)
+                                else {
+                                    return;
+                                };
+                                pending_feedback = StepFeedback::AutoFixCheck {
+                                    check_title: title.clone(),
+                                    command: command.clone(),
+                                    exit_code: check_res.exit_code,
+                                    output: check_res.output,
+                                };
+                                step_idx = fix_idx;
+                            } else {
+                                park_escalation_gate(
+                                    &db,
+                                    &sink,
+                                    &run_id,
+                                    &session_id,
+                                    step_idx,
+                                    &format!("{id}_escalation"),
+                                    &format!("Escalation: {title} failed"),
+                                    attempt,
+                                    Some(fix_step.as_str()),
+                                    GateForm::Approve,
+                                    None,
+                                    Some(command.as_str()),
+                                    check_res.exit_code,
+                                    Some(check_res.output.as_str()),
+                                );
+                                return;
+                            }
+                        }
+                    }
+
+                    WorkflowStepDef::Script {
+                        id,
+                        title,
+                        command,
+                        timeout_secs,
+                        side_effecting,
+                        capture_stdout_as,
+                        output,
+                        required_artifacts,
+                        revise_to,
+                    } => {
+                        let attempt = db.count_step_attempts(&run_id, id).unwrap_or(0) + 1;
+                        let attempt_dir = step_attempt_dir(&run_dir, id, attempt);
+                        let _ = std::fs::create_dir_all(&attempt_dir);
+                        let attempt_dir_str = attempt_dir.display().to_string();
+
+                        let Ok(script_rec) = db.create_workflow_step_run_full(
+                            &run_id,
+                            &session_id,
+                            step_idx,
+                            id,
+                            title,
+                            "script",
+                            attempt,
+                            false,
+                            revise_to.as_deref(),
+                            "running",
+                            Some(command.as_str()),
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(&attempt_dir_str),
+                            *side_effecting,
+                        ) else {
+                            return;
+                        };
+
+                        if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
+                            sink.on_workflow_event(WorkflowEvent::RunUpdated { run: r });
+                        }
+
+                        let envs = build_step_env(
+                            &base_env,
+                            &run_id,
+                            id,
+                            attempt,
+                            &run_dir,
+                            &attempt_dir,
+                            &workspace_root,
+                        );
+                        let res = run_shell_check(
+                            &workspace_root,
+                            command,
+                            Duration::from_secs(*timeout_secs),
+                            &envs,
+                            &mut cancel_rx,
+                        )
+                        .await;
+
+                        if res.cancelled || *cancel_rx.borrow() {
+                            if let Ok(Some(mut aborted)) =
+                                db.abort_workflow_run_in_db(&run_id, None)
+                            {
+                                cleanup_run_worktree_on_terminal_async(
+                                    &db,
+                                    &worktrees,
+                                    &aborted,
+                                    &def,
+                                    &base_repo_root,
+                                    true,
+                                )
+                                .await;
+                                if let Ok(Some(reloaded)) = db.get_workflow_run(&run_id) {
+                                    aborted = reloaded;
+                                }
+                                sink.on_workflow_event(WorkflowEvent::RunUpdated { run: aborted });
+                            }
+                            return;
+                        }
+
+                        let mut failure_reason: Option<String> = None;
+                        if res.exit_code != Some(0) || res.timed_out {
+                            failure_reason = Some(res.output.clone());
+                        } else {
+                            if let Some(cap_file) = capture_stdout_as
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                match validate_safe_rel_path(cap_file).and_then(|rel| {
+                                    write_file_atomic(&attempt_dir.join(rel), &res.raw_stdout)
+                                }) {
+                                    Ok(()) => {}
+                                    Err(e) => failure_reason = Some(e),
+                                }
+                            }
+                            if failure_reason.is_none() && !required_artifacts.is_empty() {
+                                if let Err(e) =
+                                    verify_required_artifacts(&attempt_dir, required_artifacts)
+                                {
+                                    failure_reason = Some(format!("{}\n{e}", res.output));
+                                }
+                            }
+                            if failure_reason.is_none() {
+                                if let Some(spec) = output {
+                                    if let Err(e) = validate_artifact_file(&attempt_dir, spec) {
+                                        failure_reason = Some(format!("{}\n{e}", res.output));
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some(err_out) = failure_reason {
+                            let _ = db.finish_workflow_step_check(
+                                &script_rec.id,
+                                "failed",
+                                res.exit_code,
+                                &err_out,
+                            );
+                            if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
+                                let updated_step = r
+                                    .steps
+                                    .iter()
+                                    .find(|s| s.id == script_rec.id)
+                                    .cloned()
+                                    .unwrap_or(script_rec);
+                                sink.on_workflow_event(WorkflowEvent::CheckCompleted {
+                                    run: r,
+                                    step: updated_step,
+                                });
+                            }
+                            let target = revise_to.as_deref().or(Some(id.as_str()));
+                            park_escalation_gate(
+                                &db,
+                                &sink,
+                                &run_id,
+                                &session_id,
+                                step_idx,
+                                &format!("{id}_escalation"),
+                                &format!("Escalation: {title} failed"),
+                                attempt,
+                                target,
+                                GateForm::Approve,
+                                None,
+                                Some(command.as_str()),
+                                res.exit_code,
+                                Some(err_out.as_str()),
+                            );
+                            return;
+                        }
+
+                        if dir_has_entries(&attempt_dir) {
+                            let _ = promote_attempt_to_latest(&run_dir, id, &attempt_dir);
+                        }
+                        let _ = db.finish_workflow_step_check(
+                            &script_rec.id,
+                            "completed",
+                            Some(0),
+                            &res.output,
+                        );
+                        if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
+                            let updated_step = r
+                                .steps
+                                .iter()
+                                .find(|s| s.id == script_rec.id)
+                                .cloned()
+                                .unwrap_or(script_rec);
+                            sink.on_workflow_event(WorkflowEvent::CheckCompleted {
+                                run: r,
+                                step: updated_step,
+                            });
+                        }
+                        step_idx += 1;
+                    }
+
+                    WorkflowStepDef::Count {
+                        id,
+                        title,
+                        source_step,
+                        file,
+                        items_field,
+                        filter,
+                        max_count,
+                        max_auto_fix_attempts,
+                        fix_step,
+                    } => {
+                        let attempt = db.count_step_attempts(&run_id, id).unwrap_or(0) + 1;
+                        let Ok(count_rec) = db.create_workflow_step_run_full(
+                            &run_id,
+                            &session_id,
+                            step_idx,
+                            id,
+                            title,
+                            "count",
+                            attempt,
+                            false,
+                            Some(fix_step.as_str()),
+                            "running",
+                            Some(&format!("{source_step}/{file}#{items_field}")),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            false,
+                        ) else {
+                            return;
+                        };
+
+                        match evaluate_count_step(
+                            &run_dir,
+                            source_step,
+                            file,
+                            items_field,
+                            filter.as_ref(),
+                        ) {
+                            Err(err) => {
+                                let _ = db.finish_workflow_step_check(
+                                    &count_rec.id,
+                                    "failed",
+                                    Some(-1),
+                                    &err,
+                                );
+                                park_escalation_gate(
+                                    &db,
+                                    &sink,
+                                    &run_id,
+                                    &session_id,
+                                    step_idx,
+                                    &format!("{id}_escalation"),
+                                    &format!("Escalation: {title} evaluation failed"),
+                                    attempt,
+                                    Some(fix_step.as_str()),
+                                    GateForm::Approve,
+                                    None,
+                                    Some(&format!("{source_step}/{file}")),
+                                    Some(-1),
+                                    Some(&err),
+                                );
+                                return;
+                            }
+                            Ok(eval) if eval.matched_count <= *max_count => {
+                                let summary = format!(
+                                    "Matched {}/{} item(s) (max allowed: {max_count}).",
+                                    eval.matched_count, eval.total_count
+                                );
+                                let _ = db.finish_workflow_step_check(
+                                    &count_rec.id,
+                                    "completed",
+                                    Some(0),
+                                    &summary,
+                                );
+                                if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
+                                    let updated_step = r
+                                        .steps
+                                        .iter()
+                                        .find(|s| s.id == count_rec.id)
+                                        .cloned()
+                                        .unwrap_or(count_rec);
+                                    sink.on_workflow_event(WorkflowEvent::CheckCompleted {
+                                        run: r,
+                                        step: updated_step,
+                                    });
+                                }
+                                step_idx += 1;
+                            }
+                            Ok(eval) => {
+                                let items_json = serde_json::to_string_pretty(&eval.matched_items)
+                                    .unwrap_or_else(|_| "[]".into());
+                                let out_text = format!(
+                                    "Matched {}/{} item(s) (max allowed: {max_count}):\n{items_json}",
+                                    eval.matched_count, eval.total_count
+                                );
+                                let _ = db.finish_workflow_step_check(
+                                    &count_rec.id,
+                                    "failed",
+                                    Some(eval.matched_count as i32),
+                                    &out_text,
+                                );
+
+                                let Ok(Some(run_after_fail)) = db.get_workflow_run(&run_id) else {
+                                    return;
+                                };
+                                let updated_step = run_after_fail
+                                    .steps
+                                    .iter()
+                                    .find(|s| s.id == count_rec.id)
+                                    .cloned()
+                                    .unwrap_or(count_rec);
+                                sink.on_workflow_event(WorkflowEvent::CheckCompleted {
+                                    run: run_after_fail.clone(),
+                                    step: updated_step,
+                                });
+
+                                let failed_since_gate = count_failed_steps_since_last_gate(
+                                    &run_after_fail,
+                                    "count",
+                                    id,
+                                );
+                                if failed_since_gate <= *max_auto_fix_attempts {
+                                    let Some(fix_idx) =
+                                        def.steps.iter().position(|s| s.id() == fix_step)
+                                    else {
+                                        return;
+                                    };
+                                    pending_feedback = StepFeedback::CountRuleFailed {
+                                        step_title: title.clone(),
+                                        matched_count: eval.matched_count,
+                                        max_count: *max_count,
+                                        items_json,
+                                    };
+                                    step_idx = fix_idx;
+                                } else {
+                                    let triage_payload = build_count_escalation_payload(
+                                        title,
+                                        eval.matched_count,
+                                        *max_count,
+                                        &eval.matched_items,
+                                    );
+                                    let payload_json = serde_json::to_string(&triage_payload).ok();
+                                    park_escalation_gate(
+                                        &db,
+                                        &sink,
+                                        &run_id,
+                                        &session_id,
+                                        step_idx,
+                                        &format!("{id}_escalation"),
+                                        &format!(
+                                            "Escalation: {title} ({} remaining)",
+                                            eval.matched_count
+                                        ),
+                                        attempt,
+                                        Some(fix_step.as_str()),
+                                        GateForm::TriageList,
+                                        payload_json.as_deref(),
+                                        Some(&format!("{source_step}/{file}")),
+                                        Some(eval.matched_count as i32),
+                                        Some(&out_text),
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Completed all steps! Clean up `on_finish` worktree BEFORE marking the run
+            // `completed` so observers polling `status == "completed"` always see final `worktree_status`.
+            if let Ok(Some(pre_complete)) = db.get_workflow_run(&run_id) {
+                cleanup_run_worktree_on_terminal_async(
+                    &db,
+                    &worktrees,
+                    &pre_complete,
+                    &def,
+                    &base_repo_root,
+                    false,
+                )
+                .await;
+            }
+            let now = now_iso();
+            let _ =
+                db.set_workflow_run_state(&run_id, "completed", def.steps.len(), None, Some(&now));
+            if let Ok(Some(completed)) = db.get_workflow_run(&run_id) {
+                sink.on_workflow_event(WorkflowEvent::RunUpdated { run: completed });
+            }
+        });
+
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn park_escalation_gate(
+    db: &CockpitDb,
+    sink: &Arc<dyn WorkflowEventSink>,
+    run_id: &str,
+    session_id: &str,
+    step_idx: usize,
+    gate_step_id: &str,
+    gate_title: &str,
+    attempt: u32,
+    revise_to: Option<&str>,
+    form: GateForm,
+    payload_json: Option<&str>,
+    check_command: Option<&str>,
+    check_exit_code: Option<i32>,
+    check_output: Option<&str>,
+) {
+    let Ok(esc_gate) = db.create_workflow_step_run_full(
+        run_id,
+        session_id,
+        step_idx,
+        gate_step_id,
+        gate_title,
+        "gate",
+        attempt,
+        true,
+        revise_to,
+        "awaiting_decision",
+        check_command,
+        check_exit_code,
+        check_output,
+        Some(form.as_str()),
+        payload_json,
+        None,
+        false,
+    ) else {
+        return;
+    };
+    let _ = db.set_workflow_run_state(run_id, "awaiting_decision", step_idx, None, None);
+    if let Ok(Some(parked)) = db.get_workflow_run(run_id) {
+        sink.on_workflow_event(WorkflowEvent::GateAwaitingDecision {
+            run: parked,
+            gate: esc_gate,
+        });
+    }
+}
+
+fn resolve_effective_run_workspace(
+    run: &WorkflowRunRecord,
+    session_meta: &SessionMeta,
+    workspace: &WorkspaceRecord,
+) -> Result<PathBuf, WorkflowError> {
+    if let Some(ref wt_path) = run.worktree_path {
+        if run.worktree_status.as_deref() == Some("cleaned") {
+            return Err(WorkflowError::InvalidState(format!(
+                "Worktree directory '{wt_path}' for run '{}' was already cleaned up.",
+                run.id
+            )));
+        }
+        let p = PathBuf::from(wt_path);
+        if !p.is_dir() {
+            return Err(WorkflowError::InvalidState(format!(
+                "Worktree directory '{wt_path}' no longer exists on disk; abort the run or recreate it."
+            )));
+        }
+        return Ok(p);
+    }
+    if let Some(ref sess_wt) = session_meta.worktree_path {
+        if session_meta.worktree_status.as_deref() == Some("cleaned") {
+            return Err(WorkflowError::InvalidState(format!(
+                "Session '{}' worktree '{}' was already cleaned up.",
+                session_meta.id, sess_wt
+            )));
+        }
+        let p = PathBuf::from(sess_wt);
+        if !p.is_dir() {
+            return Err(WorkflowError::InvalidState(format!(
+                "Session '{}' worktree '{}' no longer exists on disk.",
+                session_meta.id, sess_wt
+            )));
+        }
+        return Ok(p);
+    }
+    Ok(PathBuf::from(&workspace.root_path))
+}
+
+fn cleanup_opts_for_run(def: &WorkflowDefinition, is_aborted: bool) -> WorktreeCleanupOptions {
+    let spec = def.worktree.as_ref();
+    let force_dirty = spec.is_some_and(|s| s.force_cleanup_dirty);
+    let delete_branch = spec.is_some_and(|s| s.delete_branch_on_cleanup);
+    WorktreeCleanupOptions {
+        check_dirty: !is_aborted && !force_dirty,
+        delete_branch,
+        delete_if_unmodified: is_aborted,
+    }
+}
+
+fn persist_cleanup_outcome(db: &CockpitDb, run_id: &str, outcome: WorktreeCleanupOutcome) {
+    match outcome {
+        WorktreeCleanupOutcome::Cleaned => {
+            let cleaned_at = now_iso();
+            let _ = db.update_workflow_run_worktree_status(run_id, "cleaned", Some(&cleaned_at));
+        }
+        WorktreeCleanupOutcome::RetainedDirty => {
+            let _ = db.update_workflow_run_worktree_status(run_id, "retained_dirty", None);
+        }
+        WorktreeCleanupOutcome::Failed(_) => {
+            let _ = db.update_workflow_run_worktree_status(run_id, "cleanup_failed", None);
+        }
+    }
+}
+
+fn cleanup_run_worktree_on_terminal_sync(
+    db: &CockpitDb,
+    worktrees: &WorktreeManager,
+    run: &WorkflowRunRecord,
+    def: &WorkflowDefinition,
+    base_repo_root: &Path,
+    is_aborted: bool,
+) {
+    let Some(ref wt_path) = run.worktree_path else {
+        return;
+    };
+    if run.worktree_cleanup.as_deref() != Some("on_finish")
+        || run.worktree_status.as_deref() == Some("cleaned")
+    {
+        return;
+    }
+    let opts = cleanup_opts_for_run(def, is_aborted);
+    let outcome = worktrees.cleanup_worktree_sync(
+        base_repo_root,
+        Path::new(wt_path),
+        run.worktree_branch.as_deref(),
+        run.worktree_base_ref.as_deref(),
+        opts,
+    );
+    persist_cleanup_outcome(db, &run.id, outcome);
+}
+
+async fn cleanup_run_worktree_on_terminal_async(
+    db: &CockpitDb,
+    worktrees: &WorktreeManager,
+    run: &WorkflowRunRecord,
+    def: &WorkflowDefinition,
+    base_repo_root: &Path,
+    is_aborted: bool,
+) {
+    let Some(ref wt_path) = run.worktree_path else {
+        return;
+    };
+    if run.worktree_cleanup.as_deref() != Some("on_finish")
+        || run.worktree_status.as_deref() == Some("cleaned")
+    {
+        return;
+    }
+    let opts = cleanup_opts_for_run(def, is_aborted);
+    let outcome = worktrees
+        .cleanup_worktree(
+            base_repo_root.to_path_buf(),
+            PathBuf::from(wt_path),
+            run.worktree_branch.clone(),
+            run.worktree_base_ref.clone(),
+            opts,
+        )
+        .await;
+    persist_cleanup_outcome(db, &run.id, outcome);
+}
+
+fn build_run_base_env(
+    config: &Config,
+    workspace: &WorkspaceRecord,
+    home_dir: &Path,
+    data_dir: &Path,
+    effective_root: &Path,
+    run: &WorkflowRunRecord,
+    session_meta: Option<&SessionMeta>,
+) -> BTreeMap<String, String> {
+    let mut env = resolve_workspace_env(config, workspace, home_dir, data_dir, effective_root);
+    env.insert("COCKPIT_BASE_REPO_ROOT".into(), workspace.root_path.clone());
+    let (wt_path, wt_branch, wt_base) = if let Some(ref p) = run.worktree_path {
+        (
+            Some(p.as_str()),
+            run.worktree_branch.as_deref(),
+            run.worktree_base_ref.as_deref(),
+        )
+    } else if let Some(s) = session_meta {
+        (
+            s.worktree_path.as_deref(),
+            s.worktree_branch.as_deref(),
+            s.worktree_base_ref.as_deref(),
+        )
+    } else {
+        (None, None, None)
+    };
+    if let Some(p) = wt_path {
+        env.insert("COCKPIT_WORKTREE_PATH".into(), p.to_string());
+    }
+    if let Some(b) = wt_branch {
+        env.insert("COCKPIT_WORKTREE_BRANCH".into(), b.to_string());
+    }
+    if let Some(base) = wt_base {
+        env.insert("COCKPIT_WORKTREE_BASE_REF".into(), base.to_string());
+    }
+    env
+}
+
+fn build_step_env(
+    base_env: &BTreeMap<String, String>,
+    run_id: &str,
+    step_id: &str,
+    attempt: u32,
+    run_dir: &Path,
+    attempt_dir: &Path,
+    workspace_root: &Path,
+) -> BTreeMap<String, String> {
+    let mut env = base_env.clone();
+    env.insert("COCKPIT_RUN_ID".into(), run_id.to_string());
+    env.insert("COCKPIT_STEP_ID".into(), step_id.to_string());
+    env.insert("COCKPIT_ATTEMPT".into(), attempt.to_string());
+    env.insert("COCKPIT_RUN_DIR".into(), run_dir.display().to_string());
+    env.insert("COCKPIT_OUT".into(), attempt_dir.display().to_string());
+    env.insert(
+        "COCKPIT_WORKSPACE_ROOT".into(),
+        workspace_root.display().to_string(),
+    );
+    let trigger_json = run_dir.join("trigger.json");
+    if trigger_json.is_file() {
+        env.insert(
+            "COCKPIT_TRIGGER_JSON".into(),
+            trigger_json.display().to_string(),
+        );
+    }
+    env
+}
+
+fn dir_has_entries(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .ok()
+        .and_then(|mut it| it.next())
+        .is_some()
+}
+
+pub(crate) fn count_failed_steps_since_last_gate(
+    run: &WorkflowRunRecord,
+    step_kind: &str,
+    step_id: &str,
+) -> u32 {
+    let mut count = 0u32;
+    for s in run.steps.iter().rev() {
+        if s.step_kind == "gate" && s.status == "completed" {
+            break;
+        }
+        if s.step_kind == step_kind && s.step_id == step_id && s.status == "failed" {
+            count += 1;
+        }
+    }
+    count
+}

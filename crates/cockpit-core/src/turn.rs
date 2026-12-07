@@ -11,7 +11,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fmt,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -57,6 +57,10 @@ pub struct TurnInput {
     /// Optional step-local provider session ID used when `resume_binding == false`
     /// (e.g. revising a `ReadOnly` plan step without touching `session_bindings`).
     pub explicit_provider_session_id: Option<String>,
+    /// Optional working directory override (e.g. a per-run git worktree path).
+    pub workspace_root_override: Option<PathBuf>,
+    /// Resolved environment variables to forward into CLI adapters / subprocesses.
+    pub env: BTreeMap<String, String>,
 }
 
 impl TurnInput {
@@ -83,6 +87,8 @@ impl TurnInput {
             context_delta: None,
             resume_binding: true,
             explicit_provider_session_id: None,
+            workspace_root_override: None,
+            env: BTreeMap::new(),
         }
     }
 }
@@ -232,7 +238,25 @@ impl TurnExecutor {
             .map_err(|e| TurnStartError::Storage(e.to_string()))?
             .ok_or_else(|| TurnStartError::SessionNotFound(input.session_id.clone()))?;
 
-        let workspace_root: Option<PathBuf> = if let Some(ref ws_id) = session.workspace_id {
+        let workspace_root: Option<PathBuf> = if let Some(ref ovr) = input.workspace_root_override {
+            Some(ovr.clone())
+        } else if let Some(ref wt_path) = session.worktree_path {
+            let status = session.worktree_status.as_deref().unwrap_or("active");
+            if status == "cleaned" {
+                return Err(TurnStartError::Storage(format!(
+                    "Session '{}' worktree '{}' was already cleaned up.",
+                    session.id, wt_path
+                )));
+            }
+            let wt = PathBuf::from(wt_path);
+            if !wt.is_dir() {
+                return Err(TurnStartError::Storage(format!(
+                    "Session '{}' worktree '{}' no longer exists on disk.",
+                    session.id, wt_path
+                )));
+            }
+            Some(wt)
+        } else if let Some(ref ws_id) = session.workspace_id {
             self.db
                 .get_workspace(ws_id)
                 .map_err(|e| TurnStartError::Storage(e.to_string()))?
@@ -380,6 +404,7 @@ impl TurnExecutor {
                 Vec::new()
             },
             reasoning_effort: input.reasoning_effort.clone(),
+            env: input.env.clone(),
         };
 
         let usage_source = match backend.capabilities().usage_granularity {

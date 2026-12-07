@@ -1,6 +1,9 @@
 use crate::{
     auth::{require_bearer_auth, AuthToken},
-    webhooks::{open_gate_envelope_from_run, DaemonBroadcastEvent, OpenGateEnvelope},
+    webhooks::{
+        open_gate_envelope_from_record, open_gate_envelope_from_run, DaemonBroadcastEvent,
+        OpenGateEnvelope,
+    },
     DaemonState,
 };
 use axum::{
@@ -16,10 +19,16 @@ use axum::{
     Json, Router,
 };
 use cockpit_core::{
-    config::ProviderConfig,
-    store::{MessageRecord, SessionRecord, UsageEventRecord, WorkflowRunRecord, WorkspaceRecord},
-    Attachment, BackendCapabilities, BackendHealth, BackendRegistry, GateDecision, Mode, ModelSpec,
-    ProviderQuota, SkillSummary, StartWorkflowRequest, TurnInput, WorkflowError, WorkflowSummary,
+    config::{resolve_workspace_env, validate_env_map, ProviderConfig},
+    store::{
+        new_id, now_iso, MessageRecord, SessionRecord, UsageEventRecord, WorkflowRunRecord,
+        WorkspaceRecord,
+    },
+    workflow::artifacts::{resolve_run_artifact_path, run_dir_for, validate_safe_rel_path},
+    Attachment, BackendCapabilities, BackendHealth, BackendRegistry, GateAnswer, Mode, ModelSpec,
+    ProviderQuota, SessionWorktreeRequest, SkillSummary, StartWorkflowRequest, TurnInput,
+    WorkflowError, WorkflowSummary, WorktreeCleanupOptions, WorktreeCleanupOutcome,
+    WorktreeManager, WorktreeOrphanRecord, WorktreeRunOverride, WorktreeStatusView,
 };
 use futures_util::{
     future::join_all,
@@ -27,7 +36,13 @@ use futures_util::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{collections::HashMap, convert::Infallible, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    convert::Infallible,
+    path::{Path as StdPath, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::sync::broadcast::error::RecvError;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
@@ -81,6 +96,49 @@ struct UpsertWorkspaceBody {
     root_path: String,
     default_provider: Option<String>,
     default_model: Option<String>,
+    #[serde(default)]
+    env: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct PatchWorkspaceBody {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    default_provider: Option<Option<String>>,
+    #[serde(default)]
+    default_model: Option<Option<String>>,
+    #[serde(default)]
+    env: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct WorktreeCleanupBody {
+    #[serde(default)]
+    force: bool,
+    #[serde(default)]
+    delete_branch: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct DeleteSessionQuery {
+    #[serde(default = "default_true")]
+    cleanup_worktree: bool,
+    #[serde(default)]
+    force: bool,
+    #[serde(default)]
+    delete_branch: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct WorktreeListResponse {
+    sessions: Vec<WorktreeStatusView>,
+    runs: Vec<WorktreeStatusView>,
+    orphans: Vec<WorktreeOrphanRecord>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -119,20 +177,27 @@ struct StartRunBody {
     check_commands: HashMap<String, String>,
     #[serde(default)]
     skip_checks: Vec<String>,
+    #[serde(default)]
+    worktree: Option<WorktreeRunOverride>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 struct GateDecisionBody {
     gate_revision: Option<i64>,
-    action: String,
-    #[serde(default)]
-    note: Option<String>,
+    #[serde(flatten)]
+    answer: GateAnswer,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 struct AbortRunBody {
     #[serde(default)]
     note: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct ResumeRunBody {
+    #[serde(default)]
+    confirm_unknown: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -142,6 +207,8 @@ struct CreateSessionBody {
     title: String,
     active_provider: Option<String>,
     active_model: Option<String>,
+    #[serde(default)]
+    worktree: Option<SessionWorktreeRequest>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -194,7 +261,30 @@ fn error_response(status: StatusCode, code: &str, message: impl Into<String>) ->
         .into_response()
 }
 
-fn map_workflow_error(err: WorkflowError) -> Response {
+fn to_run_detail(state: &DaemonState, run: WorkflowRunRecord) -> WorkflowRunDetail {
+    let open_gate = if run.status == "awaiting_decision" {
+        run.steps
+            .iter()
+            .rev()
+            .find(|s| s.step_kind == "gate" && s.status == "awaiting_decision")
+            .map(|gate| {
+                let ws_name = state
+                    .db
+                    .get_workspace(&run.workspace_id)
+                    .ok()
+                    .flatten()
+                    .map(|w| w.name)
+                    .unwrap_or_else(|| run.workspace_id.clone());
+                open_gate_envelope_from_run(&run, gate, ws_name)
+            })
+    } else {
+        None
+    };
+
+    WorkflowRunDetail { run, open_gate }
+}
+
+fn map_workflow_error(state: &DaemonState, err: WorkflowError) -> Response {
     match err {
         WorkflowError::NotFound(m) | WorkflowError::SessionNotFound(m) => {
             error_response(StatusCode::NOT_FOUND, "not_found", m)
@@ -215,7 +305,21 @@ fn map_workflow_error(err: WorkflowError) -> Response {
                     "code": "gate_conflict",
                     "message": message,
                 },
-                "run": current_run,
+                "run": to_run_detail(state, *current_run),
+            })),
+        )
+            .into_response(),
+        WorkflowError::UnknownRequiresConfirmation {
+            message,
+            current_run,
+        } => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": {
+                    "code": "unknown_step_requires_confirmation",
+                    "message": message,
+                },
+                "run": to_run_detail(state, *current_run),
             })),
         )
             .into_response(),
@@ -276,20 +380,38 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             "/api/workspaces",
             get(list_workspaces).post(upsert_workspace),
         )
+        .route("/api/workspaces/{id}", patch(patch_workspace))
         .route("/api/workflows", get(list_workflows))
         .route("/api/skills", get(list_skills))
         .route("/api/runs", get(list_runs).post(start_run))
         .route("/api/runs/{id}", get(get_run))
+        .route(
+            "/api/runs/{id}/artifacts/{*rel_path}",
+            get(get_run_artifact),
+        )
+        .route(
+            "/api/runs/{id}/worktree/cleanup",
+            post(cleanup_run_worktree),
+        )
         .route("/api/runs/{id}/gates/{gate_id}", post(decide_gate))
         .route("/api/runs/{id}/abort", post(abort_run))
         .route("/api/runs/{id}/resume", post(resume_run))
         .route("/api/gates", get(list_gates))
+        .route("/api/triggers", get(list_triggers))
+        .route("/api/triggers/{trigger_id}/tick", post(tick_trigger))
+        .route("/api/worktrees", get(list_worktrees))
+        .route("/api/worktrees/prune", post(prune_worktrees))
         // Workbench parity
         .route("/api/bootstrap", get(get_bootstrap))
         .route("/api/sessions", post(create_session))
         .route(
             "/api/sessions/{id}",
             patch(patch_session).delete(delete_session),
+        )
+        .route("/api/sessions/{id}/worktree", post(attach_session_worktree))
+        .route(
+            "/api/sessions/{id}/worktree/cleanup",
+            post(cleanup_session_worktree),
         )
         .route("/api/sessions/{id}/turns", post(send_turn))
         .route("/api/sessions/{id}/cancel", post(cancel_turn))
@@ -335,6 +457,10 @@ async fn get_capabilities() -> impl IntoResponse {
             "can_answer_gate": true,
             "streaming_sse": true,
             "webhooks": true,
+            "typed_gates": true,
+            "triggers": true,
+            "worktrees": true,
+            "workspace_env": true,
         }
     }))
 }
@@ -354,13 +480,60 @@ async fn upsert_workspace(
     State(state): State<Arc<DaemonState>>,
     Json(body): Json<UpsertWorkspaceBody>,
 ) -> Response {
-    match state.db.upsert_workspace(
+    if let Some(ref env) = body.env {
+        if let Err(msg) = validate_env_map(env) {
+            return error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_workspace_env",
+                msg,
+            );
+        }
+    }
+    match state.db.upsert_workspace_with_env(
         &body.name,
         &body.root_path,
         body.default_provider.as_deref(),
         body.default_model.as_deref(),
+        body.env.as_ref(),
     ) {
         Ok(ws) => (StatusCode::OK, Json(ws)).into_response(),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_error",
+            e.to_string(),
+        ),
+    }
+}
+
+async fn patch_workspace(
+    State(state): State<Arc<DaemonState>>,
+    Path(workspace_id): Path<String>,
+    Json(body): Json<PatchWorkspaceBody>,
+) -> Response {
+    if let Some(ref env) = body.env {
+        if let Err(msg) = validate_env_map(env) {
+            return error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_workspace_env",
+                msg,
+            );
+        }
+    }
+    let default_provider = body.default_provider.as_ref().map(|opt| opt.as_deref());
+    let default_model = body.default_model.as_ref().map(|opt| opt.as_deref());
+    match state.db.update_workspace(
+        &workspace_id,
+        body.name.as_deref(),
+        default_provider,
+        default_model,
+        body.env.as_ref(),
+    ) {
+        Ok(Some(ws)) => (StatusCode::OK, Json(ws)).into_response(),
+        Ok(None) => error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("Workspace '{workspace_id}' not found."),
+        ),
         Err(e) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "storage_error",
@@ -450,18 +623,32 @@ async fn start_run(
         reasoning_effort: body.reasoning_effort,
         check_commands: body.check_commands,
         skip_checks: body.skip_checks,
+        worktree: body.worktree,
+        ..Default::default()
     };
 
-    match state.workflows.start_run_idempotent(req) {
+    let workflows = state.workflows.clone();
+    let res = match tokio::task::spawn_blocking(move || workflows.start_run_idempotent(req)).await {
+        Ok(r) => r,
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                format!("Workflow start task panicked: {e}"),
+            )
+        }
+    };
+
+    match res {
         Ok(res) => {
             let status = if res.replayed {
                 StatusCode::OK
             } else {
                 StatusCode::CREATED
             };
-            (status, Json(res.run)).into_response()
+            (status, Json(to_run_detail(&state, res.run))).into_response()
         }
-        Err(err) => map_workflow_error(err),
+        Err(err) => map_workflow_error(&state, err),
     }
 }
 
@@ -484,26 +671,86 @@ async fn get_run(State(state): State<Arc<DaemonState>>, Path(id): Path<String>) 
         }
     };
 
-    let open_gate = if run.status == "awaiting_decision" {
-        run.steps
-            .iter()
-            .rev()
-            .find(|s| s.step_kind == "gate" && s.status == "awaiting_decision")
-            .map(|gate| {
-                let ws_name = state
-                    .db
-                    .get_workspace(&run.workspace_id)
-                    .ok()
-                    .flatten()
-                    .map(|w| w.name)
-                    .unwrap_or_else(|| run.workspace_id.clone());
-                open_gate_envelope_from_run(&run, gate, ws_name)
-            })
-    } else {
-        None
+    Json(to_run_detail(&state, run)).into_response()
+}
+
+async fn get_run_artifact(
+    State(state): State<Arc<DaemonState>>,
+    Path((run_id, rel_path)): Path<(String, String)>,
+) -> Response {
+    let clean_rel = rel_path.trim_start_matches('/');
+    if let Err(msg) = validate_safe_rel_path(clean_rel) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_artifact_path", msg);
+    }
+
+    let run = match state.db.get_workflow_run(&run_id) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Workflow run '{run_id}' not found."),
+            )
+        }
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
     };
 
-    Json(WorkflowRunDetail { run, open_gate }).into_response()
+    let run_dir = run
+        .run_dir
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| run_dir_for(state.workflows.data_dir(), &run_id));
+
+    let resolved = match resolve_run_artifact_path(&run_dir, clean_rel) {
+        Ok(p) => p,
+        Err(msg) if msg.contains("outside") => {
+            return error_response(StatusCode::FORBIDDEN, "artifact_path_forbidden", msg);
+        }
+        Err(msg) => {
+            return error_response(StatusCode::NOT_FOUND, "artifact_not_found", msg);
+        }
+    };
+
+    let bytes = match tokio::fs::read(&resolved).await {
+        Ok(b) => b,
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "artifact_read_error",
+                format!("Failed to read artifact '{clean_rel}': {e}"),
+            );
+        }
+    };
+
+    let content_type = match resolved
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("json") => "application/json",
+        Some("md") | Some("markdown") => "text/markdown; charset=utf-8",
+        Some("txt") | Some("log") => "text/plain; charset=utf-8",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("pdf") => "application/pdf",
+        _ => "application/octet-stream",
+    };
+
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, content_type)],
+        bytes,
+    )
+        .into_response()
 }
 
 async fn list_gates(
@@ -544,27 +791,7 @@ async fn list_gates(
                 continue;
             }
         }
-        envelopes.push(OpenGateEnvelope {
-            gate_id: rec.gate_id.clone(),
-            gate_revision: rec.gate_revision,
-            run_id: rec.run_id.clone(),
-            workflow: crate::webhooks::GateWorkflowRef {
-                id: rec.workflow_id,
-                title: rec.workflow_title,
-            },
-            workspace: crate::webhooks::GateWorkspaceRef {
-                id: rec.workspace_id,
-                name: rec.workspace_name,
-            },
-            form: "approve".into(),
-            title: rec.step_title.clone(),
-            summary: rec.check_output.unwrap_or(rec.step_title),
-            is_escalation: rec.is_escalation,
-            answer: crate::webhooks::GateAnswerTarget {
-                method: "POST".into(),
-                path: format!("/api/runs/{}/gates/{}", rec.run_id, rec.gate_id),
-            },
-        });
+        envelopes.push(open_gate_envelope_from_record(&rec));
     }
 
     Json(envelopes).into_response()
@@ -583,29 +810,12 @@ async fn decide_gate(
         );
     };
 
-    let decision = match body.action.trim().to_ascii_lowercase().as_str() {
-        "approve" => GateDecision::Approve { note: body.note },
-        "revise" => GateDecision::Revise {
-            note: body.note.unwrap_or_default(),
-        },
-        "abort" => GateDecision::Abort { note: body.note },
-        other => {
-            return error_response(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "invalid_gate_answer",
-                format!(
-                    "Unsupported gate action '{other}'; expected 'approve', 'revise', or 'abort'."
-                ),
-            );
-        }
-    };
-
     match state
         .workflows
-        .decide_gate_checked(&run_id, &gate_id, expected_revision, decision)
+        .decide_gate_with_answer(&run_id, &gate_id, expected_revision, body.answer)
     {
-        Ok(run) => (StatusCode::OK, Json(run)).into_response(),
-        Err(err) => map_workflow_error(err),
+        Ok(run) => (StatusCode::OK, Json(to_run_detail(&state, run))).into_response(),
+        Err(err) => map_workflow_error(&state, err),
     }
 }
 
@@ -630,15 +840,48 @@ async fn abort_run(
     };
 
     match state.workflows.abort_run(&run_id, note.as_deref()) {
-        Ok(run) => (StatusCode::OK, Json(run)).into_response(),
-        Err(err) => map_workflow_error(err),
+        Ok(run) => (StatusCode::OK, Json(to_run_detail(&state, run))).into_response(),
+        Err(err) => map_workflow_error(&state, err),
     }
 }
 
-async fn resume_run(State(state): State<Arc<DaemonState>>, Path(run_id): Path<String>) -> Response {
-    match state.workflows.resume_interrupted_run(&run_id) {
-        Ok(run) => (StatusCode::OK, Json(run)).into_response(),
-        Err(err) => map_workflow_error(err),
+async fn resume_run(
+    State(state): State<Arc<DaemonState>>,
+    Path(run_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let confirm_unknown = if body.is_empty() {
+        false
+    } else {
+        match serde_json::from_slice::<ResumeRunBody>(&body) {
+            Ok(parsed) => parsed.confirm_unknown,
+            Err(e) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_json",
+                    format!("Invalid resume payload: {e}"),
+                )
+            }
+        }
+    };
+
+    match state.workflows.resume_run(&run_id, confirm_unknown) {
+        Ok(run) => (StatusCode::OK, Json(to_run_detail(&state, run))).into_response(),
+        Err(err) => map_workflow_error(&state, err),
+    }
+}
+
+async fn list_triggers(State(state): State<Arc<DaemonState>>) -> impl IntoResponse {
+    Json(state.workflows.list_trigger_summaries())
+}
+
+async fn tick_trigger(
+    State(state): State<Arc<DaemonState>>,
+    Path(trigger_id): Path<String>,
+) -> Response {
+    match state.workflows.tick_trigger(&trigger_id).await {
+        Ok(outcome) => (StatusCode::OK, Json(outcome)).into_response(),
+        Err(err) => map_workflow_error(&state, err),
     }
 }
 
@@ -781,14 +1024,362 @@ async fn create_session(
     State(state): State<Arc<DaemonState>>,
     Json(body): Json<CreateSessionBody>,
 ) -> Response {
-    match state.db.create_session(
-        body.workspace_id.as_deref(),
+    let wants_worktree = body.worktree.as_ref().is_some_and(|w| w.enabled);
+    if !wants_worktree {
+        return match state.db.create_session(
+            body.workspace_id.as_deref(),
+            body.mode,
+            &body.title,
+            body.active_provider.as_deref(),
+            body.active_model.as_deref(),
+        ) {
+            Ok(session) => (StatusCode::CREATED, Json(session)).into_response(),
+            Err(e) => error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            ),
+        };
+    }
+
+    if body.mode != Mode::Work {
+        return error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "work_mode_required",
+            "Session worktrees are only supported in Work mode.",
+        );
+    }
+    let Some(ws_id) = body
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "workspace_required",
+            "Session worktrees require a workspace_id.",
+        );
+    };
+    let ws = match state.db.get_workspace(ws_id) {
+        Ok(Some(w)) => w,
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Workspace '{ws_id}' not found."),
+            )
+        }
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
+    };
+
+    let wt_req = body.worktree.unwrap_or_default();
+    let session_id = new_id();
+    let (wt_root, branch_prefix) = {
+        let cfg = state.config.read().unwrap();
+        (
+            cfg.worktrees
+                .resolve_root_dir(&state.data_dir, &state.home_dir),
+            cfg.worktrees.branch_prefix.clone(),
+        )
+    };
+    let target_path = match WorktreeManager::session_worktree_path(&wt_root, &ws.id, &session_id) {
+        Ok(p) => p,
+        Err(e) => {
+            return error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_worktree",
+                e.to_string(),
+            )
+        }
+    };
+    let base_ref = wt_req
+        .base_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("HEAD")
+        .to_string();
+    let branch = if wt_req.detached {
+        None
+    } else {
+        Some(
+            wt_req
+                .branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| {
+                    WorktreeManager::default_session_branch(&branch_prefix, &session_id)
+                }),
+        )
+    };
+
+    let repo_root = PathBuf::from(&ws.root_path);
+    let prov = match state
+        .worktrees
+        .create_worktree(
+            repo_root.clone(),
+            wt_root,
+            target_path,
+            base_ref.clone(),
+            branch,
+            wt_req.detached,
+            wt_req.fetch_before_create,
+        )
+        .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            return error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "worktree_create_failed",
+                e.to_string(),
+            )
+        }
+    };
+
+    let mut session = match state.db.create_session_with_id(
+        Some(&session_id),
+        Some(&ws.id),
         body.mode,
         &body.title,
         body.active_provider.as_deref(),
         body.active_model.as_deref(),
     ) {
-        Ok(session) => (StatusCode::CREATED, Json(session)).into_response(),
+        Ok(s) => s,
+        Err(e) => {
+            let _ = state
+                .worktrees
+                .cleanup_worktree(
+                    repo_root,
+                    prov.path,
+                    prov.branch,
+                    Some(base_ref),
+                    WorktreeCleanupOptions {
+                        check_dirty: false,
+                        delete_branch: true,
+                        delete_if_unmodified: true,
+                    },
+                )
+                .await;
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            );
+        }
+    };
+
+    let wt_path_str = prov.path.display().to_string();
+    if let Err(e) = state.db.set_session_worktree(
+        &session.id,
+        &wt_path_str,
+        prov.branch.as_deref(),
+        &base_ref,
+        "active",
+    ) {
+        let _ = state.db.delete_session(&session.id);
+        let _ = state
+            .worktrees
+            .cleanup_worktree(
+                repo_root,
+                prov.path,
+                prov.branch,
+                Some(base_ref),
+                WorktreeCleanupOptions {
+                    check_dirty: false,
+                    delete_branch: true,
+                    delete_if_unmodified: true,
+                },
+            )
+            .await;
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_error",
+            e.to_string(),
+        );
+    }
+
+    session.worktree_path = Some(wt_path_str);
+    session.worktree_branch = prov.branch;
+    session.worktree_base_ref = Some(base_ref);
+    session.worktree_status = Some("active".into());
+    (StatusCode::CREATED, Json(session)).into_response()
+}
+
+async fn attach_session_worktree(
+    State(state): State<Arc<DaemonState>>,
+    Path(session_id): Path<String>,
+    body: Option<Json<SessionWorktreeRequest>>,
+) -> Response {
+    let wt_req = body.map(|b| b.0).unwrap_or(SessionWorktreeRequest {
+        enabled: true,
+        ..Default::default()
+    });
+    let session = match state.db.get_session_meta(&session_id) {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Session '{session_id}' not found."),
+            )
+        }
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
+    };
+
+    if session.mode != "work" {
+        return error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "work_mode_required",
+            "Session worktrees are only supported in Work mode.",
+        );
+    }
+    if session.worktree_path.is_some() && session.worktree_status.as_deref() != Some("cleaned") {
+        return error_response(
+            StatusCode::CONFLICT,
+            "worktree_already_active",
+            format!("Session '{session_id}' already has an active worktree."),
+        );
+    }
+    if session.message_count > 0
+        || state.turns.active_turn_id(&session_id).is_some()
+        || state
+            .db
+            .has_blocking_workflow_run(&session_id)
+            .unwrap_or(false)
+    {
+        return error_response(
+            StatusCode::CONFLICT,
+            "session_not_idle_empty",
+            "A worktree can only be attached to an idle Work session before its first turn.",
+        );
+    }
+    let Some(ws_id) = session.workspace_id.as_deref() else {
+        return error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "workspace_required",
+            "Attach a workspace before enabling a worktree on this session.",
+        );
+    };
+    let ws = match state.db.get_workspace(ws_id) {
+        Ok(Some(w)) => w,
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Workspace '{ws_id}' not found."),
+            )
+        }
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
+    };
+
+    let (wt_root, branch_prefix) = {
+        let cfg = state.config.read().unwrap();
+        (
+            cfg.worktrees
+                .resolve_root_dir(&state.data_dir, &state.home_dir),
+            cfg.worktrees.branch_prefix.clone(),
+        )
+    };
+    let target_path = match WorktreeManager::session_worktree_path(&wt_root, &ws.id, &session_id) {
+        Ok(p) => p,
+        Err(e) => {
+            return error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_worktree",
+                e.to_string(),
+            )
+        }
+    };
+    let base_ref = wt_req
+        .base_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("HEAD")
+        .to_string();
+    let branch = if wt_req.detached {
+        None
+    } else {
+        Some(
+            wt_req
+                .branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| {
+                    WorktreeManager::default_session_branch(&branch_prefix, &session_id)
+                }),
+        )
+    };
+
+    let prov = match state
+        .worktrees
+        .create_worktree(
+            PathBuf::from(&ws.root_path),
+            wt_root,
+            target_path,
+            base_ref.clone(),
+            branch,
+            wt_req.detached,
+            wt_req.fetch_before_create,
+        )
+        .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            return error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "worktree_create_failed",
+                e.to_string(),
+            )
+        }
+    };
+
+    let wt_path_str = prov.path.display().to_string();
+    if let Err(e) = state.db.set_session_worktree(
+        &session_id,
+        &wt_path_str,
+        prov.branch.as_deref(),
+        &base_ref,
+        "active",
+    ) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_error",
+            e.to_string(),
+        );
+    }
+
+    match state.db.get_session(&session_id) {
+        Ok(Some(updated)) => (StatusCode::OK, Json(updated)).into_response(),
+        Ok(None) => error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("Session '{session_id}' not found."),
+        ),
         Err(e) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "storage_error",
@@ -797,11 +1388,132 @@ async fn create_session(
     }
 }
 
+async fn cleanup_session_worktree(
+    State(state): State<Arc<DaemonState>>,
+    Path(session_id): Path<String>,
+    body: Option<Json<WorktreeCleanupBody>>,
+) -> Response {
+    let opts_body = body.map(|b| b.0).unwrap_or_default();
+    let session = match state.db.get_session_meta(&session_id) {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Session '{session_id}' not found."),
+            )
+        }
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
+    };
+
+    let Some(wt_path) = session.worktree_path.as_deref() else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "worktree_not_found",
+            format!("Session '{session_id}' does not have a worktree."),
+        );
+    };
+
+    if state.turns.active_turn_id(&session_id).is_some()
+        || state
+            .db
+            .has_blocking_workflow_run(&session_id)
+            .unwrap_or(false)
+    {
+        return error_response(
+            StatusCode::CONFLICT,
+            "session_busy",
+            "Cannot clean up worktree while a turn or workflow run is active on this session.",
+        );
+    }
+
+    let ws_root = session
+        .workspace_id
+        .as_deref()
+        .and_then(|wid| state.db.get_workspace(wid).ok().flatten())
+        .map(|w| PathBuf::from(w.root_path))
+        .unwrap_or_else(|| PathBuf::from(wt_path));
+
+    let outcome = state
+        .worktrees
+        .cleanup_worktree(
+            ws_root,
+            PathBuf::from(wt_path),
+            session.worktree_branch.clone(),
+            session.worktree_base_ref.clone(),
+            WorktreeCleanupOptions {
+                check_dirty: !opts_body.force,
+                delete_branch: opts_body.delete_branch,
+                delete_if_unmodified: false,
+            },
+        )
+        .await;
+
+    match outcome {
+        WorktreeCleanupOutcome::Cleaned => {
+            let cleaned_at = now_iso();
+            let _ =
+                state
+                    .db
+                    .update_session_worktree_status(&session_id, "cleaned", Some(&cleaned_at));
+            match state.db.get_session(&session_id) {
+                Ok(Some(updated)) => (StatusCode::OK, Json(updated)).into_response(),
+                _ => StatusCode::NO_CONTENT.into_response(),
+            }
+        }
+        WorktreeCleanupOutcome::RetainedDirty => {
+            let _ = state
+                .db
+                .update_session_worktree_status(&session_id, "retained_dirty", None);
+            error_response(
+                StatusCode::CONFLICT,
+                "worktree_dirty",
+                "Session worktree has uncommitted changes. Re-run with force=true to remove it anyway.",
+            )
+        }
+        WorktreeCleanupOutcome::Failed(err) => {
+            let _ = state
+                .db
+                .update_session_worktree_status(&session_id, "cleanup_failed", None);
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "worktree_cleanup_failed",
+                err,
+            )
+        }
+    }
+}
+
 async fn patch_session(
     State(state): State<Arc<DaemonState>>,
     Path(session_id): Path<String>,
     Json(body): Json<PatchSessionBody>,
 ) -> Response {
+    if body.mode.is_some() || body.workspace_id.is_some() {
+        if let Ok(Some(meta)) = state.db.get_session_meta(&session_id) {
+            let has_active_wt =
+                meta.worktree_path.is_some() && meta.worktree_status.as_deref() != Some("cleaned");
+            if has_active_wt {
+                let switching_to_chat = body.mode == Some(Mode::Chat);
+                let changing_ws = body.workspace_id.is_some()
+                    && body.workspace_id.as_deref() != meta.workspace_id.as_deref();
+                if switching_to_chat || changing_ws {
+                    return error_response(
+                        StatusCode::CONFLICT,
+                        "worktree_active",
+                        "Cannot switch mode to Chat or change workspace while a session worktree is active.",
+                    );
+                }
+            }
+        }
+    }
+
     if let Some(title) = body.title {
         if let Err(e) = state.db.rename_session(&session_id, &title) {
             return error_response(
@@ -842,7 +1554,68 @@ async fn patch_session(
 async fn delete_session(
     State(state): State<Arc<DaemonState>>,
     Path(session_id): Path<String>,
+    Query(query): Query<DeleteSessionQuery>,
 ) -> Response {
+    let maybe_meta = match state.db.get_session_meta(&session_id) {
+        Ok(m) => m,
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
+    };
+
+    if query.cleanup_worktree {
+        if let Some(ref meta) = maybe_meta {
+            if let Some(ref wt_path) = meta.worktree_path {
+                if meta.worktree_status.as_deref() != Some("cleaned")
+                    && StdPath::new(wt_path).is_dir()
+                {
+                    if !query.force
+                        && cockpit_core::is_worktree_dirty(StdPath::new(wt_path)).unwrap_or(false)
+                    {
+                        return error_response(
+                            StatusCode::CONFLICT,
+                            "worktree_dirty",
+                            "Session worktree has uncommitted changes. Pass force=true to delete anyway or cleanup_worktree=false to keep the worktree on disk.",
+                        );
+                    }
+                    state.workflows.stop_session_for_delete(&session_id).await;
+                    state.turns.cancel_session(&session_id);
+                    let ws_root = meta
+                        .workspace_id
+                        .as_deref()
+                        .and_then(|wid| state.db.get_workspace(wid).ok().flatten())
+                        .map(|w| PathBuf::from(w.root_path))
+                        .unwrap_or_else(|| PathBuf::from(wt_path));
+                    let outcome = state
+                        .worktrees
+                        .cleanup_worktree(
+                            ws_root,
+                            PathBuf::from(wt_path),
+                            meta.worktree_branch.clone(),
+                            meta.worktree_base_ref.clone(),
+                            WorktreeCleanupOptions {
+                                check_dirty: !query.force,
+                                delete_branch: query.delete_branch,
+                                delete_if_unmodified: true,
+                            },
+                        )
+                        .await;
+                    if let WorktreeCleanupOutcome::RetainedDirty = outcome {
+                        return error_response(
+                            StatusCode::CONFLICT,
+                            "worktree_dirty",
+                            "Session worktree has uncommitted changes. Pass force=true to delete anyway or cleanup_worktree=false to keep the worktree on disk.",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     state.workflows.stop_session_for_delete(&session_id).await;
     state.turns.cancel_session(&session_id);
     match state.db.delete_session(&session_id) {
@@ -930,7 +1703,7 @@ async fn send_turn(
     };
 
     let mut input = TurnInput::new(
-        session_id,
+        session_id.clone(),
         body.provider_id,
         transport_kind,
         body.model_id,
@@ -939,6 +1712,45 @@ async fn send_turn(
     );
     input.reasoning_effort = body.reasoning_effort;
     input.attachments = body.attachments.unwrap_or_default();
+
+    if let Ok(Some(meta)) = state.db.get_session_meta(&session_id) {
+        if let Some(ws_id) = meta.workspace_id.as_deref() {
+            if let Ok(Some(ws)) = state.db.get_workspace(ws_id) {
+                let active_wt = meta
+                    .worktree_path
+                    .as_deref()
+                    .filter(|_| meta.worktree_status.as_deref() != Some("cleaned"));
+                let effective_root = active_wt
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(&ws.root_path));
+                let mut env = {
+                    let cfg = state.config.read().unwrap();
+                    resolve_workspace_env(
+                        &cfg,
+                        &ws,
+                        &state.home_dir,
+                        &state.data_dir,
+                        &effective_root,
+                    )
+                };
+                env.insert(
+                    "COCKPIT_WORKSPACE_ROOT".into(),
+                    effective_root.display().to_string(),
+                );
+                env.insert("COCKPIT_BASE_REPO_ROOT".into(), ws.root_path.clone());
+                if let Some(wt_path) = active_wt {
+                    env.insert("COCKPIT_WORKTREE_PATH".into(), wt_path.to_string());
+                    if let Some(ref b) = meta.worktree_branch {
+                        env.insert("COCKPIT_WORKTREE_BRANCH".into(), b.clone());
+                    }
+                    if let Some(ref base) = meta.worktree_base_ref {
+                        env.insert("COCKPIT_WORKTREE_BASE_REF".into(), base.clone());
+                    }
+                }
+                input.env = env;
+            }
+        }
+    }
 
     let mut started = match state.turns.start_turn(backend, input) {
         Ok(s) => s,
@@ -968,6 +1780,172 @@ async fn send_turn(
         }),
     )
         .into_response()
+}
+
+async fn list_worktrees(State(state): State<Arc<DaemonState>>) -> Response {
+    let sessions = match state.db.list_session_worktrees() {
+        Ok(rows) => rows
+            .into_iter()
+            .map(WorktreeStatusView::from_entry)
+            .collect(),
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
+    };
+    let runs = match state.db.list_run_worktrees() {
+        Ok(rows) => rows
+            .into_iter()
+            .map(WorktreeStatusView::from_entry)
+            .collect(),
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
+    };
+    let wt_root = {
+        let cfg = state.config.read().unwrap();
+        cfg.worktrees
+            .resolve_root_dir(&state.data_dir, &state.home_dir)
+    };
+    let orphans = state
+        .worktrees
+        .scan_orphans(state.db.clone(), wt_root)
+        .await;
+    Json(WorktreeListResponse {
+        sessions,
+        runs,
+        orphans,
+    })
+    .into_response()
+}
+
+async fn cleanup_run_worktree(
+    State(state): State<Arc<DaemonState>>,
+    Path(run_id): Path<String>,
+    body: Option<Json<WorktreeCleanupBody>>,
+) -> Response {
+    let opts_body = body.map(|b| b.0).unwrap_or_default();
+    let run = match state.db.get_workflow_run(&run_id) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Workflow run '{run_id}' not found."),
+            )
+        }
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
+    };
+
+    let Some(wt_path) = run.worktree_path.as_deref() else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "worktree_not_found",
+            format!("Workflow run '{run_id}' does not have a dedicated worktree."),
+        );
+    };
+
+    if matches!(
+        run.status.as_str(),
+        "running" | "awaiting_decision" | "interrupted" | "unknown"
+    ) {
+        return error_response(
+            StatusCode::CONFLICT,
+            "run_not_terminal",
+            format!(
+                "Cannot clean up worktree while workflow run '{run_id}' is in '{}' state.",
+                run.status
+            ),
+        );
+    }
+
+    let ws_root = state
+        .db
+        .get_workspace(&run.workspace_id)
+        .ok()
+        .flatten()
+        .map(|w| PathBuf::from(w.root_path))
+        .unwrap_or_else(|| PathBuf::from(wt_path));
+
+    let outcome = state
+        .worktrees
+        .cleanup_worktree(
+            ws_root,
+            PathBuf::from(wt_path),
+            run.worktree_branch.clone(),
+            run.worktree_base_ref.clone(),
+            WorktreeCleanupOptions {
+                check_dirty: !opts_body.force,
+                delete_branch: opts_body.delete_branch,
+                delete_if_unmodified: run.status == "aborted",
+            },
+        )
+        .await;
+
+    match outcome {
+        WorktreeCleanupOutcome::Cleaned => {
+            let cleaned_at = now_iso();
+            let _ =
+                state
+                    .db
+                    .update_workflow_run_worktree_status(&run_id, "cleaned", Some(&cleaned_at));
+            match state.db.get_workflow_run(&run_id) {
+                Ok(Some(updated)) => {
+                    (StatusCode::OK, Json(to_run_detail(&state, updated))).into_response()
+                }
+                _ => StatusCode::NO_CONTENT.into_response(),
+            }
+        }
+        WorktreeCleanupOutcome::RetainedDirty => {
+            let _ = state
+                .db
+                .update_workflow_run_worktree_status(&run_id, "retained_dirty", None);
+            error_response(
+                StatusCode::CONFLICT,
+                "worktree_dirty",
+                "Run worktree has uncommitted changes. Re-run with force=true to remove it anyway.",
+            )
+        }
+        WorktreeCleanupOutcome::Failed(err) => {
+            let _ = state
+                .db
+                .update_workflow_run_worktree_status(&run_id, "cleanup_failed", None);
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "worktree_cleanup_failed",
+                err,
+            )
+        }
+    }
+}
+
+async fn prune_worktrees(State(state): State<Arc<DaemonState>>) -> Response {
+    let (wt_root, default_ttl) = {
+        let cfg = state.config.read().unwrap();
+        (
+            cfg.worktrees
+                .resolve_root_dir(&state.data_dir, &state.home_dir),
+            cfg.worktrees.default_ttl_hours,
+        )
+    };
+    let summary = state
+        .worktrees
+        .reap_expired_worktrees(state.db.clone(), wt_root, default_ttl)
+        .await;
+    Json(summary).into_response()
 }
 
 async fn cancel_turn(

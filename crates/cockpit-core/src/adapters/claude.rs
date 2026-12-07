@@ -241,7 +241,8 @@ impl Backend for ClaudeCliAdapter {
             let cwd = select_cwd(req.mode, req.workspace_root.as_ref());
             let skipped_attachments = !req.attachments.is_empty();
 
-            let mut inner = spawn_streaming_cli(Cli::Claude, resolved, args, cwd, Some(prompt));
+            let mut inner =
+                spawn_streaming_cli(Cli::Claude, resolved, args, cwd, Some(prompt), req.env);
             if !skipped_attachments {
                 return Ok(inner);
             }
@@ -307,6 +308,7 @@ mod tests {
             mcp_binding: None,
             tools: Vec::new(),
             reasoning_effort: None,
+            env: std::collections::BTreeMap::new(),
         }
     }
 
@@ -330,7 +332,9 @@ mod tests {
         req.provider_session_id = Some("sid-123".into());
         let args = build_claude_args(&req, None, None, &[]);
         assert!(args.windows(2).any(|w| w == ["--resume", "sid-123"]));
-        assert!(args.windows(2).any(|w| w == ["--permission-mode", "dontAsk"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "dontAsk"]));
         assert!(args.windows(2).any(|w| w == ["--tools", "Read,Glob,Grep"]));
         assert!(args
             .windows(2)
