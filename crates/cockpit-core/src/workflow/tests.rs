@@ -3001,3 +3001,168 @@ enabled = true
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn trigger_exports_partial_window_cap_env_and_preserves_custom_workspace_name() {
+    let (backend, _) = ScriptedBackend::new("codex", move |_idx, _req| {
+        Box::pin(async move {
+            let (handle, tx, _cancel) = TurnHandle::channel(8);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(TurnEvent::TextDelta {
+                        text: "done".into(),
+                    })
+                    .await;
+                let _ = tx
+                    .send(TurnEvent::TurnComplete {
+                        stop_reason: Some("end_turn".into()),
+                    })
+                    .await;
+            });
+            Ok(handle)
+        })
+    });
+
+    let (db, turns, _runner, sink, default_ws, _session_id) = setup_harness(backend.clone());
+    let root = default_ws.parent().unwrap().to_path_buf();
+    let repo_alpha = root.join("repo-alpha");
+    std::fs::create_dir_all(&repo_alpha).unwrap();
+    let custom_ws = db
+        .upsert_workspace(
+            "Custom Alpha",
+            &repo_alpha.display().to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+
+    let wf_dir = root.join("workflows-partial-cap");
+    let triggers_dir = wf_dir.join("triggers");
+    std::fs::create_dir_all(&triggers_dir).unwrap();
+    for wf_id in ["wf-a", "wf-b"] {
+        let toml = format!(
+            "id = \"{wf_id}\"\ntitle = \"{wf_id}\"\n\n[[steps]]\nkind = \"skill\"\nid = \"work\"\ntitle = \"Work\"\nsandbox = \"read_only\"\nprompt = \"Work\"\n"
+        );
+        std::fs::write(wf_dir.join(format!("{wf_id}.toml")), toml).unwrap();
+    }
+
+    let out_file = default_ws.join("trigger_out.json");
+    let env_log = default_ws.join("env.log");
+    let trigger_cmd = write_test_script(
+        &default_ws,
+        "log_cap_env",
+        &format!(
+            "echo avail=%COCKPIT_AVAILABLE_WORKFLOWS%^|exhausted=%COCKPIT_EXHAUSTED_WORKFLOWS%>>\"{}\"\r\ntype \"{}\"",
+            env_log.display(),
+            out_file.display()
+        ),
+        &format!(
+            "printf 'avail=%s|exhausted=%s\\n' \"$COCKPIT_AVAILABLE_WORKFLOWS\" \"$COCKPIT_EXHAUSTED_WORKFLOWS\" >> \"{}\"\ncat \"{}\"",
+            env_log.display(),
+            out_file.display()
+        ),
+    );
+
+    let trig_toml = format!(
+        r#"
+id = "partial-pull"
+title = "Partial Cap Pull"
+
+[trigger]
+kind = "script"
+command = {cmd}
+every_minutes = 15
+workspace_path = {ws}
+provider = "codex"
+model = "gpt-5.3-codex"
+allowed_workflows = ["wf-a", "wf-b"]
+max_concurrent_runs = 1
+max_runs_per_window = 1
+window_hours = 24
+enabled = true
+"#,
+        cmd = serde_json::to_string(&trigger_cmd).unwrap(),
+        ws = serde_json::to_string(&default_ws.display().to_string()).unwrap(),
+    );
+    std::fs::write(triggers_dir.join("partial-pull.toml"), trig_toml).unwrap();
+
+    let cfg = Arc::new(RwLock::new(Config::default_providers()));
+    let mut reg = BackendRegistry::new();
+    reg.register(backend);
+    let runner = PipelineRunner::new(
+        db.clone(),
+        turns,
+        cfg,
+        Arc::new(RwLock::new(reg)),
+        root.clone(),
+        Some(wf_dir),
+    )
+    .with_data_dir(root.join("data"))
+    .with_event_sink(sink.clone());
+
+    let ws_count_before = db.list_workspaces().unwrap().len();
+    let trailing_sep_path = format!("{}{}", repo_alpha.display(), std::path::MAIN_SEPARATOR);
+    std::fs::write(
+        &out_file,
+        serde_json::json!({
+            "fire": true,
+            "workflow_id": "wf-a",
+            "dedupe_key": "job:1",
+            "watermark": "r1",
+            "user_goal": "Run wf-a",
+            "workspace_path": trailing_sep_path,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let t1 = runner.tick_trigger("partial-pull").await.unwrap();
+    assert_eq!(t1.fired_run_ids.len(), 1);
+    let run_1 = db.get_workflow_run(&t1.fired_run_ids[0]).unwrap().unwrap();
+    assert_eq!(run_1.workspace_id, custom_ws.id);
+    assert_eq!(db.list_workspaces().unwrap().len(), ws_count_before);
+    assert_eq!(
+        db.get_workspace(&custom_ws.id).unwrap().unwrap().name,
+        "Custom Alpha"
+    );
+    wait_for_run_status(&db, &sink, &run_1.id, "completed").await;
+
+    // Tick 2: wf-a exhausted (1/1), wf-b still available (0/1).
+    std::fs::write(
+        &out_file,
+        serde_json::json!({
+            "fire": true,
+            "workflow_id": "wf-b",
+            "dedupe_key": "job:2",
+            "watermark": "r2",
+            "user_goal": "Run wf-b",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let t2 = runner.tick_trigger("partial-pull").await.unwrap();
+    assert_eq!(t2.fired_run_ids.len(), 1);
+    wait_for_run_status(&db, &sink, &t2.fired_run_ids[0], "completed").await;
+
+    // Tick 3: both exhausted; script must not run again.
+    let t3 = runner.tick_trigger("partial-pull").await.unwrap();
+    assert!(t3.fired_run_ids.is_empty());
+    assert!(t3
+        .skipped_reasons
+        .iter()
+        .any(|s| s.contains("cap_window:wf-a:1/1")));
+
+    let lines: Vec<String> = std::fs::read_to_string(&env_log)
+        .unwrap()
+        .lines()
+        .map(|l| l.trim().to_string())
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            "avail=wf-a,wf-b|exhausted=".to_string(),
+            "avail=wf-b|exhausted=wf-a".to_string(),
+        ]
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
