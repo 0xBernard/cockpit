@@ -235,6 +235,14 @@ pub struct ResolvedTriggerDef {
     pub trigger: TriggerDef,
 }
 
+/// Optional generic hook command invoked when a workflow run aborts or stops abnormally.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailureHookDef {
+    pub command: String,
+    #[serde(default = "default_script_timeout")]
+    pub timeout_secs: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowDefinition {
     pub id: String,
@@ -245,6 +253,8 @@ pub struct WorkflowDefinition {
     pub trigger: Option<TriggerDef>,
     #[serde(default)]
     pub worktree: Option<WorktreeSpec>,
+    #[serde(default)]
+    pub on_failure: Option<FailureHookDef>,
     pub steps: Vec<WorkflowStepDef>,
 }
 
@@ -524,6 +534,20 @@ impl WorkflowDefinition {
         }
         if let Some(ref trig) = self.trigger {
             trig.validate(&self.id, Some(&self.id))?;
+        }
+        if let Some(ref hook) = self.on_failure {
+            if hook.command.trim().is_empty() {
+                return Err(format!(
+                    "Workflow '{}' on_failure.command must not be empty",
+                    self.id
+                ));
+            }
+            if hook.timeout_secs == 0 {
+                return Err(format!(
+                    "Workflow '{}' on_failure.timeout_secs must be at least 1",
+                    self.id
+                ));
+            }
         }
 
         let mut seen_ids = HashSet::new();

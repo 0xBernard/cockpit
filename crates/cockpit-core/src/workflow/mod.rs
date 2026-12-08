@@ -28,9 +28,9 @@ pub use gates::{
 };
 pub use runner::PipelineRunner;
 pub use schema::{
-    default_workflows_dir, load_triggers, load_workflows, CountFilter, GateForm, GateSkipCondition,
-    OutputSchema, OutputSpec, ResolvedTriggerDef, StandaloneTriggerDef, TriggerDef,
-    WorkflowDefinition, WorkflowStepDef, WorkflowStepSummary, WorkflowSummary,
+    default_workflows_dir, load_triggers, load_workflows, CountFilter, FailureHookDef, GateForm,
+    GateSkipCondition, OutputSchema, OutputSpec, ResolvedTriggerDef, StandaloneTriggerDef,
+    TriggerDef, WorkflowDefinition, WorkflowStepDef, WorkflowStepSummary, WorkflowSummary,
 };
 pub use skills::{discover_skills, SkillSummary};
 pub use triggers::{

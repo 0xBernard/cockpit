@@ -841,6 +841,35 @@ impl PipelineRunner {
                     .get_workflow_run(&run.id)
                     .map_err(|e| WorkflowError::Storage(e.to_string()))?
                     .unwrap();
+                let effective_root = updated
+                    .worktree_path
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_dir())
+                    .unwrap_or_else(|| PathBuf::from(&workspace.root_path));
+                let hook_base_env = {
+                    let cfg = self.config.read().unwrap();
+                    let sm = self.db.get_session_meta(&updated.session_id).ok().flatten();
+                    build_run_base_env(
+                        &cfg,
+                        &workspace,
+                        &self.home_dir,
+                        &self.data_dir,
+                        &effective_root,
+                        &updated,
+                        sm.as_ref(),
+                    )
+                };
+                run_failure_hook_sync(
+                    &def,
+                    &hook_base_env,
+                    &updated.id,
+                    &run_dir,
+                    &effective_root,
+                    "aborted",
+                    answer.note.as_deref().unwrap_or("gate_aborted"),
+                    Some(&gate_step.step_id),
+                );
                 cleanup_run_worktree_on_terminal_sync(
                     &self.db,
                     &self.worktrees,
@@ -1094,6 +1123,13 @@ impl PipelineRunner {
             .ok_or_else(|| WorkflowError::WorkModeRequired(run.workspace_id.clone()))?;
         let workspace_root = resolve_effective_run_workspace(&run, &session_meta, &workspace)?;
 
+        let resume_run_dir = run
+            .run_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| run_dir_for(&self.data_dir, &run.id));
+        let _ = std::fs::remove_file(resume_run_dir.join("on_failure.ran"));
+
         self.db
             .set_workflow_run_state(&run.id, "running", run.current_step_idx, None, None)
             .map_err(|e| WorkflowError::Storage(e.to_string()))?;
@@ -1166,14 +1202,49 @@ impl PipelineRunner {
             .map_err(|e| WorkflowError::Storage(e.to_string()))?
             .ok_or_else(|| WorkflowError::NotFound(format!("Workflow run '{run_id}' not found")))?;
 
-        if aborted.worktree_path.is_some()
-            && aborted.worktree_cleanup.as_deref() == Some("on_finish")
-            && aborted.worktree_status.as_deref() != Some("cleaned")
-        {
-            if let (Ok(def), Ok(Some(ws))) = (
-                serde_json::from_str::<WorkflowDefinition>(&aborted.definition_json),
-                self.db.get_workspace(&aborted.workspace_id),
-            ) {
+        if let (Ok(def), Ok(Some(ws))) = (
+            serde_json::from_str::<WorkflowDefinition>(&aborted.definition_json),
+            self.db.get_workspace(&aborted.workspace_id),
+        ) {
+            let run_dir = aborted
+                .run_dir
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| run_dir_for(&self.data_dir, &aborted.id));
+            let effective_root = aborted
+                .worktree_path
+                .as_deref()
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| PathBuf::from(&ws.root_path));
+            let hook_base_env = {
+                let cfg = self.config.read().unwrap();
+                let sm = self.db.get_session_meta(&aborted.session_id).ok().flatten();
+                build_run_base_env(
+                    &cfg,
+                    &ws,
+                    &self.home_dir,
+                    &self.data_dir,
+                    &effective_root,
+                    &aborted,
+                    sm.as_ref(),
+                )
+            };
+            let cur_step = def.steps.get(aborted.current_step_idx).map(|s| s.id());
+            run_failure_hook_sync(
+                &def,
+                &hook_base_env,
+                &aborted.id,
+                &run_dir,
+                &effective_root,
+                "aborted",
+                note.unwrap_or("run_aborted"),
+                cur_step,
+            );
+            if aborted.worktree_path.is_some()
+                && aborted.worktree_cleanup.as_deref() == Some("on_finish")
+                && aborted.worktree_status.as_deref() != Some("cleaned")
+            {
                 cleanup_run_worktree_on_terminal_sync(
                     &self.db,
                     &self.worktrees,
@@ -1358,6 +1429,17 @@ impl PipelineRunner {
             while step_idx < def.steps.len() {
                 if *cancel_rx.borrow() {
                     if let Ok(Some(mut aborted)) = db.abort_workflow_run_in_db(&run_id, None) {
+                        run_failure_hook_async(
+                            &def,
+                            &base_env,
+                            &run_id,
+                            &run_dir,
+                            &workspace_root,
+                            "aborted",
+                            "cancelled",
+                            def.steps.get(step_idx).map(|s| s.id()),
+                        )
+                        .await;
                         cleanup_run_worktree_on_terminal_async(
                             &db,
                             &worktrees,
@@ -1566,6 +1648,17 @@ impl PipelineRunner {
                                 None,
                                 None,
                             );
+                            run_failure_hook_async(
+                                &def,
+                                &base_env,
+                                &run_id,
+                                &run_dir,
+                                &workspace_root,
+                                "interrupted",
+                                "backend_unavailable",
+                                Some(id.as_str()),
+                            )
+                            .await;
                             if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
                                 sink.on_workflow_event(WorkflowEvent::RunUpdated { run: r });
                             }
@@ -1683,6 +1776,17 @@ impl PipelineRunner {
                                     None,
                                     None,
                                 );
+                                run_failure_hook_async(
+                                    &def,
+                                    &base_env,
+                                    &run_id,
+                                    &run_dir,
+                                    &workspace_root,
+                                    "interrupted",
+                                    "turn_start_failed",
+                                    Some(id.as_str()),
+                                )
+                                .await;
                                 if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
                                     sink.on_workflow_event(WorkflowEvent::RunUpdated { run: r });
                                 }
@@ -1797,6 +1901,17 @@ impl PipelineRunner {
                                     None,
                                     None,
                                 );
+                                run_failure_hook_async(
+                                    &def,
+                                    &base_env,
+                                    &run_id,
+                                    &run_dir,
+                                    &workspace_root,
+                                    "interrupted",
+                                    "step_timed_out",
+                                    Some(id.as_str()),
+                                )
+                                .await;
                                 if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
                                     sink.on_workflow_event(WorkflowEvent::RunUpdated { run: r });
                                 }
@@ -1813,6 +1928,17 @@ impl PipelineRunner {
                                 None,
                                 None,
                             );
+                            run_failure_hook_async(
+                                &def,
+                                &base_env,
+                                &run_id,
+                                &run_dir,
+                                &workspace_root,
+                                "interrupted",
+                                "turn_outcome_missing",
+                                Some(id.as_str()),
+                            )
+                            .await;
                             if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
                                 sink.on_workflow_event(WorkflowEvent::RunUpdated { run: r });
                             }
@@ -2025,6 +2151,17 @@ impl PipelineRunner {
                                     None,
                                     None,
                                 );
+                                run_failure_hook_async(
+                                    &def,
+                                    &base_env,
+                                    &run_id,
+                                    &run_dir,
+                                    &workspace_root,
+                                    "interrupted",
+                                    "turn_failed",
+                                    Some(id.as_str()),
+                                )
+                                .await;
                                 if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
                                     sink.on_workflow_event(WorkflowEvent::RunUpdated { run: r });
                                 }
@@ -2138,6 +2275,17 @@ impl PipelineRunner {
                             if let Ok(Some(mut aborted)) =
                                 db.abort_workflow_run_in_db(&run_id, None)
                             {
+                                run_failure_hook_async(
+                                    &def,
+                                    &base_env,
+                                    &run_id,
+                                    &run_dir,
+                                    &workspace_root,
+                                    "aborted",
+                                    "cancelled",
+                                    Some(id.as_str()),
+                                )
+                                .await;
                                 cleanup_run_worktree_on_terminal_async(
                                     &db,
                                     &worktrees,
@@ -2302,6 +2450,17 @@ impl PipelineRunner {
                             if let Ok(Some(mut aborted)) =
                                 db.abort_workflow_run_in_db(&run_id, None)
                             {
+                                run_failure_hook_async(
+                                    &def,
+                                    &base_env,
+                                    &run_id,
+                                    &run_dir,
+                                    &workspace_root,
+                                    "aborted",
+                                    "cancelled",
+                                    Some(id.as_str()),
+                                )
+                                .await;
                                 cleanup_run_worktree_on_terminal_async(
                                     &db,
                                     &worktrees,
@@ -2721,6 +2880,148 @@ fn persist_cleanup_outcome(db: &CockpitDb, run_id: &str, outcome: WorktreeCleanu
             let _ = db.update_workflow_run_worktree_status(run_id, "cleanup_failed", None);
         }
     }
+}
+
+fn claim_failure_hook_marker(run_dir: &Path) -> bool {
+    let _ = std::fs::create_dir_all(run_dir);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(run_dir.join("on_failure.ran"))
+        .is_ok()
+}
+
+fn build_failure_hook_env(
+    base_env: &BTreeMap<String, String>,
+    workflow_id: &str,
+    run_id: &str,
+    run_dir: &Path,
+    workspace_root: &Path,
+    status: &str,
+    reason: &str,
+    step_id: Option<&str>,
+) -> BTreeMap<String, String> {
+    let mut env = base_env.clone();
+    env.insert("COCKPIT_RUN_ID".into(), run_id.to_string());
+    env.insert("COCKPIT_WORKFLOW_ID".into(), workflow_id.to_string());
+    env.insert("COCKPIT_RUN_DIR".into(), run_dir.display().to_string());
+    env.insert(
+        "COCKPIT_WORKSPACE_ROOT".into(),
+        workspace_root.display().to_string(),
+    );
+    env.insert("COCKPIT_FAILURE_STATUS".into(), status.to_string());
+    env.insert("COCKPIT_FAILURE_REASON".into(), reason.to_string());
+    if let Some(sid) = step_id {
+        env.insert("COCKPIT_FAILURE_STEP_ID".into(), sid.to_string());
+    }
+    let trigger_json = run_dir.join("trigger.json");
+    if trigger_json.is_file() {
+        env.insert(
+            "COCKPIT_TRIGGER_JSON".into(),
+            trigger_json.display().to_string(),
+        );
+    }
+    env
+}
+
+fn write_failure_hook_log(
+    run_dir: &Path,
+    status: &str,
+    reason: &str,
+    res: &super::checks::ShellCheckResult,
+) {
+    let body = format!(
+        "status={status}\nreason={reason}\nexit_code={:?}\ntimed_out={}\n\n{}\n",
+        res.exit_code, res.timed_out, res.output
+    );
+    let _ = write_file_atomic(&run_dir.join("on_failure.log"), body.as_bytes());
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_failure_hook_async(
+    def: &WorkflowDefinition,
+    base_env: &BTreeMap<String, String>,
+    run_id: &str,
+    run_dir: &Path,
+    workspace_root: &Path,
+    status: &str,
+    reason: &str,
+    step_id: Option<&str>,
+) {
+    let Some(ref hook) = def.on_failure else {
+        return;
+    };
+    if !claim_failure_hook_marker(run_dir) {
+        return;
+    }
+    let env = build_failure_hook_env(
+        base_env,
+        &def.id,
+        run_id,
+        run_dir,
+        workspace_root,
+        status,
+        reason,
+        step_id,
+    );
+    let (_tx, mut cancel_rx) = watch::channel(false);
+    let res = run_shell_check(
+        workspace_root,
+        &hook.command,
+        Duration::from_secs(hook.timeout_secs),
+        &env,
+        &mut cancel_rx,
+    )
+    .await;
+    write_failure_hook_log(run_dir, status, reason, &res);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_failure_hook_sync(
+    def: &WorkflowDefinition,
+    base_env: &BTreeMap<String, String>,
+    run_id: &str,
+    run_dir: &Path,
+    workspace_root: &Path,
+    status: &str,
+    reason: &str,
+    step_id: Option<&str>,
+) {
+    let Some(ref hook) = def.on_failure else {
+        return;
+    };
+    if !claim_failure_hook_marker(run_dir) {
+        return;
+    }
+    let env = build_failure_hook_env(
+        base_env,
+        &def.id,
+        run_id,
+        run_dir,
+        workspace_root,
+        status,
+        reason,
+        step_id,
+    );
+    let cmd = hook.command.clone();
+    let timeout = Duration::from_secs(hook.timeout_secs);
+    let cwd = workspace_root.to_path_buf();
+    let dir = run_dir.to_path_buf();
+    let st = status.to_string();
+    let rsn = reason.to_string();
+    let _ = std::thread::spawn(move || {
+        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            let res = rt.block_on(async move {
+                let (_tx, mut cancel_rx) = watch::channel(false);
+                run_shell_check(&cwd, &cmd, timeout, &env, &mut cancel_rx).await
+            });
+            write_failure_hook_log(&dir, &st, &rsn, &res);
+        }
+    })
+    .join();
 }
 
 fn cleanup_run_worktree_on_terminal_sync(

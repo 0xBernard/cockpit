@@ -1344,6 +1344,7 @@ async fn script_step_exports_env_checks_required_artifacts_and_handles_timeouts(
         title: "Script OK".into(),
         description: String::new(),
         trigger: None,
+        on_failure: None,
         worktree: None,
         steps: vec![WorkflowStepDef::Script {
             id: "fetch".into(),
@@ -1386,6 +1387,7 @@ async fn script_step_exports_env_checks_required_artifacts_and_handles_timeouts(
         title: "Missing Artifact".into(),
         description: String::new(),
         trigger: None,
+        on_failure: None,
         worktree: None,
         steps: vec![WorkflowStepDef::Script {
             id: "noop".into(),
@@ -1436,6 +1438,7 @@ async fn script_step_exports_env_checks_required_artifacts_and_handles_timeouts(
         title: "Script Timeout".into(),
         description: String::new(),
         trigger: None,
+        on_failure: None,
         worktree: None,
         steps: vec![WorkflowStepDef::Script {
             id: "hang".into(),
@@ -2209,6 +2212,7 @@ async fn slice4_concurrent_worktree_runs_isolate_edits_and_propagate_workspace_e
         title: "Worktree Isolation".into(),
         description: String::new(),
         trigger: None,
+        on_failure: None,
         worktree: Some(crate::WorktreeSpec {
             enabled: true,
             cleanup: Some(crate::WorktreeCleanupPolicy::OnFinish),
@@ -2417,6 +2421,7 @@ async fn slice4_session_worktree_inheritance_and_missing_worktree_fail_fast() {
         title: "Inherit WT".into(),
         description: String::new(),
         trigger: None,
+        on_failure: None,
         worktree: None,
         steps: vec![WorkflowStepDef::Skill {
             id: "s1".into(),
@@ -2480,6 +2485,312 @@ async fn slice4_session_worktree_inheritance_and_missing_worktree_fail_fast() {
         .err()
         .expect("turn must fail when worktree is gone");
     assert!(err.to_string().contains("no longer exists"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn trigger_prechecks_caps_before_running_script_and_routes_per_event_workspace() {
+    let root = std::env::temp_dir().join(format!(
+        "cockpit-trigger-precheck-{}",
+        crate::store::new_id()
+    ));
+    let ws_a_dir = root.join("repo-a");
+    let ws_b_dir = root.join("repo-b");
+    let wf_dir = root.join("workflows");
+    let trig_dir = wf_dir.join("triggers");
+    let data_dir = root.join("data");
+    std::fs::create_dir_all(&ws_a_dir).unwrap();
+    std::fs::create_dir_all(&ws_b_dir).unwrap();
+    std::fs::create_dir_all(&trig_dir).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let count_file = root.join("invocations.log");
+    let payload_file = root.join("payload.json");
+
+    let wf_toml = r#"
+id = "multi-repo-job"
+title = "Multi-repo job"
+
+[[steps]]
+id = "gate1"
+kind = "gate"
+title = "Hold"
+form = "approve"
+"#;
+    std::fs::write(wf_dir.join("multi-repo-job.toml"), wf_toml).unwrap();
+
+    let trig_cmd = write_test_script(
+        &root,
+        "emit_multi",
+        &format!(
+            "echo tick>>\"{}\" && type \"{}\"",
+            count_file.display(),
+            payload_file.display()
+        ),
+        &format!(
+            "printf '1\\n' >> \"{}\" && cat \"{}\"",
+            count_file.display(),
+            payload_file.display()
+        ),
+    );
+
+    let trig_toml = format!(
+        r#"
+id = "router"
+title = "Multi-repo router"
+workflow_id = "multi-repo-job"
+
+[trigger]
+command = {cmd}
+every_minutes = 5
+workspace_path = {ws_a}
+provider = "codex"
+model = "test-model"
+max_concurrent_runs = 2
+max_runs_per_window = 2
+window_hours = 24
+"#,
+        cmd = serde_json::to_string(&trig_cmd).unwrap(),
+        ws_a = serde_json::to_string(&ws_a_dir.display().to_string()).unwrap(),
+    );
+    std::fs::write(trig_dir.join("router.toml"), trig_toml).unwrap();
+
+    let db = Arc::new(CockpitDb::open(&data_dir.join("cockpit.db")).unwrap());
+    let cfg = Arc::new(RwLock::new(Config::default_providers()));
+    let sink = RecordingSink::new();
+    let turns = Arc::new(TurnExecutor::new(db.clone()));
+    let (backend, _) = ScriptedBackend::new("codex", |_idx, _req| {
+        Box::pin(async move {
+            let (handle, tx, _cancel) = TurnHandle::channel(8);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(TurnEvent::TurnComplete {
+                        stop_reason: Some("end_turn".into()),
+                    })
+                    .await;
+            });
+            Ok(handle)
+        })
+    });
+    let mut reg = BackendRegistry::new();
+    reg.register(backend);
+    let runner = PipelineRunner::new(
+        db.clone(),
+        turns,
+        cfg,
+        Arc::new(RwLock::new(reg)),
+        root.clone(),
+        Some(wf_dir.clone()),
+    )
+    .with_data_dir(data_dir.clone())
+    .with_event_sink(sink.clone());
+
+    // 1. Dispatch two events in one tick: first uses default ws_a, second overrides to ws_b.
+    let events = serde_json::json!({
+        "events": [
+            { "dedupe_key": "item:1", "user_goal": "Run on A" },
+            { "dedupe_key": "item:2", "user_goal": "Run on B", "workspace_path": ws_b_dir.display().to_string() }
+        ]
+    });
+    std::fs::write(&payload_file, events.to_string()).unwrap();
+    let t1 = runner.tick_trigger("router").await.unwrap();
+    assert_eq!(
+        t1.fired_run_ids.len(),
+        2,
+        "errors: {:?} skips: {:?}",
+        t1.error,
+        t1.skipped_reasons
+    );
+    let r1 = db.get_workflow_run(&t1.fired_run_ids[0]).unwrap().unwrap();
+    let r2 = db.get_workflow_run(&t1.fired_run_ids[1]).unwrap().unwrap();
+    let ws1 = db.get_workspace(&r1.workspace_id).unwrap().unwrap();
+    let ws2 = db.get_workspace(&r2.workspace_id).unwrap().unwrap();
+    assert_eq!(PathBuf::from(ws1.root_path), ws_a_dir);
+    assert_eq!(PathBuf::from(ws2.root_path), ws_b_dir);
+    assert_eq!(
+        std::fs::read_to_string(&count_file)
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    // 2. While both runs are still executing (`running`), wait for them to pause at `gate1`
+    // (`awaiting_decision`) so `cap_window` (2/2) is specifically exercised without invoking the script.
+    wait_for_run_status(&db, &sink, &r1.id, "awaiting_decision").await;
+    wait_for_run_status(&db, &sink, &r2.id, "awaiting_decision").await;
+    let t2 = runner.tick_trigger("router").await.unwrap();
+    assert!(t2.fired_run_ids.is_empty());
+    assert!(
+        t2.skipped_reasons.iter().any(|s| s.contains("cap_window")),
+        "expected cap_window skip, got {:?}",
+        t2.skipped_reasons
+    );
+    assert_eq!(
+        std::fs::read_to_string(&count_file)
+            .unwrap()
+            .lines()
+            .count(),
+        1,
+        "trigger script must not execute when precheck hits cap_window"
+    );
+
+    // 3. Also verify `cap_concurrent` skips BEFORE invoking the trigger script.
+    db.set_workflow_run_state(&r1.id, "running", 0, None, None)
+        .unwrap();
+    db.set_workflow_run_state(&r2.id, "running", 0, None, None)
+        .unwrap();
+    let t3 = runner.tick_trigger("router").await.unwrap();
+    assert!(t3.fired_run_ids.is_empty());
+    assert!(
+        t3.skipped_reasons
+            .iter()
+            .any(|s| s.contains("cap_concurrent")),
+        "expected cap_concurrent skip, got {:?}",
+        t3.skipped_reasons
+    );
+    assert_eq!(
+        std::fs::read_to_string(&count_file)
+            .unwrap()
+            .lines()
+            .count(),
+        1,
+        "trigger script must not execute when precheck hits cap_concurrent"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn workflow_on_failure_hook_runs_once_on_abort_and_not_on_completion() {
+    let root = std::env::temp_dir().join(format!("cockpit-on-failure-{}", crate::store::new_id()));
+    let ws_dir = root.join("repo");
+    let wf_dir = root.join("workflows");
+    let data_dir = root.join("data");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    std::fs::create_dir_all(&wf_dir).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let hook_out = root.join("hook.log");
+    let hook_cmd = write_test_script(
+        &root,
+        "on_fail",
+        &format!(
+            "echo %COCKPIT_FAILURE_STATUS%:%COCKPIT_FAILURE_REASON%:%COCKPIT_FAILURE_STEP_ID%>>\"{}\"",
+            hook_out.display()
+        ),
+        &format!(
+            "printf '%s:%s:%s\\n' \"$COCKPIT_FAILURE_STATUS\" \"$COCKPIT_FAILURE_REASON\" \"$COCKPIT_FAILURE_STEP_ID\" >> \"{}\"",
+            hook_out.display()
+        ),
+    );
+
+    let wf_toml = format!(
+        r#"
+id = "hooked-wf"
+title = "Hooked workflow"
+
+[on_failure]
+command = {cmd}
+timeout_secs = 15
+
+[[steps]]
+id = "review_gate"
+kind = "gate"
+title = "Approve?"
+form = "approve"
+"#,
+        cmd = serde_json::to_string(&hook_cmd).unwrap(),
+    );
+    std::fs::write(wf_dir.join("hooked-wf.toml"), wf_toml).unwrap();
+
+    let db = Arc::new(CockpitDb::open(&data_dir.join("cockpit.db")).unwrap());
+    let ws = db
+        .upsert_workspace(
+            "repo",
+            &ws_dir.display().to_string(),
+            Some("codex"),
+            Some("m"),
+        )
+        .unwrap();
+    let cfg = Arc::new(RwLock::new(Config::default_providers()));
+    let sink = RecordingSink::new();
+    let turns = Arc::new(TurnExecutor::new(db.clone()));
+    let (backend, _) = ScriptedBackend::new("codex", |_idx, _req| {
+        Box::pin(async move {
+            let (handle, tx, _cancel) = TurnHandle::channel(8);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(TurnEvent::TurnComplete {
+                        stop_reason: Some("end_turn".into()),
+                    })
+                    .await;
+            });
+            Ok(handle)
+        })
+    });
+    let mut reg = BackendRegistry::new();
+    reg.register(backend);
+    let runner = PipelineRunner::new(
+        db.clone(),
+        turns,
+        cfg,
+        Arc::new(RwLock::new(reg)),
+        root.clone(),
+        Some(wf_dir.clone()),
+    )
+    .with_data_dir(data_dir.clone())
+    .with_event_sink(sink.clone());
+
+    // 1. Completing normally does NOT trigger on_failure.
+    let ok_run = runner
+        .start_run(StartWorkflowRequest {
+            workspace_id: Some(ws.id.clone()),
+            workflow_id: "hooked-wf".into(),
+            provider_id: "codex".into(),
+            model_id: "m".into(),
+            user_goal: "Complete cleanly".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    wait_for_run_status(&db, &sink, &ok_run.id, "awaiting_decision").await;
+    runner
+        .decide_gate(&ok_run.id, GateDecision::Approve { note: None })
+        .unwrap();
+    wait_for_run_status(&db, &sink, &ok_run.id, "completed").await;
+    assert!(!hook_out.exists(), "on_failure must not fire on completion");
+
+    // 2. Aborting at the gate triggers on_failure strictly once and records on_failure.log.
+    let aborted_run = runner
+        .start_run(StartWorkflowRequest {
+            workspace_id: Some(ws.id.clone()),
+            workflow_id: "hooked-wf".into(),
+            provider_id: "codex".into(),
+            model_id: "m".into(),
+            user_goal: "Abort me".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    wait_for_run_status(&db, &sink, &aborted_run.id, "awaiting_decision").await;
+    runner
+        .decide_gate(
+            &aborted_run.id,
+            GateDecision::Abort {
+                note: Some("stop-now".into()),
+            },
+        )
+        .unwrap();
+    let recorded = std::fs::read_to_string(&hook_out).unwrap();
+    let lines: Vec<&str> = recorded.lines().map(str::trim).collect();
+    assert_eq!(lines, vec!["aborted:stop-now:review_gate"]);
+    let log_file = PathBuf::from(aborted_run.run_dir.unwrap()).join("on_failure.log");
+    assert!(log_file.is_file());
+
+    // Calling abort_run again must NOT run on_failure a second time.
+    let _ = runner.abort_run(&aborted_run.id, Some("duplicate"));
+    let recorded_after = std::fs::read_to_string(&hook_out).unwrap();
+    assert_eq!(recorded_after.lines().count(), 1);
 
     let _ = std::fs::remove_dir_all(&root);
 }
