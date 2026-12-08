@@ -360,7 +360,9 @@ pub fn validate_json_schema(val: &Value, schema: OutputSchema) -> Result<(), Str
                         return Err(format!("items[{idx}].meta must be an object."));
                     }
                 }
+                check_optional_images(item_obj, &format!("items[{idx}]"))?;
             }
+            check_optional_images(obj, "triage_items")?;
             Ok(())
         }
         OutputSchema::Findings => {
@@ -477,6 +479,28 @@ fn check_optional_str(
         if !v.is_null() && !v.is_string() {
             return Err(format!("{ctx}.{key} must be a string."));
         }
+    }
+    Ok(())
+}
+
+fn check_optional_images(obj: &serde_json::Map<String, Value>, ctx: &str) -> Result<(), String> {
+    let Some(val) = obj.get("images") else {
+        return Ok(());
+    };
+    if val.is_null() {
+        return Ok(());
+    }
+    let Some(arr) = val.as_array() else {
+        return Err(format!("{ctx}.images must be an array."));
+    };
+    for (idx, entry) in arr.iter().enumerate() {
+        let entry_ctx = format!("{ctx}.images[{idx}]");
+        let Some(img_obj) = entry.as_object() else {
+            return Err(format!("{entry_ctx} must be a JSON object."));
+        };
+        require_non_empty_str(img_obj, "path", &entry_ctx)?;
+        check_optional_str(img_obj, "caption", &entry_ctx)?;
+        check_optional_str(img_obj, "url", &entry_ctx)?;
     }
     Ok(())
 }

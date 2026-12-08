@@ -2483,3 +2483,101 @@ async fn slice4_session_worktree_inheritance_and_missing_worktree_fail_fast() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn triage_list_gate_parses_top_level_and_per_item_images() {
+    let root = std::env::temp_dir().join(format!("cockpit-triage-imgs-{}", new_id()));
+    let latest = root.join("steps").join("pack").join("latest");
+    std::fs::create_dir_all(&latest).unwrap();
+
+    let raw = serde_json::json!({
+        "summary": "Review visual candidates",
+        "images": [
+            { "path": "overview.png", "caption": "Overview plate" },
+            { "path": "   ", "caption": "ignored empty" }
+        ],
+        "items": [
+            {
+                "id": "cand-1",
+                "title": "Candidate 1",
+                "default": "keep",
+                "images": [
+                    { "path": "cand-1.png", "caption": "Crop 1" },
+                    { "path": "steps/other/latest/alt.png" }
+                ]
+            },
+            {
+                "id": "cand-2",
+                "title": "Candidate 2"
+            }
+        ]
+    });
+
+    artifacts::validate_json_schema(&raw, OutputSchema::TriageItems)
+        .expect_err("whitespace-only image path must fail triage_items validation");
+
+    let valid = serde_json::json!({
+        "summary": "Review visual candidates",
+        "images": [
+            { "path": "overview.png", "caption": "Overview plate" }
+        ],
+        "items": [
+            {
+                "id": "cand-1",
+                "title": "Candidate 1",
+                "default": "keep",
+                "images": [
+                    { "path": "cand-1.png", "caption": "Crop 1" },
+                    { "path": "steps/other/latest/alt.png" }
+                ]
+            },
+            {
+                "id": "cand-2",
+                "title": "Candidate 2"
+            }
+        ]
+    });
+    artifacts::validate_json_schema(&valid, OutputSchema::TriageItems)
+        .expect("valid top-level and per-item images should pass triage_items validation");
+
+    let bad_type = serde_json::json!({
+        "items": [{ "id": "c1", "title": "C1", "images": "not-an-array" }]
+    });
+    assert!(artifacts::validate_json_schema(&bad_type, OutputSchema::TriageItems).is_err());
+
+    std::fs::write(latest.join("items.json"), serde_json::to_vec(&raw).unwrap()).unwrap();
+    let payload = gates::build_gate_payload(
+        "run-42",
+        Some(&root),
+        "Triage visual items",
+        GateForm::TriageList,
+        Some("pack/items.json"),
+        &["keep".into(), "drop".into()],
+        None,
+    )
+    .expect("build_gate_payload should succeed");
+
+    assert_eq!(payload.images.len(), 1);
+    assert_eq!(payload.images[0].path, "overview.png");
+    assert_eq!(
+        payload.images[0].url.as_deref(),
+        Some("/api/runs/run-42/artifacts/steps/pack/latest/overview.png")
+    );
+    assert_eq!(payload.items.len(), 2);
+    assert_eq!(payload.items[0].images.len(), 2);
+    assert_eq!(
+        payload.items[0].images[0].url.as_deref(),
+        Some("/api/runs/run-42/artifacts/steps/pack/latest/cand-1.png")
+    );
+    assert_eq!(
+        payload.items[0].images[1].url.as_deref(),
+        Some("/api/runs/run-42/artifacts/steps/other/latest/alt.png")
+    );
+    assert!(payload.items[1].images.is_empty());
+
+    // Empty item.images omits the field on serialization for backwards compatibility.
+    let serialized = serde_json::to_value(&payload).unwrap();
+    assert!(serialized["items"][1].get("images").is_none());
+
+    let _ = std::fs::remove_dir_all(&root);
+}

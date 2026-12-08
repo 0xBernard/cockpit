@@ -106,6 +106,19 @@
   let triageItems = $derived(gatePayload.items ?? []);
   let gateLinks = $derived((gatePayload.links ?? []).filter((l) => isSafeExternalUrl(l.url)));
   let gateImages = $derived(gatePayload.images ?? []);
+  let allGateImages = $derived.by(() => {
+    const combined = [...gateImages];
+    for (const item of triageItems) {
+      if (item.images?.length) {
+        combined.push(...item.images);
+      }
+    }
+    return combined;
+  });
+
+  function imageKey(img: { path: string; url?: string | null }): string {
+    return img.url?.trim() || img.path;
+  }
 
   let triageChoiceCounts = $derived.by(() => {
     const counts: Record<string, number> = {};
@@ -215,7 +228,7 @@
   });
 
   $effect(() => {
-    const images = gateImages;
+    const images = allGateImages;
     if (images.length === 0) {
       imageBlobUrls = {};
       return;
@@ -227,6 +240,8 @@
     void (async () => {
       const next: Record<string, string> = {};
       for (const img of images) {
+        const key = imageKey(img);
+        if (key in next) continue;
         const src = img.url?.trim() ?? '';
         if (!src) continue;
         if (src.startsWith('/')) {
@@ -237,10 +252,10 @@
           }
           if (blobUrl) {
             createdBlobUrls.push(blobUrl);
-            next[img.path] = blobUrl;
+            next[key] = blobUrl;
           }
         } else if (isSafeExternalUrl(src)) {
-          next[img.path] = src;
+          next[key] = src;
         }
       }
       if (!cancelled) {
@@ -410,11 +425,11 @@
       </div>
     {/if}
 
-    <!-- Form 1: approve inline images -->
-    {#if gateForm === 'approve' && gateImages.length > 0}
+    <!-- Inline images (approve and triage_list) -->
+    {#if (gateForm === 'approve' || gateForm === 'triage_list') && gateImages.length > 0}
       <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-        {#each gateImages as img, idx (`${img.path}:${idx}`)}
-          {@const resolvedSrc = imageBlobUrls[img.path]}
+        {#each gateImages as img, idx (`${imageKey(img)}:${idx}`)}
+          {@const resolvedSrc = imageBlobUrls[imageKey(img)]}
           <figure class="overflow-hidden rounded-[2px] border border-[var(--border-strong)] bg-[var(--bg-code)]">
             {#if resolvedSrc}
               <img
@@ -630,6 +645,36 @@
                       >
                         {item.body}
                       </p>
+                    {/if}
+                    {#if item.images && item.images.length > 0}
+                      <div class="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-2">
+                        {#each item.images as img, idx (`${item.id}:${imageKey(img)}:${idx}`)}
+                          {@const resolvedSrc = imageBlobUrls[imageKey(img)]}
+                          <figure
+                            class="overflow-hidden rounded-[2px] border border-[var(--border-subtle)] bg-[var(--bg-code)]"
+                          >
+                            {#if resolvedSrc}
+                              <img
+                                src={resolvedSrc}
+                                alt={img.caption ?? img.path}
+                                class="max-h-[180px] w-full bg-[var(--bg-canvas)] object-contain"
+                              />
+                            {:else}
+                              <div
+                                class="font-mono-code flex h-[96px] items-center justify-center gap-1.5 text-[10.5px] text-[var(--text-muted)]"
+                              >
+                                <Icon name="image" size={13} />
+                                <span>{img.path}</span>
+                              </div>
+                            {/if}
+                            <figcaption
+                              class="font-mono-code flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-code-header)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)]"
+                            >
+                              <span class="truncate">{img.caption ?? img.path}</span>
+                            </figcaption>
+                          </figure>
+                        {/each}
+                      </div>
                     {/if}
                   </div>
 
