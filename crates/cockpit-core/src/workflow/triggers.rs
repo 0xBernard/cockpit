@@ -214,6 +214,46 @@ pub fn build_trigger_summaries(
         .collect()
 }
 
+/// Strips redundant trailing path separators and `.` segments without adding
+/// platform verbatim prefixes (e.g. `\\?\` on Windows).
+fn normalize_workspace_path(raw: &str) -> PathBuf {
+    PathBuf::from(raw.trim()).components().collect()
+}
+
+/// Reuses an existing workspace matching `ws_path` (preserving its custom name and env)
+/// or creates one keyed by the normalized path.
+fn find_or_create_workspace_by_path(
+    db: &CockpitDb,
+    ws_path: &str,
+    provider: &str,
+    model: &str,
+) -> Result<(WorkspaceRecord, PathBuf), String> {
+    let normalized = normalize_workspace_path(ws_path);
+    let canonical = std::fs::canonicalize(&normalized).ok();
+    let existing = db
+        .list_workspaces()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|ws| {
+            normalize_workspace_path(&ws.root_path) == normalized
+                || (canonical.is_some() && std::fs::canonicalize(&ws.root_path).ok() == canonical)
+        });
+    if let Some(ws) = existing {
+        let root = PathBuf::from(&ws.root_path);
+        return Ok((ws, root));
+    }
+    let name = normalized
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("workspace");
+    let normalized_str = normalized.display().to_string();
+    let ws = db
+        .upsert_workspace(name, &normalized_str, Some(provider), Some(model))
+        .map_err(|e| e.to_string())?;
+    Ok((ws, normalized))
+}
+
 /// Resolves the target workspace record for a trigger config.
 fn resolve_trigger_workspace(
     db: &CockpitDb,
@@ -252,20 +292,12 @@ fn resolve_trigger_workspace(
                 def.trigger_id, ws_path
             ));
         }
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("workspace");
-        let ws = db
-            .upsert_workspace(
-                name,
-                ws_path,
-                Some(&def.trigger.provider),
-                Some(&def.trigger.model),
-            )
-            .map_err(|e| e.to_string())?;
-        return Ok((ws, path));
+        return find_or_create_workspace_by_path(
+            db,
+            ws_path,
+            &def.trigger.provider,
+            &def.trigger.model,
+        );
     }
     Err(format!(
         "Trigger '{}' requires workspace_id or workspace_path.",
@@ -317,19 +349,12 @@ fn resolve_event_workspace_id(
                 def.trigger_id, event.dedupe_key, ws_path
             ));
         }
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("workspace");
-        let ws = db
-            .upsert_workspace(
-                name,
-                ws_path,
-                Some(&def.trigger.provider),
-                Some(&def.trigger.model),
-            )
-            .map_err(|e| e.to_string())?;
+        let (ws, _) = find_or_create_workspace_by_path(
+            db,
+            ws_path,
+            &def.trigger.provider,
+            &def.trigger.model,
+        )?;
         return Ok(ws.id);
     }
     Ok(default_workspace_id.to_string())
@@ -388,32 +413,33 @@ pub async fn evaluate_trigger_tick(
         ));
         return outcome;
     }
-    if let Some(max_window) = def.trigger.max_runs_per_window {
-        let mut candidates: Vec<&str> = Vec::new();
-        if let Some(ref wf) = def.default_workflow_id {
+    let mut candidates: Vec<&str> = Vec::new();
+    if let Some(ref wf) = def.default_workflow_id {
+        candidates.push(wf.as_str());
+    }
+    for wf in &def.trigger.allowed_workflows {
+        if !candidates.contains(&wf.as_str()) {
             candidates.push(wf.as_str());
         }
-        for wf in &def.trigger.allowed_workflows {
-            if !candidates.contains(&wf.as_str()) {
-                candidates.push(wf.as_str());
-            }
-        }
+    }
+    let mut available_workflows: Vec<&str> = Vec::new();
+    let mut exhausted_workflows: Vec<&str> = Vec::new();
+    if let Some(max_window) = def.trigger.max_runs_per_window {
         if !candidates.is_empty() {
             let since = iso_hours_ago(def.trigger.window_hours);
             let mut first_exhausted: Option<(&str, usize)> = None;
-            let mut all_exhausted = true;
             for wf in &candidates {
                 let count = db.count_workflow_runs_since(Some(wf), &since).unwrap_or(0);
                 if count >= max_window {
+                    exhausted_workflows.push(*wf);
                     if first_exhausted.is_none() {
                         first_exhausted = Some((wf, count));
                     }
                 } else {
-                    all_exhausted = false;
-                    break;
+                    available_workflows.push(*wf);
                 }
             }
-            if all_exhausted {
+            if available_workflows.is_empty() {
                 if let Some((wf, count)) = first_exhausted {
                     let _ = db.upsert_trigger_state(
                         &def.trigger_id,
@@ -432,6 +458,8 @@ pub async fn evaluate_trigger_tick(
                 }
             }
         }
+    } else {
+        available_workflows.extend(candidates.iter().copied());
     }
 
     // Materialize existing watermark map into a temp state file for the trigger script.
@@ -483,6 +511,14 @@ pub async fn evaluate_trigger_tick(
     envs.insert(
         "COCKPIT_TRIGGER_STATE_FILE".into(),
         state_file.display().to_string(),
+    );
+    envs.insert(
+        "COCKPIT_AVAILABLE_WORKFLOWS".into(),
+        available_workflows.join(","),
+    );
+    envs.insert(
+        "COCKPIT_EXHAUSTED_WORKFLOWS".into(),
+        exhausted_workflows.join(","),
     );
 
     let (_tx, mut cancel_rx) = watch::channel(false);
