@@ -64,7 +64,7 @@ Architecture ratified 2026-11-25: [design 001](docs/design/001-architecture.md).
 
 Currently implemented:
 - **Core & persistence (`cockpit-core`):** SQLite-backed workspaces, sessions, messages, usage tracking, and `TurnExecutor` with persistent provider session resume.
-- **Live adapters:** Codex CLI (`codex_cli`, default active backend), OpenCode CLI (`opencode_cli`), and Antigravity (`agy_acp` — currently disabled by default until Dec 2).
+- **Live adapters:** Codex CLI (`codex_cli`, default active backend), OpenCode CLI (`opencode_cli`), Antigravity (`agy_acp`, enabled by default), Ollama / OpenAI-compatible HTTP (`openai_compat`), and Claude Code CLI (`claude_cli`, disabled by default; opt in via `config.toml`).
 - **Desktop shell (`cockpit-desktop` + `ui/`):** Tauri v2 + SvelteKit 5 desktop app with workspace/session management, Chat vs Work mode, model switcher, usage/quota panels, and embedded production bundle (`custom-protocol`).
 - **Supervised Skill Chains (`workflow.rs`):** Multi-step `skill`, `check`, and human `gate` workflows persisted in SQLite (`002_workflows.sql`) with crash recovery, per-step sandbox policies (`read_only` / `workspace_write` + opt-in `network = true`), automated test/build checks (`auto` detection for Rust, Node, Python, Go, and .NET, or custom commands), and generic `SKILL.md` discovery.
 

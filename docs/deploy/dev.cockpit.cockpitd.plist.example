@@ -21,6 +21,10 @@
     <key>Label</key>
     <string>dev.cockpit.cockpitd</string>
 
+    <!-- Run inside the logged-in GUI session so CLI OAuth backends can access macOS Keychain. -->
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+
     <key>ProgramArguments</key>
     <array>
         <string>/usr/local/bin/cockpitd</string>
@@ -31,7 +35,7 @@
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
-        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+        <string>/Users/REPLACE_WITH_USERNAME/.cargo/bin:/Users/REPLACE_WITH_USERNAME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
     </dict>
 
     <key>RunAtLoad</key>
