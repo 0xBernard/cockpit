@@ -52,6 +52,8 @@ pub struct GateTriageItem {
     pub link: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<GateImage>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,38 +187,9 @@ pub fn build_gate_payload(
                         }
                     }
                     if let Some(images) = obj.get("images").and_then(Value::as_array) {
-                        let step_prefix = source_ref
-                            .split_once('/')
-                            .map(|(sid, _)| format!("steps/{sid}/latest"));
-                        for img in images {
-                            if let Some(img_path) = img.get("path").and_then(Value::as_str) {
-                                let clean_rel = img_path.trim().replace('\\', "/");
-                                let artifact_rel = if clean_rel.starts_with("steps/")
-                                    || clean_rel == "trigger.json"
-                                {
-                                    clean_rel.clone()
-                                } else if let Some(ref prefix) = step_prefix {
-                                    format!("{prefix}/{clean_rel}")
-                                } else {
-                                    clean_rel.clone()
-                                };
-                                let url = img
-                                    .get("url")
-                                    .and_then(Value::as_str)
-                                    .map(String::from)
-                                    .unwrap_or_else(|| {
-                                        format!("/api/runs/{run_id}/artifacts/{artifact_rel}")
-                                    });
-                                payload.images.push(GateImage {
-                                    path: clean_rel,
-                                    caption: img
-                                        .get("caption")
-                                        .and_then(Value::as_str)
-                                        .map(String::from),
-                                    url: Some(url),
-                                });
-                            }
-                        }
+                        let step_prefix = step_prefix_for_ref(source_ref);
+                        payload.images =
+                            parse_gate_images(images, Some(run_id), step_prefix.as_deref());
                     }
                 }
             } else if !raw.trim().is_empty() {
@@ -299,8 +272,14 @@ pub fn build_gate_payload(
             let items = val.get("items").and_then(Value::as_array).ok_or_else(|| {
                 format!("triage_list gate source '{source_ref}' missing 'items' array.")
             })?;
+            let step_prefix = step_prefix_for_ref(source_ref);
             payload.choices = choices.to_vec();
-            payload.items = parse_triage_items_from_values(items, choices)?;
+            payload.items = parse_triage_items_with_context(
+                items,
+                choices,
+                Some(run_id),
+                step_prefix.as_deref(),
+            )?;
             if let Some(s) = val.get("summary").and_then(Value::as_str) {
                 if !s.trim().is_empty() {
                     payload.summary = Some(s.trim().to_string());
@@ -319,16 +298,73 @@ pub fn build_gate_payload(
                     }
                 }
             }
+            if let Some(images) = val.get("images").and_then(Value::as_array) {
+                payload.images = parse_gate_images(images, Some(run_id), step_prefix.as_deref());
+            }
         }
     }
 
     Ok(payload)
 }
 
+fn step_prefix_for_ref(source_ref: &str) -> Option<String> {
+    source_ref
+        .split_once('/')
+        .map(|(sid, _)| format!("steps/{sid}/latest"))
+}
+
+fn parse_gate_images(
+    images: &[Value],
+    run_id: Option<&str>,
+    step_prefix: Option<&str>,
+) -> Vec<GateImage> {
+    let mut out = Vec::with_capacity(images.len());
+    for img in images {
+        let Some(img_path) = img
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let clean_rel = img_path.replace('\\', "/");
+        let artifact_rel = if clean_rel.starts_with("steps/") || clean_rel == "trigger.json" {
+            clean_rel.clone()
+        } else if let Some(prefix) = step_prefix {
+            format!("{prefix}/{clean_rel}")
+        } else {
+            clean_rel.clone()
+        };
+        let url = img
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| run_id.map(|rid| format!("/api/runs/{rid}/artifacts/{artifact_rel}")));
+        out.push(GateImage {
+            path: clean_rel,
+            caption: img.get("caption").and_then(Value::as_str).map(String::from),
+            url,
+        });
+    }
+    out
+}
+
 /// Converts JSON array elements (either `triage_items` or `findings` schema) into `GateTriageItem`s.
 pub fn parse_triage_items_from_values(
     items: &[Value],
     default_choices: &[String],
+) -> Result<Vec<GateTriageItem>, String> {
+    parse_triage_items_with_context(items, default_choices, None, None)
+}
+
+fn parse_triage_items_with_context(
+    items: &[Value],
+    default_choices: &[String],
+    run_id: Option<&str>,
+    step_prefix: Option<&str>,
 ) -> Result<Vec<GateTriageItem>, String> {
     let mut out = Vec::with_capacity(items.len());
     let fallback_default = default_choices.first().cloned();
@@ -387,6 +423,12 @@ pub fn parse_triage_items_from_values(
             .map(String::from)
             .or_else(|| fallback_default.clone());
 
+        let images = item
+            .get("images")
+            .and_then(Value::as_array)
+            .map(|arr| parse_gate_images(arr, run_id, step_prefix))
+            .unwrap_or_default();
+
         out.push(GateTriageItem {
             id,
             title,
@@ -394,6 +436,7 @@ pub fn parse_triage_items_from_values(
             default,
             link: item.get("link").and_then(Value::as_str).map(String::from),
             meta: item.get("meta").cloned(),
+            images,
         });
     }
     Ok(out)

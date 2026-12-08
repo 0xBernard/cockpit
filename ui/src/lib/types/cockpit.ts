@@ -311,6 +311,7 @@ export interface GateTriageItem {
   default?: string | null;
   link?: string | null;
   meta?: Record<string, unknown> | null;
+  images?: GateImage[];
 }
 
 export interface GatePayload {
