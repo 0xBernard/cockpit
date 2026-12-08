@@ -2112,6 +2112,185 @@ enabled = true
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[tokio::test]
+async fn trigger_evaluator_routes_event_workspace_and_checks_caps_before_script() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release_clone = release.clone();
+    let started_clone = started.clone();
+    let (backend, _) = ScriptedBackend::new("codex", move |_idx, _req| {
+        let rel = release_clone.clone();
+        let st = started_clone.clone();
+        Box::pin(async move {
+            let (handle, tx, _cancel) = TurnHandle::channel(8);
+            tokio::spawn(async move {
+                st.notify_one();
+                rel.notified().await;
+                let _ = tx
+                    .send(TurnEvent::TextDelta {
+                        text: "done".into(),
+                    })
+                    .await;
+                let _ = tx
+                    .send(TurnEvent::TurnComplete {
+                        stop_reason: Some("end_turn".into()),
+                    })
+                    .await;
+            });
+            Ok(handle)
+        })
+    });
+
+    let (db, turns, _runner, sink, tmp_ws, _session_id) = setup_harness(backend.clone());
+    let root = tmp_ws.parent().unwrap().to_path_buf();
+    let tmp_ws_b = root.join("workspace-b");
+    std::fs::create_dir_all(&tmp_ws_b).unwrap();
+
+    let wf_dir = root.join("workflows-cap");
+    let triggers_dir = wf_dir.join("triggers");
+    std::fs::create_dir_all(&triggers_dir).unwrap();
+
+    let out_file = tmp_ws.join("trigger_out.json");
+    let calls_file = tmp_ws.join("calls.log");
+    let trigger_cmd = write_test_script(
+        &tmp_ws,
+        "count_trigger",
+        &format!(
+            "echo tick>>\"{}\" && type \"{}\"",
+            calls_file.display(),
+            out_file.display()
+        ),
+        &format!(
+            "echo tick >> \"{}\" && cat \"{}\"",
+            calls_file.display(),
+            out_file.display()
+        ),
+    );
+
+    let wf_toml = r#"
+id = "hygiene"
+title = "Hygiene"
+
+[[steps]]
+kind = "skill"
+id = "work"
+title = "Work"
+sandbox = "read_only"
+prompt = "Work"
+"#;
+    std::fs::write(wf_dir.join("hygiene.toml"), wf_toml).unwrap();
+
+    let routed_toml = format!(
+        r#"
+id = "pull"
+title = "Pull"
+
+[trigger]
+kind = "script"
+command = {cmd}
+every_minutes = 15
+workspace_path = {ws}
+provider = "codex"
+model = "gpt-5.3-codex"
+allowed_workflows = ["hygiene"]
+max_concurrent_runs = 1
+max_runs_per_window = 1
+window_hours = 24
+enabled = true
+"#,
+        cmd = serde_json::to_string(&trigger_cmd).unwrap(),
+        ws = serde_json::to_string(&tmp_ws.display().to_string()).unwrap(),
+    );
+    std::fs::write(triggers_dir.join("pull.toml"), routed_toml).unwrap();
+
+    let cfg = Arc::new(RwLock::new(Config::default_providers()));
+    let mut reg = BackendRegistry::new();
+    reg.register(backend);
+    let runner = PipelineRunner::new(
+        db.clone(),
+        turns,
+        cfg,
+        Arc::new(RwLock::new(reg)),
+        root.clone(),
+        Some(wf_dir),
+    )
+    .with_data_dir(root.join("data"))
+    .with_event_sink(sink.clone());
+
+    let call_count = || -> usize {
+        std::fs::read_to_string(&calls_file)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+
+    // 1. Invalid workspace_path skips cleanly without starting a run.
+    let missing = root.join("does-not-exist");
+    std::fs::write(
+        &out_file,
+        serde_json::json!({
+            "fire": true,
+            "workflow_id": "hygiene",
+            "dedupe_key": "item:bad",
+            "user_goal": "Bad repo",
+            "workspace_path": missing.display().to_string(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let t_missing = runner.tick_trigger("pull").await.unwrap();
+    assert!(t_missing.fired_run_ids.is_empty());
+    assert!(t_missing
+        .skipped_reasons
+        .iter()
+        .any(|s| s.contains("does not exist")));
+    assert_eq!(call_count(), 1);
+
+    // 2. Valid workspace_path routes the run to workspace-b instead of default tmp_ws.
+    std::fs::write(
+        &out_file,
+        serde_json::json!({
+            "fire": true,
+            "workflow_id": "hygiene",
+            "dedupe_key": "item:b",
+            "user_goal": "Run in B",
+            "workspace_path": tmp_ws_b.display().to_string(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let t_ok = runner.tick_trigger("pull").await.unwrap();
+    assert_eq!(t_ok.fired_run_ids.len(), 1);
+    assert_eq!(call_count(), 2);
+    let run_id = t_ok.fired_run_ids[0].clone();
+    let run_rec = db.get_workflow_run(&run_id).unwrap().unwrap();
+    let ws_rec = db.get_workspace(&run_rec.workspace_id).unwrap().unwrap();
+    assert_eq!(ws_rec.root_path, tmp_ws_b.display().to_string());
+
+    // Wait until the backend turn is active (`running`), then tick again:
+    // concurrency cap MUST short-circuit before running the script!
+    started.notified().await;
+    let t_busy = runner.tick_trigger("pull").await.unwrap();
+    assert!(t_busy.fired_run_ids.is_empty());
+    assert!(t_busy
+        .skipped_reasons
+        .iter()
+        .any(|s| s.contains("cap_concurrent")));
+    assert_eq!(call_count(), 2, "trigger script must not run while at concurrency cap");
+
+    // 3. Complete run -> window cap (1/1 in 24h) MUST also short-circuit before running the script!
+    release.notify_one();
+    wait_for_run_status(&db, &sink, &run_id, "completed").await;
+    let t_win = runner.tick_trigger("pull").await.unwrap();
+    assert!(t_win.fired_run_ids.is_empty());
+    assert!(t_win
+        .skipped_reasons
+        .iter()
+        .any(|s| s.contains("cap_window")));
+    assert_eq!(call_count(), 2, "trigger script must not run while at window cap");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 fn init_temp_git_repo(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
     let run = |args: &[&str]| {
@@ -2578,6 +2757,247 @@ fn triage_list_gate_parses_top_level_and_per_item_images() {
     // Empty item.images omits the field on serialization for backwards compatibility.
     let serialized = serde_json::to_value(&payload).unwrap();
     assert!(serialized["items"][1].get("images").is_none());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn trigger_routes_per_event_workspace_and_checks_concurrency_before_spawning_script() {
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let (backend, requests) = ScriptedBackend::new("codex", move |_idx, _req| {
+        let mut rx = release_rx.clone();
+        Box::pin(async move {
+            let (handle, tx, _cancel) = TurnHandle::channel(8);
+            tokio::spawn(async move {
+                while !*rx.borrow_and_update() {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                let _ = tx
+                    .send(TurnEvent::TextDelta {
+                        text: "done".into(),
+                    })
+                    .await;
+                let _ = tx
+                    .send(TurnEvent::TurnComplete {
+                        stop_reason: Some("end_turn".into()),
+                    })
+                    .await;
+            });
+            Ok(handle)
+        })
+    });
+
+    let (db, turns, _runner, sink, default_ws, _session_id) = setup_harness(backend.clone());
+    let root = default_ws.parent().unwrap().to_path_buf();
+    let repo_a = root.join("repo-alpha");
+    let repo_b = root.join("repo-beta");
+    let repo_c = root.join("repo-gamma");
+    std::fs::create_dir_all(&repo_a).unwrap();
+    std::fs::create_dir_all(&repo_b).unwrap();
+    std::fs::create_dir_all(&repo_c).unwrap();
+    let ws_c = db
+        .upsert_workspace("gamma", &repo_c.display().to_string(), None, None)
+        .unwrap();
+
+    let wf_dir = root.join("workflows-multi-ws");
+    let triggers_dir = wf_dir.join("triggers");
+    std::fs::create_dir_all(&triggers_dir).unwrap();
+
+    let out_file = default_ws.join("trigger_out.json");
+    let ran_marker = default_ws.join("script_ran.log");
+    let trigger_cmd = write_test_script(
+        &default_ws,
+        "emit_and_mark",
+        &format!(
+            "echo tick>>\"{}\"\r\ntype \"{}\"",
+            ran_marker.display(),
+            out_file.display()
+        ),
+        &format!(
+            "echo tick >> \"{}\"\ncat \"{}\"",
+            ran_marker.display(),
+            out_file.display()
+        ),
+    );
+
+    let wf_toml = r#"
+id = "multi-job"
+title = "Multi-repo Job"
+
+[[steps]]
+kind = "skill"
+id = "work"
+title = "Work"
+sandbox = "read_only"
+prompt = "Do scoped work"
+"#;
+    std::fs::write(wf_dir.join("multi-job.toml"), wf_toml).unwrap();
+
+    let trig_toml = format!(
+        r#"
+id = "multi-pull"
+title = "Multi-repo Pull"
+
+[trigger]
+kind = "script"
+command = {cmd}
+every_minutes = 15
+workspace_path = {ws}
+provider = "codex"
+model = "gpt-5.3-codex"
+allowed_workflows = ["multi-job"]
+max_concurrent_runs = 2
+enabled = true
+"#,
+        cmd = serde_json::to_string(&trigger_cmd).unwrap(),
+        ws = serde_json::to_string(&default_ws.display().to_string()).unwrap(),
+    );
+    std::fs::write(triggers_dir.join("multi-pull.toml"), trig_toml).unwrap();
+
+    let cfg = Arc::new(RwLock::new(Config::default_providers()));
+    let mut reg = BackendRegistry::new();
+    reg.register(backend);
+    let runner = PipelineRunner::new(
+        db.clone(),
+        turns,
+        cfg,
+        Arc::new(RwLock::new(reg)),
+        root.clone(),
+        Some(wf_dir),
+    )
+    .with_data_dir(root.join("data"))
+    .with_event_sink(sink.clone());
+
+    // 1. Tick 1 routes to repo_a via per-event `workspace_path`.
+    std::fs::write(
+        &out_file,
+        serde_json::json!({
+            "fire": true,
+            "workflow_id": "multi-job",
+            "dedupe_key": "job:a",
+            "watermark": "r1",
+            "user_goal": "Work on alpha",
+            "workspace_path": repo_a.display().to_string(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let t1 = runner.tick_trigger("multi-pull").await.unwrap();
+    assert_eq!(t1.fired_run_ids.len(), 1);
+    let run_a = db.get_workflow_run(&t1.fired_run_ids[0]).unwrap().unwrap();
+    let ws_a = db.get_workspace(&run_a.workspace_id).unwrap().unwrap();
+    assert_eq!(PathBuf::from(&ws_a.root_path), repo_a);
+
+    // 2. Tick 2 invalid workspace_path (missing dir) and relative path are skipped instead of falling back.
+    let missing_dir = root.join("does-not-exist");
+    std::fs::write(
+        &out_file,
+        serde_json::json!({
+            "events": [
+                {
+                    "workflow_id": "multi-job",
+                    "dedupe_key": "job:missing",
+                    "user_goal": "Bad path",
+                    "workspace_path": missing_dir.display().to_string(),
+                },
+                {
+                    "workflow_id": "multi-job",
+                    "dedupe_key": "job:rel",
+                    "user_goal": "Relative path",
+                    "workspace_path": "relative/repo",
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let t_bad = runner.tick_trigger("multi-pull").await.unwrap();
+    assert!(t_bad.fired_run_ids.is_empty());
+    assert!(t_bad
+        .skipped_reasons
+        .iter()
+        .any(|s| s.contains("does not exist on disk")));
+    assert!(t_bad
+        .skipped_reasons
+        .iter()
+        .any(|s| s.contains("must be an absolute path")));
+
+    // 3. Tick 3 routes to repo_b while repo_a is still running (max_concurrent_runs = 2).
+    std::fs::write(
+        &out_file,
+        serde_json::json!({
+            "fire": true,
+            "workflow_id": "multi-job",
+            "dedupe_key": "job:b",
+            "watermark": "r2",
+            "user_goal": "Work on beta",
+            "workspace_path": repo_b.display().to_string(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let t2 = runner.tick_trigger("multi-pull").await.unwrap();
+    assert_eq!(t2.fired_run_ids.len(), 1);
+    let run_b = db.get_workflow_run(&t2.fired_run_ids[0]).unwrap().unwrap();
+    let ws_b = db.get_workspace(&run_b.workspace_id).unwrap().unwrap();
+    assert_eq!(PathBuf::from(&ws_b.root_path), repo_b);
+
+    let runs_before_cap = std::fs::read_to_string(&ran_marker)
+        .unwrap()
+        .lines()
+        .count();
+    assert_eq!(runs_before_cap, 3);
+
+    // 4. With 2/2 runs active, Tick 4 MUST short-circuit before spawning the trigger script!
+    std::fs::write(
+        &out_file,
+        serde_json::json!({
+            "fire": true,
+            "workflow_id": "multi-job",
+            "dedupe_key": "job:c",
+            "watermark": "r3",
+            "user_goal": "Should never be polled while full",
+            "workspace_id": ws_c.id,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let t_capped = runner.tick_trigger("multi-pull").await.unwrap();
+    assert!(t_capped.fired_run_ids.is_empty());
+    assert!(t_capped
+        .skipped_reasons
+        .iter()
+        .any(|s| s.contains("cap_concurrent:multi-pull:running=2/2")));
+    let runs_after_cap = std::fs::read_to_string(&ran_marker)
+        .unwrap()
+        .lines()
+        .count();
+    assert_eq!(
+        runs_after_cap, runs_before_cap,
+        "trigger script must not spawn when already at max_concurrent_runs"
+    );
+
+    // Release both active runs, wait for completion, and confirm requests ran in distinct folders.
+    let _ = release_tx.send(true);
+    wait_for_run_status(&db, &sink, &run_a.id, "completed").await;
+    wait_for_run_status(&db, &sink, &run_b.id, "completed").await;
+    let seen_roots: Vec<PathBuf> = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r.workspace_root.clone())
+        .collect();
+    assert!(seen_roots.contains(&repo_a));
+    assert!(seen_roots.contains(&repo_b));
+
+    // 5. After runs complete, per-event `workspace_id` routes cleanly to repo_c.
+    let t3 = runner.tick_trigger("multi-pull").await.unwrap();
+    assert_eq!(t3.fired_run_ids.len(), 1);
+    let run_c = db.get_workflow_run(&t3.fired_run_ids[0]).unwrap().unwrap();
+    assert_eq!(run_c.workspace_id, ws_c.id);
+    wait_for_run_status(&db, &sink, &run_c.id, "completed").await;
 
     let _ = std::fs::remove_dir_all(&root);
 }

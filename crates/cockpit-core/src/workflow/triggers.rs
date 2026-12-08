@@ -22,6 +22,10 @@ pub struct TriggerEventItem {
     #[serde(default)]
     pub workflow_id: Option<String>,
     #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub workspace_path: Option<String>,
+    #[serde(default)]
     pub watermark: Option<Value>,
     pub user_goal: String,
     #[serde(default)]
@@ -269,6 +273,68 @@ fn resolve_trigger_workspace(
     ))
 }
 
+/// Resolves the target workspace ID for a trigger event, falling back to the
+/// trigger's default workspace when neither `workspace_id` nor `workspace_path` is provided.
+fn resolve_event_workspace_id(
+    db: &CockpitDb,
+    def: &ResolvedTriggerDef,
+    event: &TriggerEventItem,
+    default_workspace_id: &str,
+) -> Result<String, String> {
+    if let Some(ws_id) = event
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let ws = db
+            .get_workspace(ws_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                format!(
+                    "Trigger '{}' event '{}' workspace_id '{ws_id}' not found.",
+                    def.trigger_id, event.dedupe_key
+                )
+            })?;
+        return Ok(ws.id);
+    }
+    if let Some(ws_path) = event
+        .workspace_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let path = PathBuf::from(ws_path);
+        if !path.is_absolute() {
+            return Err(format!(
+                "Trigger '{}' event '{}' workspace_path '{}' must be an absolute path.",
+                def.trigger_id, event.dedupe_key, ws_path
+            ));
+        }
+        if !path.is_dir() {
+            return Err(format!(
+                "Trigger '{}' event '{}' workspace_path '{}' does not exist on disk.",
+                def.trigger_id, event.dedupe_key, ws_path
+            ));
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("workspace");
+        let ws = db
+            .upsert_workspace(
+                name,
+                ws_path,
+                Some(&def.trigger.provider),
+                Some(&def.trigger.model),
+            )
+            .map_err(|e| e.to_string())?;
+        return Ok(ws.id);
+    }
+    Ok(default_workspace_id.to_string())
+}
+
 /// Executes one deterministic zero-token tick of `def`, enforcing admission caps, dedupe, and watermarks.
 pub async fn evaluate_trigger_tick(
     db: &CockpitDb,
@@ -302,6 +368,71 @@ pub async fn evaluate_trigger_tick(
         }
     };
     let workspace_id = workspace.id.clone();
+
+    // Check concurrency cap before spawning the trigger script so pull-style scripts
+    // (which claim/lease external work) do not claim a job that cannot be launched.
+    let preflight_running = db.count_running_workflow_runs(None).unwrap_or(0);
+    if preflight_running >= def.trigger.max_concurrent_runs {
+        let _ = db.upsert_trigger_state(
+            &def.trigger_id,
+            TRIGGER_META_KEY,
+            None,
+            &checked_at,
+            None,
+            None,
+            None,
+        );
+        outcome.skipped_reasons.push(format!(
+            "cap_concurrent:{}:running={preflight_running}/{}",
+            def.trigger_id, def.trigger.max_concurrent_runs
+        ));
+        return outcome;
+    }
+    if let Some(max_window) = def.trigger.max_runs_per_window {
+        let mut candidates: Vec<&str> = Vec::new();
+        if let Some(ref wf) = def.default_workflow_id {
+            candidates.push(wf.as_str());
+        }
+        for wf in &def.trigger.allowed_workflows {
+            if !candidates.contains(&wf.as_str()) {
+                candidates.push(wf.as_str());
+            }
+        }
+        if !candidates.is_empty() {
+            let since = iso_hours_ago(def.trigger.window_hours);
+            let mut first_exhausted: Option<(&str, usize)> = None;
+            let mut all_exhausted = true;
+            for wf in &candidates {
+                let count = db.count_workflow_runs_since(Some(wf), &since).unwrap_or(0);
+                if count >= max_window {
+                    if first_exhausted.is_none() {
+                        first_exhausted = Some((wf, count));
+                    }
+                } else {
+                    all_exhausted = false;
+                    break;
+                }
+            }
+            if all_exhausted {
+                if let Some((wf, count)) = first_exhausted {
+                    let _ = db.upsert_trigger_state(
+                        &def.trigger_id,
+                        TRIGGER_META_KEY,
+                        None,
+                        &checked_at,
+                        None,
+                        None,
+                        None,
+                    );
+                    outcome.skipped_reasons.push(format!(
+                        "cap_window:{wf}:{count}/{max_window} in {}h",
+                        def.trigger.window_hours
+                    ));
+                    return outcome;
+                }
+            }
+        }
+    }
 
     // Materialize existing watermark map into a temp state file for the trigger script.
     let state_map: Map<String, Value> = db
@@ -445,8 +576,9 @@ pub async fn evaluate_trigger_tick(
         if running_count >= def.trigger.max_concurrent_runs
             || global_running >= def.trigger.max_concurrent_runs
         {
+            let active = running_count.max(global_running);
             outcome.skipped_reasons.push(format!(
-                "cap_concurrent:{target_workflow_id}:running={running_count}/{}",
+                "cap_concurrent:{target_workflow_id}:running={active}/{}",
                 def.trigger.max_concurrent_runs
             ));
             continue;
@@ -480,8 +612,16 @@ pub async fn evaluate_trigger_tick(
             .as_ref()
             .and_then(|v| serde_json::to_string_pretty(v).ok());
 
+        let event_workspace_id = match resolve_event_workspace_id(db, def, &event, &workspace_id) {
+            Ok(id) => id,
+            Err(err) => {
+                outcome.skipped_reasons.push(err);
+                continue;
+            }
+        };
+
         let req = StartWorkflowRequest {
-            workspace_id: Some(workspace_id.clone()),
+            workspace_id: Some(event_workspace_id),
             workflow_id: target_workflow_id.clone(),
             provider_id: def.trigger.provider.clone(),
             model_id: def.trigger.model.clone(),
