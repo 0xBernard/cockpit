@@ -83,6 +83,7 @@ pub fn build_backend_for_config(
         "codex_cli" => Some(Arc::new(codex::CodexCliAdapter::new(
             provider_id.to_string(),
             cfg.binary.clone().unwrap_or_else(|| PathBuf::from("codex")),
+            cfg.default_effort.clone(),
             cfg.model_catalog.clone(),
         ))),
         "opencode_cli" => Some(Arc::new(opencode::OpenCodeCliAdapter::new(

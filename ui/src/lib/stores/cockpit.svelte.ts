@@ -116,7 +116,7 @@ function mapRustSession(s: RustSessionRecord): Session {
     approval_policy: 'manual',
     title: s.title,
     active_provider: s.active_provider ?? 'codex',
-    active_model: s.active_model ?? 'gpt-5.3-codex',
+    active_model: s.active_model ?? 'gpt-6.2-astra',
     reasoning_effort: 'high',
     status: s.status === 'streaming' ? 'idle' : s.status,
     created_at: s.created_at,
@@ -464,7 +464,7 @@ class CockpitStore {
         const p = this.getProvider(mapped.active_provider);
         if (p && !p.enabled && mapped.messages.length === 0) {
           mapped.active_provider = fallbackProv.id;
-          mapped.active_model = fallbackProv.models[0]?.model_id ?? 'gpt-5.3-codex';
+          mapped.active_model = fallbackProv.models[0]?.model_id ?? 'gpt-6.2-astra';
         }
         return mapped;
       });
@@ -477,7 +477,7 @@ class CockpitStore {
         mode: 'chat',
         title: 'New chat',
         active_provider: fallbackProv.id,
-        active_model: fallbackProv.models[0]?.model_id ?? 'gpt-5.3-codex'
+        active_model: fallbackProv.models[0]?.model_id ?? 'gpt-6.2-astra'
       });
       if (created) {
         const mapped = mapRustSession(created);

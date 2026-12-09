@@ -263,7 +263,34 @@ fn spawn_trigger_scheduler(
                         let prev = last_tick.entry(trig.trigger_id.clone()).or_insert(now);
                         if now.duration_since(*prev) >= period {
                             *prev = now;
-                            let _ = state.workflows.tick_trigger(&trig.trigger_id).await;
+                            match state.workflows.tick_trigger(&trig.trigger_id).await {
+                                Ok(outcome) => {
+                                    if let Some(ref err) = outcome.error {
+                                        eprintln!(
+                                            "cockpitd trigger '{}' error: {err}",
+                                            trig.trigger_id
+                                        );
+                                    }
+                                    if !outcome.fired_run_ids.is_empty() {
+                                        eprintln!(
+                                            "cockpitd trigger '{}' fired runs: {:?}",
+                                            trig.trigger_id, outcome.fired_run_ids
+                                        );
+                                    }
+                                    if !outcome.skipped_reasons.is_empty() {
+                                        eprintln!(
+                                            "cockpitd trigger '{}' skipped: {:?}",
+                                            trig.trigger_id, outcome.skipped_reasons
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "cockpitd trigger '{}' tick failed: {err}",
+                                        trig.trigger_id
+                                    );
+                                }
+                            }
                         }
                     }
                 }

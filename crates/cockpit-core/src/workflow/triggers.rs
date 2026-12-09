@@ -462,6 +462,22 @@ pub async fn evaluate_trigger_tick(
         available_workflows.extend(candidates.iter().copied());
     }
 
+    // Pre-validate trigger provider & candidate workflows BEFORE spawning the script so
+    // pull-based triggers never claim external leases when Cockpit cannot launch the run.
+    if let Err(err) = runner.validate_trigger_readiness(def, &available_workflows) {
+        let _ = db.upsert_trigger_state(
+            &def.trigger_id,
+            TRIGGER_META_KEY,
+            None,
+            &checked_at,
+            None,
+            None,
+            Some(&err),
+        );
+        outcome.error = Some(err);
+        return outcome;
+    }
+
     // Materialize existing watermark map into a temp state file for the trigger script.
     let state_map: Map<String, Value> = db
         .list_trigger_states(Some(&def.trigger_id))
@@ -651,13 +667,39 @@ pub async fn evaluate_trigger_tick(
         let event_workspace_id = match resolve_event_workspace_id(db, def, &event, &workspace_id) {
             Ok(id) => id,
             Err(err) => {
+                let _ = db.upsert_trigger_state(
+                    &def.trigger_id,
+                    TRIGGER_META_KEY,
+                    None,
+                    &checked_at,
+                    None,
+                    None,
+                    Some(&err),
+                );
+                let _ = db.upsert_trigger_state(
+                    &def.trigger_id,
+                    &event.dedupe_key,
+                    watermark_json.as_deref(),
+                    &checked_at,
+                    None,
+                    None,
+                    Some(&err),
+                );
+                runner
+                    .run_start_failure_hook(
+                        &target_workflow_id,
+                        &workspace_id,
+                        payload_json.as_deref(),
+                        &err,
+                    )
+                    .await;
                 outcome.skipped_reasons.push(err);
                 continue;
             }
         };
 
         let req = StartWorkflowRequest {
-            workspace_id: Some(event_workspace_id),
+            workspace_id: Some(event_workspace_id.clone()),
             workflow_id: target_workflow_id.clone(),
             provider_id: def.trigger.provider.clone(),
             model_id: def.trigger.model.clone(),
@@ -666,7 +708,7 @@ pub async fn evaluate_trigger_tick(
             idempotency_key: Some(idempotency_key),
             reasoning_effort: def.trigger.reasoning_effort.clone(),
             trigger_dedupe_key: Some(event.dedupe_key.clone()),
-            trigger_payload_json: payload_json,
+            trigger_payload_json: payload_json.clone(),
             worktree: event.worktree.clone(),
             ..Default::default()
         };
@@ -716,6 +758,23 @@ pub async fn evaluate_trigger_tick(
                     None,
                     Some(&msg),
                 );
+                let _ = db.upsert_trigger_state(
+                    &def.trigger_id,
+                    &event.dedupe_key,
+                    watermark_json.as_deref(),
+                    &checked_at,
+                    None,
+                    None,
+                    Some(&msg),
+                );
+                runner
+                    .run_start_failure_hook(
+                        &target_workflow_id,
+                        &event_workspace_id,
+                        payload_json.as_deref(),
+                        &msg,
+                    )
+                    .await;
                 outcome.skipped_reasons.push(format!("start_error:{msg}"));
             }
         }

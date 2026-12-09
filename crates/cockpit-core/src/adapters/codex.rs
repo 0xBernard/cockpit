@@ -7,6 +7,14 @@ use crate::{
 use std::path::{Path, PathBuf};
 
 pub fn build_codex_args(req: &TurnRequest, cwd: &Path) -> Vec<String> {
+    build_codex_args_with_effort(req, cwd, None)
+}
+
+pub fn build_codex_args_with_effort(
+    req: &TurnRequest,
+    cwd: &Path,
+    default_effort: Option<&str>,
+) -> Vec<String> {
     let effective_sandbox = match req.mode {
         Mode::Chat => SandboxPolicy::ReadOnly,
         Mode::Work => req.sandbox_policy.unwrap_or(SandboxPolicy::WorkspaceWrite),
@@ -20,6 +28,12 @@ pub fn build_codex_args(req: &TurnRequest, cwd: &Path) -> Vec<String> {
 
     let explicit_model =
         (!req.model_id.is_empty() && req.model_id != "default").then_some(req.model_id.as_str());
+    let explicit_effort = req
+        .reasoning_effort
+        .as_deref()
+        .or(default_effort)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     if let Some(thread_id) = &req.provider_session_id {
         args.push("resume".into());
@@ -31,6 +45,10 @@ pub fn build_codex_args(req: &TurnRequest, cwd: &Path) -> Vec<String> {
         args.push(format!("sandbox_mode=\"{sandbox_str}\""));
         args.push("-c".into());
         args.push("approval_policy=\"never\"".into());
+        if let Some(effort) = explicit_effort {
+            args.push("-c".into());
+            args.push(format!("model_reasoning_effort=\"{effort}\""));
+        }
         if effective_sandbox == SandboxPolicy::WorkspaceWrite && req.network_access {
             args.push("-c".into());
             args.push("sandbox_workspace_write.network_access=true".into());
@@ -52,6 +70,10 @@ pub fn build_codex_args(req: &TurnRequest, cwd: &Path) -> Vec<String> {
         args.push(sandbox_str.into());
         args.push("-c".into());
         args.push("approval_policy=\"never\"".into());
+        if let Some(effort) = explicit_effort {
+            args.push("-c".into());
+            args.push(format!("model_reasoning_effort=\"{effort}\""));
+        }
         if effective_sandbox == SandboxPolicy::WorkspaceWrite && req.network_access {
             args.push("-c".into());
             args.push("sandbox_workspace_write.network_access=true".into());
@@ -85,14 +107,21 @@ fn read_codex_configured_model() -> Option<String> {
 pub struct CodexCliAdapter {
     provider_id: ProviderId,
     binary: PathBuf,
+    default_effort: Option<String>,
     model_catalog: Vec<String>,
 }
 
 impl CodexCliAdapter {
-    pub fn new(provider_id: String, binary: PathBuf, model_catalog: Vec<String>) -> Self {
+    pub fn new(
+        provider_id: String,
+        binary: PathBuf,
+        default_effort: Option<String>,
+        model_catalog: Vec<String>,
+    ) -> Self {
         Self {
             provider_id: ProviderId(provider_id),
             binary,
+            default_effort,
             model_catalog,
         }
     }
@@ -146,10 +175,10 @@ impl Backend for CodexCliAdapter {
                 });
             }
             for (id, name, ctx) in [
-                ("gpt-6.2-astra", "GPT-6.2 Astra", 400_000),
+                ("gpt-6.2-astra", "GPT-6.2 Astra", 1_000_000),
+                ("gpt-6.2-sol", "GPT-6.2 Sol", 400_000),
                 ("gpt-6.1-sol", "GPT-6.1 Sol", 400_000),
-                ("gpt-5.3-codex", "GPT-5.3 Codex", 400_000),
-                ("gpt-5.3-codex-spark", "GPT-5.3 Codex Spark", 256_000),
+                ("gpt-6-luna", "GPT-6 Luna", 256_000),
             ] {
                 if !specs.iter().any(|m| m.model_id == id) {
                     specs.push(ModelSpec {
@@ -186,7 +215,7 @@ impl Backend for CodexCliAdapter {
             prompt.push_str(&req.user_text);
 
             let cwd = select_cwd(req.mode, req.workspace_root.as_ref());
-            let args = build_codex_args(&req, &cwd);
+            let args = build_codex_args_with_effort(&req, &cwd, self.default_effort.as_deref());
 
             Ok(spawn_streaming_cli(
                 Cli::Codex,
@@ -283,5 +312,20 @@ mod tests {
         assert!(ro_args
             .windows(2)
             .any(|w| w == ["-c", "sandbox_mode=\"read-only\""]));
+    }
+
+    #[test]
+    fn reasoning_effort_overrides_emit_codex_config_flag() {
+        let mut req = sample_request(Mode::Work, Some(SandboxPolicy::WorkspaceWrite), None);
+        let default_args = build_codex_args_with_effort(&req, Path::new("/repo"), Some("high"));
+        assert!(default_args
+            .windows(2)
+            .any(|w| w == ["-c", "model_reasoning_effort=\"high\""]));
+
+        req.reasoning_effort = Some("xhigh".into());
+        let override_args = build_codex_args_with_effort(&req, Path::new("/repo"), Some("high"));
+        assert!(override_args
+            .windows(2)
+            .any(|w| w == ["-c", "model_reasoning_effort=\"xhigh\""]));
     }
 }

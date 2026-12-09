@@ -108,8 +108,17 @@ export const INITIAL_PROVIDERS: ProviderProfile[] = [
     models: [
       {
         provider_id: 'codex',
-        model_id: 'gpt-5.3-codex',
-        display_name: 'GPT-5.3 Codex',
+        model_id: 'gpt-6.2-astra',
+        display_name: 'GPT-6.2 Astra',
+        context_window: 1_000_000,
+        supports_reasoning: true,
+        supports_attachments: true,
+        effort_levels: ['low', 'medium', 'high', 'xhigh']
+      },
+      {
+        provider_id: 'codex',
+        model_id: 'gpt-6.2-sol',
+        display_name: 'GPT-6.2 Sol',
         context_window: 400_000,
         supports_reasoning: true,
         supports_attachments: true,
@@ -117,21 +126,12 @@ export const INITIAL_PROVIDERS: ProviderProfile[] = [
       },
       {
         provider_id: 'codex',
-        model_id: 'gpt-5.3-codex-spark',
-        display_name: 'GPT-5.3 Codex Spark',
+        model_id: 'gpt-6-luna',
+        display_name: 'GPT-6 Luna',
         context_window: 256_000,
         supports_reasoning: true,
         supports_attachments: true,
         effort_levels: ['low', 'medium', 'high']
-      },
-      {
-        provider_id: 'codex',
-        model_id: 'gpt-6.1-sol',
-        display_name: 'GPT-6.1 Sol',
-        context_window: 400_000,
-        supports_reasoning: true,
-        supports_attachments: true,
-        effort_levels: ['low', 'medium', 'high', 'xhigh']
       }
     ]
   },
@@ -315,7 +315,7 @@ export const INITIAL_WORKSPACES: Workspace[] = [
     root_path: 'C:\\Users\\natha\\Documents\\Codex\\2026-11-25\\i\\cockpit',
     branch: 'main',
     default_provider: 'codex',
-    default_model: 'gpt-5.3-codex',
+    default_model: 'gpt-6.2-astra',
     project_md: '',
     memory_md: '',
     memory_sha256: '00000000',
@@ -343,7 +343,7 @@ export const INITIAL_SESSIONS: Session[] = [
     approval_policy: 'manual',
     title: 'New chat',
     active_provider: 'codex',
-    active_model: 'gpt-5.3-codex',
+    active_model: 'gpt-6.2-astra',
     reasoning_effort: 'high',
     status: 'idle',
     created_at: nowIso,

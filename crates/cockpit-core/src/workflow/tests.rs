@@ -1344,6 +1344,7 @@ async fn script_step_exports_env_checks_required_artifacts_and_handles_timeouts(
         title: "Script OK".into(),
         description: String::new(),
         trigger: None,
+        on_failure: None,
         worktree: None,
         steps: vec![WorkflowStepDef::Script {
             id: "fetch".into(),
@@ -1386,6 +1387,7 @@ async fn script_step_exports_env_checks_required_artifacts_and_handles_timeouts(
         title: "Missing Artifact".into(),
         description: String::new(),
         trigger: None,
+        on_failure: None,
         worktree: None,
         steps: vec![WorkflowStepDef::Script {
             id: "noop".into(),
@@ -1436,6 +1438,7 @@ async fn script_step_exports_env_checks_required_artifacts_and_handles_timeouts(
         title: "Script Timeout".into(),
         description: String::new(),
         trigger: None,
+        on_failure: None,
         worktree: None,
         steps: vec![WorkflowStepDef::Script {
             id: "hang".into(),
@@ -2275,7 +2278,11 @@ enabled = true
         .skipped_reasons
         .iter()
         .any(|s| s.contains("cap_concurrent")));
-    assert_eq!(call_count(), 2, "trigger script must not run while at concurrency cap");
+    assert_eq!(
+        call_count(),
+        2,
+        "trigger script must not run while at concurrency cap"
+    );
 
     // 3. Complete run -> window cap (1/1 in 24h) MUST also short-circuit before running the script!
     release.notify_one();
@@ -2286,7 +2293,11 @@ enabled = true
         .skipped_reasons
         .iter()
         .any(|s| s.contains("cap_window")));
-    assert_eq!(call_count(), 2, "trigger script must not run while at window cap");
+    assert_eq!(
+        call_count(),
+        2,
+        "trigger script must not run while at window cap"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -2388,6 +2399,7 @@ async fn slice4_concurrent_worktree_runs_isolate_edits_and_propagate_workspace_e
         title: "Worktree Isolation".into(),
         description: String::new(),
         trigger: None,
+        on_failure: None,
         worktree: Some(crate::WorktreeSpec {
             enabled: true,
             cleanup: Some(crate::WorktreeCleanupPolicy::OnFinish),
@@ -2596,6 +2608,7 @@ async fn slice4_session_worktree_inheritance_and_missing_worktree_fail_fast() {
         title: "Inherit WT".into(),
         description: String::new(),
         trigger: None,
+        on_failure: None,
         worktree: None,
         steps: vec![WorkflowStepDef::Skill {
             id: "s1".into(),
@@ -3162,6 +3175,423 @@ enabled = true
             "avail=wf-a,wf-b|exhausted=".to_string(),
             "avail=wf-b|exhausted=wf-a".to_string(),
         ]
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn workflow_on_failure_hook_runs_once_on_abort_and_not_on_completion() {
+    let root = std::env::temp_dir().join(format!("cockpit-on-failure-{}", crate::store::new_id()));
+    let ws_dir = root.join("repo");
+    let wf_dir = root.join("workflows");
+    let data_dir = root.join("data");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    std::fs::create_dir_all(&wf_dir).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let hook_out = root.join("hook.log");
+    let hook_cmd = write_test_script(
+        &root,
+        "on_fail",
+        &format!(
+            "echo %COCKPIT_FAILURE_STATUS%:%COCKPIT_FAILURE_REASON%:%COCKPIT_FAILURE_STEP_ID%>>\"{}\"",
+            hook_out.display()
+        ),
+        &format!(
+            "printf '%s:%s:%s\\n' \"$COCKPIT_FAILURE_STATUS\" \"$COCKPIT_FAILURE_REASON\" \"$COCKPIT_FAILURE_STEP_ID\" >> \"{}\"",
+            hook_out.display()
+        ),
+    );
+
+    let wf_toml = format!(
+        r#"
+id = "hooked-wf"
+title = "Hooked workflow"
+
+[on_failure]
+command = {cmd}
+timeout_secs = 15
+
+[[steps]]
+id = "review_gate"
+kind = "gate"
+title = "Approve?"
+form = "approve"
+"#,
+        cmd = serde_json::to_string(&hook_cmd).unwrap(),
+    );
+    std::fs::write(wf_dir.join("hooked-wf.toml"), wf_toml).unwrap();
+
+    let db = Arc::new(CockpitDb::open(&data_dir.join("cockpit.db")).unwrap());
+    let ws = db
+        .upsert_workspace(
+            "repo",
+            &ws_dir.display().to_string(),
+            Some("codex"),
+            Some("m"),
+        )
+        .unwrap();
+    let cfg = Arc::new(RwLock::new(Config::default_providers()));
+    let sink = RecordingSink::new();
+    let turns = Arc::new(TurnExecutor::new(db.clone()));
+    let (backend, _) = ScriptedBackend::new("codex", |_idx, _req| {
+        Box::pin(async move {
+            let (handle, tx, _cancel) = TurnHandle::channel(8);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(TurnEvent::TurnComplete {
+                        stop_reason: Some("end_turn".into()),
+                    })
+                    .await;
+            });
+            Ok(handle)
+        })
+    });
+    let mut reg = BackendRegistry::new();
+    reg.register(backend);
+    let runner = PipelineRunner::new(
+        db.clone(),
+        turns,
+        cfg,
+        Arc::new(RwLock::new(reg)),
+        root.clone(),
+        Some(wf_dir.clone()),
+    )
+    .with_data_dir(data_dir.clone())
+    .with_event_sink(sink.clone());
+
+    // 1. Completing normally does NOT trigger on_failure.
+    let ok_run = runner
+        .start_run(StartWorkflowRequest {
+            workspace_id: Some(ws.id.clone()),
+            workflow_id: "hooked-wf".into(),
+            provider_id: "codex".into(),
+            model_id: "m".into(),
+            user_goal: "Complete cleanly".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    wait_for_run_status(&db, &sink, &ok_run.id, "awaiting_decision").await;
+    runner
+        .decide_gate(&ok_run.id, GateDecision::Approve { note: None })
+        .unwrap();
+    wait_for_run_status(&db, &sink, &ok_run.id, "completed").await;
+    assert!(!hook_out.exists(), "on_failure must not fire on completion");
+
+    // 2. Aborting at the gate triggers on_failure strictly once and records on_failure.log.
+    let aborted_run = runner
+        .start_run(StartWorkflowRequest {
+            workspace_id: Some(ws.id.clone()),
+            workflow_id: "hooked-wf".into(),
+            provider_id: "codex".into(),
+            model_id: "m".into(),
+            user_goal: "Abort me".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    wait_for_run_status(&db, &sink, &aborted_run.id, "awaiting_decision").await;
+    runner
+        .decide_gate(
+            &aborted_run.id,
+            GateDecision::Abort {
+                note: Some("stop-now".into()),
+            },
+        )
+        .unwrap();
+    let recorded = std::fs::read_to_string(&hook_out).unwrap();
+    let lines: Vec<&str> = recorded.lines().map(str::trim).collect();
+    assert_eq!(lines, vec!["aborted:stop-now:review_gate"]);
+    let log_file = PathBuf::from(aborted_run.run_dir.unwrap()).join("on_failure.log");
+    assert!(log_file.is_file());
+
+    // Calling abort_run again must NOT run on_failure a second time.
+    let _ = runner.abort_run(&aborted_run.id, Some("duplicate"));
+    let recorded_after = std::fs::read_to_string(&hook_out).unwrap();
+    assert_eq!(recorded_after.lines().count(), 1);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn trigger_prevalidates_workflows_allows_step1_override_and_runs_start_failure_hook() {
+    let root = std::env::temp_dir().join(format!("cockpit-trig-hard-{}", crate::store::new_id()));
+    let repo_dir = root.join("repo");
+    let wf_dir = root.join("workflows");
+    let triggers_dir = wf_dir.join("triggers");
+    let data_dir = root.join("data");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    std::fs::create_dir_all(&triggers_dir).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    // 1. Step 1 overriding trigger base provider ("gemini" -> "claude") without fresh_context is valid;
+    //    step 2 switching providers ("claude" -> "codex") without fresh_context is still invalid.
+    let step1_override = WorkflowDefinition::parse_toml(
+        r#"
+id = "multi-lab"
+title = "Multi Lab"
+
+[[steps]]
+id = "implement"
+kind = "skill"
+title = "Implement"
+sandbox = "workspace_write"
+provider = "claude"
+model = "claude-opus-5-5"
+prompt = "Implement"
+
+[[steps]]
+id = "review"
+kind = "skill"
+title = "Review"
+sandbox = "read_only"
+fresh_context = true
+provider = "codex"
+model = "gpt-6.2-astra"
+prompt = "Review"
+"#,
+    )
+    .unwrap();
+    assert!(step1_override.validate(Some("gemini")).is_ok());
+
+    let bad_step2 = WorkflowDefinition::parse_toml(
+        r#"
+id = "bad-step2"
+title = "Bad Step 2"
+
+[[steps]]
+id = "implement"
+kind = "skill"
+title = "Implement"
+sandbox = "workspace_write"
+provider = "claude"
+model = "claude-opus-5-5"
+prompt = "Implement"
+
+[[steps]]
+id = "review"
+kind = "skill"
+title = "Review"
+sandbox = "read_only"
+provider = "codex"
+model = "gpt-6.2-astra"
+prompt = "Review"
+"#,
+    )
+    .unwrap();
+    assert!(bad_step2.validate(Some("gemini")).is_err());
+
+    // 2. Trigger pre-validation must abort BEFORE spawning trigger script if a step provider is unregistered.
+    let script_ran = root.join("script_ran.flag");
+    let payload_file = root.join("trigger_out.json");
+    let trig_cmd = write_test_script(
+        &root,
+        "pull_cmd",
+        &format!(
+            "echo ran>>\"{}\" && type \"{}\"",
+            script_ran.display(),
+            payload_file.display()
+        ),
+        &format!(
+            "echo ran >> \"{}\" && cat \"{}\"",
+            script_ran.display(),
+            payload_file.display()
+        ),
+    );
+    let hook_log = root.join("start_fail_hook.log");
+    let hook_cmd = write_test_script(
+        &root,
+        "start_fail_hook",
+        &format!(
+            "echo %COCKPIT_FAILURE_STATUS%:%COCKPIT_TRIGGER_JSON%>>\"{}\"",
+            hook_log.display()
+        ),
+        &format!(
+            "printf '%s:%s\\n' \"$COCKPIT_FAILURE_STATUS\" \"$COCKPIT_TRIGGER_JSON\" >> \"{}\"",
+            hook_log.display()
+        ),
+    );
+
+    // Workflow uses a git worktree on a non-git folder so start_run fails after trigger fires.
+    let wf_toml = format!(
+        r#"
+id = "fail-wt"
+title = "Fail Worktree"
+
+[worktree]
+enabled = true
+base_ref = "main"
+
+[on_failure]
+command = {hook_cmd}
+timeout_secs = 15
+
+[[steps]]
+id = "implement"
+kind = "skill"
+title = "Implement"
+sandbox = "workspace_write"
+provider = "claude"
+model = "claude-opus-5-5"
+prompt = "Implement"
+"#,
+        hook_cmd = serde_json::to_string(&hook_cmd).unwrap(),
+    );
+    std::fs::write(wf_dir.join("fail-wt.toml"), wf_toml).unwrap();
+
+    let trig_toml = format!(
+        r#"
+id = "hardened-pull"
+title = "Hardened Pull"
+
+[trigger]
+kind = "script"
+command = {cmd}
+every_minutes = 15
+workspace_path = {ws}
+provider = "gemini"
+model = "gemini-4-neon"
+allowed_workflows = ["fail-wt"]
+max_concurrent_runs = 1
+enabled = true
+"#,
+        cmd = serde_json::to_string(&trig_cmd).unwrap(),
+        ws = serde_json::to_string(&repo_dir.display().to_string()).unwrap(),
+    );
+    std::fs::write(triggers_dir.join("hardened-pull.toml"), trig_toml).unwrap();
+
+    let db = Arc::new(CockpitDb::open(&data_dir.join("cockpit.db")).unwrap());
+    let cfg = Arc::new(RwLock::new(Config::default_providers()));
+    let sink = RecordingSink::new();
+    let turns = Arc::new(TurnExecutor::new(db.clone()));
+
+    // Register ONLY gemini (claude missing) -> pre-validation must fail without executing trig_cmd.
+    let (gem_backend, _) = ScriptedBackend::new("gemini", |_idx, _req| {
+        Box::pin(async move {
+            let (handle, tx, _cancel) = TurnHandle::channel(8);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(TurnEvent::TurnComplete {
+                        stop_reason: Some("end_turn".into()),
+                    })
+                    .await;
+            });
+            Ok(handle)
+        })
+    });
+    let mut reg_missing = BackendRegistry::new();
+    reg_missing.register(gem_backend);
+    let runner_missing = PipelineRunner::new(
+        db.clone(),
+        turns.clone(),
+        cfg.clone(),
+        Arc::new(RwLock::new(reg_missing)),
+        root.clone(),
+        Some(wf_dir.clone()),
+    )
+    .with_data_dir(data_dir.clone())
+    .with_event_sink(sink.clone());
+
+    let pre_err = runner_missing.tick_trigger("hardened-pull").await.unwrap();
+    assert!(
+        pre_err
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("provider unavailable")),
+        "expected step provider preflight error, got {:?}",
+        pre_err.error
+    );
+    assert!(
+        !script_ran.exists(),
+        "trigger script must NOT run when workflow pre-validation fails"
+    );
+
+    // 3. Now register both gemini and claude; script claims an item, start_run fails on non-git worktree.
+    //    Verify on_failure hook runs with COCKPIT_FAILURE_STATUS=start_failed + COCKPIT_TRIGGER_JSON,
+    //    and last_error remains visible after a subsequent fire=false poll.
+    let (gem_backend2, _) = ScriptedBackend::new("gemini", |_idx, _req| {
+        Box::pin(async move {
+            let (handle, tx, _cancel) = TurnHandle::channel(8);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(TurnEvent::TurnComplete {
+                        stop_reason: Some("end_turn".into()),
+                    })
+                    .await;
+            });
+            Ok(handle)
+        })
+    });
+    let (claude_backend, _) = ScriptedBackend::new("claude", |_idx, _req| {
+        Box::pin(async move {
+            let (handle, tx, _cancel) = TurnHandle::channel(8);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(TurnEvent::TurnComplete {
+                        stop_reason: Some("end_turn".into()),
+                    })
+                    .await;
+            });
+            Ok(handle)
+        })
+    });
+    let mut reg_ok = BackendRegistry::new();
+    reg_ok.register(gem_backend2);
+    reg_ok.register(claude_backend);
+    if let Some(p) = cfg.write().unwrap().providers.get_mut("claude") {
+        p.enabled = true;
+    }
+    let runner_ok = PipelineRunner::new(
+        db.clone(),
+        turns,
+        cfg,
+        Arc::new(RwLock::new(reg_ok)),
+        root.clone(),
+        Some(wf_dir.clone()),
+    )
+    .with_data_dir(data_dir.clone())
+    .with_event_sink(sink);
+
+    std::fs::write(
+        &payload_file,
+        serde_json::json!({
+            "fire": true,
+            "workflow_id": "fail-wt",
+            "dedupe_key": "luopan:item-1",
+            "watermark": "run-1",
+            "user_goal": "Test start failure",
+            "payload": {"run_id": "run-1"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let tick_fail = runner_ok.tick_trigger("hardened-pull").await.unwrap();
+    assert!(tick_fail.fired_run_ids.is_empty());
+    assert!(
+        tick_fail
+            .skipped_reasons
+            .iter()
+            .any(|r| r.starts_with("start_error:")),
+        "expected start_error, got tick_fail={tick_fail:?}"
+    );
+
+    let hook_out = std::fs::read_to_string(&hook_log).unwrap();
+    assert!(
+        hook_out.contains("start_failed:") && hook_out.contains("trigger.json"),
+        "expected start_failed hook with trigger.json, got: {hook_out}"
+    );
+
+    // Subsequent fire=false poll must NOT hide the start_error from list_trigger_summaries().
+    std::fs::write(&payload_file, r#"{"fire": false}"#).unwrap();
+    let _ = runner_ok.tick_trigger("hardened-pull").await.unwrap();
+    let summaries = runner_ok.list_trigger_summaries();
+    let summary = summaries
+        .iter()
+        .find(|s| s.trigger_id == "hardened-pull")
+        .unwrap();
+    assert!(
+        summary.last_error.is_some(),
+        "start_error must remain visible after fire=false poll"
     );
 
     let _ = std::fs::remove_dir_all(&root);
