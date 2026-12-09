@@ -3788,3 +3788,112 @@ prompt = "Inspect workspace A"
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn manual_run_writes_run_json_and_exports_run_meta_and_user_goal() {
+    let seen_deltas = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_deltas_cb = seen_deltas.clone();
+    let (backend, _) = ScriptedBackend::new("codex", move |_idx, req| {
+        if let Some(delta) = req.context_delta.clone() {
+            seen_deltas_cb.lock().unwrap().push(delta);
+        }
+        Box::pin(async move {
+            let (handle, tx, _cancel) = TurnHandle::channel(4);
+            let _ = tx
+                .send(TurnEvent::TextDelta {
+                    text: "done".into(),
+                })
+                .await;
+            let _ = tx
+                .send(TurnEvent::TurnComplete {
+                    stop_reason: Some("end_turn".into()),
+                })
+                .await;
+            Ok(handle)
+        })
+    });
+    let (db, _turns, runner, sink, tmp_ws, session_id) = setup_harness(backend);
+
+    let capture_cmd = write_test_script(
+        &tmp_ws,
+        "capture_meta",
+        "@echo off\r\necho %COCKPIT_USER_GOAL% > \"%COCKPIT_OUT%\\goal.txt\"\r\ncopy /Y \"%COCKPIT_RUN_META%\" \"%COCKPIT_OUT%\\run-meta.json\" >nul\r\n",
+        "printf '%s\\n' \"$COCKPIT_USER_GOAL\" > \"$COCKPIT_OUT/goal.txt\"\ncp \"$COCKPIT_RUN_META\" \"$COCKPIT_OUT/run-meta.json\"\n",
+    );
+    let def = WorkflowDefinition {
+        id: "manual-meta".into(),
+        title: "Manual Meta".into(),
+        description: String::new(),
+        trigger: None,
+        on_failure: None,
+        worktree: None,
+        steps: vec![
+            WorkflowStepDef::Script {
+                id: "capture".into(),
+                title: "Capture Run Meta".into(),
+                command: capture_cmd,
+                timeout_secs: 30,
+                side_effecting: false,
+                capture_stdout_as: None,
+                output: None,
+                required_artifacts: vec!["goal.txt".into(), "run-meta.json".into()],
+                revise_to: None,
+            },
+            WorkflowStepDef::Skill {
+                id: "inspect".into(),
+                title: "Inspect Run Meta".into(),
+                skill: None,
+                prompt: "Read run.json.".into(),
+                sandbox: SandboxPolicy::ReadOnly,
+                fresh_context: false,
+                captures_plan: false,
+                include_diff: false,
+                provider: None,
+                model: None,
+                verify: None,
+                network: false,
+                inputs: vec!["run.json".into()],
+                output: None,
+                required_artifacts: Vec::new(),
+                timeout_secs: 60,
+                side_effecting: false,
+            },
+        ],
+    };
+
+    let goal = "Handle PR https://example.test/pullrequest/4501";
+    let run = runner
+        .start_custom_definition(
+            def,
+            StartWorkflowRequest {
+                session_id: session_id.clone(),
+                workflow_id: "manual-meta".into(),
+                provider_id: "codex".into(),
+                model_id: "gpt-6.2-astra".into(),
+                user_goal: goal.into(),
+                approved_plan_md: Some("Plan A".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let done = wait_for_run_status(&db, &sink, &run.id, "completed").await;
+    let run_dir = PathBuf::from(done.run_dir.unwrap());
+
+    let goal_txt = std::fs::read_to_string(run_dir.join("steps/capture/latest/goal.txt")).unwrap();
+    assert_eq!(goal_txt.trim(), goal);
+
+    let meta_raw =
+        std::fs::read_to_string(run_dir.join("steps/capture/latest/run-meta.json")).unwrap();
+    let meta: serde_json::Value = serde_json::from_str(&meta_raw).unwrap();
+    assert_eq!(meta["run_id"].as_str(), Some(run.id.as_str()));
+    assert_eq!(meta["workflow_id"].as_str(), Some("manual-meta"));
+    assert_eq!(meta["user_goal"].as_str(), Some(goal));
+    assert_eq!(meta["approved_plan_md"].as_str(), Some("Plan A"));
+
+    let deltas = seen_deltas.lock().unwrap();
+    assert_eq!(deltas.len(), 1);
+    assert!(deltas[0].contains("<cockpit_step_input path=\"run.json\">"));
+    assert!(deltas[0].contains("4501"));
+
+    let _ = std::fs::remove_dir_all(&tmp_ws);
+}

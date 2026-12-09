@@ -1903,3 +1903,182 @@ sandbox = "read_only"
 
     daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn start_run_accepts_payload_writes_trigger_json_and_exposes_run_meta() {
+    let tmp = TempDir::new("payload-meta");
+    let data_dir = tmp.path().join("data");
+    let home_dir = tmp.path().join("home");
+    let workflows_dir = home_dir.join(".config/cockpit/workflows");
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&workflows_dir).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    let capture_cmd = if cfg!(windows) {
+        r#"copy /Y "%COCKPIT_TRIGGER_JSON%" "%COCKPIT_OUT%\trigger.json" >nul && copy /Y "%COCKPIT_RUN_META%" "%COCKPIT_OUT%\run.json" >nul"#
+    } else {
+        r#"cp "$COCKPIT_TRIGGER_JSON" "$COCKPIT_OUT/trigger.json" && cp "$COCKPIT_RUN_META" "$COCKPIT_OUT/run.json""#
+    };
+
+    fs::write(
+        workflows_dir.join("payload-capture.toml"),
+        format!(
+            r#"
+id = "payload-capture"
+title = "Payload Capture"
+
+[[steps]]
+kind = "script"
+id = "capture"
+title = "Capture trigger & run metadata"
+command = '''{capture_cmd}'''
+required_artifacts = ["trigger.json", "run.json"]
+"#
+        ),
+    )
+    .unwrap();
+
+    let mut cfg = Config::default_providers();
+    cfg.providers.insert(
+        "stub".into(),
+        ProviderConfig {
+            enabled: true,
+            transport: "codex_cli".into(),
+            binary: None,
+            base_url: None,
+            api_key_env: None,
+            api_key_file: None,
+            auth_source: None,
+            default_effort: Some("high".into()),
+            permission_mode: None,
+            allowed_tools: Vec::new(),
+            model_catalog: Vec::new(),
+        },
+    );
+    let mut reg = BackendRegistry::new();
+    reg.register(Arc::new(RecordingStubBackend::new("stub")));
+
+    let daemon = RunningDaemon::start_with_config_and_registry(
+        DaemonOptions {
+            bind_addr: Some("127.0.0.1:0".into()),
+            data_dir,
+            config_path: tmp.path().join("config.toml"),
+            home_dir,
+            workflows_dir: Some(workflows_dir),
+        },
+        cfg,
+        reg,
+    )
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::new();
+    let ws: Value = client
+        .post(format!("{}/api/workspaces", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&json!({
+            "name": "repo",
+            "root_path": repo_dir.display().to_string(),
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_id = ws["id"].as_str().unwrap().to_string();
+
+    let start_body = json!({
+        "workspace_id": ws_id,
+        "workflow_id": "payload-capture",
+        "provider_id": "stub",
+        "model_id": "stub-model",
+        "user_goal": "Check PR 4501",
+        "idempotency_key": "payload-idem-1",
+        "payload": { "pr_id": 4501, "source": "api" }
+    });
+
+    let created = client
+        .post(format!("{}/api/runs", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&start_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created_json: Value = created.json().await.unwrap();
+    let run_id = created_json["id"].as_str().unwrap().to_string();
+
+    // Same idempotency_key + same payload replays cleanly with 200 OK.
+    let replayed = client
+        .post(format!("{}/api/runs", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&start_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replayed.status(), StatusCode::OK);
+    let replayed_json: Value = replayed.json().await.unwrap();
+    assert_eq!(replayed_json["id"].as_str(), Some(run_id.as_str()));
+
+    // Same idempotency_key + different payload returns 409 Conflict.
+    let conflict = client
+        .post(format!("{}/api/runs", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&json!({
+            "workspace_id": ws_id,
+            "workflow_id": "payload-capture",
+            "provider_id": "stub",
+            "model_id": "stub-model",
+            "user_goal": "Check PR 4501",
+            "idempotency_key": "payload-idem-1",
+            "payload": { "pr_id": 9999 }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+
+    let done = wait_for_run_status(
+        &client,
+        &daemon.base_url,
+        &daemon.token,
+        &run_id,
+        "completed",
+    )
+    .await;
+    assert_eq!(done["status"].as_str(), Some("completed"));
+
+    let trig_art: Value = client
+        .get(format!(
+            "{}/api/runs/{run_id}/artifacts/steps/capture/latest/trigger.json",
+            daemon.base_url
+        ))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(trig_art["pr_id"], json!(4501));
+    assert_eq!(trig_art["source"], json!("api"));
+
+    let meta_art: Value = client
+        .get(format!(
+            "{}/api/runs/{run_id}/artifacts/steps/capture/latest/run.json",
+            daemon.base_url
+        ))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(meta_art["run_id"], json!(run_id));
+    assert_eq!(meta_art["user_goal"], json!("Check PR 4501"));
+
+    daemon.shutdown().await.unwrap();
+}

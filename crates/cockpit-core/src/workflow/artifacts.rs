@@ -72,15 +72,17 @@ pub fn resolve_run_artifact_path(run_dir: &Path, rel_path: &str) -> Result<PathB
     Ok(canon_target)
 }
 
-/// Resolves either `"trigger.json"` (`<run_dir>/trigger.json`) or `"<step_id>/<file>"`
-/// (`<run_dir>/steps/<step_id>/latest/<file>`).
+/// Resolves `"trigger.json"` (`<run_dir>/trigger.json`), `"run.json"` (`<run_dir>/run.json`),
+/// or `"<step_id>/<file>"` (`<run_dir>/steps/<step_id>/latest/<file>`).
 pub fn resolve_input_ref(run_dir: &Path, input_ref: &str) -> Result<PathBuf, String> {
     let trimmed = input_ref.trim().replace('\\', "/");
-    if trimmed == "trigger.json" {
-        return Ok(run_dir.join("trigger.json"));
+    if trimmed == "trigger.json" || trimmed == "run.json" {
+        return Ok(run_dir.join(trimmed));
     }
     let (step_id, file_rel) = trimmed.split_once('/').ok_or_else(|| {
-        format!("Input reference '{input_ref}' must be 'trigger.json' or '<step_id>/<file>'.")
+        format!(
+            "Input reference '{input_ref}' must be 'trigger.json', 'run.json', or '<step_id>/<file>'."
+        )
     })?;
     let clean_step = validate_safe_rel_path(step_id)?;
     if clean_step.components().count() != 1 {

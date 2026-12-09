@@ -847,12 +847,12 @@ fn validate_input_ref_order(
     step_positions: &HashMap<&str, (usize, &WorkflowStepDef)>,
 ) -> Result<(), String> {
     let trimmed = input_ref.trim().replace('\\', "/");
-    if trimmed == "trigger.json" {
+    if trimmed == "trigger.json" || trimmed == "run.json" {
         return Ok(());
     }
     let Some((src_step, rel_file)) = trimmed.split_once('/') else {
         return Err(format!(
-            "Step '{step_id}' input '{input_ref}' must be 'trigger.json' or '<step_id>/<file>'"
+            "Step '{step_id}' input '{input_ref}' must be 'trigger.json', 'run.json', or '<step_id>/<file>'"
         ));
     };
     validate_safe_rel_path(rel_file)

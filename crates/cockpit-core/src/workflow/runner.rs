@@ -394,6 +394,7 @@ impl PipelineRunner {
                             && existing.workflow_id == def.id
                             && existing.user_goal == goal
                             && existing.approved_plan_md == clean_plan
+                            && existing.trigger_payload_json == clean_trigger_payload
                         {
                             return Ok(StartRunResult {
                                 run: existing,
@@ -432,6 +433,7 @@ impl PipelineRunner {
                     && existing.workflow_id == def.id
                     && existing.user_goal == goal
                     && existing.approved_plan_md == clean_plan
+                    && existing.trigger_payload_json == clean_trigger_payload
                 {
                     return Ok(StartRunResult {
                         run: existing,
@@ -644,6 +646,20 @@ impl PipelineRunner {
             return Err(WorkflowError::Storage(format!(
                 "Failed to create run_dir: {e}"
             )));
+        }
+        let run_meta_json = serde_json::json!({
+            "run_id": run_id,
+            "workflow_id": def.id,
+            "workspace_id": workspace_id,
+            "user_goal": goal,
+            "approved_plan_md": clean_plan,
+            "trigger_dedupe_key": clean_dedupe,
+        });
+        if let Ok(meta_bytes) = serde_json::to_vec_pretty(&run_meta_json) {
+            if let Err(e) = write_file_atomic(&run_dir.join("run.json"), &meta_bytes) {
+                rollback_wt(&provisioned_run_wt);
+                return Err(WorkflowError::Storage(e));
+            }
         }
         if let Some(ref payload_json) = clean_trigger_payload {
             if let Err(e) =
@@ -3121,6 +3137,10 @@ fn build_failure_hook_env(
             trigger_json.display().to_string(),
         );
     }
+    let run_meta = run_dir.join("run.json");
+    if run_meta.is_file() {
+        env.insert("COCKPIT_RUN_META".into(), run_meta.display().to_string());
+    }
     env
 }
 
@@ -3291,6 +3311,7 @@ fn build_run_base_env(
 ) -> BTreeMap<String, String> {
     let mut env = resolve_workspace_env(config, workspace, home_dir, data_dir, effective_root);
     env.insert("COCKPIT_BASE_REPO_ROOT".into(), workspace.root_path.clone());
+    env.insert("COCKPIT_USER_GOAL".into(), run.user_goal.clone());
     let (wt_path, wt_branch, wt_base) = if let Some(ref p) = run.worktree_path {
         (
             Some(p.as_str()),
@@ -3343,6 +3364,10 @@ fn build_step_env(
             "COCKPIT_TRIGGER_JSON".into(),
             trigger_json.display().to_string(),
         );
+    }
+    let run_meta = run_dir.join("run.json");
+    if run_meta.is_file() {
+        env.insert("COCKPIT_RUN_META".into(), run_meta.display().to_string());
     }
     env
 }

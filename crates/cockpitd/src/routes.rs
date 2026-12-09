@@ -183,6 +183,8 @@ struct StartRunBody {
     #[serde(default)]
     skip_checks: Vec<String>,
     #[serde(default)]
+    payload: Option<serde_json::Value>,
+    #[serde(default)]
     worktree: Option<WorktreeRunOverride>,
 }
 
@@ -645,6 +647,11 @@ async fn start_run(
         .map(String::from)
         .or(header_idem);
 
+    let trigger_payload_json = body
+        .payload
+        .as_ref()
+        .and_then(|v| serde_json::to_string_pretty(v).ok());
+
     let req = StartWorkflowRequest {
         session_id: body.session_id.unwrap_or_default(),
         workspace_id: body.workspace_id,
@@ -657,6 +664,7 @@ async fn start_run(
         reasoning_effort: body.reasoning_effort,
         check_commands: body.check_commands,
         skip_checks: body.skip_checks,
+        trigger_payload_json,
         worktree: body.worktree,
         ..Default::default()
     };
