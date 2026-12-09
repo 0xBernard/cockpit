@@ -2,6 +2,7 @@
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import type { ModelSpec, ProviderProfile, ReasoningEffort } from '$lib/types/cockpit';
   import { formatContextWindow } from '$lib/utils/format';
+  import FigurePlate from './FigurePlate.svelte';
   import Icon from './Icon.svelte';
 
   const EFFORTS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh'];
@@ -75,69 +76,79 @@
 
 <!-- Popover opening upward from bottom composer -->
 <div
-  class="absolute bottom-full left-0 z-40 mb-2 w-[380px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)]"
+  class="absolute bottom-full left-0 z-40 mb-2 w-[396px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-[var(--radius-dialog)] border border-[var(--border-strong)] bg-[var(--bg-elevated)]"
   style="box-shadow: var(--shadow-popover);"
   role="dialog"
   aria-label="Model selector"
 >
-  <div class="flex items-center gap-2 border-b border-[var(--border-subtle)] px-3 py-2">
-    <Icon name="search" size={14} class="text-[var(--text-muted)]" />
+  <div class="bg-[var(--bg-surface)] px-3 py-1">
+    <FigurePlate title="Models" class="border-t-0 border-b-0" />
+  </div>
+
+  <div class="flex items-center gap-2 border-t border-b border-[var(--border-strong)] bg-[var(--bg-input)] px-3 py-2">
+    <Icon name="search" size={13} class="text-[var(--text-muted)]" />
     <!-- svelte-ignore a11y_autofocus -->
     <input
       type="text"
       autofocus
       bind:value={query}
       onkeydown={handleKeydown}
-      placeholder="Search models…"
-      class="w-full bg-transparent text-xs text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+      placeholder="Filter models…"
+      aria-label="Search models"
+      class="mc-well-input w-full bg-transparent text-[12.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
     />
     {#if query}
       <button
         type="button"
         class="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+        aria-label="Clear search"
         onclick={() => (query = '')}
       >
-        <Icon name="x" size={13} />
+        <Icon name="x" size={12} />
       </button>
     {/if}
   </div>
 
-  <div class="max-h-[340px] overflow-y-auto p-1.5">
+  <div class="max-h-[340px] overflow-y-auto divide-y divide-[var(--line)]">
     {#if filteredGroups.length === 0}
-      <div class="py-6 text-center text-xs text-[var(--text-muted)]">No models</div>
+      <div class="py-6 text-center text-[12px] text-[var(--text-muted)]">
+        No matching models
+      </div>
     {:else}
       {#each filteredGroups as group (group.provider.id)}
-        <div class="mb-2 last:mb-0">
-          <div class="flex items-center justify-between px-2.5 py-1">
+        <div>
+          <!-- Provider spec metadata bar -->
+          <div class="flex items-center justify-between border-b border-[var(--line)] bg-[var(--bg-surface)] px-3 py-1.5">
             <div class="flex items-center gap-1.5">
               <span
-                class="h-2 w-2 rounded-full {group.provider.health.reachable
+                class="mc-lamp {group.provider.health.reachable
                   ? `prov-dot-${group.provider.accent}`
                   : 'bg-[var(--text-muted)] opacity-50'}"
               ></span>
-              <span class="text-[0.68rem] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+              <span class="mc-label text-[var(--text-secondary)]">
                 {group.provider.name}
               </span>
-              <span class="font-mono-code text-[0.62rem] text-[var(--text-muted)]">
+              <span class="mc-mono text-[10px] text-[var(--text-muted)]">·</span>
+              <span class="mc-mono text-[10px] uppercase text-[var(--text-muted)]">
                 {group.provider.transport}
               </span>
             </div>
             <span
-              class="text-[0.62rem] {!group.provider.enabled
-                ? 'text-[var(--accent-amber)]'
+              class="mc-label text-[10px] {!group.provider.enabled
+                ? 'text-[var(--accent-amber-badge)]'
                 : group.provider.health.reachable
                   ? 'text-[var(--accent-green)]'
-                  : 'text-[var(--accent-amber)]'}"
+                  : 'text-[var(--accent-amber-badge)]'}"
             >
               {!group.provider.enabled
-                ? 'disabled'
+                ? 'DISABLED'
                 : group.provider.health.reachable
-                  ? 'online'
-                  : 'offline'}
+                  ? 'ONLINE'
+                  : 'OFFLINE'}
             </span>
           </div>
 
-          <div class="space-y-0.5">
+          <div class="py-0.5">
             {#each group.models as model (model.model_id)}
               {@const isSelected =
                 cockpit.activeSession.active_provider === group.provider.id &&
@@ -154,12 +165,13 @@
               <button
                 type="button"
                 disabled={!group.provider.enabled}
-                class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition {flatIndex ===
-                highlightedIdx && group.provider.enabled
-                  ? 'bg-[var(--bg-active)]'
-                  : group.provider.enabled
-                    ? 'hover:bg-[var(--bg-hover)]'
-                    : 'opacity-45'}"
+                class="flex w-full items-center justify-between gap-2 border-l-2 px-3 py-1.5 text-left transition-colors duration-100 ease-out {isSelected
+                  ? 'border-l-[var(--active-rail)] bg-[var(--bg-active)]'
+                  : flatIndex === highlightedIdx && group.provider.enabled
+                    ? 'border-l-transparent bg-[var(--bg-hover)]'
+                    : group.provider.enabled
+                      ? 'border-l-transparent hover:bg-[var(--bg-hover)]'
+                      : 'border-l-transparent opacity-45'}"
                 onmouseenter={() => {
                   if (group.provider.enabled && flatIndex >= 0) highlightedIdx = flatIndex;
                 }}
@@ -167,31 +179,31 @@
               >
                 <div class="min-w-0">
                   <div class="flex items-center gap-1.5">
-                    <span class="truncate text-xs font-medium text-[var(--text-primary)]">
+                    <span class="nasa-title truncate text-[13px] text-[var(--text-primary)]">
                       {model.display_name}
                     </span>
                     {#if warm}
                       <span
-                        class="rounded bg-[var(--accent-green-soft)] px-1.5 py-[1px] text-[0.6rem] font-medium text-[var(--accent-green)]"
+                        class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--accent-green-border)] bg-[var(--accent-green-soft)] px-1 py-0 text-[9.5px] font-semibold uppercase text-[var(--accent-green)]"
                       >
-                        warm
+                        WARM
                       </span>
                     {/if}
                   </div>
-                  <div class="font-mono-code truncate text-[0.64rem] text-[var(--text-muted)]">
+                  <div class="mc-mono truncate text-[10px] text-[var(--text-muted)]">
                     {model.model_id}
                   </div>
                 </div>
 
                 <div class="flex shrink-0 items-center gap-2">
                   {#if model.context_window}
-                    <span class="tabular-nums text-[0.65rem] text-[var(--text-muted)]">
+                    <span class="mc-mono text-[10px] uppercase text-[var(--text-muted)]">
                       {formatContextWindow(model.context_window)}
                     </span>
                   {/if}
-                  <span class="w-4 text-right text-[var(--accent-blue)]">
+                  <span class="w-4 text-right text-[var(--accent-paper)]">
                     {#if isSelected}
-                      <Icon name="check" size={14} />
+                      <Icon name="check" size={13} />
                     {/if}
                   </span>
                 </div>
@@ -205,19 +217,21 @@
 
   {#if cockpit.activeModel.supports_reasoning}
     <div
-      class="flex items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2"
+      class="flex items-center justify-between border-t border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2"
     >
-      <span class="flex items-center gap-1.5 text-[0.7rem] font-medium text-[var(--text-secondary)]">
+      <span class="mc-label flex items-center gap-1.5 text-[var(--text-secondary)]">
         <Icon name="brain" size={12} />
-        <span>Effort</span>
+        <span>EFFORT</span>
       </span>
-      <div class="flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] p-0.5">
+      <div
+        class="flex items-center rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] divide-x divide-[var(--line)]"
+      >
         {#each cockpit.activeModel.effort_levels ?? EFFORTS as lvl (lvl)}
           <button
             type="button"
-            class="rounded px-2 py-0.5 text-[0.68rem] font-medium capitalize transition {cockpit.activeSession
+            class="mc-label px-2 py-0.5 text-[10px] transition-colors duration-100 ease-out {cockpit.activeSession
               .reasoning_effort === lvl
-              ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+              ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)]'
               : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'}"
             onclick={() => cockpit.setReasoningEffort(lvl)}
           >

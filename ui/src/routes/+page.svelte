@@ -7,9 +7,11 @@
   import Composer from '$lib/components/Composer.svelte';
   import RightDrawer from '$lib/components/RightDrawer.svelte';
   import UsageDashboard from '$lib/components/UsageDashboard.svelte';
+  import UsagePopover from '$lib/components/UsagePopover.svelte';
   import ProvidersView from '$lib/components/ProvidersView.svelte';
   import SettingsModal from '$lib/components/SettingsModal.svelte';
   import CommandPalette from '$lib/components/CommandPalette.svelte';
+  import Icon from '$lib/components/Icon.svelte';
 
   let composerDraft = $state('');
 
@@ -59,10 +61,14 @@
           cockpit.commandPaletteOpen = false;
         } else if (cockpit.settingsOpen) {
           cockpit.settingsOpen = false;
+        } else if (cockpit.usagePopoverOpen) {
+          cockpit.usagePopoverOpen = false;
         } else if (cockpit.modelPickerOpen) {
           cockpit.modelPickerOpen = false;
         } else if (cockpit.workflowPickerOpen) {
           cockpit.workflowPickerOpen = false;
+        } else if (cockpit.activeView !== 'chat') {
+          cockpit.activeView = 'chat';
         } else if (cockpit.activeSession.status === 'streaming') {
           cockpit.cancelTurn();
         }
@@ -81,37 +87,46 @@
   <title>Cockpit</title>
 </svelte:head>
 
-<div class="flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-  {#if !cockpit.sidebarCollapsed}
-    <Sidebar />
-  {/if}
+<div class="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+  <!-- Signature Move 2: Full-width continuous NASA-red 4px structural band -->
+  <div class="nasa-top-band" aria-hidden="true"></div>
 
-  <main class="flex min-w-0 flex-1 flex-col overflow-hidden">
-    {#if cockpit.isDesktop && cockpit.daemonStatus === 'reconnecting'}
-      <div
-        role="status"
-        class="flex items-center justify-center gap-2 border-b border-[var(--accent-amber)]/35 bg-[var(--accent-amber-soft)] px-3 py-1.5 text-xs font-medium text-[var(--accent-amber)]"
-      >
-        <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent-amber)]"></span>
-        <span>Reconnecting to Cockpit daemon… active runs continue in the background.</span>
-      </div>
+  <div class="flex min-h-0 flex-1 overflow-hidden">
+    {#if !cockpit.sidebarCollapsed}
+      <Sidebar />
     {/if}
 
-    {#if cockpit.activeView === 'chat'}
-      <ChatHeader />
-      <MessageStream />
-      <Composer bind:draft={composerDraft} />
-    {:else if cockpit.activeView === 'usage'}
-      <UsageDashboard />
-    {:else if cockpit.activeView === 'providers'}
-      <ProvidersView />
-    {/if}
-  </main>
+    <main class="flex min-w-0 flex-1 flex-col overflow-hidden">
+      {#if cockpit.isDesktop && cockpit.daemonStatus === 'reconnecting'}
+        <div
+          role="status"
+          class="mc-mono flex items-center justify-center gap-2 border-b border-[var(--accent-amber-border)] bg-[var(--accent-amber-soft)] px-3 py-1.5 text-[11px] font-medium text-[var(--accent-amber-badge)]"
+        >
+          <span class="mc-lamp animate-pulse-dot bg-[var(--accent-amber)]"></span>
+          <span>Reconnecting to Cockpit daemon… active runs continue in the background.</span>
+        </div>
+      {/if}
 
-  {#if cockpit.activeView === 'chat' && cockpit.rightDrawerOpen}
-    <RightDrawer />
-  {/if}
+      {#if cockpit.activeView === 'chat'}
+        <ChatHeader />
+        <MessageStream />
+        <Composer bind:draft={composerDraft} />
+      {:else if cockpit.activeView === 'usage'}
+        <UsageDashboard />
+      {:else if cockpit.activeView === 'providers'}
+        <ProvidersView />
+      {/if}
+    </main>
+
+    {#if cockpit.activeView === 'chat' && cockpit.rightDrawerOpen}
+      <RightDrawer />
+    {/if}
+  </div>
 </div>
+
+{#if cockpit.usagePopoverOpen}
+  <UsagePopover />
+{/if}
 
 {#if cockpit.settingsOpen}
   <SettingsModal />
@@ -123,20 +138,53 @@
 
 {#if cockpit.toasts.length > 0}
   <div
-    class="pointer-events-none fixed right-4 bottom-4 z-50 flex flex-col gap-2"
+    class="pointer-events-none fixed right-12 bottom-4 z-50 flex flex-col gap-1.5"
     aria-live="polite"
   >
     {#each cockpit.toasts as toast (toast.id)}
       <div
-        class="pointer-events-auto rounded-lg border px-3.5 py-2 text-xs font-medium shadow-lg {toast.tone === 'success'
-          ? 'border-[var(--accent-green)]/40 bg-[var(--bg-elevated)] text-[var(--accent-green)]'
+        class="pointer-events-auto flex items-center gap-2 rounded-[var(--radius-ctrl)] border border-l-2 bg-[var(--bg-elevated)] px-3 py-2 text-xs {toast.tone === 'success'
+          ? 'border-[var(--accent-green-border)] border-l-[var(--accent-green)] text-[var(--text-primary)]'
           : toast.tone === 'warning'
-            ? 'border-[var(--accent-amber)]/40 bg-[var(--bg-elevated)] text-[var(--accent-amber)]'
+            ? 'border-[var(--accent-amber-border)] border-l-[var(--accent-amber)] text-[var(--text-primary)]'
             : toast.tone === 'error'
-              ? 'border-[var(--accent-red)]/40 bg-[var(--bg-elevated)] text-[var(--accent-red)]'
-              : 'border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)]'}"
+              ? 'border-[var(--accent-red-border)] border-l-[var(--accent-red)] text-[var(--text-primary)]'
+              : 'border-[var(--border-strong)] border-l-[var(--accent-paper)] text-[var(--text-primary)]'}"
+        style="box-shadow: var(--shadow-popover);"
       >
-        {toast.message}
+        <Icon
+          name={toast.tone === 'success'
+            ? 'check'
+            : toast.tone === 'warning' || toast.tone === 'error'
+              ? 'alert'
+              : 'terminal'}
+          size={13}
+          class={toast.tone === 'success'
+            ? 'text-[var(--accent-green)]'
+            : toast.tone === 'warning'
+              ? 'text-[var(--accent-amber-badge)]'
+              : toast.tone === 'error'
+                ? 'text-[var(--accent-red)]'
+                : 'text-[var(--accent-paper)]'}
+        />
+        <span
+          class="mc-label {toast.tone === 'success'
+            ? 'text-[var(--accent-green)]'
+            : toast.tone === 'warning'
+              ? 'text-[var(--accent-amber-badge)]'
+              : toast.tone === 'error'
+                ? 'text-[var(--accent-red)]'
+                : 'text-[var(--accent-paper)]'}"
+        >
+          {toast.tone === 'success'
+            ? 'OK'
+            : toast.tone === 'warning'
+              ? 'WARN'
+              : toast.tone === 'error'
+                ? 'FAULT'
+                : 'SYS'}
+        </span>
+        <span class="mc-mono text-[12px] text-[var(--text-primary)]">{toast.message}</span>
       </div>
     {/each}
   </div>

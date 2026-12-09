@@ -6,8 +6,8 @@
 
 use crate::{
     store::{new_id, MessageRecord},
-    Attachment, Backend, CancelToken, CockpitDb, HistoryMessage, HistoryRole, Mode, SandboxPolicy,
-    SessionId, TurnEvent, TurnRequest, UsageGranularity,
+    ApprovalPolicy, Attachment, Backend, CancelToken, CockpitDb, HistoryMessage, HistoryRole, Mode,
+    SandboxPolicy, SessionId, TurnEvent, TurnRequest, UsageGranularity,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -40,6 +40,8 @@ pub struct TurnInput {
     pub transport_kind: String,
     pub model_id: String,
     pub mode: Mode,
+    /// Work-mode permission policy (`Manual` keeps interactive turns read-only / denies unapproved writes; `Yolo` allows workspace writes).
+    pub approval_policy: ApprovalPolicy,
     /// Optional per-turn sandbox override (e.g. `ReadOnly` plan/review steps in `Mode::Work`).
     pub sandbox_policy: Option<SandboxPolicy>,
     /// Opt-in outbound network access for `WorkspaceWrite` steps (e.g. `git push`, `gh pr create`).
@@ -78,6 +80,7 @@ impl TurnInput {
             transport_kind: transport_kind.into(),
             model_id: model_id.into(),
             mode,
+            approval_policy: ApprovalPolicy::Manual,
             sandbox_policy: None,
             network_access: false,
             user_text: user_text.into(),
@@ -389,6 +392,7 @@ impl TurnExecutor {
             provider_session_id: initial_remote_id.clone(),
             model_id: input.model_id.clone(),
             mode: input.mode,
+            approval_policy: input.approval_policy,
             sandbox_policy: input.sandbox_policy,
             network_access: input.network_access,
             workspace_root,

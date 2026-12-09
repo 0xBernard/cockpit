@@ -1,5 +1,6 @@
 <script lang="ts">
   import { cockpit } from '$lib/stores/cockpit.svelte';
+  import FigurePlate from './FigurePlate.svelte';
   import Icon, { type IconName } from './Icon.svelte';
 
   interface CommandItem {
@@ -67,7 +68,7 @@
         id: `wf-${wf.id}`,
         group: 'Workflows',
         label: `Start Chain: ${wf.title}`,
-        hint: `${wf.step_count} steps · ${wf.gate_count} gates`,
+        hint: `${wf.step_count}S · ${wf.gate_count}G`,
         icon: 'layers',
         run: () => cockpit.openWorkflowLauncher(wf.id)
       });
@@ -78,7 +79,7 @@
         id: `sess-${s.id}`,
         group: 'Sessions',
         label: s.title,
-        hint: s.mode === 'work' ? cockpit.getWorkspace(s.workspace_id)?.name ?? 'Work' : 'Chat',
+        hint: s.mode === 'work' ? cockpit.getWorkspace(s.workspace_id)?.name ?? 'WORK' : 'CHAT',
         icon: s.mode === 'work' ? 'folder' : 'message',
         run: () => cockpit.selectSession(s.id)
       });
@@ -143,7 +144,8 @@
 </script>
 
 <div
-  class="fixed inset-0 z-50 flex items-start justify-center bg-black/55 px-4 pt-[13vh] backdrop-blur-[2px]"
+  class="fixed inset-0 z-50 flex items-start justify-center px-4 pt-[13vh]"
+  style="background: var(--backdrop-overlay);"
   role="dialog"
   aria-modal="true"
   aria-label="Command palette"
@@ -156,48 +158,65 @@
   ></button>
 
   <div
-    class="relative z-10 w-full max-w-[520px] overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-elevated)]"
+    class="relative z-10 w-full max-w-[540px] overflow-hidden rounded-[var(--radius-dialog)] border border-[var(--border-strong)] bg-[var(--bg-elevated)]"
     style="box-shadow: var(--shadow-popover);"
   >
-    <div class="flex items-center gap-2.5 border-b border-[var(--border-subtle)] px-4 py-3">
-      <Icon name="search" size={15} class="text-[var(--text-muted)]" />
+    <div class="bg-[var(--bg-surface)] px-3.5 py-1">
+      <FigurePlate title="Commands" class="border-t-0 border-b-0" />
+    </div>
+
+    <div class="flex items-center gap-2.5 border-t border-b border-[var(--border-strong)] bg-[var(--bg-input)] px-3.5 py-2.5">
+      <Icon name="terminal" size={14} class="text-[var(--accent-paper)]" />
       <!-- svelte-ignore a11y_autofocus -->
       <input
         type="text"
         autofocus
         bind:value={query}
         onkeydown={handleKeydown}
-        placeholder="Search…"
-        class="w-full bg-transparent text-sm text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+        placeholder="Type a command…"
+        aria-label="Search commands"
+        class="mc-well-input w-full bg-transparent text-[13.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
       />
-      <kbd class="font-mono-code rounded border border-[var(--border-subtle)] px-1.5 py-0.5 text-[0.65rem] text-[var(--text-muted)]">
-        Esc
+      <kbd
+        class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]"
+      >
+        ESC
       </kbd>
     </div>
 
-    <div class="max-h-[360px] overflow-y-auto p-1.5">
+    <div class="max-h-[360px] divide-y divide-[var(--line-muted)] overflow-y-auto">
       {#if commands.length === 0}
-        <div class="py-6 text-center text-xs text-[var(--text-muted)]">No results</div>
+        <div class="py-6 text-center text-[12px] text-[var(--text-muted)]">
+          No matching commands
+        </div>
       {:else}
         {#each commands as item, idx (item.id)}
           <button
             type="button"
-            class="flex w-full items-center justify-between gap-3 rounded-lg px-3 py-2 text-left text-xs transition {idx ===
+            class="flex w-full items-center justify-between gap-3 border-l-2 px-3.5 py-2 text-left text-xs transition-colors duration-100 ease-out {idx ===
             selectedIdx
-              ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
-              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'}"
+              ? 'border-l-[var(--active-rail)] bg-[var(--bg-active)] text-[var(--text-primary)]'
+              : 'border-l-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'}"
             onmouseenter={() => (selectedIdx = idx)}
             onclick={() => execute(item)}
           >
             <span class="flex min-w-0 items-center gap-2.5">
-              <Icon name={item.icon} size={14} class="text-[var(--text-muted)]" />
-              <span class="truncate font-medium text-[var(--text-primary)]">{item.label}</span>
-              <span class="rounded bg-[var(--bg-hover)] px-1.5 py-[1px] text-[0.62rem] text-[var(--text-muted)]">
+              <Icon
+                name={item.icon}
+                size={13}
+                class={idx === selectedIdx ? 'text-[var(--accent-paper)]' : 'text-[var(--text-muted)]'}
+              />
+              <span class="nasa-title truncate text-[13px] text-[var(--text-primary)]">
+                {item.label}
+              </span>
+              <span
+                class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-surface)] px-1.5 py-0 text-[9.5px] uppercase text-[var(--text-muted)]"
+              >
                 {item.group}
               </span>
             </span>
             {#if item.hint}
-              <span class="font-mono-code shrink-0 text-[0.66rem] text-[var(--text-muted)]">
+              <span class="mc-mono shrink-0 text-[10px] uppercase text-[var(--text-muted)]">
                 {item.hint}
               </span>
             {/if}

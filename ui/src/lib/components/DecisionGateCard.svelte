@@ -356,47 +356,45 @@
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <article
-  class="my-4 rounded-[2px] border border-l-[3px] bg-[var(--bg-surface)] {gate.is_escalation
-    ? 'border-[var(--accent-red)]/45 border-l-[var(--accent-red)]'
-    : 'border-[var(--accent-amber)]/45 border-l-[var(--accent-amber)]'}"
+  class="my-4 rounded-[var(--radius-panel)] border border-l-[3px] bg-[var(--bg-surface)] {gate.is_escalation
+    ? 'border-[var(--accent-red-border)] border-l-[var(--accent-red)]'
+    : 'border-[var(--accent-amber-border)] border-l-[var(--accent-amber)]'}"
   aria-label="Decision gate: {gate.step_title}"
   onkeydown={handleCardKeydown}
 >
   <!-- Alert figure-plate header band -->
   <div
     class="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 {gate.is_escalation
-      ? 'border-[var(--accent-red)]/35 bg-[var(--accent-red-soft)]'
-      : 'border-[var(--accent-amber)]/35 bg-[var(--accent-amber-soft)]'}"
+      ? 'border-[var(--accent-red-border)] bg-[var(--accent-red-soft)]'
+      : 'border-[var(--accent-amber-border)] bg-[var(--accent-amber-soft)]'}"
   >
     <div class="flex flex-wrap items-center gap-2">
       <Icon
         name={gate.is_escalation ? 'alert' : 'shield'}
         size={13}
-        class={gate.is_escalation ? 'text-[var(--accent-red)]' : 'text-[var(--accent-amber)]'}
+        class={gate.is_escalation ? 'text-[var(--accent-red)]' : 'text-[var(--accent-amber-badge)]'}
       />
       <span
-        class="font-mono-code text-[10.5px] font-semibold uppercase tracking-[0.08em] {gate.is_escalation
+        class="mc-label {gate.is_escalation
           ? 'text-[var(--accent-red)]'
-          : 'text-[var(--accent-amber)]'}"
+          : 'text-[var(--accent-amber-badge)]'}"
       >
         {gate.is_escalation ? 'ESCALATION GATE' : 'HOLD GATE'}
       </span>
-      <span class="font-mono-code text-[11px] text-[var(--text-muted)]">·</span>
-      <h3 class="text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--text-primary)]">
+      <span class="mc-mono text-[11px] text-[var(--text-muted)]">·</span>
+      <h3 class="nasa-title text-[13.5px] text-[var(--text-primary)]">
         {gate.step_title}
       </h3>
     </div>
 
     <div class="flex flex-wrap items-center gap-2">
       <span
-        class="font-mono-code rounded-[2px] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--text-secondary)]"
+        class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--text-secondary)]"
       >
         {gateFormLabel}
       </span>
       {#if totalSteps > 0}
-        <span
-          class="font-mono-code tabular-nums text-[11px] uppercase tracking-[0.04em] text-[var(--text-secondary)]"
-        >
+        <span class="mc-mono text-[11px] uppercase tracking-[0.04em] text-[var(--text-secondary)]">
           {run.workflow_title} · STEP {gate.step_idx + 1}/{totalSteps}
         </span>
       {/if}
@@ -404,7 +402,7 @@
   </div>
 
   <div class="space-y-3 p-4">
-    <p class="font-mono-code whitespace-pre-wrap text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+    <p class="mc-mono whitespace-pre-wrap text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
       {gateSummary}
     </p>
 
@@ -416,7 +414,7 @@
             href={link.url}
             target="_blank"
             rel="noopener noreferrer"
-            class="font-mono-code inline-flex items-center gap-1.5 rounded-[2px] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[10.5px] font-medium text-[var(--accent-blue)] transition-colors duration-100 ease-out hover:border-[var(--accent-blue)] hover:bg-[var(--accent-blue-soft)]"
+            class="mc-mono inline-flex items-center gap-1.5 rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-1 text-[10.5px] font-medium text-[var(--accent-paper)] transition-colors duration-100 ease-out hover:border-[var(--accent-paper-border)] hover:bg-[var(--accent-paper-soft)]"
           >
             <span>{link.label}</span>
             <span aria-hidden="true">↗</span>
@@ -430,23 +428,23 @@
       <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
         {#each gateImages as img, idx (`${imageKey(img)}:${idx}`)}
           {@const resolvedSrc = imageBlobUrls[imageKey(img)]}
-          <figure class="overflow-hidden rounded-[2px] border border-[var(--border-strong)] bg-[var(--bg-code)]">
+          <figure class="overflow-hidden rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-code)]">
             {#if resolvedSrc}
               <img
                 src={resolvedSrc}
                 alt={img.caption ?? img.path}
-                class="max-h-[240px] w-full object-contain bg-[var(--bg-canvas)]"
+                class="max-h-[240px] w-full bg-[var(--bg-canvas)] object-contain"
               />
             {:else}
               <div
-                class="font-mono-code flex h-[120px] items-center justify-center gap-1.5 text-[11px] text-[var(--text-muted)]"
+                class="mc-mono flex h-[120px] items-center justify-center gap-1.5 text-[11px] text-[var(--text-muted)]"
               >
                 <Icon name="image" size={14} />
                 <span>{img.path}</span>
               </div>
             {/if}
             <figcaption
-              class="font-mono-code flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-code-header)] px-2.5 py-1 text-[10.5px] text-[var(--text-secondary)]"
+              class="mc-mono flex items-center justify-between gap-2 border-t border-[var(--line)] bg-[var(--bg-code-header)] px-2.5 py-1 text-[10.5px] text-[var(--text-secondary)]"
             >
               <span class="truncate">{img.caption ?? img.path}</span>
               {#if img.caption}
@@ -462,7 +460,7 @@
     {#if gateForm === 'pick_one'}
       {#if pickOptions.length === 0}
         <div
-          class="font-mono-code rounded-[2px] border border-[var(--accent-red)]/40 bg-[var(--accent-red-soft)] px-3 py-2 text-[11px] text-[var(--accent-red)]"
+          class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--accent-red-border)] bg-[var(--accent-red-soft)] px-3 py-2 text-[11px] text-[var(--accent-red)]"
         >
           NO OPTIONS AVAILABLE IN GATE PAYLOAD
         </div>
@@ -471,9 +469,9 @@
           {#each pickOptions as opt (opt.id)}
             {@const checked = selectedChoice === opt.id}
             <label
-              class="flex cursor-pointer items-start gap-2.5 rounded-[2px] border px-3 py-2 transition-colors duration-100 ease-out {checked
-                ? 'border-[var(--accent-blue)] bg-[var(--accent-blue-soft)]'
-                : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]'}"
+              class="flex cursor-pointer items-start gap-2.5 rounded-[var(--radius-ctrl)] border px-3 py-2 transition-colors duration-100 ease-out {checked
+                ? 'border-[var(--accent-paper-border)] bg-[var(--accent-paper-soft)]'
+                : 'border-[var(--line)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]'}"
             >
               <input
                 type="radio"
@@ -482,12 +480,12 @@
                 checked={checked}
                 disabled={busy}
                 onchange={() => (selectedChoice = opt.id)}
-                class="mt-0.5 accent-[var(--accent-blue)]"
+                class="mt-0.5 accent-[var(--accent-paper)]"
               />
               <div class="min-w-0 flex-1">
                 <div class="flex flex-wrap items-center gap-2">
                   <span
-                    class="font-mono-code rounded-[2px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1.5 py-0 text-[10px] font-semibold text-[var(--text-secondary)]"
+                    class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1.5 py-0 text-[10px] font-semibold text-[var(--text-secondary)]"
                   >
                     {opt.id}
                   </span>
@@ -511,7 +509,7 @@
     {#if gateForm === 'edit_text'}
       {#if editDrafts.length === 0}
         <div
-          class="font-mono-code rounded-[2px] border border-[var(--accent-red)]/40 bg-[var(--accent-red-soft)] px-3 py-2 text-[11px] text-[var(--accent-red)]"
+          class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--accent-red-border)] bg-[var(--accent-red-soft)] px-3 py-2 text-[11px] text-[var(--accent-red)]"
         >
           NO DRAFTS AVAILABLE IN GATE PAYLOAD
         </div>
@@ -521,27 +519,27 @@
             {@const currentText = draftTexts[draft.id] ?? draft.text}
             {@const modified = currentText !== draft.text}
             {@const lines = countLines(currentText)}
-            <div class="rounded-[2px] border border-[var(--border-strong)] bg-[var(--bg-code)]">
+            <div class="rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-code)]">
               <div
-                class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-code-header)] px-3 py-1.5"
+                class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--bg-code-header)] px-3 py-1.5"
               >
                 <div class="flex min-w-0 flex-wrap items-center gap-2">
                   <label
                     for="gate-draft-{gate.id}-{draft.id}"
-                    class="font-mono-code text-[11px] font-semibold text-[var(--text-primary)]"
+                    class="mc-mono text-[11px] font-semibold text-[var(--text-primary)]"
                   >
                     {draft.title ?? draft.id}
                   </label>
                   {#if draft.title && draft.title !== draft.id}
                     <span
-                      class="font-mono-code rounded-[2px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0 text-[10px] text-[var(--text-muted)]"
+                      class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-surface)] px-1.5 py-0 text-[10px] text-[var(--text-muted)]"
                     >
                       {draft.id}
                     </span>
                   {/if}
                   {#if modified}
                     <span
-                      class="font-mono-code rounded-[2px] border border-[var(--accent-amber)]/45 bg-[var(--accent-amber-soft)] px-1.5 py-0 text-[9.5px] font-semibold uppercase tracking-[0.06em] text-[var(--accent-amber)]"
+                      class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--accent-amber-border)] bg-[var(--accent-amber-soft)] px-1.5 py-0 text-[9.5px] font-semibold uppercase tracking-[0.06em] text-[var(--accent-amber-badge)]"
                     >
                       MODIFIED
                     </span>
@@ -549,7 +547,7 @@
                 </div>
 
                 <div class="flex items-center gap-2.5">
-                  <span class="font-mono-code tabular-nums text-[10px] text-[var(--text-muted)]">
+                  <span class="mc-mono text-[10px] text-[var(--text-muted)]">
                     {lines}L · {currentText.length}C
                   </span>
                   {#if isSafeExternalUrl(draft.link)}
@@ -557,7 +555,7 @@
                       href={draft.link}
                       target="_blank"
                       rel="noopener noreferrer"
-                      class="font-mono-code text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--accent-blue)] hover:underline"
+                      class="mc-mono text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--accent-paper)] hover:underline"
                     >
                       LINK ↗
                     </a>
@@ -576,7 +574,7 @@
                     [draft.id]: e.currentTarget.value
                   };
                 }}
-                class="font-mono-code block w-full resize-y bg-[var(--bg-input)] px-3 py-2 text-[11.5px] leading-relaxed text-[var(--text-primary)] outline-none focus:bg-[var(--bg-canvas)]"
+                class="mc-mono block w-full resize-y bg-[var(--bg-input)] px-3 py-2 text-[11.5px] leading-relaxed text-[var(--text-primary)] outline-none focus:bg-[var(--bg-canvas)]"
               ></textarea>
             </div>
           {/each}
@@ -586,20 +584,20 @@
 
     <!-- Form 4: triage_list -->
     {#if gateForm === 'triage_list'}
-      <div class="rounded-[2px] border border-[var(--border-strong)] bg-[var(--bg-elevated)]">
+      <div class="rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-elevated)]">
         <!-- Triage telemetry strip -->
         <div
-          class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-code-header)] px-3 py-1.5"
+          class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--bg-code-header)] px-3 py-1.5"
         >
           <span
-            class="font-mono-code tabular-nums text-[10.5px] font-semibold uppercase tracking-[0.06em] text-[var(--text-secondary)]"
+            class="mc-mono text-[10.5px] font-semibold uppercase tracking-[0.06em] text-[var(--text-secondary)]"
           >
             {triageItems.length} {triageItems.length === 1 ? 'ITEM' : 'ITEMS'}
           </span>
           <div class="flex flex-wrap items-center gap-2">
             {#each triageChoicesList as choice (choice)}
               <span
-                class="font-mono-code tabular-nums text-[10.5px] uppercase tracking-[0.05em] text-[var(--text-muted)]"
+                class="mc-mono text-[10.5px] uppercase tracking-[0.05em] text-[var(--text-muted)]"
               >
                 {triageChoiceCounts[choice] ?? 0} {choice}
               </span>
@@ -608,11 +606,11 @@
         </div>
 
         {#if triageItems.length === 0}
-          <div class="font-mono-code px-3 py-2.5 text-[11px] text-[var(--text-muted)]">
+          <div class="mc-mono px-3 py-2.5 text-[11px] text-[var(--text-muted)]">
             0 ITEMS
           </div>
         {:else}
-          <div class="divide-y divide-[var(--border-subtle)]">
+          <div class="divide-y divide-[var(--line)]">
             {#each triageItems as item (item.id)}
               {@const chosen = triageChoices[item.id] ?? ''}
               {@const noteOpen = Boolean(openTriageNoteIds[item.id] || triageNotes[item.id])}
@@ -621,7 +619,7 @@
                   <div class="min-w-0 flex-1 space-y-1">
                     <div class="flex flex-wrap items-center gap-2">
                       <span
-                        class="font-mono-code rounded-[2px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0 text-[10px] font-semibold text-[var(--text-muted)]"
+                        class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-surface)] px-1.5 py-0 text-[10px] font-semibold text-[var(--text-muted)]"
                       >
                         {item.id}
                       </span>
@@ -633,7 +631,7 @@
                           href={item.link}
                           target="_blank"
                           rel="noopener noreferrer"
-                          class="font-mono-code text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--accent-blue)] hover:underline"
+                          class="mc-mono text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--accent-paper)] hover:underline"
                         >
                           LINK ↗
                         </a>
@@ -641,7 +639,7 @@
                     </div>
                     {#if item.body}
                       <p
-                        class="font-mono-code whitespace-pre-wrap text-[11px] leading-snug text-[var(--text-secondary)]"
+                        class="mc-mono whitespace-pre-wrap text-[11px] leading-snug text-[var(--text-secondary)]"
                       >
                         {item.body}
                       </p>
@@ -651,7 +649,7 @@
                         {#each item.images as img, idx (`${item.id}:${imageKey(img)}:${idx}`)}
                           {@const resolvedSrc = imageBlobUrls[imageKey(img)]}
                           <figure
-                            class="overflow-hidden rounded-[2px] border border-[var(--border-subtle)] bg-[var(--bg-code)]"
+                            class="overflow-hidden rounded-[var(--radius-panel)] border border-[var(--line)] bg-[var(--bg-code)]"
                           >
                             {#if resolvedSrc}
                               <img
@@ -661,14 +659,14 @@
                               />
                             {:else}
                               <div
-                                class="font-mono-code flex h-[96px] items-center justify-center gap-1.5 text-[10.5px] text-[var(--text-muted)]"
+                                class="mc-mono flex h-[96px] items-center justify-center gap-1.5 text-[10.5px] text-[var(--text-muted)]"
                               >
                                 <Icon name="image" size={13} />
                                 <span>{img.path}</span>
                               </div>
                             {/if}
                             <figcaption
-                              class="font-mono-code flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-code-header)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)]"
+                              class="mc-mono flex items-center justify-between gap-2 border-t border-[var(--line)] bg-[var(--bg-code-header)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)]"
                             >
                               <span class="truncate">{img.caption ?? img.path}</span>
                             </figcaption>
@@ -680,7 +678,7 @@
 
                   <div class="flex shrink-0 flex-wrap items-center gap-1">
                     <div
-                      class="inline-flex overflow-hidden rounded-[2px] border border-[var(--border-strong)] bg-[var(--bg-surface)]"
+                      class="inline-flex overflow-hidden rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-surface)]"
                       role="group"
                       aria-label="Triage choice for {item.title}"
                     >
@@ -690,10 +688,10 @@
                           type="button"
                           disabled={busy}
                           aria-pressed={active}
-                          class="font-mono-code px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.06em] transition-colors duration-100 ease-out {cIdx > 0
-                            ? 'border-l border-[var(--border-subtle)]'
+                          class="mc-mono px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.06em] transition-colors duration-100 ease-out {cIdx > 0
+                            ? 'border-l border-[var(--line)]'
                             : ''} {active
-                            ? 'bg-[var(--accent-blue-soft)] text-[var(--accent-blue)]'
+                            ? 'bg-[var(--accent-paper-soft)] text-[var(--accent-paper)]'
                             : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'}"
                           onclick={() => {
                             triageChoices = {
@@ -710,9 +708,9 @@
                     <button
                       type="button"
                       disabled={busy}
-                      class="font-mono-code rounded-[2px] border px-1.5 py-1 text-[10px] font-semibold uppercase tracking-[0.06em] transition-colors duration-100 ease-out {noteOpen
+                      class="mc-mono rounded-[var(--radius-ctrl)] border px-1.5 py-1 text-[10px] font-semibold uppercase tracking-[0.06em] transition-colors duration-100 ease-out {noteOpen
                         ? 'border-[var(--border-strong)] bg-[var(--bg-active)] text-[var(--text-primary)]'
-                        : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'}"
+                        : 'border-[var(--line)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'}"
                       onclick={() => toggleTriageNote(item.id)}
                       aria-label="Toggle note for {item.title}"
                     >
@@ -734,7 +732,7 @@
                         [item.id]: e.currentTarget.value
                       };
                     }}
-                    class="w-full rounded-[2px] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)] placeholder:font-mono placeholder:text-[10.5px] placeholder:text-[var(--text-muted)]"
+                    class="w-full rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-input)] px-2.5 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)] placeholder:font-mono placeholder:text-[10.5px] placeholder:text-[var(--text-muted)]"
                   />
                 {/if}
               </div>
@@ -746,9 +744,11 @@
 
     <!-- Latest check / escalation command output -->
     {#if latestCheckStep && latestCheckStep.check_command}
-      <div class="rounded-[2px] border border-[var(--border-strong)] bg-[var(--bg-code)]">
+      <div
+        class="rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-code)]"
+      >
         <div
-          class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-code-header)] px-3 py-1.5"
+          class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--bg-code-header)] px-3 py-1.5"
         >
           <div class="flex items-center gap-2">
             <Icon
@@ -758,14 +758,14 @@
                 ? 'text-[var(--accent-green)]'
                 : 'text-[var(--accent-red)]'}
             />
-            <span class="font-mono-code text-[11.5px] text-[var(--text-primary)]">
+            <span class="mc-mono text-[11.5px] text-[var(--text-primary)]">
               {latestCheckStep.check_command}
             </span>
             <span
-              class="font-mono-code tabular-nums rounded-[2px] border px-1.5 py-0 text-[10px] font-semibold uppercase {latestCheckStep.check_exit_code ===
+              class="mc-mono rounded-[var(--radius-ctrl)] border px-1.5 py-0 text-[10px] font-semibold uppercase {latestCheckStep.check_exit_code ===
               0
-                ? 'border-[var(--accent-green)]/40 bg-[var(--accent-green-soft)] text-[var(--accent-green)]'
-                : 'border-[var(--accent-red)]/40 bg-[var(--accent-red-soft)] text-[var(--accent-red)]'}"
+                ? 'border-[var(--accent-green-border)] bg-[var(--accent-green-soft)] text-[var(--accent-green)]'
+                : 'border-[var(--accent-red-border)] bg-[var(--accent-red-soft)] text-[var(--accent-red)]'}"
             >
               EXIT {latestCheckStep.check_exit_code ?? 'TIMEOUT'}
             </span>
@@ -774,7 +774,7 @@
           {#if latestCheckStep.check_output}
             <button
               type="button"
-              class="font-mono-code text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              class="mc-label text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               onclick={() => (showFullCheckOutput = !showFullCheckOutput)}
             >
               {showFullCheckOutput ? 'COLLAPSE' : 'EXPAND'}
@@ -784,7 +784,7 @@
 
         {#if latestCheckStep.check_output && (gate.is_escalation || showFullCheckOutput)}
           <pre
-            class="font-mono-code overflow-x-auto p-3 text-[11.5px] leading-relaxed text-[var(--text-secondary)] {showFullCheckOutput
+            class="mc-mono overflow-x-auto p-3 text-[11.5px] leading-relaxed text-[var(--text-secondary)] {showFullCheckOutput
               ? 'max-h-[340px]'
               : 'max-h-[140px]'} overflow-y-auto">{latestCheckStep.check_output}</pre>
         {/if}
@@ -793,10 +793,10 @@
 
     <!-- Action bar / Revise composer -->
     {#if revising}
-      <div class="space-y-2 border-t border-[var(--border-subtle)] pt-3">
+      <div class="space-y-2 border-t border-[var(--line)] pt-3">
         <label
           for="gate-revise-note-{gate.id}"
-          class="font-mono-code block text-[10.5px] font-semibold uppercase tracking-[0.08em] text-[var(--text-secondary)]"
+          class="mc-label block text-[var(--text-secondary)]"
         >
           REVISION{gate.revise_to_step_id ? ` → ${gate.revise_to_step_id}` : ''}
         </label>
@@ -806,12 +806,12 @@
           bind:value={note}
           rows="3"
           placeholder="REVISION NOTE…"
-          class="w-full rounded-[2px] border border-[var(--border-focus)] bg-[var(--bg-input)] px-3 py-2 text-xs leading-relaxed text-[var(--text-primary)] outline-none placeholder:font-mono placeholder:text-[11px] placeholder:text-[var(--text-muted)]"
+          class="w-full rounded-[var(--radius-ctrl)] border border-[var(--border-focus)] bg-[var(--bg-input)] px-3 py-2 text-xs leading-relaxed text-[var(--text-primary)] outline-none placeholder:font-mono placeholder:text-[11px] placeholder:text-[var(--text-muted)]"
         ></textarea>
         <div class="flex items-center justify-end gap-2">
           <button
             type="button"
-            class="font-mono-code rounded-[2px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[10.5px] font-semibold uppercase tracking-[0.08em] text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+            class="mc-label rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[10.5px] text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
             disabled={busy}
             onclick={() => (revising = false)}
           >
@@ -819,7 +819,7 @@
           </button>
           <button
             type="button"
-            class="font-mono-code flex items-center gap-1.5 rounded-[2px] bg-[var(--accent-blue)] px-3.5 py-1.5 text-[10.5px] font-semibold uppercase tracking-[0.08em] text-[var(--text-inverse)] transition-opacity duration-100 ease-out hover:opacity-90 disabled:opacity-45"
+            class="mc-label flex items-center gap-1.5 rounded-[var(--radius-ctrl)] bg-[var(--btn-primary-bg)] px-3.5 py-1.5 text-[10.5px] text-[var(--btn-primary-text)] transition-colors duration-100 ease-out hover:bg-[var(--btn-primary-hover)] disabled:opacity-45"
             disabled={busy || !note.trim()}
             onclick={handleSubmitRevise}
           >
@@ -830,9 +830,9 @@
       </div>
     {:else}
       <div
-        class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3"
+        class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-3"
       >
-        <div class="font-mono-code tabular-nums text-[10.5px] uppercase tracking-[0.06em] text-[var(--text-muted)]">
+        <div class="mc-mono text-[10.5px] uppercase tracking-[0.06em] text-[var(--text-muted)]">
           {#if gateForm === 'pick_one' && selectedChoice}
             SELECTED: {selectedChoice}
           {:else if gateForm === 'edit_text'}
@@ -845,7 +845,7 @@
         <div class="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            class="font-mono-code flex items-center gap-1.5 rounded-[2px] border border-[var(--accent-red)]/45 bg-[var(--bg-elevated)] px-3 py-1.5 text-[10.5px] font-semibold uppercase tracking-[0.08em] text-[var(--accent-red)] transition-colors duration-100 ease-out hover:bg-[var(--accent-red-soft)] disabled:opacity-45"
+            class="mc-label flex items-center gap-1.5 rounded-[var(--radius-ctrl)] border border-[var(--accent-red-border)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[10.5px] text-[var(--accent-red)] transition-colors duration-100 ease-out hover:bg-[var(--accent-red-soft)] disabled:opacity-45"
             disabled={busy}
             onclick={handleAbort}
           >
@@ -856,7 +856,7 @@
           {#if gate.revise_to_step_id}
             <button
               type="button"
-              class="font-mono-code flex items-center gap-1.5 rounded-[2px] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[10.5px] font-semibold uppercase tracking-[0.08em] text-[var(--text-primary)] transition-colors duration-100 ease-out hover:bg-[var(--bg-hover)] disabled:opacity-45"
+              class="mc-label flex items-center gap-1.5 rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[10.5px] text-[var(--text-primary)] transition-colors duration-100 ease-out hover:border-[var(--border-interactive)] hover:bg-[var(--bg-hover)] disabled:opacity-45"
               disabled={busy}
               onclick={beginRevise}
             >
@@ -867,7 +867,7 @@
 
           <button
             type="button"
-            class="font-mono-code flex items-center gap-1.5 rounded-[2px] bg-[var(--accent-green)] px-3.5 py-1.5 text-[10.5px] font-semibold uppercase tracking-[0.08em] text-[var(--text-inverse)] transition-opacity duration-100 ease-out hover:opacity-90 disabled:opacity-45"
+            class="mc-label flex items-center gap-1.5 rounded-[var(--radius-ctrl)] bg-[var(--btn-success-bg)] px-3.5 py-1.5 text-[10.5px] text-[var(--btn-success-text)] transition-opacity duration-100 ease-out hover:opacity-90 disabled:opacity-45"
             disabled={!canApprove}
             onclick={handleApprove}
           >

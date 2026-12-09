@@ -184,15 +184,8 @@ async fn spawn_test_daemon(root: &Path, webhooks: Vec<WebhookConfig>) -> Running
         ProviderConfig {
             enabled: true,
             transport: "codex_cli".into(),
-            binary: None,
-            base_url: None,
-            api_key_env: None,
-            api_key_file: None,
-            auth_source: None,
             default_effort: Some("high".into()),
-            permission_mode: None,
-            allowed_tools: Vec::new(),
-            model_catalog: Vec::new(),
+            ..Default::default()
         },
     );
     cfg.daemon.webhooks = webhooks;
@@ -981,15 +974,8 @@ side_effecting = true
         ProviderConfig {
             enabled: true,
             transport: "codex_cli".into(),
-            binary: None,
-            base_url: None,
-            api_key_env: None,
-            api_key_file: None,
-            auth_source: None,
             default_effort: Some("high".into()),
-            permission_mode: None,
-            allowed_tools: Vec::new(),
-            model_catalog: Vec::new(),
+            ..Default::default()
         },
     );
 
@@ -1462,15 +1448,8 @@ form = "approve"
         ProviderConfig {
             enabled: true,
             transport: "codex_cli".into(),
-            binary: None,
-            base_url: None,
-            api_key_env: None,
-            api_key_file: None,
-            auth_source: None,
             default_effort: Some("high".into()),
-            permission_mode: None,
-            allowed_tools: Vec::new(),
-            model_catalog: Vec::new(),
+            ..Default::default()
         },
     );
     let rec_backend = Arc::new(RecordingStubBackend::new("stub"));
@@ -1776,15 +1755,8 @@ sandbox = "read_only"
         ProviderConfig {
             enabled: true,
             transport: "codex_cli".into(),
-            binary: None,
-            base_url: None,
-            api_key_env: None,
-            api_key_file: None,
-            auth_source: None,
             default_effort: Some("high".into()),
-            permission_mode: None,
-            allowed_tools: Vec::new(),
-            model_catalog: Vec::new(),
+            ..Default::default()
         },
     );
     let rec_backend = Arc::new(RecordingStubBackend::new("stub"));
@@ -1945,15 +1917,8 @@ required_artifacts = ["trigger.json", "run.json"]
         ProviderConfig {
             enabled: true,
             transport: "codex_cli".into(),
-            binary: None,
-            base_url: None,
-            api_key_env: None,
-            api_key_file: None,
-            auth_source: None,
             default_effort: Some("high".into()),
-            permission_mode: None,
-            allowed_tools: Vec::new(),
-            model_catalog: Vec::new(),
+            ..Default::default()
         },
     );
     let mut reg = BackendRegistry::new();

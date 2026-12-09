@@ -3,6 +3,7 @@
 pub mod adapters;
 pub mod backend;
 pub mod config;
+pub mod memory;
 pub mod migrations;
 pub mod parsers;
 pub mod quota;
@@ -19,7 +20,12 @@ pub use config::{
     WebhookConfig, WorkspaceDefaultsConfig, WorkspaceOverrideConfig, WorktreeCleanupPolicy,
     WorktreesConfig,
 };
-pub use quota::{ProviderQuota, QuotaStatus, QuotaWindow, QuotaWindowKind};
+pub use memory::{
+    assemble_workspace_context, delete_wiki_page, discover_instructions, inspect_workspace,
+    list_wiki_pages, save_global_instruction, save_wiki_page, GitFileChange, InstructionDoc,
+    WikiPage, WorkspaceSnapshot,
+};
+pub use quota::{BillingMode, ProviderQuota, QuotaStatus, QuotaWindow, QuotaWindowKind};
 pub use store::{CockpitDb, OpenGateRecord, TriggerStateRecord, WorktreeEntryRecord};
 pub use turn::{
     StartedTurn, TurnEventEnvelope, TurnExecutor, TurnFinalStatus, TurnInput, TurnOutcome,

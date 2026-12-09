@@ -8,6 +8,16 @@ export function formatTokens(n: number | null | undefined): string {
   return `${(n / 1_000_000).toFixed(2)}M`;
 }
 
+export function formatUsd(amount: number | null | undefined): string {
+  if (amount === null || amount === undefined || !Number.isFinite(amount)) return '—';
+  const abs = Math.abs(amount);
+  const sign = amount < 0 ? '-' : '';
+  if (abs === 0) return '$0.00';
+  if (abs < 0.01) return `${sign}$${abs.toFixed(4)}`;
+  if (abs < 100) return `${sign}$${abs.toFixed(2)}`;
+  return `${sign}$${abs.toFixed(2)}`;
+}
+
 export function formatContextWindow(n: number | null | undefined): string {
   if (n === null || n === undefined) return '';
   if (n >= 1_000_000) return `${n / 1_000_000}M`;

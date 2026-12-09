@@ -1,10 +1,12 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { INITIAL_QUOTAS } from '$lib/data/seed';
 import type {
+  ApprovalPolicy,
   AttachmentItem,
   BackendCapabilities,
   BackendHealth,
   GateDecisionPayload,
+  InstructionDoc,
   Mode,
   ModelSpec,
   ProviderProfile,
@@ -14,7 +16,8 @@ import type {
   TurnEvent,
   WorkflowRun,
   WorkflowStepRun,
-  WorkflowSummary
+  WorkflowSummary,
+  WorkspaceSnapshot
 } from '$lib/types/cockpit';
 
 export interface DaemonConnection {
@@ -137,13 +140,21 @@ export interface RustSessionRecord {
 
 export interface RustProviderBootstrap {
   id: string;
+  display_name: string;
   enabled: boolean;
+  is_builtin: boolean;
   transport: string;
+  billing_mode: 'subscription' | 'payg' | 'local';
   binary: string | null;
   base_url: string | null;
   api_key_env: string | null;
+  api_key_file: string | null;
   default_effort: string | null;
   capabilities: BackendCapabilities | null;
+  model_catalog: string[];
+  credits_balance_usd: number | null;
+  input_price_per_mtok: number | null;
+  output_price_per_mtok: number | null;
   health: {
     reachable: boolean;
     authenticated: boolean | null;
@@ -195,6 +206,7 @@ export interface SendTurnParams {
   providerId: string;
   modelId: string;
   mode: Mode;
+  approvalPolicy: ApprovalPolicy;
   reasoningEffort: ReasoningEffort;
   userText: string;
   attachments: AttachmentItem[];
@@ -604,6 +616,51 @@ export class CockpitTransport {
     });
   }
 
+  async inspectWorkspace(workspaceId: string): Promise<WorkspaceSnapshot | null> {
+    if (!this.isDesktop) return null;
+    return await this.requestJson<WorkspaceSnapshot>(
+      'GET',
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/snapshot`
+    );
+  }
+
+  async saveWikiPage(
+    workspaceId: string,
+    slug: string,
+    content: string
+  ): Promise<WorkspaceSnapshot | null> {
+    if (!this.isDesktop) return null;
+    return await this.requestJson<WorkspaceSnapshot>(
+      'PUT',
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/wiki/${encodeURIComponent(slug)}`,
+      { content }
+    );
+  }
+
+  async deleteWikiPage(workspaceId: string, slug: string): Promise<WorkspaceSnapshot | null> {
+    if (!this.isDesktop) return null;
+    return await this.requestJson<WorkspaceSnapshot>(
+      'DELETE',
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/wiki/${encodeURIComponent(slug)}`
+    );
+  }
+
+  async saveGlobalInstruction(
+    filename: 'AGENTS.md' | 'CLAUDE.md',
+    content: string,
+    workspaceId?: string | null
+  ): Promise<InstructionDoc[] | null> {
+    if (!this.isDesktop) return null;
+    return await this.requestJson<InstructionDoc[]>(
+      'PUT',
+      `/api/instructions/${encodeURIComponent(filename)}`,
+      {
+        content,
+        workspace_id: workspaceId ?? null
+      }
+    );
+  }
+
   async invalidateBinding(bindingId: string): Promise<void> {
     if (!this.isDesktop) return;
     await this.requestJson<void>('DELETE', `/api/bindings/${encodeURIComponent(bindingId)}`);
@@ -617,6 +674,7 @@ export class CockpitTransport {
         provider_id: params.providerId,
         model_id: params.modelId,
         mode: params.mode,
+        approval_policy: params.approvalPolicy,
         user_text: params.userText,
         reasoning_effort: params.reasoningEffort,
         attachments: params.attachments.map((a) => ({
@@ -688,16 +746,37 @@ export class CockpitTransport {
   async updateProviderConfig(
     providerId: string,
     patch: {
+      display_name?: string;
       enabled?: boolean;
       transport?: string;
+      billing_mode?: string;
       binary?: string;
       base_url?: string;
       api_key_env?: string;
+      api_key_file?: string;
       default_effort?: string;
+      model_catalog?: string[];
+      credits_balance_usd?: number | null;
+      input_price_per_mtok?: number | null;
+      output_price_per_mtok?: number | null;
     }
   ): Promise<void> {
     if (!this.isDesktop) return;
-    await this.requestJson<void>('PATCH', `/api/providers/${encodeURIComponent(providerId)}`, patch);
+    const wirePatch: Record<string, unknown> = { ...patch };
+    // Negative sentinel clears optional numeric fields on the Rust side.
+    if (patch.credits_balance_usd === null) wirePatch.credits_balance_usd = -1;
+    if (patch.input_price_per_mtok === null) wirePatch.input_price_per_mtok = -1;
+    if (patch.output_price_per_mtok === null) wirePatch.output_price_per_mtok = -1;
+    await this.requestJson<void>(
+      'PATCH',
+      `/api/providers/${encodeURIComponent(providerId)}`,
+      wirePatch
+    );
+  }
+
+  async removeProvider(providerId: string): Promise<void> {
+    if (!this.isDesktop) return;
+    await this.requestJson<void>('DELETE', `/api/providers/${encodeURIComponent(providerId)}`);
   }
 
   async listWorkflows(): Promise<WorkflowSummary[]> {

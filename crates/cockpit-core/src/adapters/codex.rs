@@ -1,8 +1,8 @@
 use crate::{
     adapters::{probe_cli_version, resolve_binary, select_cwd, spawn_streaming_cli},
     parsers::Cli,
-    Backend, BackendCapabilities, BackendFuture, BackendHealth, Mode, ModelSpec, ProviderId,
-    SandboxPolicy, TurnHandle, TurnRequest, UsageGranularity,
+    ApprovalPolicy, Backend, BackendCapabilities, BackendFuture, BackendHealth, Mode, ModelSpec,
+    ProviderId, SandboxPolicy, TurnHandle, TurnRequest, UsageGranularity,
 };
 use std::path::{Path, PathBuf};
 
@@ -17,7 +17,10 @@ pub fn build_codex_args_with_effort(
 ) -> Vec<String> {
     let effective_sandbox = match req.mode {
         Mode::Chat => SandboxPolicy::ReadOnly,
-        Mode::Work => req.sandbox_policy.unwrap_or(SandboxPolicy::WorkspaceWrite),
+        Mode::Work => req.sandbox_policy.unwrap_or(match req.approval_policy {
+            ApprovalPolicy::Yolo => SandboxPolicy::WorkspaceWrite,
+            ApprovalPolicy::Manual => SandboxPolicy::ReadOnly,
+        }),
     };
     let sandbox_str = match effective_sandbox {
         SandboxPolicy::ReadOnly => "read-only",
@@ -248,6 +251,7 @@ mod tests {
             provider_session_id: remote.map(String::from),
             model_id: "gpt-5.3-codex".into(),
             mode,
+            approval_policy: ApprovalPolicy::Yolo,
             sandbox_policy,
             network_access: false,
             workspace_root: Some(PathBuf::from("/repo")),
@@ -327,5 +331,18 @@ mod tests {
         assert!(override_args
             .windows(2)
             .any(|w| w == ["-c", "model_reasoning_effort=\"xhigh\""]));
+    }
+
+    #[test]
+    fn manual_work_mode_defaults_to_readonly_while_yolo_enables_workspace_write() {
+        let mut manual_req = sample_request(Mode::Work, None, None);
+        manual_req.approval_policy = ApprovalPolicy::Manual;
+        let manual_args = build_codex_args(&manual_req, Path::new("/repo"));
+        assert!(manual_args.windows(2).any(|w| w == ["-s", "read-only"]));
+
+        let mut yolo_req = sample_request(Mode::Work, None, None);
+        yolo_req.approval_policy = ApprovalPolicy::Yolo;
+        let yolo_args = build_codex_args(&yolo_req, Path::new("/repo"));
+        assert!(yolo_args.windows(2).any(|w| w == ["-s", "workspace-write"]));
     }
 }

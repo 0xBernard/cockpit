@@ -1,8 +1,8 @@
 use crate::{
     adapters::{build_command, chat_scratch_dir, resolve_binary, select_cwd},
     store::sha256_hex,
-    Backend, BackendCapabilities, BackendFuture, BackendHealth, Mode, ModelSpec, ProviderId,
-    SandboxPolicy, TurnEvent, TurnHandle, TurnRequest, UsageGranularity,
+    ApprovalPolicy, Backend, BackendCapabilities, BackendFuture, BackendHealth, Mode, ModelSpec,
+    ProviderId, SandboxPolicy, TurnEvent, TurnHandle, TurnRequest, UsageGranularity,
 };
 use serde_json::{json, Value};
 use std::{
@@ -24,6 +24,7 @@ use tokio::{
 struct ActiveSessionSink {
     tx: mpsc::Sender<TurnEvent>,
     mode: Mode,
+    approval_policy: ApprovalPolicy,
     sandbox_policy: Option<SandboxPolicy>,
     network_access: bool,
     saw_usage: bool,
@@ -261,6 +262,7 @@ impl AcpClient {
 
 fn evaluate_acp_permission(
     mode: Mode,
+    approval_policy: ApprovalPolicy,
     sandbox_policy: Option<SandboxPolicy>,
     network_access: bool,
     params: &Value,
@@ -312,7 +314,26 @@ fn evaluate_acp_permission(
                     (true, None)
                 }
             }
-            None => (true, None),
+            None => match approval_policy {
+                ApprovalPolicy::Yolo => (true, None),
+                ApprovalPolicy::Manual => {
+                    let is_readonly_kind = matches!(
+                        tool_kind.as_deref(),
+                        Some("read" | "search" | "fetch" | "think")
+                    );
+                    if is_readonly_kind {
+                        (true, None)
+                    } else {
+                        let kind_label = tool_kind.as_deref().unwrap_or("unknown");
+                        (
+                            false,
+                            Some(format!(
+                                "Blocked '{tool_title}' (kind: {kind_label}) under manual approval policy."
+                            )),
+                        )
+                    }
+                }
+            },
         },
     };
 
@@ -360,21 +381,27 @@ async fn handle_agent_request(
             .get("sessionId")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let (mode, sandbox_policy, network_access, tx) = {
+        let (mode, approval_policy, sandbox_policy, network_access, tx) = {
             let guard = active_turns.lock().await;
             match guard.get(sid) {
                 Some(s) => (
                     s.mode,
+                    s.approval_policy,
                     s.sandbox_policy,
                     s.network_access,
                     Some(s.tx.clone()),
                 ),
-                None => (Mode::Chat, None, false, None),
+                None => (Mode::Chat, ApprovalPolicy::Manual, None, false, None),
             }
         };
 
-        let (response, denial_warning) =
-            evaluate_acp_permission(mode, sandbox_policy, network_access, params);
+        let (response, denial_warning) = evaluate_acp_permission(
+            mode,
+            approval_policy,
+            sandbox_policy,
+            network_access,
+            params,
+        );
 
         if let (Some(message), Some(events_tx)) = (denial_warning, tx) {
             let _ = events_tx
@@ -933,6 +960,7 @@ impl Backend for AgyAcpAdapter {
                     ActiveSessionSink {
                         tx: events_tx.clone(),
                         mode: req.mode,
+                        approval_policy: req.approval_policy,
                         sandbox_policy: req.sandbox_policy,
                         network_access: req.network_access,
                         saw_usage: false,
@@ -1172,8 +1200,13 @@ mod tests {
         };
 
         // Chat mode rejects everything including read.
-        let (resp, warn) =
-            evaluate_acp_permission(Mode::Chat, None, false, &make_params(Some("read")));
+        let (resp, warn) = evaluate_acp_permission(
+            Mode::Chat,
+            ApprovalPolicy::Yolo,
+            None,
+            false,
+            &make_params(Some("read")),
+        );
         assert_eq!(resp["outcome"]["optionId"], "reject");
         assert!(warn.is_none());
 
@@ -1181,6 +1214,7 @@ mod tests {
         for allowed in ["read", "search", "think"] {
             let (resp, warn) = evaluate_acp_permission(
                 Mode::Work,
+                ApprovalPolicy::Yolo,
                 Some(SandboxPolicy::ReadOnly),
                 false,
                 &make_params(Some(allowed)),
@@ -1204,6 +1238,7 @@ mod tests {
         ] {
             let (resp, warn) = evaluate_acp_permission(
                 Mode::Work,
+                ApprovalPolicy::Yolo,
                 Some(SandboxPolicy::ReadOnly),
                 false,
                 &make_params(blocked),
@@ -1218,6 +1253,7 @@ mod tests {
         // Work + WorkspaceWrite blocks fetch when network_access = false, allows when true.
         let (resp_no_net, warn_no_net) = evaluate_acp_permission(
             Mode::Work,
+            ApprovalPolicy::Yolo,
             Some(SandboxPolicy::WorkspaceWrite),
             false,
             &make_params(Some("fetch")),
@@ -1227,6 +1263,7 @@ mod tests {
 
         let (resp_net, warn_net) = evaluate_acp_permission(
             Mode::Work,
+            ApprovalPolicy::Yolo,
             Some(SandboxPolicy::WorkspaceWrite),
             true,
             &make_params(Some("fetch")),
@@ -1236,11 +1273,33 @@ mod tests {
 
         let (resp_edit, warn_edit) = evaluate_acp_permission(
             Mode::Work,
+            ApprovalPolicy::Yolo,
             Some(SandboxPolicy::WorkspaceWrite),
             false,
             &make_params(Some("edit")),
         );
         assert_eq!(resp_edit["outcome"]["optionId"], "allow");
         assert!(warn_edit.is_none());
+
+        // Work + Manual (with no explicit sandbox) allows reads and blocks edits.
+        let (resp_man_read, warn_man_read) = evaluate_acp_permission(
+            Mode::Work,
+            ApprovalPolicy::Manual,
+            None,
+            false,
+            &make_params(Some("read")),
+        );
+        assert_eq!(resp_man_read["outcome"]["optionId"], "allow");
+        assert!(warn_man_read.is_none());
+
+        let (resp_man_edit, warn_man_edit) = evaluate_acp_permission(
+            Mode::Work,
+            ApprovalPolicy::Manual,
+            None,
+            false,
+            &make_params(Some("edit")),
+        );
+        assert_eq!(resp_man_edit["outcome"]["optionId"], "reject");
+        assert!(warn_man_edit.is_some());
     }
 }

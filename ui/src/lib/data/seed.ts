@@ -14,8 +14,10 @@ export const INITIAL_PROVIDERS: ProviderProfile[] = [
     id: 'gemini',
     name: 'Gemini',
     enabled: true,
+    is_builtin: true,
     accent: 'gemini',
     transport: 'agy_acp',
+    billing_mode: 'subscription',
     available_transports: [
       { id: 'agy_acp', label: 'agy ACP (stdio)', note: 'Default' },
       { id: 'agy_cli', label: 'agy CLI (headless)', note: 'Fallback' },
@@ -84,8 +86,10 @@ export const INITIAL_PROVIDERS: ProviderProfile[] = [
     id: 'codex',
     name: 'Codex',
     enabled: true,
+    is_builtin: true,
     accent: 'codex',
     transport: 'codex_cli',
+    billing_mode: 'subscription',
     binary: 'codex',
     default_effort: 'high',
     capabilities: {
@@ -139,8 +143,10 @@ export const INITIAL_PROVIDERS: ProviderProfile[] = [
     id: 'opencode',
     name: 'opencode Go',
     enabled: true,
+    is_builtin: true,
     accent: 'opencode',
     transport: 'opencode_cli',
+    billing_mode: 'subscription',
     binary: 'opencode',
     default_effort: 'medium',
     capabilities: {
@@ -194,8 +200,10 @@ export const INITIAL_PROVIDERS: ProviderProfile[] = [
     id: 'ollama',
     name: 'Ollama',
     enabled: true,
+    is_builtin: true,
     accent: 'ollama',
     transport: 'openai_compat',
+    billing_mode: 'local',
     base_url: 'http://localhost:11434/v1',
     api_key_env: 'OLLAMA_API_KEY',
     capabilities: {
@@ -246,8 +254,10 @@ export const INITIAL_PROVIDERS: ProviderProfile[] = [
     id: 'claude',
     name: 'Claude',
     enabled: false,
+    is_builtin: true,
     accent: 'claude',
     transport: 'claude_cli',
+    billing_mode: 'subscription',
     binary: 'claude',
     default_effort: 'high',
     capabilities: {
@@ -359,6 +369,7 @@ export const INITIAL_USAGE_EVENTS: UsageEvent[] = [];
 export const INITIAL_QUOTAS: ProviderQuota[] = INITIAL_PROVIDERS.map((p) => ({
   provider_id: p.id,
   provider_name: p.name,
+  billing_mode: p.billing_mode,
   status: 'unavailable',
   source: p.enabled ? p.transport : 'disabled',
   windows: [
@@ -366,6 +377,9 @@ export const INITIAL_QUOTAS: ProviderQuota[] = INITIAL_PROVIDERS.map((p) => ({
     { kind: 'weekly', label: 'Weekly', used_percent: null, used_label: null, limit_label: null, resets_at: null, resets_in: null },
     { kind: 'monthly', label: 'Monthly', used_percent: null, used_label: null, limit_label: null, resets_at: null, resets_in: null }
   ],
+  spend_usd: null,
+  credits_remaining_usd: null,
+  credits_total_usd: null,
   checked_at: nowIso,
   note: p.enabled ? null : 'Disabled'
 }));

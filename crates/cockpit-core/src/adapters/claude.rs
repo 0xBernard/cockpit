@@ -304,6 +304,7 @@ mod tests {
             provider_session_id: None,
             model_id: "sonnet".into(),
             mode,
+            approval_policy: crate::ApprovalPolicy::Yolo,
             sandbox_policy,
             network_access: false,
             workspace_root: Some(PathBuf::from("/tmp/repo")),

@@ -363,11 +363,13 @@ fn default_enabled() -> bool {
     true
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ProviderConfig {
     #[serde(default = "default_enabled")]
     pub enabled: bool,
     pub transport: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
     pub binary: Option<PathBuf>,
     pub base_url: Option<String>,
     pub api_key_env: Option<String>,
@@ -380,6 +382,85 @@ pub struct ProviderConfig {
     pub allowed_tools: Vec<String>,
     #[serde(default)]
     pub model_catalog: Vec<String>,
+    #[serde(default)]
+    pub billing_mode: Option<String>,
+    #[serde(default)]
+    pub credits_balance_usd: Option<f64>,
+    #[serde(default)]
+    pub input_price_per_mtok: Option<f64>,
+    #[serde(default)]
+    pub output_price_per_mtok: Option<f64>,
+}
+
+impl ProviderConfig {
+    /// Resolves whether a provider uses subscription rate limits, PAYG API credits/spend, or local inference.
+    pub fn resolved_billing_mode(&self) -> &'static str {
+        match self.billing_mode.as_deref() {
+            Some("subscription") => "subscription",
+            Some("payg") => "payg",
+            Some("local") => "local",
+            _ => {
+                if self.transport == "openai_compat" {
+                    let has_key = self
+                        .api_key_env
+                        .as_deref()
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false)
+                        || self
+                            .api_key_file
+                            .as_deref()
+                            .map(|s| !s.trim().is_empty())
+                            .unwrap_or(false);
+                    let is_local_url = self
+                        .base_url
+                        .as_deref()
+                        .map(|u| {
+                            let lower = u.to_ascii_lowercase();
+                            lower.contains("localhost")
+                                || lower.contains("127.0.0.1")
+                                || lower.contains("[::1]")
+                        })
+                        .unwrap_or(false);
+                    if has_key || !is_local_url {
+                        "payg"
+                    } else {
+                        "local"
+                    }
+                } else {
+                    "subscription"
+                }
+            }
+        }
+    }
+
+    pub fn display_label(&self, id: &str) -> String {
+        if let Some(name) = self.display_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return name.to_string();
+        }
+        match id {
+            "gemini" => "Gemini".into(),
+            "codex" => "Codex".into(),
+            "opencode" => "opencode Go".into(),
+            "ollama" => "Ollama".into(),
+            "claude" => "Claude".into(),
+            other => other
+                .split(['-', '_'])
+                .filter(|part| !part.is_empty())
+                .map(|part| {
+                    let mut chars = part.chars();
+                    match chars.next() {
+                        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                        None => String::new(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+        }
+    }
+}
+
+pub fn is_builtin_provider(id: &str) -> bool {
+    matches!(id, "gemini" | "codex" | "opencode" | "ollama" | "claude")
 }
 
 impl Config {
@@ -397,15 +478,11 @@ impl Config {
                 // Gemini rides the official Antigravity harness over ACP (ToS-sanctioned).
                 enabled: true,
                 transport: "agy_acp".into(),
+                display_name: Some("Gemini".into()),
                 binary: Some(PathBuf::from("agy")),
-                base_url: None,
-                api_key_env: None,
-                api_key_file: None,
-                auth_source: None,
                 default_effort: Some("high".into()),
-                permission_mode: None,
-                allowed_tools: Vec::new(),
-                model_catalog: Vec::new(),
+                billing_mode: Some("subscription".into()),
+                ..Default::default()
             },
         );
         providers.insert(
@@ -413,15 +490,11 @@ impl Config {
             ProviderConfig {
                 enabled: true,
                 transport: "codex_cli".into(),
+                display_name: Some("Codex".into()),
                 binary: Some(PathBuf::from("codex")),
-                base_url: None,
-                api_key_env: None,
-                api_key_file: None,
-                auth_source: None,
                 default_effort: Some("high".into()),
-                permission_mode: None,
-                allowed_tools: Vec::new(),
-                model_catalog: Vec::new(),
+                billing_mode: Some("subscription".into()),
+                ..Default::default()
             },
         );
         providers.insert(
@@ -429,15 +502,11 @@ impl Config {
             ProviderConfig {
                 enabled: true,
                 transport: "opencode_cli".into(),
+                display_name: Some("opencode Go".into()),
                 binary: Some(PathBuf::from("opencode")),
-                base_url: None,
-                api_key_env: None,
-                api_key_file: None,
-                auth_source: None,
                 default_effort: Some("medium".into()),
-                permission_mode: None,
-                allowed_tools: Vec::new(),
-                model_catalog: Vec::new(),
+                billing_mode: Some("subscription".into()),
+                ..Default::default()
             },
         );
         providers.insert(
@@ -445,15 +514,10 @@ impl Config {
             ProviderConfig {
                 enabled: true,
                 transport: "openai_compat".into(),
-                binary: None,
+                display_name: Some("Ollama".into()),
                 base_url: Some("http://localhost:11434/v1".into()),
-                api_key_env: None,
-                api_key_file: None,
-                auth_source: None,
-                default_effort: None,
-                permission_mode: None,
-                allowed_tools: Vec::new(),
-                model_catalog: Vec::new(),
+                billing_mode: Some("local".into()),
+                ..Default::default()
             },
         );
         providers.insert(
@@ -461,15 +525,11 @@ impl Config {
             ProviderConfig {
                 enabled: false,
                 transport: "claude_cli".into(),
+                display_name: Some("Claude".into()),
                 binary: Some(PathBuf::from("claude")),
-                base_url: None,
-                api_key_env: None,
-                api_key_file: None,
-                auth_source: None,
                 default_effort: Some("high".into()),
-                permission_mode: None,
-                allowed_tools: Vec::new(),
-                model_catalog: Vec::new(),
+                billing_mode: Some("subscription".into()),
+                ..Default::default()
             },
         );
         Self {

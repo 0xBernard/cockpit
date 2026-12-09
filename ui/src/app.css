@@ -1,111 +1,268 @@
 @import 'tailwindcss';
 
+/* ============================================================================
+   Cockpit Design System — 1976 NASA Graphics Standards Manual (NHB 1430.2)
+   Dark Flight Ops Console (default) · Light Literal NASA Manual Page
+   ============================================================================ */
+
 :root,
 :root[data-theme='dark'] {
   color-scheme: dark;
-  --bg-canvas: #0b0d11;
-  --bg-sidebar: #101319;
-  --bg-surface: #141820;
-  --bg-elevated: #191e28;
-  --bg-hover: rgba(255, 255, 255, 0.055);
-  --bg-active: rgba(255, 255, 255, 0.09);
-  --bg-input: #0e1117;
-  --bg-code: #0d1016;
-  --bg-code-header: #141922;
-  --bg-user-bubble: #18202c;
 
-  --border-subtle: rgba(255, 255, 255, 0.075);
-  --border-strong: rgba(255, 255, 255, 0.14);
-  --border-focus: #60a5fa;
+  /* Surfaces (Moody Corporate Futurism 20 deepened toward Mission Control 15) */
+  --bg-canvas: #0B0D10;
+  --bg-sidebar: #101318;
+  --bg-surface: #14181E;
+  --bg-elevated: #1A1F27;
+  --bg-input: #0E1116;
+  --bg-code: #0D1015;
+  --bg-code-header: #12161D;
+  --bg-hover: rgba(237, 230, 216, 0.045);
+  --bg-active: #1A1F27;
+  --track-bg: #27261F;
 
-  --text-primary: #eceff4;
-  --text-secondary: #9aa4b4;
-  --text-muted: #687385;
-  --text-inverse: #090b0f;
+  /* Rules, structural lines & engineering sheet drafting furniture */
+  --line: #27261F;
+  --line-muted: #201F1A;
+  --border-subtle: #27261F;
+  --border-strong: #38372F;
+  --border-interactive: #55544B;
+  --rule-major: #3E3D36;
+  --border-focus: #EDE6D8;
+  --grid-minor: rgba(237, 230, 216, 0.026);
+  --grid-major: rgba(237, 230, 216, 0.058);
+  --reg-tick: rgba(237, 230, 216, 0.20);
 
-  --accent-primary: #e5e9f0;
-  --accent-primary-hover: #ffffff;
-  --accent-blue: #60a5fa;
-  --accent-blue-soft: rgba(96, 165, 250, 0.14);
-  --accent-green: #34d399;
-  --accent-green-soft: rgba(52, 211, 153, 0.14);
-  --accent-amber: #fbbf24;
-  --accent-amber-soft: rgba(251, 191, 36, 0.14);
-  --accent-red: #f87171;
-  --accent-red-soft: rgba(248, 113, 113, 0.14);
+  /* Text (WCAG AA contrast >= 4.5:1 for muted/secondary on dark surfaces) */
+  --text-primary: #EFECE6;
+  --text-secondary: #B4B1A8;
+  --text-muted: #8C8980;
+  --text-inverse: #0B0D10;
 
-  --prov-gemini: #60a5fa;
-  --prov-codex: #34d399;
-  --prov-opencode: #f59e0b;
-  --prov-ollama: #a78bfa;
-  --prov-claude: #e07a5f;
+  /* NASA Red — strictly rationed: top band, worm wordmark, critical/destructive only */
+  --nasa-red: #E03A1F;
+  --accent-nasa-red: #E03A1F;
 
-  --tok-kw: #c084fc;
-  --tok-type: #38bdf8;
-  --tok-string: #86efac;
-  --tok-num: #fbbf24;
-  --tok-comment: #64748b;
-  --tok-add: #4ade80;
-  --tok-del: #f87171;
+  /* Operational accents — paper-white active, amber caution, green nominal, red critical */
+  --accent-paper: #EDE6D8;
+  --accent-paper-hover: #FAF6EA;
+  --accent-paper-soft: rgba(237, 230, 216, 0.10);
+  --accent-paper-border: rgba(237, 230, 216, 0.38);
 
-  --shadow-popover: 0 18px 46px -12px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --accent-amber: #D88A32;
+  --accent-amber-badge: #F0B55D;
+  --accent-amber-soft: rgba(216, 138, 50, 0.12);
+  --accent-amber-border: rgba(216, 138, 50, 0.44);
+
+  --accent-red: #E03A1F;
+  --accent-red-soft: rgba(224, 58, 31, 0.12);
+  --accent-red-border: rgba(224, 58, 31, 0.48);
+
+  --accent-green: #65C18C;
+  --accent-green-soft: rgba(101, 193, 140, 0.12);
+  --accent-green-border: rgba(101, 193, 140, 0.4);
+
+  /* Action fills & high-contrast ink pairings */
+  --btn-primary-bg: #EDE6D8;
+  --btn-primary-hover: #FAF6EA;
+  --btn-primary-text: #0B0D10;
+  --btn-success-bg: #65C18C;
+  --btn-success-text: #0B0D10;
+  --btn-danger-bg: #E03A1F;
+  --btn-danger-text: #FFFFFF;
+  --active-rail: #EDE6D8;
+
+  /* Provider instrument markers */
+  --prov-gemini: #EDE6D8;
+  --prov-codex: #65C18C;
+  --prov-opencode: #D88A32;
+  --prov-ollama: #A8A69C;
+  --prov-claude: #E07A5F;
+
+  /* Syntax highlighting */
+  --tok-kw: #E8E4D8;
+  --tok-type: #F0B55D;
+  --tok-string: #65C18C;
+  --tok-num: #D88A32;
+  --tok-comment: #75736B;
+  --tok-add: #65C18C;
+  --tok-del: #E03A1F;
+
+  /* Neo-grotesque technical manual typography (IBM Plex Sans primary, Plex Mono telemetry) */
+  --font-display: 'IBM Plex Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif;
+  --font-sans: 'IBM Plex Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Geometry & elevation (0–2px strict radii; zero decorative shadows) */
+  --radius-ctrl: 2px;
+  --radius-panel: 2px;
+  --radius-dialog: 2px;
+  --glow-live: 0 0 8px rgba(34, 199, 232, 0.65);
+  --shadow-popover: 0 16px 40px rgba(0, 0, 0, 0.65);
+  --backdrop-overlay: rgba(5, 7, 10, 0.76);
 }
 
-:root[data-theme='light'] {
+:root[data-theme='light'],
+.surface-printout {
   color-scheme: light;
-  --bg-canvas: #f7f8fa;
-  --bg-sidebar: #eff1f5;
-  --bg-surface: #ffffff;
-  --bg-elevated: #ffffff;
-  --bg-hover: rgba(15, 23, 42, 0.045);
-  --bg-active: rgba(15, 23, 42, 0.085);
-  --bg-input: #ffffff;
-  --bg-code: #f3f5f8;
-  --bg-code-header: #e9edf3;
-  --bg-user-bubble: #e9eff8;
 
-  --border-subtle: rgba(15, 23, 42, 0.085);
-  --border-strong: rgba(15, 23, 42, 0.16);
-  --border-focus: #2563eb;
+  /* Literal 1976 NASA Graphics Standards Manual page (NHB 1430.2) */
+  --bg-canvas: #FFFFFF;
+  --bg-sidebar: #FFFFFF;
+  --bg-surface: #FFFFFF;
+  --bg-elevated: #FFFFFF;
+  --bg-input: #FFFFFF;
+  --bg-code: #F6F5F1;
+  --bg-code-header: #EEEDE8;
+  --bg-hover: #F3F2EE;
+  --bg-active: #EAE8E2;
+  --track-bg: #DFDDD7;
 
-  --text-primary: #111827;
-  --text-secondary: #4b5563;
-  --text-muted: #6b7280;
-  --text-inverse: #ffffff;
+  /* Crisp 1px black rules everywhere */
+  --line: #111111;
+  --line-muted: #C6C2BA;
+  --border-subtle: #111111;
+  --border-strong: #111111;
+  --border-interactive: #111111;
+  --rule-major: #111111;
+  --border-focus: #111111;
+  --grid-minor: rgba(17, 17, 17, 0.032);
+  --grid-major: rgba(17, 17, 17, 0.075);
+  --reg-tick: rgba(17, 17, 17, 0.36);
 
-  --accent-primary: #111827;
-  --accent-primary-hover: #1f2937;
-  --accent-blue: #2563eb;
-  --accent-blue-soft: rgba(37, 99, 235, 0.11);
-  --accent-green: #059669;
-  --accent-green-soft: rgba(5, 150, 105, 0.12);
-  --accent-amber: #d97706;
-  --accent-amber-soft: rgba(217, 119, 6, 0.12);
-  --accent-red: #dc2626;
-  --accent-red-soft: rgba(220, 38, 38, 0.12);
+  /* Black technical-manual ink + warm gray secondary */
+  --text-primary: #111111;
+  --text-secondary: #524E48;
+  --text-muted: #66615A;
+  --text-inverse: #FFFFFF;
 
-  --prov-gemini: #2563eb;
-  --prov-codex: #059669;
-  --prov-opencode: #d97706;
-  --prov-ollama: #7c3aed;
-  --prov-claude: #c2573a;
+  --nasa-red: #FC3D21;
+  --accent-nasa-red: #FC3D21;
 
-  --tok-kw: #7c3aed;
-  --tok-type: #0284c7;
-  --tok-string: #15803d;
-  --tok-num: #b45309;
-  --tok-comment: #6b7280;
-  --tok-add: #15803d;
-  --tok-del: #dc2626;
+  --accent-paper: #0B7285;
+  --accent-paper-hover: #085A69;
+  --accent-paper-soft: rgba(11, 114, 133, 0.07);
+  --accent-paper-border: #0B7285;
 
-  --shadow-popover: 0 18px 42px -12px rgba(15, 23, 42, 0.18), 0 0 0 1px rgba(15, 23, 42, 0.08);
+  --accent-amber: #8A5A00;
+  --accent-amber-badge: #8A5A00;
+  --accent-amber-soft: rgba(138, 90, 0, 0.07);
+  --accent-amber-border: #8A5A00;
+
+  --accent-red: #FC3D21;
+  --accent-red-soft: rgba(252, 61, 33, 0.08);
+  --accent-red-border: #FC3D21;
+
+  --accent-green: #176B4D;
+  --accent-green-soft: rgba(23, 107, 77, 0.07);
+  --accent-green-border: #176B4D;
+
+  --btn-primary-bg: #111111;
+  --btn-primary-hover: #2C2A27;
+  --btn-primary-text: #FFFFFF;
+  --btn-success-bg: #176B4D;
+  --btn-success-text: #FFFFFF;
+  --btn-danger-bg: #FC3D21;
+  --btn-danger-text: #FFFFFF;
+  --active-rail: #111111;
+
+  --prov-gemini: #0B7285;
+  --prov-codex: #176B4D;
+  --prov-opencode: #8A5A00;
+  --prov-ollama: #706B64;
+  --prov-claude: #C2573A;
+
+  --tok-kw: #0B7285;
+  --tok-type: #111111;
+  --tok-string: #176B4D;
+  --tok-num: #8A5A00;
+  --tok-comment: #706B64;
+  --tok-add: #176B4D;
+  --tok-del: #FC3D21;
+
+  --font-display: 'IBM Plex Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif;
+  --font-sans: 'IBM Plex Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --radius-ctrl: 0px;
+  --radius-panel: 0px;
+  --radius-dialog: 0px;
+  --glow-live: none;
+  --shadow-popover: none;
+  --backdrop-overlay: rgba(17, 17, 17, 0.42);
 }
 
 :root {
-  font-family: 'Segoe UI Variable', 'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, ui-sans-serif, system-ui, sans-serif;
+  font-family: var(--font-sans);
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
+}
+
+.surface-printout {
+  font-family: var(--font-sans);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+}
+
+/* Signature Move 2: Full-width continuous NASA-red band (4px) at very top of window */
+.nasa-top-band {
+  display: block;
+  height: 4px;
+  width: 100%;
+  flex-shrink: 0;
+  background: var(--nasa-red);
+}
+
+/* Signature Move 5: Faint construction grid (24px minor cells + 120px major lines) */
+.nasa-grid-canvas {
+  background-color: var(--bg-canvas);
+  background-image:
+    linear-gradient(to right, var(--grid-major) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-major) 1px, transparent 1px),
+    linear-gradient(to right, var(--grid-minor) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-minor) 1px, transparent 1px);
+  background-size: 120px 120px, 120px 120px, 24px 24px, 24px 24px;
+  background-position: -1px -1px;
+}
+
+/* Clean neo-grotesque display & panel headings */
+.nasa-title {
+  font-family: var(--font-display);
+  letter-spacing: -0.015em;
+  font-weight: 500;
+  text-align: left;
+}
+
+/* Ruled technical-manual section header (hairline rule above and below) */
+.nasa-fig-plate {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-top: 1px solid var(--rule-major);
+  border-bottom: 1px solid var(--line);
+  padding: 6px 0;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  line-height: 16px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Vertical engineering title-block typography */
+.nasa-vertical-text {
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+  white-space: nowrap;
+}
+
+/* Generous manual page margins in light mode */
+:root[data-theme='light'] .nasa-manual-pad {
+  padding-left: 2.75rem;
+  padding-right: 2.75rem;
 }
 
 * {
@@ -120,14 +277,69 @@ body {
   overflow: hidden;
   background: var(--bg-canvas);
   color: var(--text-primary);
+  font-size: 14px;
+  line-height: 20px;
 }
 
-.font-mono-code {
-  font-family: 'Cascadia Code', 'JetBrains Mono', Consolas, ui-monospace, SFMono-Regular, Menlo, monospace;
+.font-mono-code,
+.mc-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+/* Structural console utilities */
+.mc-label {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  font-variant-numeric: tabular-nums;
+}
+
+.ui-label {
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  line-height: 18px;
+  font-weight: 500;
+  letter-spacing: -0.005em;
+}
+
+.mc-section-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 5px 0;
+  border-top: 1px solid var(--rule-major);
+  border-bottom: 1px solid var(--line);
+}
+
+.mc-metric {
+  font-family: var(--font-mono);
+  font-size: 1.875rem;
+  line-height: 1.1;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+.mc-lamp {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.mc-lamp-live {
+  background: var(--accent-paper);
+  box-shadow: var(--glow-live);
 }
 
 button {
@@ -137,21 +349,27 @@ button {
 
 button:disabled {
   cursor: default;
-  opacity: 0.45;
+  opacity: 0.42;
 }
 
 button:focus-visible,
 input:focus-visible,
 textarea:focus-visible,
-select:focus-visible {
+select:focus-visible,
+[role='button']:focus-visible {
   outline: 2px solid var(--border-focus);
-  outline-offset: 1px;
+  outline-offset: -1px;
 }
 
-/* Crisp custom scrollbars */
+/* Inputs embedded inside a focus-within bordered well rely on the well's focus border */
+.mc-well-input:focus-visible {
+  outline: none;
+}
+
+/* Rectilinear instrument scrollbars */
 ::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
 }
 
 ::-webkit-scrollbar-track {
@@ -160,24 +378,35 @@ select:focus-visible {
 
 ::-webkit-scrollbar-thumb {
   background: var(--border-strong);
-  border-radius: 999px;
+  border-radius: 0px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
   background: var(--text-muted);
 }
 
-/* Provider accent dots */
+/* Provider indicator dots */
 .prov-dot-gemini { background: var(--prov-gemini); }
 .prov-dot-codex { background: var(--prov-codex); }
 .prov-dot-opencode { background: var(--prov-opencode); }
 .prov-dot-ollama { background: var(--prov-ollama); }
 .prov-dot-claude { background: var(--prov-claude); }
 
-/* Markdown prose styling */
+/* User message inline code override */
+.mc-user-body code {
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  border-radius: var(--radius-ctrl);
+  border: 1px solid var(--line);
+  background: var(--bg-code);
+  padding: 0.08em 0.36em;
+}
+
+/* Markdown prose styling (IBM Plex Sans technical manual register) */
 .md-prose {
-  font-size: 0.925rem;
-  line-height: 1.65;
+  font-family: var(--font-sans);
+  font-size: 14.5px;
+  line-height: 23px;
   color: var(--text-primary);
   word-break: break-word;
 }
@@ -186,22 +415,35 @@ select:focus-visible {
 .md-prose > :last-child { margin-bottom: 0; }
 
 .md-prose p {
-  margin: 0.65em 0;
+  margin: 0.6em 0;
 }
 
 .md-prose h1,
 .md-prose h2,
 .md-prose h3,
 .md-prose h4 {
-  margin: 1.1em 0 0.45em;
-  font-weight: 600;
-  letter-spacing: -0.015em;
+  font-family: var(--font-display);
+  margin: 1.15em 0 0.45em;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  text-align: left;
   color: var(--text-primary);
 }
 
-.md-prose h1 { font-size: 1.25rem; }
-.md-prose h2 { font-size: 1.1rem; }
-.md-prose h3 { font-size: 0.98rem; }
+.md-prose h1 {
+  font-size: 1.25rem;
+  line-height: 1.25;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--rule-major);
+}
+.md-prose h2 {
+  font-size: 1.08rem;
+  line-height: 1.3;
+}
+.md-prose h3 {
+  font-size: 0.96rem;
+  line-height: 1.35;
+}
 
 .md-prose ul,
 .md-prose ol {
@@ -209,7 +451,7 @@ select:focus-visible {
   padding-left: 1.35rem;
 }
 
-.md-prose ul { list-style-type: disc; }
+.md-prose ul { list-style-type: square; }
 .md-prose ol { list-style-type: decimal; }
 
 .md-prose li {
@@ -217,39 +459,39 @@ select:focus-visible {
 }
 
 .md-prose a {
-  color: var(--accent-blue);
+  color: var(--accent-paper);
   text-decoration: underline;
   text-underline-offset: 2px;
 }
 
 .md-prose blockquote {
   margin: 0.75em 0;
-  padding: 0.35rem 0.85rem;
-  border-left: 2.5px solid var(--border-strong);
+  padding: 0.4rem 0.85rem;
+  border-left: 2px solid var(--rule-major);
   color: var(--text-secondary);
-  background: var(--bg-hover);
-  border-radius: 0 6px 6px 0;
+  background: var(--bg-surface);
+  border-radius: 0;
 }
 
 .md-prose hr {
   border: 0;
-  border-top: 1px solid var(--border-subtle);
+  border-top: 1px solid var(--line);
   margin: 1rem 0;
 }
 
 .md-prose code {
-  font-family: 'Cascadia Code', 'JetBrains Mono', Consolas, ui-monospace, monospace;
-  font-size: 0.84em;
-  background: var(--bg-hover);
-  border: 1px solid var(--border-subtle);
-  border-radius: 5px;
-  padding: 0.1em 0.38em;
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  background: var(--bg-code);
+  border: 1px solid var(--line-muted);
+  border-radius: var(--radius-ctrl);
+  padding: 0.08em 0.35em;
 }
 
 .md-prose .md-code-block {
   margin: 0.85em 0;
-  border: 1px solid var(--border-subtle);
-  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-panel);
   overflow: hidden;
   background: var(--bg-code);
 }
@@ -258,39 +500,50 @@ select:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0.4rem 0.75rem;
+  padding: 0.32rem 0.7rem;
   background: var(--bg-code-header);
-  border-bottom: 1px solid var(--border-subtle);
-  font-size: 0.72rem;
+  border-bottom: 1px solid var(--line);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 16px;
 }
 
 .md-prose .md-code-lang {
-  font-family: 'Cascadia Code', 'JetBrains Mono', Consolas, ui-monospace, monospace;
+  font-family: var(--font-mono);
   color: var(--text-muted);
-  text-transform: lowercase;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  font-weight: 600;
 }
 
 .md-prose .md-copy-btn {
-  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  border: 1px solid var(--border-strong);
   background: transparent;
   color: var(--text-secondary);
-  border-radius: 5px;
-  padding: 0.14rem 0.5rem;
-  font-size: 0.7rem;
-  transition: background 0.15s ease, color 0.15s ease;
+  border-radius: var(--radius-ctrl);
+  padding: 0.1rem 0.45rem;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  transition: background 90ms ease-out, color 90ms ease-out, border-color 90ms ease-out;
 }
 
 .md-prose .md-copy-btn:hover {
   background: var(--bg-hover);
+  border-color: var(--border-interactive);
   color: var(--text-primary);
 }
 
 .md-prose pre {
   margin: 0;
-  padding: 0.8rem 0.95rem;
+  padding: 0.75rem 0.9rem;
   overflow-x: auto;
-  font-size: 0.82rem;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
   line-height: 1.55;
+  font-variant-numeric: tabular-nums;
 }
 
 .md-prose pre code {
@@ -303,28 +556,34 @@ select:focus-visible {
 .md-prose .md-table-wrap {
   margin: 0.85em 0;
   overflow-x: auto;
-  border: 1px solid var(--border-subtle);
-  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-panel);
+  background: var(--bg-surface);
 }
 
 .md-prose table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 0.84rem;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
 }
 
 .md-prose th,
 .md-prose td {
   text-align: left;
-  padding: 0.5rem 0.75rem;
-  border-bottom: 1px solid var(--border-subtle);
+  padding: 0.45rem 0.75rem;
+  border-bottom: 1px solid var(--line-muted);
 }
 
 .md-prose th {
   background: var(--bg-code-header);
+  border-bottom: 1px solid var(--border-strong);
+  font-family: var(--font-mono);
   font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
   color: var(--text-secondary);
-  font-size: 0.76rem;
+  font-size: 10.5px;
 }
 
 .md-prose tr:last-child td {
@@ -339,11 +598,18 @@ select:focus-visible {
 .tok-add { color: var(--tok-add); }
 .tok-del { color: var(--tok-del); }
 
+/* Minimal functional live-lamp cadence; disabled under reduced-motion */
 @keyframes pulse-dot {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.35; transform: scale(0.85); }
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
 }
 
 .animate-pulse-dot {
-  animation: pulse-dot 1.2s ease-in-out infinite;
+  animation: pulse-dot 1.4s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-pulse-dot {
+    animation: none;
+  }
 }

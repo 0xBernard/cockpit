@@ -19,16 +19,17 @@ use axum::{
     Json, Router,
 };
 use cockpit_core::{
-    config::{resolve_workspace_env, validate_env_map, ProviderConfig},
+    config::{is_builtin_provider, resolve_workspace_env, validate_env_map, ProviderConfig},
     store::{
         new_id, now_iso, MessageRecord, SessionRecord, UsageEventRecord, WorkflowRunRecord,
         WorkspaceRecord,
     },
     workflow::artifacts::{resolve_run_artifact_path, run_dir_for, validate_safe_rel_path},
-    Attachment, BackendCapabilities, BackendHealth, BackendRegistry, GateAnswer, Mode, ModelSpec,
-    ProviderQuota, SessionWorktreeRequest, SkillSummary, StartWorkflowRequest, TurnInput,
-    WorkflowError, WorkflowSummary, WorktreeCleanupOptions, WorktreeCleanupOutcome,
-    WorktreeManager, WorktreeOrphanRecord, WorktreeRunOverride, WorktreeStatusView,
+    ApprovalPolicy, Attachment, BackendCapabilities, BackendHealth, BackendRegistry, GateAnswer,
+    InstructionDoc, Mode, ModelSpec, ProviderQuota, SessionWorktreeRequest, SkillSummary,
+    StartWorkflowRequest, TurnInput, WorkflowError, WorkflowSummary, WorktreeCleanupOptions,
+    WorktreeCleanupOutcome, WorktreeManager, WorktreeOrphanRecord, WorktreeRunOverride,
+    WorktreeStatusView, WorkspaceSnapshot,
 };
 use futures_util::{
     future::join_all,
@@ -51,12 +52,20 @@ pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 #[derive(Clone, Debug, Serialize)]
 pub struct ProviderBootstrap {
     pub id: String,
+    pub display_name: String,
     pub enabled: bool,
+    pub is_builtin: bool,
     pub transport: String,
+    pub billing_mode: String,
     pub binary: Option<String>,
     pub base_url: Option<String>,
     pub api_key_env: Option<String>,
+    pub api_key_file: Option<String>,
     pub default_effort: Option<String>,
+    pub model_catalog: Vec<String>,
+    pub credits_balance_usd: Option<f64>,
+    pub input_price_per_mtok: Option<f64>,
+    pub output_price_per_mtok: Option<f64>,
     pub capabilities: Option<BackendCapabilities>,
     pub health: BackendHealth,
     pub models: Vec<ModelSpec>,
@@ -232,6 +241,8 @@ struct SendTurnBody {
     provider_id: String,
     model_id: String,
     mode: Mode,
+    #[serde(default)]
+    approval_policy: ApprovalPolicy,
     user_text: String,
     #[serde(default)]
     reasoning_effort: Option<String>,
@@ -241,12 +252,31 @@ struct SendTurnBody {
 
 #[derive(Clone, Debug, Deserialize)]
 struct ProviderConfigPatch {
+    display_name: Option<String>,
     enabled: Option<bool>,
     transport: Option<String>,
+    billing_mode: Option<String>,
     binary: Option<String>,
     base_url: Option<String>,
     api_key_env: Option<String>,
+    api_key_file: Option<String>,
     default_effort: Option<String>,
+    model_catalog: Option<Vec<String>>,
+    credits_balance_usd: Option<f64>,
+    input_price_per_mtok: Option<f64>,
+    output_price_per_mtok: Option<f64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct SaveWikiPageBody {
+    content: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct SaveGlobalInstructionBody {
+    content: String,
+    #[serde(default)]
+    workspace_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -388,6 +418,15 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             get(list_workspaces).post(upsert_workspace),
         )
         .route("/api/workspaces/{id}", patch(patch_workspace))
+        .route("/api/workspaces/{id}/snapshot", get(inspect_workspace))
+        .route(
+            "/api/workspaces/{id}/wiki/{slug}",
+            put(save_wiki_page).delete(delete_wiki_page),
+        )
+        .route(
+            "/api/instructions/{filename}",
+            put(save_global_instruction),
+        )
         .route("/api/workflows", get(list_workflows))
         .route("/api/skills", get(list_skills))
         .route("/api/runs", get(list_runs).post(start_run))
@@ -429,7 +468,10 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             "/api/providers/{id}/models/refresh",
             post(refresh_provider_models),
         )
-        .route("/api/providers/{id}", patch(update_provider_config))
+        .route(
+            "/api/providers/{id}",
+            patch(update_provider_config).delete(remove_provider),
+        )
         .route("/api/config/skill-dirs", put(update_skill_dirs))
         // SSE event stream
         .route("/api/events", get(events_sse))
@@ -1011,14 +1053,25 @@ async fn get_bootstrap(State(state): State<Arc<DaemonState>>) -> Response {
                 ),
             }
         };
+        let display_name = pcfg.display_label(&id);
+        let billing_mode = pcfg.resolved_billing_mode().to_string();
+        let is_builtin = is_builtin_provider(&id);
         ProviderBootstrap {
             id,
+            display_name,
             enabled: pcfg.enabled,
+            is_builtin,
             transport: pcfg.transport,
+            billing_mode,
             binary: pcfg.binary.map(|p| p.display().to_string()),
             base_url: pcfg.base_url,
             api_key_env: pcfg.api_key_env,
+            api_key_file: pcfg.api_key_file,
             default_effort: pcfg.default_effort,
+            model_catalog: pcfg.model_catalog,
+            credits_balance_usd: pcfg.credits_balance_usd,
+            input_price_per_mtok: pcfg.input_price_per_mtok,
+            output_price_per_mtok: pcfg.output_price_per_mtok,
             capabilities,
             health,
             models,
@@ -1744,17 +1797,31 @@ async fn send_turn(
             .unwrap_or_else(|| body.provider_id.clone())
     };
 
+    let has_active_binding = state
+        .db
+        .get_active_binding(
+            &session_id,
+            &body.provider_id,
+            &transport_kind,
+            &body.model_id,
+        )
+        .ok()
+        .flatten()
+        .is_some();
+
     let mut input = TurnInput::new(
         session_id.clone(),
         body.provider_id,
-        transport_kind,
+        transport_kind.clone(),
         body.model_id,
         body.mode,
         body.user_text,
     );
+    input.approval_policy = body.approval_policy;
     input.reasoning_effort = body.reasoning_effort;
     input.attachments = body.attachments.unwrap_or_default();
 
+    let mut effective_ws_root: Option<PathBuf> = None;
     if let Ok(Some(meta)) = state.db.get_session_meta(&session_id) {
         if let Some(ws_id) = meta.workspace_id.as_deref() {
             if let Ok(Some(ws)) = state.db.get_workspace(ws_id) {
@@ -1765,6 +1832,7 @@ async fn send_turn(
                 let effective_root = active_wt
                     .map(PathBuf::from)
                     .unwrap_or_else(|| PathBuf::from(&ws.root_path));
+                effective_ws_root = Some(effective_root.clone());
                 let mut env = {
                     let cfg = state.config.read().unwrap();
                     resolve_workspace_env(
@@ -1792,6 +1860,17 @@ async fn send_turn(
                 input.env = env;
             }
         }
+    }
+
+    // Inject global instructions + per-project LLM wiki on fresh provider sessions (and stateless HTTP APIs)
+    // so every backend shares the same context while keeping provider prompt caches intact on resume.
+    if !has_active_binding || transport_kind == "openai_compat" {
+        let ws_root = if body.mode == Mode::Work {
+            effective_ws_root.as_deref()
+        } else {
+            None
+        };
+        input.seed_prefix = cockpit_core::assemble_workspace_context(&state.home_dir, ws_root);
     }
 
     let mut started = match state.turns.start_turn(backend, input) {
@@ -2060,34 +2139,204 @@ async fn refresh_provider_models(
     }
 }
 
+async fn inspect_workspace(
+    State(state): State<Arc<DaemonState>>,
+    Path(workspace_id): Path<String>,
+) -> Response {
+    let ws = match state.db.get_workspace(&workspace_id) {
+        Ok(Some(w)) => w,
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Workspace '{workspace_id}' not found."),
+            )
+        }
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
+    };
+    let home = state.home_dir.clone();
+    let root = PathBuf::from(ws.root_path);
+    match tokio::task::spawn_blocking(move || cockpit_core::inspect_workspace(&home, &root)).await {
+        Ok(snapshot) => Json(snapshot).into_response(),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "inspect_workspace_failed",
+            e.to_string(),
+        ),
+    }
+}
+
+async fn save_wiki_page(
+    State(state): State<Arc<DaemonState>>,
+    Path((workspace_id, slug)): Path<(String, String)>,
+    Json(body): Json<SaveWikiPageBody>,
+) -> Response {
+    let ws = match state.db.get_workspace(&workspace_id) {
+        Ok(Some(w)) => w,
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Workspace '{workspace_id}' not found."),
+            )
+        }
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
+    };
+    let home = state.home_dir.clone();
+    let root = PathBuf::from(ws.root_path);
+    let content = body.content;
+    match tokio::task::spawn_blocking(move || {
+        cockpit_core::save_wiki_page(&root, &slug, &content)?;
+        Ok::<WorkspaceSnapshot, String>(cockpit_core::inspect_workspace(&home, &root))
+    })
+    .await
+    {
+        Ok(Ok(snapshot)) => Json(snapshot).into_response(),
+        Ok(Err(msg)) => error_response(StatusCode::BAD_REQUEST, "wiki_save_failed", msg),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "wiki_save_failed",
+            e.to_string(),
+        ),
+    }
+}
+
+async fn delete_wiki_page(
+    State(state): State<Arc<DaemonState>>,
+    Path((workspace_id, slug)): Path<(String, String)>,
+) -> Response {
+    let ws = match state.db.get_workspace(&workspace_id) {
+        Ok(Some(w)) => w,
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Workspace '{workspace_id}' not found."),
+            )
+        }
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
+    };
+    let home = state.home_dir.clone();
+    let root = PathBuf::from(ws.root_path);
+    match tokio::task::spawn_blocking(move || {
+        cockpit_core::delete_wiki_page(&root, &slug)?;
+        Ok::<WorkspaceSnapshot, String>(cockpit_core::inspect_workspace(&home, &root))
+    })
+    .await
+    {
+        Ok(Ok(snapshot)) => Json(snapshot).into_response(),
+        Ok(Err(msg)) => error_response(StatusCode::BAD_REQUEST, "wiki_delete_failed", msg),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "wiki_delete_failed",
+            e.to_string(),
+        ),
+    }
+}
+
+async fn save_global_instruction(
+    State(state): State<Arc<DaemonState>>,
+    Path(filename): Path<String>,
+    Json(body): Json<SaveGlobalInstructionBody>,
+) -> Response {
+    let ws_root = match body.workspace_id {
+        Some(id) if !id.trim().is_empty() => match state.db.get_workspace(&id) {
+            Ok(Some(w)) => Some(PathBuf::from(w.root_path)),
+            Ok(None) => None,
+            Err(e) => {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "storage_error",
+                    e.to_string(),
+                )
+            }
+        },
+        _ => None,
+    };
+    let home = state.home_dir.clone();
+    let content = body.content;
+    match tokio::task::spawn_blocking(move || {
+        cockpit_core::save_global_instruction(&home, &filename, &content)?;
+        Ok::<Vec<InstructionDoc>, String>(cockpit_core::discover_instructions(
+            &home,
+            ws_root.as_deref(),
+        ))
+    })
+    .await
+    {
+        Ok(Ok(docs)) => Json(docs).into_response(),
+        Ok(Err(msg)) => error_response(StatusCode::BAD_REQUEST, "instruction_save_failed", msg),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "instruction_save_failed",
+            e.to_string(),
+        ),
+    }
+}
+
 async fn update_provider_config(
     State(state): State<Arc<DaemonState>>,
     Path(provider_id): Path<String>,
     Json(patch): Json<ProviderConfigPatch>,
 ) -> Response {
+    let clean_id = provider_id.trim().to_string();
+    if clean_id.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_provider_id",
+            "provider_id cannot be empty.",
+        );
+    }
     let updated_cfg = {
         let mut cfg = state.config.write().unwrap();
         let entry = cfg
             .providers
-            .entry(provider_id)
+            .entry(clean_id)
             .or_insert_with(|| ProviderConfig {
                 enabled: patch.enabled.unwrap_or(true),
-                transport: patch.transport.clone().unwrap_or_else(|| "agy_cli".into()),
-                binary: None,
-                base_url: None,
-                api_key_env: None,
-                api_key_file: None,
-                auth_source: None,
-                default_effort: None,
-                permission_mode: None,
-                allowed_tools: Vec::new(),
-                model_catalog: Vec::new(),
+                transport: patch
+                    .transport
+                    .clone()
+                    .unwrap_or_else(|| "openai_compat".into()),
+                ..Default::default()
             });
+        if let Some(name) = patch.display_name {
+            entry.display_name = if name.trim().is_empty() {
+                None
+            } else {
+                Some(name.trim().to_string())
+            };
+        }
         if let Some(en) = patch.enabled {
             entry.enabled = en;
         }
         if let Some(t) = patch.transport {
             entry.transport = t;
+        }
+        if let Some(bm) = patch.billing_mode {
+            entry.billing_mode = if bm.trim().is_empty() {
+                None
+            } else {
+                Some(bm.trim().to_string())
+            };
         }
         if let Some(b) = patch.binary {
             entry.binary = if b.trim().is_empty() {
@@ -2097,18 +2346,99 @@ async fn update_provider_config(
             };
         }
         if let Some(u) = patch.base_url {
-            entry.base_url = if u.trim().is_empty() { None } else { Some(u) };
+            entry.base_url = if u.trim().is_empty() {
+                None
+            } else {
+                Some(u.trim().to_string())
+            };
         }
         if let Some(k) = patch.api_key_env {
-            entry.api_key_env = if k.trim().is_empty() { None } else { Some(k) };
+            entry.api_key_env = if k.trim().is_empty() {
+                None
+            } else {
+                Some(k.trim().to_string())
+            };
+        }
+        if let Some(f) = patch.api_key_file {
+            entry.api_key_file = if f.trim().is_empty() {
+                None
+            } else {
+                Some(f.trim().to_string())
+            };
         }
         if let Some(e) = patch.default_effort {
-            entry.default_effort = Some(e);
+            entry.default_effort = if e.trim().is_empty() {
+                None
+            } else {
+                Some(e.trim().to_string())
+            };
+        }
+        if let Some(catalog) = patch.model_catalog {
+            entry.model_catalog = catalog
+                .into_iter()
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+                .collect();
+        }
+        if let Some(credits) = patch.credits_balance_usd {
+            entry.credits_balance_usd = if credits < 0.0 || !credits.is_finite() {
+                None
+            } else {
+                Some(credits)
+            };
+        }
+        if let Some(in_price) = patch.input_price_per_mtok {
+            entry.input_price_per_mtok = if in_price < 0.0 || !in_price.is_finite() {
+                None
+            } else {
+                Some(in_price)
+            };
+        }
+        if let Some(out_price) = patch.output_price_per_mtok {
+            entry.output_price_per_mtok = if out_price < 0.0 || !out_price.is_finite() {
+                None
+            } else {
+                Some(out_price)
+            };
         }
         cfg.clone()
     };
 
-    let _ = updated_cfg.save(&state.config_path);
+    if let Err(e) = updated_cfg.save(&state.config_path) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "config_save_failed",
+            e.to_string(),
+        );
+    }
+    let new_reg = BackendRegistry::from_config(&updated_cfg);
+    *state.registry.write().unwrap() = new_reg;
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn remove_provider(
+    State(state): State<Arc<DaemonState>>,
+    Path(provider_id): Path<String>,
+) -> Response {
+    if is_builtin_provider(&provider_id) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "builtin_provider",
+            "Built-in providers cannot be deleted; disable them instead.",
+        );
+    }
+    let updated_cfg = {
+        let mut cfg = state.config.write().unwrap();
+        cfg.providers.remove(&provider_id);
+        cfg.clone()
+    };
+    if let Err(e) = updated_cfg.save(&state.config_path) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "config_save_failed",
+            e.to_string(),
+        );
+    }
     let new_reg = BackendRegistry::from_config(&updated_cfg);
     *state.registry.write().unwrap() = new_reg;
     StatusCode::NO_CONTENT.into_response()

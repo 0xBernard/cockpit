@@ -328,6 +328,10 @@ fn main() {
                 spawned_child: Mutex::new(spawned_child),
                 persist_on_close: config.daemon.persist_on_close,
             });
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![get_daemon_connection])
