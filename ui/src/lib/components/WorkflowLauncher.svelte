@@ -132,31 +132,57 @@
           <p class="mt-2 text-[12px] text-[var(--text-muted)]">
             No workflows found in <span class="mc-mono text-[11px]">~/.config/cockpit/workflows/</span>
           </p>
+          <button
+            type="button"
+            class="mc-label mt-3 flex items-center gap-1.5 rounded-[var(--radius-ctrl)] bg-[var(--btn-primary-bg)] px-3 py-1.5 text-[10px] text-[var(--btn-primary-text)] hover:bg-[var(--btn-primary-hover)]"
+            onclick={() => cockpit.openWorkflowEditor()}
+          >
+            <Icon name="plus" size={11} />
+            <span>OPEN WORKFLOW EDITOR</span>
+          </button>
         </div>
       {:else}
         <form onsubmit={handleStart} class="space-y-3">
           <div class="max-h-[190px] divide-y divide-[var(--line-muted)] overflow-y-auto rounded-[var(--radius-panel)] border border-[var(--border-strong)]">
             {#each cockpit.workflows as wf (wf.id)}
               {@const active = wf.id === selectedId}
-              <button
-                type="button"
-                class="w-full border-l-2 px-3 py-2 text-left transition-colors duration-100 ease-out {active
+              <div
+                class="group flex items-stretch border-l-2 transition-colors duration-100 ease-out {active
                   ? 'border-l-[var(--active-rail)] bg-[var(--bg-active)]'
                   : 'border-l-transparent bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]'}"
-                onclick={() => (selectedId = wf.id)}
               >
-                <div class="flex items-center justify-between gap-2">
-                  <span class="nasa-title text-[13px] text-[var(--text-primary)]">{wf.title}</span>
-                  <span class="mc-mono shrink-0 text-[10px] uppercase text-[var(--text-muted)]">
-                    {wf.step_count}S · {wf.gate_count}G
-                  </span>
-                </div>
-                {#if wf.description}
-                  <p class="mt-0.5 text-[11.5px] leading-snug text-[var(--text-secondary)]">
-                    {wf.description}
-                  </p>
-                {/if}
-              </button>
+                <button
+                  type="button"
+                  class="min-w-0 flex-1 px-3 py-2 text-left"
+                  onclick={() => (selectedId = wf.id)}
+                >
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="nasa-title truncate text-[13px] text-[var(--text-primary)]">{wf.title}</span>
+                    <span class="mc-mono shrink-0 text-[10px] uppercase text-[var(--text-muted)]">
+                      {wf.step_count}S · {wf.gate_count}G
+                    </span>
+                  </div>
+                  {#if wf.description}
+                    <p class="mt-0.5 line-clamp-1 text-[11.5px] leading-snug text-[var(--text-secondary)]">
+                      {wf.description}
+                    </p>
+                  {/if}
+                </button>
+                <button
+                  type="button"
+                  class="flex shrink-0 items-center border-l border-[var(--line-muted)] px-2 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+                  title="Edit workflow"
+                  aria-label="Edit {wf.title}"
+                  onclick={() =>
+                    cockpit.openWorkflowEditor(
+                      wf.id,
+                      wf.scope === 'workspace' ? 'workspace' : 'global',
+                      wf.workspace_id ?? null
+                    )}
+                >
+                  <Icon name="edit" size={12} />
+                </button>
+              </div>
             {/each}
           </div>
 
@@ -179,9 +205,19 @@
           </div>
 
           <div class="flex items-center justify-between gap-2 border-t border-[var(--line)] pt-2.5">
-            <span class="mc-mono truncate text-[10px] uppercase tracking-[0.04em] text-[var(--text-muted)]">
-              {cockpit.activeProvider.name} · {cockpit.activeModel.display_name}
-            </span>
+            <button
+              type="button"
+              class="mc-mono flex shrink-0 items-center gap-1 rounded-[var(--radius-ctrl)] border border-[var(--line)] px-2 py-1 text-[10px] uppercase text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+              onclick={() =>
+                cockpit.openWorkflowEditor(
+                  selectedWorkflow?.id,
+                  selectedWorkflow?.scope === 'workspace' ? 'workspace' : 'global',
+                  selectedWorkflow?.workspace_id ?? null
+                )}
+            >
+              <Icon name="edit" size={10} />
+              <span>EDITOR</span>
+            </button>
             <button
               type="submit"
               disabled={starting || !goalText.trim()}

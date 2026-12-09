@@ -607,6 +607,29 @@
 
     <button
       type="button"
+      class="flex w-full items-center justify-between border-l-2 px-3 py-2 text-left transition-colors duration-100 ease-out {cockpit.activeView === 'workflows'
+        ? 'border-l-[var(--active-rail)] bg-[var(--bg-active)] text-[var(--text-primary)]'
+        : 'border-l-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'}"
+      onclick={() => {
+        cockpit.usagePopoverOpen = false;
+        if (cockpit.activeView === 'workflows') {
+          cockpit.activeView = 'chat';
+        } else {
+          cockpit.openWorkflowEditor();
+        }
+      }}
+    >
+      <span class="ui-label flex items-center gap-2">
+        <Icon name="layers" size={14} />
+        <span>Workflows</span>
+      </span>
+      <span class="mc-mono text-[11px] text-[var(--text-muted)]">
+        {cockpit.workflows.length}
+      </span>
+    </button>
+
+    <button
+      type="button"
       class="flex w-full items-center justify-between border-l-2 px-3 py-2 text-left transition-colors duration-100 ease-out {cockpit.activeView === 'providers'
         ? 'border-l-[var(--active-rail)] bg-[var(--bg-active)] text-[var(--text-primary)]'
         : 'border-l-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'}"

@@ -41,6 +41,13 @@
         run: () => (cockpit.activeView = 'usage')
       },
       {
+        id: 'open-workflows',
+        group: 'Views',
+        label: 'Workflow Editor (Flight Plan)',
+        icon: 'layers',
+        run: () => cockpit.openWorkflowEditor()
+      },
+      {
         id: 'open-providers',
         group: 'Views',
         label: 'Providers',

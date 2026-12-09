@@ -13,10 +13,17 @@ import type {
   ProviderQuota,
   ReasoningEffort,
   SkillSummary,
+  TriggerDef,
+  TriggerDetail,
+  TriggerSummary,
+  TriggerTickOutcome,
   TurnEvent,
+  WorkflowDefinition,
+  WorkflowDetail,
   WorkflowRun,
   WorkflowStepRun,
   WorkflowSummary,
+  WorkflowValidateResult,
   WorkspaceSnapshot
 } from '$lib/types/cockpit';
 
@@ -779,9 +786,105 @@ export class CockpitTransport {
     await this.requestJson<void>('DELETE', `/api/providers/${encodeURIComponent(providerId)}`);
   }
 
-  async listWorkflows(): Promise<WorkflowSummary[]> {
+  async listWorkflows(workspaceId?: string | null): Promise<WorkflowSummary[]> {
     if (!this.isDesktop) return [];
-    return await this.requestJson<WorkflowSummary[]>('GET', '/api/workflows');
+    const qs = workspaceId ? `?workspace_id=${encodeURIComponent(workspaceId)}` : '';
+    return await this.requestJson<WorkflowSummary[]>('GET', `/api/workflows${qs}`);
+  }
+
+  async getWorkflow(
+    workflowId: string,
+    opts?: { scope?: 'global' | 'workspace' | string; workspaceId?: string | null }
+  ): Promise<WorkflowDetail> {
+    const params = new URLSearchParams();
+    if (opts?.scope) params.set('scope', opts.scope);
+    if (opts?.workspaceId) params.set('workspace_id', opts.workspaceId);
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    return await this.requestJson<WorkflowDetail>(
+      'GET',
+      `/api/workflows/${encodeURIComponent(workflowId)}${qs}`
+    );
+  }
+
+  async saveWorkflow(
+    workflowId: string,
+    payload: {
+      scope: 'global' | 'workspace' | string;
+      workspace_id?: string | null;
+      definition?: WorkflowDefinition;
+      raw_toml?: string;
+    }
+  ): Promise<WorkflowDetail> {
+    return await this.requestJson<WorkflowDetail>(
+      'PUT',
+      `/api/workflows/${encodeURIComponent(workflowId)}`,
+      payload
+    );
+  }
+
+  async deleteWorkflow(
+    workflowId: string,
+    opts?: { scope?: 'global' | 'workspace' | string; workspaceId?: string | null }
+  ): Promise<void> {
+    const params = new URLSearchParams();
+    if (opts?.scope) params.set('scope', opts.scope);
+    if (opts?.workspaceId) params.set('workspace_id', opts.workspaceId);
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    await this.requestJson<void>(
+      'DELETE',
+      `/api/workflows/${encodeURIComponent(workflowId)}${qs}`
+    );
+  }
+
+  async validateWorkflow(payload: {
+    definition?: WorkflowDefinition;
+    raw_toml?: string;
+    base_provider?: string | null;
+  }): Promise<WorkflowValidateResult> {
+    return await this.requestJson<WorkflowValidateResult>(
+      'POST',
+      '/api/workflows/validate',
+      payload
+    );
+  }
+
+  async listTriggers(): Promise<TriggerSummary[]> {
+    if (!this.isDesktop) return [];
+    return await this.requestJson<TriggerSummary[]>('GET', '/api/triggers');
+  }
+
+  async getTrigger(triggerId: string): Promise<TriggerDetail> {
+    return await this.requestJson<TriggerDetail>(
+      'GET',
+      `/api/triggers/${encodeURIComponent(triggerId)}`
+    );
+  }
+
+  async saveTrigger(
+    triggerId: string,
+    payload: {
+      title?: string | null;
+      workflow_id?: string | null;
+      trigger?: TriggerDef;
+      raw_toml?: string;
+    }
+  ): Promise<TriggerDetail> {
+    return await this.requestJson<TriggerDetail>(
+      'PUT',
+      `/api/triggers/${encodeURIComponent(triggerId)}`,
+      payload
+    );
+  }
+
+  async deleteTrigger(triggerId: string): Promise<void> {
+    await this.requestJson<void>('DELETE', `/api/triggers/${encodeURIComponent(triggerId)}`);
+  }
+
+  async tickTrigger(triggerId: string): Promise<TriggerTickOutcome> {
+    return await this.requestJson<TriggerTickOutcome>(
+      'POST',
+      `/api/triggers/${encodeURIComponent(triggerId)}/tick`
+    );
   }
 
   async listSkills(workspaceId?: string | null): Promise<SkillSummary[]> {

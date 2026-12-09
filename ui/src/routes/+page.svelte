@@ -9,6 +9,7 @@
   import UsageDashboard from '$lib/components/UsageDashboard.svelte';
   import UsagePopover from '$lib/components/UsagePopover.svelte';
   import ProvidersView from '$lib/components/ProvidersView.svelte';
+  import WorkflowsView from '$lib/components/workflows/WorkflowsView.svelte';
   import SettingsModal from '$lib/components/SettingsModal.svelte';
   import CommandPalette from '$lib/components/CommandPalette.svelte';
   import Icon from '$lib/components/Icon.svelte';
@@ -115,6 +116,8 @@
         <UsageDashboard />
       {:else if cockpit.activeView === 'providers'}
         <ProvidersView />
+      {:else if cockpit.activeView === 'workflows'}
+        <WorkflowsView />
       {/if}
     </main>
 

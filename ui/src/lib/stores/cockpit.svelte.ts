@@ -36,6 +36,7 @@ import type {
   ThemePreference,
   ToastNotice,
   ToolInvocation,
+  TriggerSummary,
   TurnEvent,
   UsageEvent,
   WikiPage,
@@ -137,9 +138,15 @@ class CockpitStore {
   usageEvents = $state<UsageEvent[]>(structuredClone(INITIAL_USAGE_EVENTS));
   quotas = $state<ProviderQuota[]>(structuredClone(INITIAL_QUOTAS));
   workflows = $state<WorkflowSummary[]>(structuredClone(INITIAL_WORKFLOWS));
+  triggers = $state<TriggerSummary[]>([]);
   workflowRuns = $state<WorkflowRun[]>([]);
   skillDirs = $state<string[]>([]);
   skills = $state<SkillSummary[]>([]);
+  editingWorkflowTarget = $state<{
+    id: string;
+    scope: 'global' | 'workspace';
+    workspaceId?: string | null;
+  } | null>(null);
 
   activeView = $state<ActiveView>('chat');
   activeSessionId = $state<string>(INITIAL_SESSIONS[0].id);
@@ -1789,6 +1796,21 @@ class CockpitStore {
     }
   }
 
+  openWorkflowEditor(
+    workflowId?: string,
+    scope: 'global' | 'workspace' = 'global',
+    workspaceId?: string | null
+  ) {
+    this.usagePopoverOpen = false;
+    this.workflowPickerOpen = false;
+    this.modelPickerOpen = false;
+    this.editingWorkflowTarget = workflowId
+      ? { id: workflowId, scope, workspaceId: workspaceId ?? null }
+      : null;
+    this.activeView = 'workflows';
+    void this.refreshWorkflowsAndSkills(workspaceId ?? this.activeSession?.workspace_id ?? null);
+  }
+
   openWorkflowLauncher(workflowId?: string) {
     this.activeView = 'chat';
     if (this.activeSession.mode !== 'work') {
@@ -1807,15 +1829,27 @@ class CockpitStore {
     void this.refreshWorkflowsAndSkills();
   }
 
-  async refreshWorkflowsAndSkills() {
+  async refreshWorkflowsAndSkills(workspaceId?: string | null) {
     if (!this.isDesktop) return;
+    const wsId = workspaceId === undefined ? (this.activeSession?.workspace_id ?? null) : workspaceId;
     try {
-      const [wfs, discovered] = await Promise.all([
-        transport.listWorkflows(),
-        transport.listSkills(this.activeSession?.workspace_id ?? null)
+      const [wfs, discovered, trigs] = await Promise.all([
+        transport.listWorkflows(wsId),
+        transport.listSkills(wsId),
+        transport.listTriggers()
       ]);
       this.workflows = wfs;
       this.skills = discovered;
+      this.triggers = trigs;
+    } catch {
+      // Keep existing state on transient error.
+    }
+  }
+
+  async refreshTriggers() {
+    if (!this.isDesktop) return;
+    try {
+      this.triggers = await transport.listTriggers();
     } catch {
       // Keep existing state on transient error.
     }

@@ -6,7 +6,7 @@ export type Mode = 'chat' | 'work';
 export type ApprovalPolicy = 'manual' | 'yolo';
 export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh';
 export type UsageSource = 'exact' | 'estimated' | 'unavailable';
-export type ActiveView = 'chat' | 'usage' | 'providers';
+export type ActiveView = 'chat' | 'usage' | 'providers' | 'workflows';
 export type RightDrawerTab = 'subagents' | 'memory';
 export type ThemePreference = 'dark' | 'light' | 'system';
 export type BillingMode = 'subscription' | 'payg' | 'local';
@@ -467,4 +467,214 @@ export interface SkillSummary {
   description: string;
   source: 'workspace' | 'user' | 'configured' | string;
   path: string;
+}
+
+export type SandboxPolicy = 'read_only' | 'workspace_write';
+
+export type OutputSchema =
+  | 'triage_items'
+  | 'findings'
+  | 'edit_drafts'
+  | 'pick_options'
+  | 'json_object'
+  | 'markdown';
+
+export interface OutputSpec {
+  file: string;
+  schema: OutputSchema;
+}
+
+export interface CountFilter {
+  field: string;
+  in?: string[] | null;
+  equals?: unknown;
+}
+
+export interface GateSkipCondition {
+  source: string;
+  field: string;
+  equals: unknown;
+}
+
+export type WorktreeCleanupPolicy = 'on_finish' | 'ttl' | 'keep';
+
+export interface WorktreeSpec {
+  enabled: boolean;
+  base_ref?: string | null;
+  fetch_before_create?: boolean;
+  branch_prefix?: string | null;
+  detached?: boolean;
+  cleanup?: WorktreeCleanupPolicy | null;
+  ttl_hours?: number | null;
+  force_cleanup_dirty?: boolean;
+  delete_branch_on_cleanup?: boolean;
+}
+
+export interface FailureHookDef {
+  command: string;
+  timeout_secs: number;
+}
+
+export interface TriggerDef {
+  kind: string;
+  command: string;
+  every_minutes: number;
+  timeout_secs: number;
+  workspace_id?: string | null;
+  workspace_path?: string | null;
+  provider: string;
+  model: string;
+  reasoning_effort?: string | null;
+  allowed_workflows: string[];
+  max_concurrent_runs: number;
+  max_runs_per_window?: number | null;
+  window_hours: number;
+  enabled: boolean;
+}
+
+export interface SkillStepDef {
+  kind: 'skill';
+  id: string;
+  title: string;
+  skill?: string | null;
+  prompt: string;
+  sandbox: SandboxPolicy;
+  fresh_context: boolean;
+  captures_plan: boolean;
+  include_diff: boolean;
+  provider?: string | null;
+  model?: string | null;
+  verify?: string | null;
+  network: boolean;
+  inputs: string[];
+  output?: OutputSpec | null;
+  required_artifacts: string[];
+  timeout_secs: number;
+  side_effecting: boolean;
+}
+
+export interface GateStepDef {
+  kind: 'gate';
+  id: string;
+  title: string;
+  description?: string | null;
+  form: GateForm;
+  items_from?: string | null;
+  choices: string[];
+  revise_to?: string | null;
+  skip_when?: GateSkipCondition | null;
+}
+
+export interface CheckStepDef {
+  kind: 'check';
+  id: string;
+  title: string;
+  command: string;
+  timeout_secs: number;
+  max_auto_fix_attempts: number;
+  fix_step: string;
+  skipped: boolean;
+}
+
+export interface ScriptStepDef {
+  kind: 'script';
+  id: string;
+  title: string;
+  command: string;
+  timeout_secs: number;
+  side_effecting: boolean;
+  capture_stdout_as?: string | null;
+  output?: OutputSpec | null;
+  required_artifacts: string[];
+  revise_to?: string | null;
+}
+
+export interface CountStepDef {
+  kind: 'count';
+  id: string;
+  title: string;
+  source_step: string;
+  file: string;
+  items_field: string;
+  filter?: CountFilter | null;
+  max_count: number;
+  max_auto_fix_attempts: number;
+  fix_step: string;
+}
+
+export type WorkflowStepDef =
+  | SkillStepDef
+  | GateStepDef
+  | CheckStepDef
+  | ScriptStepDef
+  | CountStepDef;
+
+export interface WorkflowDefinition {
+  id: string;
+  title: string;
+  description: string;
+  trigger?: TriggerDef | null;
+  worktree?: WorktreeSpec | null;
+  on_failure?: FailureHookDef | null;
+  steps: WorkflowStepDef[];
+}
+
+export interface WorkflowValidationIssue {
+  step_id?: string | null;
+  field?: string | null;
+  severity: 'error' | 'warning' | string;
+  message: string;
+  fix_hint?: string | null;
+}
+
+export interface WorkflowDetail {
+  id: string;
+  scope: 'global' | 'workspace' | string;
+  workspace_id?: string | null;
+  source: string;
+  definition: WorkflowDefinition;
+  raw_toml: string;
+  issues: WorkflowValidationIssue[];
+}
+
+export interface WorkflowValidateResult {
+  valid: boolean;
+  issues: WorkflowValidationIssue[];
+  definition?: WorkflowDefinition | null;
+  formatted_toml?: string | null;
+}
+
+export interface TriggerSummary {
+  trigger_id: string;
+  title: string;
+  workflow_id: string | null;
+  allowed_workflows: string[];
+  command: string;
+  every_minutes: number;
+  enabled: boolean;
+  max_concurrent_runs: number;
+  max_runs_per_window: number | null;
+  window_hours: number;
+  last_checked_at: string | null;
+  last_fired_at: string | null;
+  last_error: string | null;
+  active_dedupe_keys: string[];
+}
+
+export interface TriggerDetail {
+  trigger_id: string;
+  title: string;
+  workflow_id?: string | null;
+  source: string;
+  is_inline: boolean;
+  trigger: TriggerDef;
+  raw_toml: string;
+}
+
+export interface TriggerTickOutcome {
+  trigger_id: string;
+  checked_at: string;
+  fired_run_ids: string[];
+  skipped_reasons: string[];
+  error?: string | null;
 }
