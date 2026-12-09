@@ -147,6 +147,11 @@ struct SkillsQuery {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+struct WorkflowsQuery {
+    workspace_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 struct RunsQuery {
     status: Option<String>,
     workspace_id: Option<String>,
@@ -461,6 +466,7 @@ async fn get_capabilities() -> impl IntoResponse {
             "triggers": true,
             "worktrees": true,
             "workspace_env": true,
+            "workspace_workflows": true,
         }
     }))
 }
@@ -542,8 +548,36 @@ async fn patch_workspace(
     }
 }
 
-async fn list_workflows(State(state): State<Arc<DaemonState>>) -> impl IntoResponse {
-    Json(state.workflows.list_available())
+async fn list_workflows(
+    State(state): State<Arc<DaemonState>>,
+    Query(query): Query<WorkflowsQuery>,
+) -> Response {
+    let Some(ws_id) = query
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Json(state.workflows.list_available()).into_response();
+    };
+    match state.db.get_workspace(ws_id) {
+        Ok(Some(ws)) => Json(
+            state
+                .workflows
+                .list_available_for_workspace(&ws.id, StdPath::new(&ws.root_path)),
+        )
+        .into_response(),
+        Ok(None) => error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("Workspace '{ws_id}' not found."),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_error",
+            e.to_string(),
+        ),
+    }
 }
 
 async fn list_skills(

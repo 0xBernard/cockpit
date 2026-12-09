@@ -26,12 +26,13 @@ pub use turn::{
     TurnStartError,
 };
 pub use workflow::{
-    discover_skills, resolve_run_artifact_path, CountFilter, GateAnswer, GateDecision,
-    GateDraftAnswer, GateEditDraft, GateForm, GateImage, GateLink, GatePayload, GatePickOption,
-    GateSkipCondition, GateTriageAnswer, GateTriageItem, OutputSchema, OutputSpec, PipelineRunner,
-    ResolvedTriggerDef, SkillSummary, StartRunResult, StartWorkflowRequest, TriggerDef,
-    TriggerSummary, TriggerTickOutcome, WorkflowDefinition, WorkflowError, WorkflowEvent,
-    WorkflowEventSink, WorkflowStepDef, WorkflowStepSummary, WorkflowSummary,
+    discover_skills, load_workspace_workflows, resolve_run_artifact_path, workspace_workflows_dir,
+    CountFilter, GateAnswer, GateDecision, GateDraftAnswer, GateEditDraft, GateForm, GateImage,
+    GateLink, GatePayload, GatePickOption, GateSkipCondition, GateTriageAnswer, GateTriageItem,
+    OutputSchema, OutputSpec, PipelineRunner, ResolvedTriggerDef, SkillSummary, StartRunResult,
+    StartWorkflowRequest, TriggerDef, TriggerSummary, TriggerTickOutcome, WorkflowDefinition,
+    WorkflowError, WorkflowEvent, WorkflowEventSink, WorkflowStepDef, WorkflowStepSummary,
+    WorkflowSummary,
 };
 pub use worktree::{
     is_worktree_dirty, resolve_git_toplevel, ProvisionedWorktree, ResolvedWorktreePlan,

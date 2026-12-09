@@ -348,6 +348,8 @@ export interface WorkflowSummary {
   title: string;
   description: string;
   source: string;
+  scope?: 'global' | 'workspace' | string;
+  workspace_id?: string | null;
   step_count: number;
   gate_count: number;
   has_auto_check: boolean;

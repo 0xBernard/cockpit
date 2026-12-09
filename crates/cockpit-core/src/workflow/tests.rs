@@ -3596,3 +3596,195 @@ enabled = true
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn workspace_local_workflows_discovery_precedence_and_no_trigger_autoregister() {
+    let root = std::env::temp_dir().join(format!("cockpit-ws-wf-{}", new_id()));
+    let global_dir = root.join("global-workflows");
+    let ws_a_dir = root.join("ws-a");
+    let ws_a_wf_dir = ws_a_dir.join(".cockpit").join("workflows");
+    let ws_b_dir = root.join("ws-b");
+    std::fs::create_dir_all(&global_dir).unwrap();
+    std::fs::create_dir_all(&ws_a_wf_dir).unwrap();
+    std::fs::create_dir_all(&ws_b_dir).unwrap();
+
+    std::fs::write(
+        global_dir.join("global-only.toml"),
+        r#"
+id = "global-only"
+title = "Global Only"
+
+[[steps]]
+kind = "skill"
+id = "step1"
+title = "Step 1"
+sandbox = "read_only"
+prompt = "Global step"
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        global_dir.join("shared-wf.toml"),
+        r#"
+id = "shared-wf"
+title = "Global Shared"
+
+[[steps]]
+kind = "skill"
+id = "step1"
+title = "Step 1"
+sandbox = "read_only"
+prompt = "Global shared step"
+"#,
+    )
+    .unwrap();
+
+    // Workspace-local override includes a [trigger] block to verify it is NOT auto-registered.
+    std::fs::write(
+        ws_a_wf_dir.join("shared-wf.toml"),
+        format!(
+            r#"
+id = "shared-wf"
+title = "Workspace A Override"
+
+[trigger]
+kind = "script"
+command = "echo {{}}"
+every_minutes = 5
+workspace_path = {ws}
+provider = "codex"
+model = "gpt-5.3-codex"
+enabled = true
+
+[[steps]]
+kind = "skill"
+id = "step1"
+title = "Step 1"
+sandbox = "read_only"
+prompt = "Workspace A override step"
+"#,
+            ws = serde_json::to_string(&ws_a_dir.display().to_string()).unwrap()
+        ),
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws_a_wf_dir.join("ws-a-only.toml"),
+        r#"
+id = "ws-a-only"
+title = "Workspace A Local"
+
+[[steps]]
+kind = "skill"
+id = "inspect"
+title = "Inspect"
+sandbox = "read_only"
+prompt = "Inspect workspace A"
+"#,
+    )
+    .unwrap();
+
+    let db = Arc::new(CockpitDb::open_in_memory().unwrap());
+    let ws_a = db
+        .upsert_workspace("Workspace A", &ws_a_dir.display().to_string(), None, None)
+        .unwrap();
+    let ws_b = db
+        .upsert_workspace("Workspace B", &ws_b_dir.display().to_string(), None, None)
+        .unwrap();
+
+    let turns = Arc::new(TurnExecutor::new(db.clone()));
+    let (backend, _) = ScriptedBackend::new("codex", move |_idx, _req| {
+        Box::pin(async move {
+            let (handle, tx, _cancel) = TurnHandle::channel(8);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(TurnEvent::TextDelta {
+                        text: "done".into(),
+                    })
+                    .await;
+                let _ = tx
+                    .send(TurnEvent::TurnComplete {
+                        stop_reason: Some("end_turn".into()),
+                    })
+                    .await;
+            });
+            Ok(handle)
+        })
+    });
+    let sink = RecordingSink::new();
+    let cfg = Arc::new(RwLock::new(Config::default_providers()));
+    let mut reg = BackendRegistry::new();
+    reg.register(backend);
+    let runner = PipelineRunner::new(
+        db.clone(),
+        turns,
+        cfg,
+        Arc::new(RwLock::new(reg)),
+        root.clone(),
+        Some(global_dir),
+    )
+    .with_data_dir(root.join("data"))
+    .with_event_sink(sink.clone());
+
+    // Global listing only includes global workflows with scope="global".
+    let global_list = runner.list_available();
+    assert_eq!(global_list.len(), 2);
+    assert!(global_list
+        .iter()
+        .all(|w| w.scope == "global" && w.workspace_id.is_none()));
+
+    // Workspace-local [trigger] blocks are never auto-registered by load_triggers.
+    assert!(runner.list_triggers().is_empty());
+
+    // Workspace A sees global-only + overridden shared-wf + ws-a-only.
+    let ws_a_list = runner.list_available_for_workspace(&ws_a.id, &ws_a_dir);
+    assert_eq!(ws_a_list.len(), 3);
+    let shared_a = ws_a_list.iter().find(|w| w.id == "shared-wf").unwrap();
+    assert_eq!(shared_a.title, "Workspace A Override");
+    assert_eq!(shared_a.scope, "workspace");
+    assert_eq!(shared_a.workspace_id.as_deref(), Some(ws_a.id.as_str()));
+    let local_a = ws_a_list.iter().find(|w| w.id == "ws-a-only").unwrap();
+    assert_eq!(local_a.scope, "workspace");
+    assert_eq!(local_a.workspace_id.as_deref(), Some(ws_a.id.as_str()));
+    let global_a = ws_a_list.iter().find(|w| w.id == "global-only").unwrap();
+    assert_eq!(global_a.scope, "global");
+    assert!(global_a.workspace_id.is_none());
+
+    // Workspace B sees global definitions only, never Workspace A's local workflows.
+    let ws_b_list = runner.list_available_for_workspace(&ws_b.id, &ws_b_dir);
+    assert_eq!(ws_b_list.len(), 2);
+    assert!(ws_b_list.iter().all(|w| w.id != "ws-a-only"));
+    let shared_b = ws_b_list.iter().find(|w| w.id == "shared-wf").unwrap();
+    assert_eq!(shared_b.title, "Global Shared");
+    assert_eq!(shared_b.scope, "global");
+
+    // Starting ws-a-only fails in Workspace B but succeeds in Workspace A.
+    let err = runner
+        .start_run_idempotent(StartWorkflowRequest {
+            workspace_id: Some(ws_b.id.clone()),
+            workflow_id: "ws-a-only".into(),
+            provider_id: "codex".into(),
+            model_id: "gpt-5.3-codex".into(),
+            user_goal: "Should fail in B".into(),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(matches!(err, WorkflowError::NotFound(_)));
+
+    let started = runner
+        .start_run_idempotent(StartWorkflowRequest {
+            workspace_id: Some(ws_a.id.clone()),
+            workflow_id: "ws-a-only".into(),
+            provider_id: "codex".into(),
+            model_id: "gpt-5.3-codex".into(),
+            user_goal: "Run workspace-local workflow".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(started.run.workflow_id, "ws-a-only");
+    assert_eq!(started.run.workflow_title, "Workspace A Local");
+    wait_for_run_status(&db, &sink, &started.run.id, "completed").await;
+
+    let _ = std::fs::remove_dir_all(&root);
+}

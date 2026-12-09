@@ -13,8 +13,8 @@ use super::{
     },
     prompt::build_skill_turn_input,
     schema::{
-        load_triggers, load_workflows, GateForm, ResolvedTriggerDef, WorkflowDefinition,
-        WorkflowStepDef, WorkflowSummary,
+        load_triggers, load_workflows, load_workspace_workflows, GateForm, ResolvedTriggerDef,
+        WorkflowDefinition, WorkflowStepDef, WorkflowSummary,
     },
     skills::{discover_skills, resolve_skill_markdown, SkillSummary},
     triggers::{
@@ -150,6 +150,24 @@ impl PipelineRunner {
             .collect()
     }
 
+    /// Lists global workflows merged with workspace-local `<workspace>/.cockpit/workflows/*.toml`.
+    /// When a workspace-local workflow shares an ID with a global workflow, the workspace-local
+    /// definition takes deterministic precedence for that workspace.
+    pub fn list_available_for_workspace(
+        &self,
+        workspace_id: &str,
+        workspace_root: &Path,
+    ) -> Vec<WorkflowSummary> {
+        let mut map: BTreeMap<String, WorkflowSummary> = BTreeMap::new();
+        for (def, source) in load_workflows(self.workflows_dir.as_deref()) {
+            map.insert(def.id.clone(), def.to_summary(source));
+        }
+        for (def, source) in load_workspace_workflows(workspace_root) {
+            map.insert(def.id.clone(), def.to_workspace_summary(source, workspace_id));
+        }
+        map.into_values().collect()
+    }
+
     pub fn list_skills(&self, workspace_root: Option<&Path>) -> Vec<SkillSummary> {
         let skill_dirs = self.config.read().unwrap().skill_dirs.clone();
         discover_skills(workspace_root, &self.home_dir, &skill_dirs)
@@ -160,6 +178,52 @@ impl PipelineRunner {
             .into_iter()
             .find(|(def, _)| def.id == workflow_id)
             .map(|(def, _)| def)
+    }
+
+    /// Resolves a workflow ID for a target workspace, preferring workspace-local
+    /// `<workspace_root>/.cockpit/workflows/*.toml` over global definitions.
+    pub fn find_definition_for_workspace(
+        &self,
+        workflow_id: &str,
+        workspace_root: Option<&Path>,
+    ) -> Option<WorkflowDefinition> {
+        if let Some(root) = workspace_root {
+            if let Some((def, _)) = load_workspace_workflows(root)
+                .into_iter()
+                .find(|(def, _)| def.id == workflow_id)
+            {
+                return Some(def);
+            }
+        }
+        self.find_definition(workflow_id)
+    }
+
+    fn lookup_request_workspace_root(&self, req: &StartWorkflowRequest) -> Option<PathBuf> {
+        if !req.session_id.trim().is_empty() {
+            let sid = req.session_id.trim();
+            let ws_id = self
+                .db
+                .get_session_meta(sid)
+                .ok()
+                .flatten()
+                .and_then(|s| s.workspace_id)?;
+            return self
+                .db
+                .get_workspace(&ws_id)
+                .ok()
+                .flatten()
+                .map(|w| PathBuf::from(w.root_path));
+        }
+        let ws_id = req
+            .workspace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        self.db
+            .get_workspace(ws_id)
+            .ok()
+            .flatten()
+            .map(|w| PathBuf::from(w.root_path))
     }
 
     pub fn list_triggers(&self) -> Vec<ResolvedTriggerDef> {
@@ -191,9 +255,12 @@ impl PipelineRunner {
         &self,
         req: StartWorkflowRequest,
     ) -> Result<StartRunResult, WorkflowError> {
-        let mut def = self.find_definition(&req.workflow_id).ok_or_else(|| {
-            WorkflowError::NotFound(format!("Workflow '{}' not found", req.workflow_id))
-        })?;
+        let ws_root = self.lookup_request_workspace_root(&req);
+        let mut def = self
+            .find_definition_for_workspace(&req.workflow_id, ws_root.as_deref())
+            .ok_or_else(|| {
+                WorkflowError::NotFound(format!("Workflow '{}' not found", req.workflow_id))
+            })?;
         self.start_with_definition(def.clone(), &mut def, req)
     }
 
@@ -1361,9 +1428,28 @@ impl PipelineRunner {
         self.resolve_provider(&def.trigger.provider)
             .map_err(|e| format!("Trigger '{}' preflight failed: {e}", def.trigger_id))?;
 
+        let trigger_ws_root = def
+            .trigger
+            .workspace_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                def.trigger
+                    .workspace_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|id| self.db.get_workspace(id).ok().flatten())
+                    .map(|w| PathBuf::from(w.root_path))
+            });
+
         let mut resolved_any = false;
         for wf_id in available_workflows {
-            let Some(wf_def) = self.find_definition(wf_id) else {
+            let Some(wf_def) =
+                self.find_definition_for_workspace(wf_id, trigger_ws_root.as_deref())
+            else {
                 continue;
             };
             resolved_any = true;
@@ -1411,17 +1497,18 @@ impl PipelineRunner {
         payload_json: Option<&str>,
         reason: &str,
     ) {
-        let Some(def) = self.find_definition(workflow_id) else {
-            return;
-        };
-        if def.on_failure.is_none() {
-            return;
-        }
         let Ok(Some(ws)) = self.db.get_workspace(workspace_id) else {
             return;
         };
         let workspace_root = PathBuf::from(&ws.root_path);
         if !workspace_root.is_dir() {
+            return;
+        }
+        let Some(def) = self.find_definition_for_workspace(workflow_id, Some(&workspace_root))
+        else {
+            return;
+        };
+        if def.on_failure.is_none() {
             return;
         }
         let synthetic_id = format!("start-fail-{}", new_id());

@@ -1724,3 +1724,182 @@ form = "approve"
 
     daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn workspace_local_workflows_api_list_filter_and_run() {
+    let tmp = TempDir::new("ws-workflows-api");
+    let data_dir = tmp.path().join("data");
+    let home_dir = tmp.path().join("home");
+    let workflows_dir = tmp.path().join("workflows");
+    let repo_dir = tmp.path().join("repo");
+    let repo_wf_dir = repo_dir.join(".cockpit").join("workflows");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::create_dir_all(&workflows_dir).unwrap();
+    fs::create_dir_all(&repo_wf_dir).unwrap();
+
+    fs::write(
+        workflows_dir.join("global-wf.toml"),
+        r#"
+id = "global-wf"
+title = "Global Workflow"
+
+[[steps]]
+kind = "skill"
+id = "step1"
+title = "Step 1"
+prompt = "Do global work"
+sandbox = "read_only"
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo_wf_dir.join("repo-experiment.toml"),
+        r#"
+id = "repo-experiment"
+title = "Repo Experiment"
+
+[[steps]]
+kind = "skill"
+id = "analyze"
+title = "Analyze"
+prompt = "Run workspace analysis"
+sandbox = "read_only"
+"#,
+    )
+    .unwrap();
+
+    let mut cfg = Config::default_providers();
+    cfg.providers.insert(
+        "stub".into(),
+        ProviderConfig {
+            enabled: true,
+            transport: "codex_cli".into(),
+            binary: None,
+            base_url: None,
+            api_key_env: None,
+            api_key_file: None,
+            auth_source: None,
+            default_effort: Some("high".into()),
+            permission_mode: None,
+            allowed_tools: Vec::new(),
+            model_catalog: Vec::new(),
+        },
+    );
+    let rec_backend = Arc::new(RecordingStubBackend::new("stub"));
+    let mut reg = BackendRegistry::new();
+    reg.register(rec_backend);
+
+    let daemon = RunningDaemon::start_with_config_and_registry(
+        DaemonOptions {
+            bind_addr: Some("127.0.0.1:0".into()),
+            data_dir,
+            config_path: tmp.path().join("config.toml"),
+            home_dir,
+            workflows_dir: Some(workflows_dir),
+        },
+        cfg,
+        reg,
+    )
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::new();
+
+    // 1. Capabilities advertises workspace_workflows.
+    let caps: Value = client
+        .get(format!("{}/api/capabilities", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(caps["capabilities"]["workspace_workflows"], json!(true));
+
+    // 2. Register workspace.
+    let ws: Value = client
+        .post(format!("{}/api/workspaces", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&json!({
+            "name": "repo",
+            "root_path": repo_dir.display().to_string(),
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_id = ws["id"].as_str().unwrap().to_string();
+
+    // 3. GET /api/workflows (no query) returns only global workflows.
+    let global_wfs: Vec<Value> = client
+        .get(format!("{}/api/workflows", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(global_wfs.len(), 1);
+    assert_eq!(global_wfs[0]["id"], "global-wf");
+    assert_eq!(global_wfs[0]["scope"], "global");
+
+    // 4. GET /api/workflows?workspace_id=<ws_id> returns global + workspace-local workflows.
+    let ws_wfs: Vec<Value> = client
+        .get(format!(
+            "{}/api/workflows?workspace_id={ws_id}",
+            daemon.base_url
+        ))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ws_wfs.len(), 2);
+    let repo_wf = ws_wfs
+        .iter()
+        .find(|w| w["id"] == "repo-experiment")
+        .expect("workspace-local workflow discovered");
+    assert_eq!(repo_wf["scope"], "workspace");
+    assert_eq!(repo_wf["workspace_id"], ws_id);
+
+    // 5. Unknown workspace_id returns 404.
+    let missing_ws = client
+        .get(format!(
+            "{}/api/workflows?workspace_id=ws_does_not_exist",
+            daemon.base_url
+        ))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_ws.status(), StatusCode::NOT_FOUND);
+
+    // 6. POST /api/runs resolves workspace-local workflow without symlinking into global dir.
+    let start_res = client
+        .post(format!("{}/api/runs", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&json!({
+            "workspace_id": ws_id,
+            "workflow_id": "repo-experiment",
+            "provider_id": "stub",
+            "model_id": "stub-model",
+            "user_goal": "Run local repo experiment"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start_res.status(), StatusCode::CREATED);
+    let started: Value = start_res.json().await.unwrap();
+    assert_eq!(started["workflow_id"], "repo-experiment");
+    assert_eq!(started["workflow_title"], "Repo Experiment");
+
+    daemon.shutdown().await.unwrap();
+}

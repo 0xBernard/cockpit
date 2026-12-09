@@ -51,6 +51,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_workflow_scope() -> String {
+    "global".into()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputSchema {
@@ -400,6 +404,10 @@ pub struct WorkflowSummary {
     pub title: String,
     pub description: String,
     pub source: String,
+    #[serde(default = "default_workflow_scope")]
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
     pub step_count: usize,
     pub gate_count: usize,
     pub has_auto_check: bool,
@@ -491,6 +499,23 @@ impl WorkflowDefinition {
     }
 
     pub fn to_summary(&self, source: impl Into<String>) -> WorkflowSummary {
+        self.to_scoped_summary(source, "global", None)
+    }
+
+    pub fn to_workspace_summary(
+        &self,
+        source: impl Into<String>,
+        workspace_id: impl Into<String>,
+    ) -> WorkflowSummary {
+        self.to_scoped_summary(source, "workspace", Some(workspace_id.into()))
+    }
+
+    fn to_scoped_summary(
+        &self,
+        source: impl Into<String>,
+        scope: &str,
+        workspace_id: Option<String>,
+    ) -> WorkflowSummary {
         let gate_count = self
             .steps
             .iter()
@@ -504,6 +529,8 @@ impl WorkflowDefinition {
             title: self.title.clone(),
             description: self.description.clone(),
             source: source.into(),
+            scope: scope.into(),
+            workspace_id,
             step_count: self.steps.len(),
             gate_count,
             has_auto_check,
@@ -933,4 +960,16 @@ pub fn load_triggers(workflows_dir: Option<&Path>) -> Vec<ResolvedTriggerDef> {
 
 pub fn default_workflows_dir(home: impl AsRef<Path>) -> PathBuf {
     home.as_ref().join(".config/cockpit/workflows")
+}
+
+/// Conventional read-only directory for workspace-local workflow definitions.
+pub fn workspace_workflows_dir(workspace_root: impl AsRef<Path>) -> PathBuf {
+    workspace_root.as_ref().join(".cockpit").join("workflows")
+}
+
+/// Loads valid workflow definitions from `<workspace_root>/.cockpit/workflows/*.toml`.
+/// Workspace-local workflows never auto-register background triggers (`load_triggers`
+/// intentionally scans only the user's global workflows directory).
+pub fn load_workspace_workflows(workspace_root: &Path) -> Vec<(WorkflowDefinition, String)> {
+    load_workflows(Some(&workspace_workflows_dir(workspace_root)))
 }
