@@ -32,13 +32,15 @@ pub use turn::{
     TurnStartError,
 };
 pub use workflow::{
-    discover_skills, load_workspace_workflows, resolve_run_artifact_path, workspace_workflows_dir,
-    CountFilter, GateAnswer, GateDecision, GateDraftAnswer, GateEditDraft, GateForm, GateImage,
-    GateLink, GatePayload, GatePickOption, GateSkipCondition, GateTriageAnswer, GateTriageItem,
-    OutputSchema, OutputSpec, PipelineRunner, ResolvedTriggerDef, SkillSummary, StartRunResult,
-    StartWorkflowRequest, TriggerDef, TriggerSummary, TriggerTickOutcome, WorkflowDefinition,
-    WorkflowError, WorkflowEvent, WorkflowEventSink, WorkflowStepDef, WorkflowStepSummary,
-    WorkflowSummary,
+    discover_skills, find_standalone_trigger_file, find_workflow_file, load_workspace_workflows,
+    resolve_run_artifact_path, validate_workflow_id, workspace_workflows_dir, write_toml_atomic,
+    CountFilter, FailureHookDef, GateAnswer, GateDecision, GateDraftAnswer, GateEditDraft,
+    GateForm, GateImage, GateLink, GatePayload, GatePickOption, GateSkipCondition,
+    GateTriageAnswer, GateTriageItem, OutputSchema, OutputSpec, PipelineRunner, ResolvedTriggerDef,
+    SkillSummary, StandaloneTriggerDef, StartRunResult, StartWorkflowRequest, TriggerDef,
+    TriggerSummary, TriggerTickOutcome, WorkflowDefinition, WorkflowError, WorkflowEvent,
+    WorkflowEventSink, WorkflowStepDef, WorkflowStepSummary, WorkflowSummary,
+    WorkflowValidationIssue,
 };
 pub use worktree::{
     is_worktree_dirty, resolve_git_toplevel, ProvisionedWorktree, ResolvedWorktreePlan,

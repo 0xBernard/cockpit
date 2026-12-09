@@ -2047,3 +2047,226 @@ required_artifacts = ["trigger.json", "run.json"]
 
     daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn workflow_and_trigger_editor_crud_and_validate_api() {
+    let tmp = TempDir::new("wf-editor-crud");
+    let data_dir = tmp.path().join("data");
+    let home_dir = tmp.path().join("home");
+    let workflows_dir = tmp.path().join("workflows");
+    let ws_dir = tmp.path().join("workspace-repo");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::create_dir_all(&workflows_dir).unwrap();
+    fs::create_dir_all(&ws_dir).unwrap();
+
+    let cfg = Config::default_providers();
+    let reg = BackendRegistry::new();
+    let daemon = RunningDaemon::start_with_config_and_registry(
+        DaemonOptions {
+            bind_addr: Some("127.0.0.1:0".into()),
+            data_dir,
+            config_path: tmp.path().join("config.toml"),
+            home_dir,
+            workflows_dir: Some(workflows_dir.clone()),
+        },
+        cfg,
+        reg,
+    )
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::new();
+
+    // Register workspace for workspace-scoped workflow CRUD.
+    let ws: Value = client
+        .post(format!("{}/api/workspaces", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&json!({ "name": "editor-ws", "root_path": ws_dir.display().to_string() }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_id = ws["id"].as_str().unwrap().to_string();
+
+    let wf_def = json!({
+        "id": "demo-plan",
+        "title": "Demo Plan & Build",
+        "description": "Plan then approve then implement.",
+        "steps": [
+            {
+                "kind": "skill",
+                "id": "plan",
+                "title": "Draft Plan",
+                "prompt": "Outline the changes.",
+                "sandbox": "read_only",
+                "captures_plan": true
+            },
+            {
+                "kind": "gate",
+                "id": "approve_plan",
+                "title": "Approve Plan",
+                "form": "approve",
+                "revise_to": "plan"
+            },
+            {
+                "kind": "skill",
+                "id": "implement",
+                "title": "Implement",
+                "prompt": "Apply approved plan.",
+                "sandbox": "workspace_write",
+                "verify": "auto"
+            }
+        ]
+    });
+
+    // 1. Validate workflow definition and receive pretty TOML.
+    let val_res: Value = client
+        .post(format!("{}/api/workflows/validate", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&json!({ "definition": wf_def }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(val_res["valid"], json!(true));
+    let formatted_toml = val_res["formatted_toml"].as_str().unwrap();
+    assert!(formatted_toml.contains("verify = \"auto\""));
+
+    // 2. Save global workflow via PUT /api/workflows/{id}.
+    let put_res = client
+        .put(format!("{}/api/workflows/demo-plan", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&json!({ "scope": "global", "definition": wf_def }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_res.status(), StatusCode::OK);
+    let saved: Value = put_res.json().await.unwrap();
+    assert_eq!(saved["id"], json!("demo-plan"));
+    assert_eq!(saved["scope"], json!("global"));
+    assert!(workflows_dir.join("demo-plan.toml").is_file());
+
+    // 3. GET /api/workflows/{id} preserves unexpanded verify shorthand.
+    let fetched: Value = client
+        .get(format!("{}/api/workflows/demo-plan", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fetched["definition"]["steps"].as_array().unwrap().len(), 3);
+    assert_eq!(fetched["definition"]["steps"][2]["verify"], json!("auto"));
+
+    // 4. Invalid raw TOML save returns 422 with structured issues.
+    let bad_put = client
+        .put(format!("{}/api/workflows/demo-plan", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&json!({ "scope": "global", "raw_toml": "id = \"demo-plan\"\ntitle = \"Broken\"\nsteps = []\n" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_put.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 5. Save & delete workspace-scoped workflow.
+    let ws_put = client
+        .put(format!("{}/api/workflows/local-wf", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&json!({
+            "scope": "workspace",
+            "workspace_id": ws_id,
+            "definition": {
+                "id": "local-wf",
+                "title": "Workspace Local",
+                "steps": [{
+                    "kind": "script",
+                    "id": "run",
+                    "title": "Echo",
+                    "command": "echo ok"
+                }]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ws_put.status(), StatusCode::OK);
+    assert!(ws_dir.join(".cockpit/workflows/local-wf.toml").is_file());
+
+    let ws_del = client
+        .delete(format!(
+            "{}/api/workflows/local-wf?scope=workspace&workspace_id={ws_id}",
+            daemon.base_url
+        ))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ws_del.status(), StatusCode::NO_CONTENT);
+    assert!(!ws_dir.join(".cockpit/workflows/local-wf.toml").exists());
+
+    // 6. Standalone trigger CRUD: PUT -> GET -> DELETE.
+    let trig_put = client
+        .put(format!("{}/api/triggers/watch-pr", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&json!({
+            "title": "Watch PRs",
+            "workflow_id": "demo-plan",
+            "trigger": {
+                "kind": "script",
+                "command": "echo '{\"fire\":false}'",
+                "every_minutes": 10,
+                "timeout_secs": 30,
+                "workspace_path": ws_dir.display().to_string(),
+                "provider": "codex",
+                "model": "gpt-5",
+                "allowed_workflows": ["demo-plan"],
+                "max_concurrent_runs": 1,
+                "window_hours": 24,
+                "enabled": false
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(trig_put.status(), StatusCode::OK);
+    assert!(workflows_dir.join("triggers/watch-pr.toml").is_file());
+
+    let trig_get: Value = client
+        .get(format!("{}/api/triggers/watch-pr", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(trig_get["trigger_id"], json!("watch-pr"));
+    assert_eq!(trig_get["is_inline"], json!(false));
+
+    let trig_del = client
+        .delete(format!("{}/api/triggers/watch-pr", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(trig_del.status(), StatusCode::NO_CONTENT);
+    assert!(!workflows_dir.join("triggers/watch-pr.toml").exists());
+
+    // 7. Delete global workflow.
+    let del_res = client
+        .delete(format!("{}/api/workflows/demo-plan?scope=global", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), StatusCode::NO_CONTENT);
+    assert!(!workflows_dir.join("demo-plan.toml").exists());
+
+    daemon.shutdown().await.unwrap();
+}

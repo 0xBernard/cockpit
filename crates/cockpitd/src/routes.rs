@@ -24,10 +24,15 @@ use cockpit_core::{
         new_id, now_iso, MessageRecord, SessionRecord, UsageEventRecord, WorkflowRunRecord,
         WorkspaceRecord,
     },
-    workflow::artifacts::{resolve_run_artifact_path, run_dir_for, validate_safe_rel_path},
+    workflow::{
+        artifacts::{resolve_run_artifact_path, run_dir_for, validate_safe_rel_path},
+        default_workflows_dir, find_standalone_trigger_file, find_workflow_file, load_triggers,
+        validate_workflow_id, workspace_workflows_dir, write_toml_atomic,
+    },
     ApprovalPolicy, Attachment, BackendCapabilities, BackendHealth, BackendRegistry, GateAnswer,
     InstructionDoc, Mode, ModelSpec, ProviderQuota, SessionWorktreeRequest, SkillSummary,
-    StartWorkflowRequest, TurnInput, WorkflowError, WorkflowSummary, WorktreeCleanupOptions,
+    StandaloneTriggerDef, StartWorkflowRequest, TriggerDef, TurnInput, WorkflowDefinition,
+    WorkflowError, WorkflowSummary, WorkflowValidationIssue, WorktreeCleanupOptions,
     WorktreeCleanupOutcome, WorktreeManager, WorktreeOrphanRecord, WorktreeRunOverride,
     WorktreeStatusView, WorkspaceSnapshot,
 };
@@ -158,6 +163,80 @@ struct SkillsQuery {
 #[derive(Clone, Debug, Deserialize)]
 struct WorkflowsQuery {
     workspace_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct WorkflowScopeQuery {
+    scope: Option<String>,
+    workspace_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct WorkflowDetailResponse {
+    id: String,
+    scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_id: Option<String>,
+    source: String,
+    definition: WorkflowDefinition,
+    raw_toml: String,
+    issues: Vec<WorkflowValidationIssue>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct SaveWorkflowBody {
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    workspace_id: Option<String>,
+    #[serde(default)]
+    definition: Option<WorkflowDefinition>,
+    #[serde(default)]
+    raw_toml: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct ValidateWorkflowBody {
+    #[serde(default)]
+    definition: Option<WorkflowDefinition>,
+    #[serde(default)]
+    raw_toml: Option<String>,
+    #[serde(default)]
+    base_provider: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ValidateWorkflowResponse {
+    valid: bool,
+    issues: Vec<WorkflowValidationIssue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    definition: Option<WorkflowDefinition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    formatted_toml: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct TriggerDetailResponse {
+    trigger_id: String,
+    title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workflow_id: Option<String>,
+    source: String,
+    is_inline: bool,
+    trigger: TriggerDef,
+    raw_toml: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct SaveTriggerBody {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    workflow_id: Option<String>,
+    #[serde(default)]
+    trigger: Option<TriggerDef>,
+    #[serde(default)]
+    raw_toml: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -428,6 +507,11 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             put(save_global_instruction),
         )
         .route("/api/workflows", get(list_workflows))
+        .route("/api/workflows/validate", post(validate_workflow))
+        .route(
+            "/api/workflows/{id}",
+            get(get_workflow).put(save_workflow).delete(delete_workflow),
+        )
         .route("/api/skills", get(list_skills))
         .route("/api/runs", get(list_runs).post(start_run))
         .route("/api/runs/{id}", get(get_run))
@@ -444,6 +528,10 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/runs/{id}/resume", post(resume_run))
         .route("/api/gates", get(list_gates))
         .route("/api/triggers", get(list_triggers))
+        .route(
+            "/api/triggers/{trigger_id}",
+            get(get_trigger).put(save_trigger).delete(delete_trigger),
+        )
         .route("/api/triggers/{trigger_id}/tick", post(tick_trigger))
         .route("/api/worktrees", get(list_worktrees))
         .route("/api/worktrees/prune", post(prune_worktrees))
@@ -620,6 +708,338 @@ async fn list_workflows(
             StatusCode::INTERNAL_SERVER_ERROR,
             "storage_error",
             e.to_string(),
+        ),
+    }
+}
+
+fn global_workflows_dir(state: &DaemonState) -> PathBuf {
+    state
+        .workflows
+        .workflows_dir()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_workflows_dir(&state.home_dir))
+}
+
+fn resolve_target_workflow_dir(
+    state: &DaemonState,
+    scope: Option<&str>,
+    workspace_id: Option<&str>,
+) -> Result<(PathBuf, String, Option<String>), Response> {
+    let scope_norm = scope.map(str::trim).filter(|s| !s.is_empty());
+    let ws_id_norm = workspace_id.map(str::trim).filter(|s| !s.is_empty());
+
+    match scope_norm {
+        Some("workspace") => {
+            let Some(ws_id) = ws_id_norm else {
+                return Err(error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "workspace_id is required when scope is 'workspace'.",
+                ));
+            };
+            let ws = match state.db.get_workspace(ws_id) {
+                Ok(Some(w)) => w,
+                Ok(None) => {
+                    return Err(error_response(
+                        StatusCode::NOT_FOUND,
+                        "not_found",
+                        format!("Workspace '{ws_id}' not found."),
+                    ))
+                }
+                Err(e) => {
+                    return Err(error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "storage_error",
+                        e.to_string(),
+                    ))
+                }
+            };
+            Ok((
+                workspace_workflows_dir(StdPath::new(&ws.root_path)),
+                "workspace".into(),
+                Some(ws.id),
+            ))
+        }
+        None | Some("global") => Ok((global_workflows_dir(state), "global".into(), None)),
+        Some(other) => Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            format!("Unsupported workflow scope '{other}'; expected 'global' or 'workspace'."),
+        )),
+    }
+}
+
+async fn get_workflow(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Query(query): Query<WorkflowScopeQuery>,
+) -> Response {
+    let clean_id = match validate_workflow_id(&id) {
+        Ok(v) => v,
+        Err(msg) => return error_response(StatusCode::BAD_REQUEST, "invalid_workflow_id", msg),
+    };
+
+    let scope_opt = query
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let ws_opt = query
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let found: Option<(PathBuf, String, Option<String>)> = if scope_opt.is_some() {
+        let (dir, scope, ws_id) = match resolve_target_workflow_dir(&state, scope_opt, ws_opt) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        find_workflow_file(&dir, &clean_id).map(|p| (p, scope, ws_id))
+    } else {
+        let mut ws_match = None;
+        if let Some(ws_id) = ws_opt {
+            if let Ok(Some(ws)) = state.db.get_workspace(ws_id) {
+                let ws_dir = workspace_workflows_dir(StdPath::new(&ws.root_path));
+                if let Some(p) = find_workflow_file(&ws_dir, &clean_id) {
+                    ws_match = Some((p, "workspace".into(), Some(ws.id)));
+                }
+            }
+        }
+        ws_match.or_else(|| {
+            let gdir = global_workflows_dir(&state);
+            find_workflow_file(&gdir, &clean_id).map(|p| (p, "global".into(), None))
+        })
+    };
+
+    let Some((path, scope, workspace_id)) = found else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("Workflow '{clean_id}' not found."),
+        );
+    };
+
+    let raw_toml = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "io_error",
+                format!("Failed to read '{}': {e}", path.display()),
+            )
+        }
+    };
+
+    let definition = match WorkflowDefinition::parse_toml_unexpanded(&raw_toml) {
+        Ok(d) => d,
+        Err(e) => {
+            return error_response(StatusCode::UNPROCESSABLE_ENTITY, "invalid_workflow", e);
+        }
+    };
+    let issues = definition.validate_all(None);
+
+    Json(WorkflowDetailResponse {
+        id: definition.id.clone(),
+        scope,
+        workspace_id,
+        source: path.display().to_string(),
+        definition,
+        raw_toml,
+        issues,
+    })
+    .into_response()
+}
+
+async fn validate_workflow(Json(body): Json<ValidateWorkflowBody>) -> Response {
+    let base_provider = body
+        .base_provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let definition = if let Some(ref raw) = body.raw_toml {
+        match WorkflowDefinition::parse_toml_unexpanded(raw) {
+            Ok(d) => d,
+            Err(err) => {
+                return Json(ValidateWorkflowResponse {
+                    valid: false,
+                    issues: vec![WorkflowValidationIssue {
+                        step_id: None,
+                        field: Some("raw_toml".into()),
+                        severity: "error".into(),
+                        message: err,
+                        fix_hint: None,
+                    }],
+                    definition: None,
+                    formatted_toml: None,
+                })
+                .into_response();
+            }
+        }
+    } else if let Some(def) = body.definition {
+        def
+    } else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Provide either 'definition' or 'raw_toml'.",
+        );
+    };
+
+    let issues = definition.validate_all(base_provider);
+    let valid = !issues.iter().any(|i| i.severity == "error");
+    let formatted_toml = definition.to_pretty_toml().ok();
+
+    Json(ValidateWorkflowResponse {
+        valid,
+        issues,
+        definition: Some(definition),
+        formatted_toml,
+    })
+    .into_response()
+}
+
+async fn save_workflow(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<SaveWorkflowBody>,
+) -> Response {
+    let clean_id = match validate_workflow_id(&id) {
+        Ok(v) => v,
+        Err(msg) => return error_response(StatusCode::BAD_REQUEST, "invalid_workflow_id", msg),
+    };
+
+    let (dir, scope, workspace_id) = match resolve_target_workflow_dir(
+        &state,
+        body.scope.as_deref(),
+        body.workspace_id.as_deref(),
+    ) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let (definition, final_toml) = if let Some(raw) = body.raw_toml {
+        let def = match WorkflowDefinition::parse_toml_unexpanded(&raw) {
+            Ok(d) => d,
+            Err(err) => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({
+                        "error": { "code": "invalid_workflow", "message": err },
+                        "issues": [WorkflowValidationIssue {
+                            step_id: None,
+                            field: Some("raw_toml".into()),
+                            severity: "error".into(),
+                            message: err,
+                            fix_hint: None,
+                        }],
+                    })),
+                )
+                    .into_response();
+            }
+        };
+        if def.id.trim() != clean_id {
+            let msg = format!(
+                "Workflow TOML id '{}' must match route id '{clean_id}'.",
+                def.id
+            );
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({
+                    "error": { "code": "invalid_workflow", "message": msg },
+                    "issues": [WorkflowValidationIssue {
+                        step_id: None,
+                        field: Some("id".into()),
+                        severity: "error".into(),
+                        message: msg,
+                        fix_hint: None,
+                    }],
+                })),
+            )
+                .into_response();
+        }
+        (def, raw)
+    } else if let Some(mut def) = body.definition {
+        def.id = clean_id.clone();
+        let formatted = match def.to_pretty_toml() {
+            Ok(t) => t,
+            Err(e) => {
+                return error_response(StatusCode::UNPROCESSABLE_ENTITY, "invalid_workflow", e)
+            }
+        };
+        (def, formatted)
+    } else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Provide either 'definition' or 'raw_toml'.",
+        );
+    };
+
+    let issues = definition.validate_all(None);
+    if let Some(first_err) = issues.iter().find(|i| i.severity == "error") {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "error": { "code": "invalid_workflow", "message": first_err.message },
+                "issues": issues,
+            })),
+        )
+            .into_response();
+    }
+
+    let target_path =
+        find_workflow_file(&dir, &clean_id).unwrap_or_else(|| dir.join(format!("{clean_id}.toml")));
+    if let Err(e) = write_toml_atomic(&target_path, &final_toml) {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "io_error", e);
+    }
+
+    Json(WorkflowDetailResponse {
+        id: clean_id,
+        scope,
+        workspace_id,
+        source: target_path.display().to_string(),
+        definition,
+        raw_toml: final_toml,
+        issues,
+    })
+    .into_response()
+}
+
+async fn delete_workflow(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Query(query): Query<WorkflowScopeQuery>,
+) -> Response {
+    let clean_id = match validate_workflow_id(&id) {
+        Ok(v) => v,
+        Err(msg) => return error_response(StatusCode::BAD_REQUEST, "invalid_workflow_id", msg),
+    };
+
+    let (dir, _, _) = match resolve_target_workflow_dir(
+        &state,
+        query.scope.as_deref(),
+        query.workspace_id.as_deref(),
+    ) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let Some(path) = find_workflow_file(&dir, &clean_id) else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("Workflow '{clean_id}' not found."),
+        );
+    };
+
+    match std::fs::remove_file(&path) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "io_error",
+            format!("Failed to delete '{}': {e}", path.display()),
         ),
     }
 }
@@ -957,6 +1377,186 @@ async fn resume_run(
 
 async fn list_triggers(State(state): State<Arc<DaemonState>>) -> impl IntoResponse {
     Json(state.workflows.list_trigger_summaries())
+}
+
+async fn get_trigger(
+    State(state): State<Arc<DaemonState>>,
+    Path(trigger_id): Path<String>,
+) -> Response {
+    let clean_id = match validate_workflow_id(&trigger_id) {
+        Ok(v) => v,
+        Err(msg) => return error_response(StatusCode::BAD_REQUEST, "invalid_trigger_id", msg),
+    };
+
+    let gdir = global_workflows_dir(&state);
+    let triggers_dir = gdir.join("triggers");
+    let Some(resolved) = load_triggers(Some(&gdir))
+        .into_iter()
+        .find(|t| t.trigger_id == clean_id)
+    else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("Trigger '{clean_id}' not found."),
+        );
+    };
+
+    let is_inline = !StdPath::new(&resolved.source).starts_with(&triggers_dir);
+    let raw_toml = std::fs::read_to_string(&resolved.source).unwrap_or_default();
+
+    Json(TriggerDetailResponse {
+        trigger_id: resolved.trigger_id,
+        title: resolved.title,
+        workflow_id: resolved.default_workflow_id,
+        source: resolved.source,
+        is_inline,
+        trigger: resolved.trigger,
+        raw_toml,
+    })
+    .into_response()
+}
+
+async fn save_trigger(
+    State(state): State<Arc<DaemonState>>,
+    Path(trigger_id): Path<String>,
+    Json(body): Json<SaveTriggerBody>,
+) -> Response {
+    let clean_id = match validate_workflow_id(&trigger_id) {
+        Ok(v) => v,
+        Err(msg) => return error_response(StatusCode::BAD_REQUEST, "invalid_trigger_id", msg),
+    };
+
+    let gdir = global_workflows_dir(&state);
+    let standalone_existing = find_standalone_trigger_file(&gdir, &clean_id);
+    if standalone_existing.is_none() {
+        let triggers_dir = gdir.join("triggers");
+        if let Some(existing) = load_triggers(Some(&gdir))
+            .into_iter()
+            .find(|t| t.trigger_id == clean_id)
+        {
+            if !StdPath::new(&existing.source).starts_with(&triggers_dir) {
+                return error_response(
+                    StatusCode::CONFLICT,
+                    "inline_trigger",
+                    format!(
+                        "Trigger '{clean_id}' is defined inline in workflow '{clean_id}'. Edit that workflow's [trigger] section instead."
+                    ),
+                );
+            }
+        }
+    }
+
+    let (standalone, final_toml) = if let Some(raw) = body.raw_toml {
+        let parsed = match StandaloneTriggerDef::parse_toml(&raw) {
+            Ok(d) => d,
+            Err(e) => {
+                return error_response(StatusCode::UNPROCESSABLE_ENTITY, "invalid_trigger", e);
+            }
+        };
+        if parsed.id.trim() != clean_id {
+            return error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_trigger",
+                format!(
+                    "Trigger TOML id '{}' must match route id '{clean_id}'.",
+                    parsed.id
+                ),
+            );
+        }
+        (parsed, raw)
+    } else if let Some(trig) = body.trigger {
+        let standalone = StandaloneTriggerDef {
+            id: clean_id.clone(),
+            title: body
+                .title
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            workflow_id: body
+                .workflow_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            trigger: trig,
+        };
+        let formatted = match standalone.to_pretty_toml() {
+            Ok(t) => t,
+            Err(e) => {
+                return error_response(StatusCode::UNPROCESSABLE_ENTITY, "invalid_trigger", e)
+            }
+        };
+        (standalone, formatted)
+    } else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Provide either 'trigger' or 'raw_toml'.",
+        );
+    };
+
+    if let Err(err) = standalone
+        .trigger
+        .validate(&clean_id, standalone.workflow_id.as_deref())
+    {
+        return error_response(StatusCode::UNPROCESSABLE_ENTITY, "invalid_trigger", err);
+    }
+
+    let target_path = standalone_existing
+        .unwrap_or_else(|| gdir.join("triggers").join(format!("{clean_id}.toml")));
+    if let Err(e) = write_toml_atomic(&target_path, &final_toml) {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "io_error", e);
+    }
+
+    Json(TriggerDetailResponse {
+        trigger_id: clean_id.clone(),
+        title: standalone.title.unwrap_or(clean_id),
+        workflow_id: standalone.workflow_id,
+        source: target_path.display().to_string(),
+        is_inline: false,
+        trigger: standalone.trigger,
+        raw_toml: final_toml,
+    })
+    .into_response()
+}
+
+async fn delete_trigger(
+    State(state): State<Arc<DaemonState>>,
+    Path(trigger_id): Path<String>,
+) -> Response {
+    let clean_id = match validate_workflow_id(&trigger_id) {
+        Ok(v) => v,
+        Err(msg) => return error_response(StatusCode::BAD_REQUEST, "invalid_trigger_id", msg),
+    };
+
+    let gdir = global_workflows_dir(&state);
+    if let Some(path) = find_standalone_trigger_file(&gdir, &clean_id) {
+        return match std::fs::remove_file(&path) {
+            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Err(e) => error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "io_error",
+                format!("Failed to delete '{}': {e}", path.display()),
+            ),
+        };
+    }
+
+    let triggers_dir = gdir.join("triggers");
+    if load_triggers(Some(&gdir))
+        .into_iter()
+        .any(|t| t.trigger_id == clean_id && !StdPath::new(&t.source).starts_with(&triggers_dir))
+    {
+        return error_response(
+            StatusCode::CONFLICT,
+            "inline_trigger",
+            format!(
+                "Trigger '{clean_id}' is inline inside workflow '{clean_id}'. Clear [trigger] in that workflow instead."
+            ),
+        );
+    }
+
+    error_response(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        format!("Trigger '{clean_id}' not found."),
+    )
 }
 
 async fn tick_trigger(

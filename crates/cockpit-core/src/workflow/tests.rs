@@ -3897,3 +3897,212 @@ async fn manual_run_writes_run_json_and_exports_run_meta_and_user_goal() {
 
     let _ = std::fs::remove_dir_all(&tmp_ws);
 }
+
+#[test]
+fn workflow_pretty_toml_roundtrip_and_validate_all() {
+    use super::schema::{
+        validate_workflow_id, CountFilter, FailureHookDef, GateForm, GateSkipCondition,
+        OutputSchema, OutputSpec, StandaloneTriggerDef, TriggerDef, WorkflowDefinition,
+        WorkflowStepDef,
+    };
+    use crate::worktree::WorktreeSpec;
+
+    assert!(validate_workflow_id("handle-comments_01").is_ok());
+    assert!(validate_workflow_id("../escape").is_err());
+    assert!(validate_workflow_id("has space").is_err());
+    assert!(validate_workflow_id("").is_err());
+
+    let def = WorkflowDefinition {
+        id: "roundtrip-wf".into(),
+        title: "Roundtrip Workflow".into(),
+        description: "Multi-line\ndescription with \"quotes\".".into(),
+        trigger: None,
+        worktree: Some(WorktreeSpec {
+            enabled: true,
+            base_ref: Some("origin/main".into()),
+            fetch_before_create: true,
+            branch_prefix: Some("cockpit/wf".into()),
+            detached: false,
+            cleanup: None,
+            ttl_hours: Some(12),
+            force_cleanup_dirty: false,
+            delete_branch_on_cleanup: true,
+        }),
+        on_failure: Some(FailureHookDef {
+            command: "echo failed".into(),
+            timeout_secs: 45,
+        }),
+        steps: vec![
+            WorkflowStepDef::Script {
+                id: "fetch".into(),
+                title: "Fetch".into(),
+                command: "echo '{}'".into(),
+                timeout_secs: 60,
+                side_effecting: false,
+                capture_stdout_as: None,
+                output: Some(OutputSpec {
+                    file: "items.json".into(),
+                    schema: OutputSchema::TriageItems,
+                }),
+                required_artifacts: vec![],
+                revise_to: None,
+            },
+            WorkflowStepDef::Skill {
+                id: "fix".into(),
+                title: "Fix".into(),
+                skill: Some("code-fix".into()),
+                prompt: "Line 1 with C:\\Users\\demo\\path\nLine 2 with \"quotes\"\n".into(),
+                sandbox: SandboxPolicy::WorkspaceWrite,
+                fresh_context: true,
+                captures_plan: false,
+                include_diff: true,
+                provider: Some("claude".into()),
+                model: Some("claude-sonnet-5-5".into()),
+                verify: Some("auto".into()),
+                network: false,
+                inputs: vec!["fetch/items.json".into(), "run.json".into()],
+                output: Some(OutputSpec {
+                    file: "findings.json".into(),
+                    schema: OutputSchema::Findings,
+                }),
+                required_artifacts: vec![],
+                timeout_secs: 900,
+                side_effecting: false,
+            },
+            WorkflowStepDef::Count {
+                id: "gate_findings".into(),
+                title: "Check critical findings".into(),
+                source_step: "fix".into(),
+                file: "findings.json".into(),
+                items_field: "items".into(),
+                filter: Some(CountFilter {
+                    field: "severity".into(),
+                    in_values: Some(vec!["critical".into(), "high".into()]),
+                    equals: None,
+                }),
+                max_count: 0,
+                max_auto_fix_attempts: 2,
+                fix_step: "fix".into(),
+            },
+            WorkflowStepDef::Gate {
+                id: "review".into(),
+                title: "Triage".into(),
+                description: Some("Review items".into()),
+                form: GateForm::TriageList,
+                items_from: Some("fetch/items.json".into()),
+                choices: vec!["fix".into(), "ignore".into()],
+                revise_to: Some("fix".into()),
+                skip_when: Some(GateSkipCondition {
+                    source: "fetch/items.json".into(),
+                    field: "empty".into(),
+                    equals: serde_json::json!(true),
+                }),
+            },
+        ],
+    };
+
+    let toml_out = def.to_pretty_toml().expect("format pretty toml");
+    let parsed = WorkflowDefinition::parse_toml_unexpanded(&toml_out).expect("parse roundtrip");
+    assert_eq!(parsed, def);
+    let issues = parsed.validate_all(None);
+    assert!(
+        !issues.iter().any(|i| i.severity == "error"),
+        "expected valid workflow, got: {issues:?}"
+    );
+
+    // Schema mismatch warning + provider switch fix_hint check.
+    let bad_def = WorkflowDefinition {
+        id: "warn-wf".into(),
+        title: "Warnings".into(),
+        description: String::new(),
+        trigger: None,
+        worktree: None,
+        on_failure: None,
+        steps: vec![
+            WorkflowStepDef::Skill {
+                id: "s1".into(),
+                title: "Step 1".into(),
+                skill: None,
+                prompt: "Hello".into(),
+                sandbox: SandboxPolicy::ReadOnly,
+                fresh_context: false,
+                captures_plan: false,
+                include_diff: false,
+                provider: Some("codex".into()),
+                model: None,
+                verify: None,
+                network: false,
+                inputs: vec![],
+                output: Some(OutputSpec {
+                    file: "drafts.json".into(),
+                    schema: OutputSchema::EditDrafts,
+                }),
+                required_artifacts: vec![],
+                timeout_secs: 600,
+                side_effecting: false,
+            },
+            WorkflowStepDef::Skill {
+                id: "s2".into(),
+                title: "Step 2".into(),
+                skill: None,
+                prompt: "Switch provider".into(),
+                sandbox: SandboxPolicy::ReadOnly,
+                fresh_context: false,
+                captures_plan: false,
+                include_diff: false,
+                provider: Some("claude".into()),
+                model: None,
+                verify: None,
+                network: false,
+                inputs: vec![],
+                output: None,
+                required_artifacts: vec![],
+                timeout_secs: 600,
+                side_effecting: false,
+            },
+            WorkflowStepDef::Gate {
+                id: "g1".into(),
+                title: "Mismatched gate".into(),
+                description: None,
+                form: GateForm::TriageList,
+                items_from: Some("s1/drafts.json".into()),
+                choices: vec!["fix".into()],
+                revise_to: None,
+                skip_when: None,
+            },
+        ],
+    };
+    let bad_issues = bad_def.validate_all(None);
+    assert!(bad_issues
+        .iter()
+        .any(|i| i.severity == "error" && i.fix_hint.as_deref() == Some("enable_fresh_context")));
+    assert!(bad_issues
+        .iter()
+        .any(|i| i.severity == "warning" && i.step_id.as_deref() == Some("g1")));
+
+    // Standalone trigger roundtrip.
+    let trig = StandaloneTriggerDef {
+        id: "poll-pr".into(),
+        title: Some("Poll PRs".into()),
+        workflow_id: None,
+        trigger: TriggerDef {
+            kind: "script".into(),
+            command: "echo '{}'".into(),
+            every_minutes: 5,
+            timeout_secs: 45,
+            workspace_id: None,
+            workspace_path: Some("/tmp/repo".into()),
+            provider: "claude".into(),
+            model: "claude-sonnet-5-5".into(),
+            reasoning_effort: Some("high".into()),
+            allowed_workflows: vec!["roundtrip-wf".into()],
+            max_concurrent_runs: 1,
+            max_runs_per_window: Some(6),
+            window_hours: 24,
+            enabled: false,
+        },
+    };
+    let trig_toml = trig.to_pretty_toml().expect("format trigger");
+    let trig_parsed: StandaloneTriggerDef = toml::from_str(&trig_toml).expect("parse trigger");
+    assert_eq!(trig_parsed, trig);
+}

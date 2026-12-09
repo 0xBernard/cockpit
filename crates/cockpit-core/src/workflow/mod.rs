@@ -28,10 +28,11 @@ pub use gates::{
 };
 pub use runner::PipelineRunner;
 pub use schema::{
-    default_workflows_dir, load_triggers, load_workflows, load_workspace_workflows,
-    workspace_workflows_dir, CountFilter, FailureHookDef, GateForm, GateSkipCondition,
-    OutputSchema, OutputSpec, ResolvedTriggerDef, StandaloneTriggerDef, TriggerDef,
-    WorkflowDefinition, WorkflowStepDef, WorkflowStepSummary, WorkflowSummary,
+    default_workflows_dir, find_standalone_trigger_file, find_workflow_file, load_triggers,
+    load_workflows, load_workspace_workflows, validate_workflow_id, workspace_workflows_dir,
+    write_toml_atomic, CountFilter, FailureHookDef, GateForm, GateSkipCondition, OutputSchema,
+    OutputSpec, ResolvedTriggerDef, StandaloneTriggerDef, TriggerDef, WorkflowDefinition,
+    WorkflowStepDef, WorkflowStepSummary, WorkflowSummary, WorkflowValidationIssue,
 };
 pub use skills::{discover_skills, SkillSummary};
 pub use triggers::{

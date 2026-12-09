@@ -124,6 +124,10 @@ impl PipelineRunner {
         &self.data_dir
     }
 
+    pub fn workflows_dir(&self) -> Option<&Path> {
+        self.workflows_dir.as_deref()
+    }
+
     pub fn worktrees(&self) -> &WorktreeManager {
         &self.worktrees
     }
