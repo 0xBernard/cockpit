@@ -3557,7 +3557,7 @@ enabled = true
         serde_json::json!({
             "fire": true,
             "workflow_id": "fail-wt",
-            "dedupe_key": "luopan:item-1",
+            "dedupe_key": "queue:item-1",
             "watermark": "run-1",
             "user_goal": "Test start failure",
             "payload": {"run_id": "run-1"}
