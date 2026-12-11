@@ -464,19 +464,23 @@ pub async fn evaluate_trigger_tick(
 
     // Pre-validate trigger provider & candidate workflows BEFORE spawning the script so
     // pull-based triggers never claim external leases when Cockpit cannot launch the run.
-    if let Err(err) = runner.validate_trigger_readiness(def, &available_workflows) {
-        let _ = db.upsert_trigger_state(
-            &def.trigger_id,
-            TRIGGER_META_KEY,
-            None,
-            &checked_at,
-            None,
-            None,
-            Some(&err),
-        );
-        outcome.error = Some(err);
-        return outcome;
-    }
+    let (ready_workflows, missing_workflows) =
+        match runner.validate_trigger_readiness(def, &available_workflows) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = db.upsert_trigger_state(
+                    &def.trigger_id,
+                    TRIGGER_META_KEY,
+                    None,
+                    &checked_at,
+                    None,
+                    None,
+                    Some(&err),
+                );
+                outcome.error = Some(err);
+                return outcome;
+            }
+        };
 
     // Materialize existing watermark map into a temp state file for the trigger script.
     let state_map: Map<String, Value> = db
@@ -530,12 +534,18 @@ pub async fn evaluate_trigger_tick(
     );
     envs.insert(
         "COCKPIT_AVAILABLE_WORKFLOWS".into(),
-        available_workflows.join(","),
+        ready_workflows.join(","),
     );
     envs.insert(
         "COCKPIT_EXHAUSTED_WORKFLOWS".into(),
         exhausted_workflows.join(","),
     );
+    if !missing_workflows.is_empty() {
+        envs.insert(
+            "COCKPIT_MISSING_WORKFLOWS".into(),
+            missing_workflows.join(","),
+        );
+    }
 
     let (_tx, mut cancel_rx) = watch::channel(false);
     let res = run_shell_check(
@@ -596,9 +606,50 @@ pub async fn evaluate_trigger_tick(
     );
 
     for event in events {
+        let payload_json = event
+            .payload
+            .as_ref()
+            .and_then(|v| serde_json::to_string_pretty(v).ok());
+        let watermark_json = event
+            .watermark
+            .as_ref()
+            .and_then(|v| serde_json::to_string(v).ok());
+
         let target_workflow_id = match resolve_event_workflow_id(def, &event) {
             Ok(w) => w,
             Err(err) => {
+                let _ = db.upsert_trigger_state(
+                    &def.trigger_id,
+                    TRIGGER_META_KEY,
+                    None,
+                    &checked_at,
+                    None,
+                    None,
+                    Some(&err),
+                );
+                let _ = db.upsert_trigger_state(
+                    &def.trigger_id,
+                    &event.dedupe_key,
+                    watermark_json.as_deref(),
+                    &checked_at,
+                    None,
+                    None,
+                    Some(&err),
+                );
+                let failed_wf = event
+                    .workflow_id
+                    .as_deref()
+                    .or(def.default_workflow_id.as_deref())
+                    .unwrap_or("unknown");
+                runner
+                    .run_start_failure_hook(
+                        failed_wf,
+                        &workspace_id,
+                        payload_json.as_deref(),
+                        &err,
+                        def.trigger.on_start_failure.as_ref(),
+                    )
+                    .await;
                 outcome.skipped_reasons.push(err);
                 continue;
             }
@@ -650,19 +701,11 @@ pub async fn evaluate_trigger_tick(
             }
         }
 
-        let watermark_json = event
-            .watermark
-            .as_ref()
-            .and_then(|v| serde_json::to_string(v).ok());
         let wm_hash = sha256_hex(watermark_json.as_deref().unwrap_or("").as_bytes());
         let idempotency_key = format!(
             "trigger:{}:{}:{}:{}",
             def.trigger_id, target_workflow_id, event.dedupe_key, wm_hash
         );
-        let payload_json = event
-            .payload
-            .as_ref()
-            .and_then(|v| serde_json::to_string_pretty(v).ok());
 
         let event_workspace_id = match resolve_event_workspace_id(db, def, &event, &workspace_id) {
             Ok(id) => id,
@@ -691,6 +734,7 @@ pub async fn evaluate_trigger_tick(
                         &workspace_id,
                         payload_json.as_deref(),
                         &err,
+                        def.trigger.on_start_failure.as_ref(),
                     )
                     .await;
                 outcome.skipped_reasons.push(err);
@@ -773,6 +817,7 @@ pub async fn evaluate_trigger_tick(
                         &event_workspace_id,
                         payload_json.as_deref(),
                         &msg,
+                        def.trigger.on_start_failure.as_ref(),
                     )
                     .await;
                 outcome.skipped_reasons.push(format!("start_error:{msg}"));

@@ -1432,15 +1432,15 @@ impl PipelineRunner {
         Ok((backend, transport_kind, pcfg))
     }
 
-    /// Pre-validates that a trigger's base provider and every non-exhausted candidate
-    /// workflow (plus any explicit step providers) are valid and enabled before the
-    /// trigger script runs — preventing pull-style scripts from claiming external leases
-    /// that Cockpit cannot launch.
+    /// Pre-validates that a trigger's base provider and every installed non-exhausted
+    /// candidate workflow (plus any explicit step providers) are valid and enabled before
+    /// the trigger script runs — returning `(ready_workflows, missing_workflows)` so
+    /// pull-style scripts never claim external leases for missing workflows.
     pub(crate) fn validate_trigger_readiness(
         &self,
         def: &super::schema::ResolvedTriggerDef,
         available_workflows: &[&str],
-    ) -> Result<(), String> {
+    ) -> Result<(Vec<String>, Vec<String>), String> {
         self.resolve_provider(&def.trigger.provider)
             .map_err(|e| format!("Trigger '{}' preflight failed: {e}", def.trigger_id))?;
 
@@ -1461,14 +1461,15 @@ impl PipelineRunner {
                     .map(|w| PathBuf::from(w.root_path))
             });
 
-        let mut resolved_any = false;
+        let mut ready_workflows = Vec::new();
+        let mut missing_workflows = Vec::new();
         for wf_id in available_workflows {
             let Some(wf_def) =
                 self.find_definition_for_workspace(wf_id, trigger_ws_root.as_deref())
             else {
+                missing_workflows.push((*wf_id).to_string());
                 continue;
             };
-            resolved_any = true;
             wf_def.validate(Some(&def.trigger.provider)).map_err(|e| {
                 format!(
                     "Trigger '{}' workflow '{}' failed validation for provider '{}': {e}",
@@ -1493,25 +1494,29 @@ impl PipelineRunner {
                     }
                 }
             }
+            ready_workflows.push((*wf_id).to_string());
         }
-        if !available_workflows.is_empty() && !resolved_any {
+        if !available_workflows.is_empty() && ready_workflows.is_empty() {
             return Err(format!(
                 "Trigger '{}' has no installed candidate workflows ({})",
                 def.trigger_id,
                 available_workflows.join(", ")
             ));
         }
-        Ok(())
+        Ok((ready_workflows, missing_workflows))
     }
 
-    /// Runs a workflow's `[on_failure]` hook when a trigger-claimed event fails during
-    /// `start_run_idempotent` so pull-based triggers can release external leases immediately.
+    /// Runs a workflow's `[on_failure]` hook — or the trigger's `[trigger.on_start_failure]`
+    /// fallback when the workflow definition is missing or omits `[on_failure]` — so
+    /// pull-based triggers can release external leases immediately on start failures.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_start_failure_hook(
         &self,
         workflow_id: &str,
         workspace_id: &str,
         payload_json: Option<&str>,
         reason: &str,
+        fallback_hook: Option<&super::schema::FailureHookDef>,
     ) {
         let Ok(Some(ws)) = self.db.get_workspace(workspace_id) else {
             return;
@@ -1520,13 +1525,13 @@ impl PipelineRunner {
         if !workspace_root.is_dir() {
             return;
         }
-        let Some(def) = self.find_definition_for_workspace(workflow_id, Some(&workspace_root))
-        else {
+        let hook = self
+            .find_definition_for_workspace(workflow_id, Some(&workspace_root))
+            .and_then(|def| def.on_failure)
+            .or_else(|| fallback_hook.cloned());
+        let Some(hook) = hook else {
             return;
         };
-        if def.on_failure.is_none() {
-            return;
-        }
         let synthetic_id = format!("start-fail-{}", new_id());
         let run_dir = run_dir_for(&self.data_dir, &synthetic_id);
         let _ = std::fs::create_dir_all(&run_dir);
@@ -1543,7 +1548,7 @@ impl PipelineRunner {
                 &workspace_root,
             );
             env.insert("COCKPIT_RUN_ID".into(), synthetic_id.clone());
-            env.insert("COCKPIT_WORKFLOW_ID".into(), def.id.clone());
+            env.insert("COCKPIT_WORKFLOW_ID".into(), workflow_id.to_string());
             env.insert("COCKPIT_RUN_DIR".into(), run_dir.display().to_string());
             env.insert(
                 "COCKPIT_WORKSPACE_ROOT".into(),
@@ -1552,8 +1557,9 @@ impl PipelineRunner {
             env.insert("COCKPIT_BASE_REPO_ROOT".into(), ws.root_path.clone());
             env
         };
-        run_failure_hook_async(
-            &def,
+        run_hook_command_async(
+            &hook,
+            workflow_id,
             &base_env,
             &synthetic_id,
             &run_dir,
@@ -3158,8 +3164,9 @@ fn write_failure_hook_log(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_failure_hook_async(
-    def: &WorkflowDefinition,
+async fn run_hook_command_async(
+    hook: &super::schema::FailureHookDef,
+    workflow_id: &str,
     base_env: &BTreeMap<String, String>,
     run_id: &str,
     run_dir: &Path,
@@ -3168,15 +3175,12 @@ async fn run_failure_hook_async(
     reason: &str,
     step_id: Option<&str>,
 ) {
-    let Some(ref hook) = def.on_failure else {
-        return;
-    };
     if !claim_failure_hook_marker(run_dir) {
         return;
     }
     let env = build_failure_hook_env(
         base_env,
-        &def.id,
+        workflow_id,
         run_id,
         run_dir,
         workspace_root,
@@ -3194,6 +3198,34 @@ async fn run_failure_hook_async(
     )
     .await;
     write_failure_hook_log(run_dir, status, reason, &res);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_failure_hook_async(
+    def: &WorkflowDefinition,
+    base_env: &BTreeMap<String, String>,
+    run_id: &str,
+    run_dir: &Path,
+    workspace_root: &Path,
+    status: &str,
+    reason: &str,
+    step_id: Option<&str>,
+) {
+    let Some(ref hook) = def.on_failure else {
+        return;
+    };
+    run_hook_command_async(
+        hook,
+        &def.id,
+        base_env,
+        run_id,
+        run_dir,
+        workspace_root,
+        status,
+        reason,
+        step_id,
+    )
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]

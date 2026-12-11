@@ -159,6 +159,10 @@ pub struct TriggerDef {
     pub window_hours: u64,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Optional fallback hook invoked when a trigger-claimed event fails to start
+    /// (for example when the requested workflow is missing or disallowed).
+    #[serde(default)]
+    pub on_start_failure: Option<FailureHookDef>,
 }
 
 impl TriggerDef {
@@ -214,6 +218,18 @@ impl TriggerDef {
             return Err(format!(
                 "Trigger '{trigger_id}' window_hours must be at least 1."
             ));
+        }
+        if let Some(ref hook) = self.on_start_failure {
+            if hook.command.trim().is_empty() {
+                return Err(format!(
+                    "Trigger '{trigger_id}' on_start_failure.command must not be empty."
+                ));
+            }
+            if hook.timeout_secs == 0 {
+                return Err(format!(
+                    "Trigger '{trigger_id}' on_start_failure.timeout_secs must be at least 1."
+                ));
+            }
         }
         Ok(())
     }

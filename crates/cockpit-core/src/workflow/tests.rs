@@ -3897,3 +3897,210 @@ async fn manual_run_writes_run_json_and_exports_run_meta_and_user_goal() {
 
     let _ = std::fs::remove_dir_all(&tmp_ws);
 }
+
+#[tokio::test]
+async fn trigger_filters_missing_workflows_and_runs_fallback_on_start_failure() {
+    let root = std::env::temp_dir().join(format!("cockpit-trig-missing-{}", new_id()));
+    let repo_dir = root.join("repo");
+    let wf_dir = root.join("workflows");
+    let triggers_dir = wf_dir.join("triggers");
+    let data_dir = root.join("data");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    std::fs::create_dir_all(&triggers_dir).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    // Install ONLY `installed-wf`; `missing-wf` is listed in allowed_workflows but absent on disk.
+    std::fs::write(
+        wf_dir.join("installed-wf.toml"),
+        r#"
+id = "installed-wf"
+title = "Installed"
+
+[[steps]]
+id = "noop"
+kind = "script"
+title = "Noop"
+command = "echo ok"
+"#,
+    )
+    .unwrap();
+
+    let env_log = root.join("env.log");
+    let payload_file = root.join("trigger_out.json");
+    let trig_cmd = write_test_script(
+        &root,
+        "pull_missing_cmd",
+        &format!(
+            "echo avail=%COCKPIT_AVAILABLE_WORKFLOWS%^|missing=%COCKPIT_MISSING_WORKFLOWS%>>\"{}\" && type \"{}\"",
+            env_log.display(),
+            payload_file.display()
+        ),
+        &format!(
+            "printf 'avail=%s|missing=%s\\n' \"$COCKPIT_AVAILABLE_WORKFLOWS\" \"$COCKPIT_MISSING_WORKFLOWS\" >> \"{}\" && cat \"{}\"",
+            env_log.display(),
+            payload_file.display()
+        ),
+    );
+    let hook_log = root.join("fallback_hook.log");
+    let hook_cmd = write_test_script(
+        &root,
+        "fallback_hook_cmd",
+        &format!(
+            "echo %COCKPIT_FAILURE_STATUS%^|%COCKPIT_WORKFLOW_ID%^|%COCKPIT_FAILURE_REASON%^|%COCKPIT_TRIGGER_JSON%>>\"{}\"",
+            hook_log.display()
+        ),
+        &format!(
+            "printf '%s|%s|%s|%s\\n' \"$COCKPIT_FAILURE_STATUS\" \"$COCKPIT_WORKFLOW_ID\" \"$COCKPIT_FAILURE_REASON\" \"$COCKPIT_TRIGGER_JSON\" >> \"{}\"",
+            hook_log.display()
+        ),
+    );
+
+    let trig_toml = format!(
+        r#"
+id = "partial-pull"
+title = "Partial Pull"
+
+[trigger]
+kind = "script"
+command = {cmd}
+every_minutes = 15
+workspace_path = {ws}
+provider = "gemini"
+model = "gemini-4-neon"
+allowed_workflows = ["installed-wf", "missing-wf"]
+max_concurrent_runs = 1
+enabled = true
+
+[trigger.on_start_failure]
+command = {hook}
+timeout_secs = 15
+"#,
+        cmd = serde_json::to_string(&trig_cmd).unwrap(),
+        ws = serde_json::to_string(&repo_dir.display().to_string()).unwrap(),
+        hook = serde_json::to_string(&hook_cmd).unwrap(),
+    );
+    std::fs::write(triggers_dir.join("partial-pull.toml"), trig_toml).unwrap();
+
+    // Reject invalid on_start_failure config.
+    let bad_trig: StandaloneTriggerDef = toml::from_str(&format!(
+        r#"
+id = "bad-hook"
+[trigger]
+command = "echo ok"
+workspace_path = {ws}
+provider = "gemini"
+model = "gemini-4-neon"
+allowed_workflows = ["installed-wf"]
+[trigger.on_start_failure]
+command = "   "
+"#,
+        ws = serde_json::to_string(&repo_dir.display().to_string()).unwrap(),
+    ))
+    .unwrap();
+    assert!(bad_trig
+        .trigger
+        .validate(&bad_trig.id, bad_trig.workflow_id.as_deref())
+        .is_err());
+
+    let db = Arc::new(CockpitDb::open(&data_dir.join("cockpit.db")).unwrap());
+    let cfg = Arc::new(RwLock::new(Config::default_providers()));
+    let sink = RecordingSink::new();
+    let turns = Arc::new(TurnExecutor::new(db.clone()));
+    let (gem_backend, _) = ScriptedBackend::new("gemini", |_idx, _req| {
+        Box::pin(async move {
+            let (handle, tx, _cancel) = TurnHandle::channel(8);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(TurnEvent::TurnComplete {
+                        stop_reason: Some("end_turn".into()),
+                    })
+                    .await;
+            });
+            Ok(handle)
+        })
+    });
+    let mut reg = BackendRegistry::new();
+    reg.register(gem_backend);
+    let runner = PipelineRunner::new(
+        db.clone(),
+        turns,
+        cfg,
+        Arc::new(RwLock::new(reg)),
+        root.clone(),
+        Some(wf_dir.clone()),
+    )
+    .with_data_dir(data_dir.clone())
+    .with_event_sink(sink);
+
+    // 1. Emit event targeting uninstalled workflow `missing-wf`:
+    //    - COCKPIT_AVAILABLE_WORKFLOWS must exclude `missing-wf`
+    //    - COCKPIT_MISSING_WORKFLOWS must list `missing-wf`
+    //    - fallback [trigger.on_start_failure] must run even though `missing-wf.toml` does not exist.
+    std::fs::write(
+        &payload_file,
+        serde_json::json!({
+            "fire": true,
+            "workflow_id": "missing-wf",
+            "dedupe_key": "luopan:handoff-1",
+            "watermark": "run-1",
+            "user_goal": "Run missing workflow",
+            "payload": {"run_id": "run-1"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let tick1 = runner.tick_trigger("partial-pull").await.unwrap();
+    assert!(tick1.fired_run_ids.is_empty());
+    assert!(
+        tick1
+            .skipped_reasons
+            .iter()
+            .any(|r| r.contains("Workflow 'missing-wf' not found")),
+        "expected missing workflow start_error, got {tick1:?}"
+    );
+
+    let env_seen = std::fs::read_to_string(&env_log).unwrap();
+    assert!(
+        env_seen.contains("avail=installed-wf|missing=missing-wf"),
+        "expected filtered available + missing env vars, got: {env_seen}"
+    );
+
+    let hook_out = std::fs::read_to_string(&hook_log).unwrap();
+    assert!(
+        hook_out.contains("start_failed|missing-wf|Workflow 'missing-wf' not found|")
+            && hook_out.contains("trigger.json"),
+        "expected fallback on_start_failure hook to fire for missing workflow, got: {hook_out}"
+    );
+
+    // 2. Emit event targeting a disallowed workflow -> fallback hook must also release the lease.
+    std::fs::write(
+        &payload_file,
+        serde_json::json!({
+            "fire": true,
+            "workflow_id": "disallowed-wf",
+            "dedupe_key": "luopan:handoff-2",
+            "watermark": "run-2",
+            "user_goal": "Run disallowed workflow",
+            "payload": {"run_id": "run-2"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let tick2 = runner.tick_trigger("partial-pull").await.unwrap();
+    assert!(tick2.fired_run_ids.is_empty());
+    assert!(
+        tick2
+            .skipped_reasons
+            .iter()
+            .any(|r| r.contains("disallowed workflow 'disallowed-wf'")),
+        "expected disallowed workflow error, got {tick2:?}"
+    );
+    let hook_out2 = std::fs::read_to_string(&hook_log).unwrap();
+    assert!(
+        hook_out2.contains("start_failed|disallowed-wf|")
+            && hook_out2.contains("disallowed workflow 'disallowed-wf'"),
+        "expected fallback on_start_failure hook for disallowed workflow, got: {hook_out2}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
