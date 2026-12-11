@@ -363,6 +363,52 @@ fn default_enabled() -> bool {
     true
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelTiersConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heavy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub medium: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light: Option<String>,
+}
+
+impl ModelTiersConfig {
+    pub fn resolve(&self, tier: &str) -> Option<&str> {
+        let pick = match tier {
+            "heavy" => self.heavy.as_deref(),
+            "medium" => self.medium.as_deref(),
+            "light" => self.light.as_deref(),
+            _ => None,
+        };
+        pick.map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    pub fn merge_defaults(&mut self, defaults: &ModelTiersConfig) {
+        if self
+            .heavy
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            self.heavy = defaults.heavy.clone();
+        }
+        if self
+            .medium
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            self.medium = defaults.medium.clone();
+        }
+        if self
+            .light
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            self.light = defaults.light.clone();
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProviderConfig {
     #[serde(default = "default_enabled")]
@@ -380,6 +426,8 @@ pub struct ProviderConfig {
     pub allowed_tools: Vec<String>,
     #[serde(default)]
     pub model_catalog: Vec<String>,
+    #[serde(default)]
+    pub tiers: ModelTiersConfig,
 }
 
 impl Config {
@@ -406,6 +454,11 @@ impl Config {
                 permission_mode: None,
                 allowed_tools: Vec::new(),
                 model_catalog: Vec::new(),
+                tiers: ModelTiersConfig {
+                    heavy: Some("gemini-4-neon".into()),
+                    medium: Some("gemini-4-neon".into()),
+                    light: Some("gemini-4-neon".into()),
+                },
             },
         );
         providers.insert(
@@ -422,6 +475,11 @@ impl Config {
                 permission_mode: None,
                 allowed_tools: Vec::new(),
                 model_catalog: Vec::new(),
+                tiers: ModelTiersConfig {
+                    heavy: Some("gpt-6.2-astra".into()),
+                    medium: Some("gpt-6.2-astra".into()),
+                    light: Some("gpt-6.2-sol".into()),
+                },
             },
         );
         providers.insert(
@@ -438,6 +496,7 @@ impl Config {
                 permission_mode: None,
                 allowed_tools: Vec::new(),
                 model_catalog: Vec::new(),
+                tiers: ModelTiersConfig::default(),
             },
         );
         providers.insert(
@@ -454,6 +513,7 @@ impl Config {
                 permission_mode: None,
                 allowed_tools: Vec::new(),
                 model_catalog: Vec::new(),
+                tiers: ModelTiersConfig::default(),
             },
         );
         providers.insert(
@@ -470,6 +530,11 @@ impl Config {
                 permission_mode: None,
                 allowed_tools: Vec::new(),
                 model_catalog: Vec::new(),
+                tiers: ModelTiersConfig {
+                    heavy: Some("claude-opus-5-5".into()),
+                    medium: Some("claude-sonnet-5-5".into()),
+                    light: Some("claude-sonnet-5-5".into()),
+                },
             },
         );
         Self {
@@ -491,7 +556,10 @@ impl Config {
     pub fn load_or_default(path: impl AsRef<Path>) -> Self {
         let mut base = Self::default_providers();
         if let Ok(loaded) = Self::load(path) {
-            for (k, v) in loaded.providers {
+            for (k, mut v) in loaded.providers {
+                if let Some(default_prov) = base.providers.get(&k) {
+                    v.tiers.merge_defaults(&default_prov.tiers);
+                }
                 base.providers.insert(k, v);
             }
             base.skill_dirs = loaded.skill_dirs;

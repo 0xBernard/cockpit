@@ -120,6 +120,7 @@ fn config(base_url: String) -> ProviderConfig {
         permission_mode: None,
         allowed_tools: Vec::new(),
         model_catalog: Vec::new(),
+        tiers: Default::default(),
     }
 }
 

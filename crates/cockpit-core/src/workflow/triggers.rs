@@ -34,6 +34,15 @@ pub struct TriggerEventItem {
     pub payload: Option<Value>,
     #[serde(default)]
     pub worktree: Option<WorktreeRunOverride>,
+    /// Optional per-event provider override (defaults to `trigger.provider`).
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    /// Optional per-event model override (defaults to `trigger.model`).
+    #[serde(default)]
+    pub model_id: Option<String>,
+    /// Optional per-event exclusive provider lock (defaults to `trigger.lock_provider`).
+    #[serde(default)]
+    pub lock_provider: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -742,11 +751,28 @@ pub async fn evaluate_trigger_tick(
             }
         };
 
+        let event_provider_id = event
+            .provider_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&def.trigger.provider)
+            .to_string();
+        let event_model_id = event
+            .model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&def.trigger.model)
+            .to_string();
+        let event_lock_provider = event.lock_provider.unwrap_or(def.trigger.lock_provider);
+
         let req = StartWorkflowRequest {
             workspace_id: Some(event_workspace_id.clone()),
             workflow_id: target_workflow_id.clone(),
-            provider_id: def.trigger.provider.clone(),
-            model_id: def.trigger.model.clone(),
+            provider_id: event_provider_id,
+            model_id: event_model_id,
+            lock_provider: event_lock_provider,
             user_goal: event.user_goal.clone(),
             approved_plan_md: event.approved_plan_md.clone(),
             idempotency_key: Some(idempotency_key),

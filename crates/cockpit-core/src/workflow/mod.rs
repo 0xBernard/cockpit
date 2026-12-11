@@ -29,7 +29,7 @@ pub use gates::{
 pub use runner::PipelineRunner;
 pub use schema::{
     default_workflows_dir, load_triggers, load_workflows, load_workspace_workflows,
-    workspace_workflows_dir, CountFilter, FailureHookDef, GateForm, GateSkipCondition,
+    workspace_workflows_dir, CountFilter, FailureHookDef, GateForm, GateSkipCondition, ModelTier,
     OutputSchema, OutputSpec, ResolvedTriggerDef, StandaloneTriggerDef, TriggerDef,
     WorkflowDefinition, WorkflowStepDef, WorkflowStepSummary, WorkflowSummary,
 };
@@ -107,6 +107,9 @@ pub struct StartWorkflowRequest {
     pub workflow_id: String,
     pub provider_id: String,
     pub model_id: String,
+    /// When true, every skill step in the workflow is locked to `provider_id` and resolves
+    /// its model via `[providers.<provider_id>.tiers]` (falling back to `model_id`).
+    pub lock_provider: bool,
     pub user_goal: String,
     /// Optional pre-approved Markdown plan persisted on the run at start time.
     pub approved_plan_md: Option<String>,

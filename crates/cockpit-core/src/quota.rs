@@ -384,6 +384,7 @@ mod tests {
                 permission_mode: None,
                 allowed_tools: Vec::new(),
                 model_catalog: Vec::new(),
+                tiers: Default::default(),
             },
         );
         let quotas = check_all_provider_quotas_with_config(Some(&cfg)).await;

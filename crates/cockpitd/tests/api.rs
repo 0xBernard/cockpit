@@ -193,6 +193,7 @@ async fn spawn_test_daemon(root: &Path, webhooks: Vec<WebhookConfig>) -> Running
             permission_mode: None,
             allowed_tools: Vec::new(),
             model_catalog: Vec::new(),
+            tiers: Default::default(),
         },
     );
     cfg.daemon.webhooks = webhooks;
@@ -990,6 +991,7 @@ side_effecting = true
             permission_mode: None,
             allowed_tools: Vec::new(),
             model_catalog: Vec::new(),
+            tiers: Default::default(),
         },
     );
 
@@ -1471,6 +1473,7 @@ form = "approve"
             permission_mode: None,
             allowed_tools: Vec::new(),
             model_catalog: Vec::new(),
+            tiers: Default::default(),
         },
     );
     let rec_backend = Arc::new(RecordingStubBackend::new("stub"));
@@ -1785,6 +1788,7 @@ sandbox = "read_only"
             permission_mode: None,
             allowed_tools: Vec::new(),
             model_catalog: Vec::new(),
+            tiers: Default::default(),
         },
     );
     let rec_backend = Arc::new(RecordingStubBackend::new("stub"));
@@ -1954,6 +1958,7 @@ required_artifacts = ["trigger.json", "run.json"]
             permission_mode: None,
             allowed_tools: Vec::new(),
             model_catalog: Vec::new(),
+            tiers: Default::default(),
         },
     );
     let mut reg = BackendRegistry::new();

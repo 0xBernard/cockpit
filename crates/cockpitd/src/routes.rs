@@ -171,6 +171,8 @@ struct StartRunBody {
     workflow_id: String,
     provider_id: String,
     model_id: String,
+    #[serde(default)]
+    lock_provider: bool,
     user_goal: String,
     #[serde(default)]
     approved_plan_md: Option<String>,
@@ -658,6 +660,7 @@ async fn start_run(
         workflow_id: body.workflow_id,
         provider_id: body.provider_id,
         model_id: body.model_id,
+        lock_provider: body.lock_provider,
         user_goal: body.user_goal,
         approved_plan_md: body.approved_plan_md,
         idempotency_key,
@@ -2082,6 +2085,7 @@ async fn update_provider_config(
                 permission_mode: None,
                 allowed_tools: Vec::new(),
                 model_catalog: Vec::new(),
+                tiers: Default::default(),
             });
         if let Some(en) = patch.enabled {
             entry.enabled = en;

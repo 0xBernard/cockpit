@@ -327,6 +327,41 @@ impl PipelineRunner {
             .filter(|s| !s.is_empty())
             .map(String::from);
 
+        // Resolve per-step provider/model tiers before validation and snapshot persistence.
+        // When `req.lock_provider` is set, every skill step is forced onto `req.provider_id`
+        // and maps its `tier` (`heavy`/`medium`/`light`) via `[providers.<id>.tiers]`.
+        {
+            let cfg = self.config.read().unwrap();
+            let provider_tiers = cfg.providers.get(&req.provider_id).map(|p| p.tiers.clone());
+            for step in &mut def.steps {
+                if let WorkflowStepDef::Skill {
+                    provider,
+                    model,
+                    tier,
+                    ..
+                } = step
+                {
+                    if req.lock_provider {
+                        *provider = Some(req.provider_id.clone());
+                        let tiered = tier
+                            .and_then(|t| provider_tiers.as_ref().and_then(|m| m.resolve(t.as_str())))
+                            .map(String::from);
+                        *model = Some(tiered.unwrap_or_else(|| req.model_id.clone()));
+                    } else if provider.as_deref().is_none_or(|s| s.trim().is_empty())
+                        && model.as_deref().is_none_or(|s| s.trim().is_empty())
+                    {
+                        if let Some(t) = tier {
+                            if let Some(resolved) =
+                                provider_tiers.as_ref().and_then(|m| m.resolve(t.as_str()))
+                            {
+                                *model = Some(resolved.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         def.validate(Some(&req.provider_id))
             .map_err(WorkflowError::InvalidDefinition)?;
 
@@ -651,6 +686,9 @@ impl PipelineRunner {
             "run_id": run_id,
             "workflow_id": def.id,
             "workspace_id": workspace_id,
+            "provider_id": req.provider_id,
+            "model_id": req.model_id,
+            "lock_provider": req.lock_provider,
             "user_goal": goal,
             "approved_plan_md": clean_plan,
             "trigger_dedupe_key": clean_dedupe,
@@ -1476,21 +1514,23 @@ impl PipelineRunner {
                     def.trigger_id, wf_id, def.trigger.provider
                 )
             })?;
-            for step in &wf_def.steps {
-                if let WorkflowStepDef::Skill {
-                    id: step_id,
-                    provider: Some(step_prov),
-                    ..
-                } = step
-                {
-                    let trimmed = step_prov.trim();
-                    if !trimmed.is_empty() {
-                        self.resolve_provider(trimmed).map_err(|e| {
-                            format!(
-                                "Trigger '{}' workflow '{}' step '{}' provider unavailable: {e}",
-                                def.trigger_id, wf_id, step_id
-                            )
-                        })?;
+            if !def.trigger.lock_provider {
+                for step in &wf_def.steps {
+                    if let WorkflowStepDef::Skill {
+                        id: step_id,
+                        provider: Some(step_prov),
+                        ..
+                    } = step
+                    {
+                        let trimmed = step_prov.trim();
+                        if !trimmed.is_empty() {
+                            self.resolve_provider(trimmed).map_err(|e| {
+                                format!(
+                                    "Trigger '{}' workflow '{}' step '{}' provider unavailable: {e}",
+                                    def.trigger_id, wf_id, step_id
+                                )
+                            })?;
+                        }
                     }
                 }
             }
@@ -1819,6 +1859,7 @@ impl PipelineRunner {
                         include_diff,
                         provider,
                         model,
+                        tier: _,
                         verify: _,
                         network,
                         inputs,

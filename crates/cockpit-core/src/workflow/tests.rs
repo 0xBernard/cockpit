@@ -2418,6 +2418,7 @@ async fn slice4_concurrent_worktree_runs_isolate_edits_and_propagate_workspace_e
                 include_diff: false,
                 provider: None,
                 model: None,
+                tier: None,
                 verify: None,
                 network: false,
                 inputs: Vec::new(),
@@ -2621,6 +2622,7 @@ async fn slice4_session_worktree_inheritance_and_missing_worktree_fail_fast() {
             include_diff: false,
             provider: None,
             model: None,
+            tier: None,
             verify: None,
             network: false,
             inputs: Vec::new(),
@@ -3850,6 +3852,7 @@ async fn manual_run_writes_run_json_and_exports_run_meta_and_user_goal() {
                 include_diff: false,
                 provider: None,
                 model: None,
+                tier: None,
                 verify: None,
                 network: false,
                 inputs: vec!["run.json".into()],
@@ -4101,6 +4104,201 @@ command = "   "
             && hook_out2.contains("disallowed workflow 'disallowed-wf'"),
         "expected fallback on_start_failure hook for disallowed workflow, got: {hook_out2}"
     );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn lock_provider_overrides_multi_provider_steps_with_configured_tiers_and_per_event_routing() {
+    let root = std::env::temp_dir().join(format!("cockpit-lock-prov-{}", new_id()));
+    let repo_dir = root.join("repo");
+    let wf_dir = root.join("workflows");
+    let triggers_dir = wf_dir.join("triggers");
+    let data_dir = root.join("data");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    std::fs::create_dir_all(&triggers_dir).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    // Default codex tiers are heavy=gpt-6.2-astra, medium=gpt-6.2-astra, light=gpt-6.2-sol.
+    let cfg_defaults = Config::default_providers();
+    assert_eq!(
+        cfg_defaults.providers["codex"].tiers.resolve("heavy"),
+        Some("gpt-6.2-astra")
+    );
+    assert_eq!(
+        cfg_defaults.providers["codex"].tiers.resolve("medium"),
+        Some("gpt-6.2-astra")
+    );
+    assert_eq!(
+        cfg_defaults.providers["codex"].tiers.resolve("light"),
+        Some("gpt-6.2-sol")
+    );
+
+    // Multi-provider workflow whose defaults use claude + gemini, tagged with heavy/medium/light tiers.
+    std::fs::write(
+        wf_dir.join("tiered-build.toml"),
+        r#"
+id = "tiered-build"
+title = "Tiered Build"
+
+[[steps]]
+id = "implement"
+kind = "skill"
+title = "Implement"
+sandbox = "workspace_write"
+provider = "claude"
+model = "claude-opus-5-5"
+tier = "heavy"
+prompt = "Implement"
+
+[[steps]]
+id = "review"
+kind = "skill"
+title = "Review"
+sandbox = "read_only"
+provider = "gemini"
+model = "gemini-4-neon"
+tier = "medium"
+fresh_context = true
+prompt = "Review"
+
+[[steps]]
+id = "summary"
+kind = "skill"
+title = "Summary"
+sandbox = "read_only"
+provider = "claude"
+model = "claude-sonnet-5-5"
+tier = "light"
+fresh_context = true
+prompt = "Summarize"
+"#,
+    )
+    .unwrap();
+
+    let payload_file = root.join("pull_out.json");
+    let trig_cmd = write_test_script(
+        &root,
+        "pull_locked",
+        &format!("type \"{}\"", payload_file.display()),
+        &format!("cat \"{}\"", payload_file.display()),
+    );
+    std::fs::write(
+        triggers_dir.join("locked-pull.toml"),
+        format!(
+            r#"
+id = "locked-pull"
+title = "Locked Pull"
+
+[trigger]
+kind = "script"
+command = {cmd}
+every_minutes = 15
+workspace_path = {ws}
+provider = "codex"
+model = "gpt-6.2-astra"
+lock_provider = true
+allowed_workflows = ["tiered-build"]
+max_concurrent_runs = 1
+enabled = true
+"#,
+            cmd = serde_json::to_string(&trig_cmd).unwrap(),
+            ws = serde_json::to_string(&repo_dir.display().to_string()).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    // Register ONLY codex (claude & gemini disabled/unregistered) to prove lock_provider bypasses them!
+    let seen_models: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = seen_models.clone();
+    let (codex_backend, _) = ScriptedBackend::new("codex", move |_idx, req| {
+        seen_clone.lock().unwrap().push(req.model_id.clone());
+        Box::pin(async move {
+            let (handle, tx, _cancel) = TurnHandle::channel(8);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(TurnEvent::TextDelta {
+                        text: "ok".into(),
+                    })
+                    .await;
+                let _ = tx
+                    .send(TurnEvent::TurnComplete {
+                        stop_reason: Some("end_turn".into()),
+                    })
+                    .await;
+            });
+            Ok(handle)
+        })
+    });
+    let mut reg = BackendRegistry::new();
+    reg.register(codex_backend);
+    let mut cfg = Config::default_providers();
+    cfg.providers.get_mut("claude").unwrap().enabled = false;
+    cfg.providers.get_mut("gemini").unwrap().enabled = false;
+
+    let db = Arc::new(CockpitDb::open(&data_dir.join("cockpit.db")).unwrap());
+    let sink = RecordingSink::new();
+    let turns = Arc::new(TurnExecutor::new(db.clone()));
+    let runner = PipelineRunner::new(
+        db.clone(),
+        turns,
+        Arc::new(RwLock::new(cfg)),
+        Arc::new(RwLock::new(reg)),
+        root.clone(),
+        Some(wf_dir.clone()),
+    )
+    .with_data_dir(data_dir.clone())
+    .with_event_sink(sink.clone());
+
+    std::fs::write(
+        &payload_file,
+        serde_json::json!({
+            "fire": true,
+            "workflow_id": "tiered-build",
+            "dedupe_key": "luopan:burn-1",
+            "watermark": "run-burn-1",
+            "provider_id": "codex",
+            "model_id": "gpt-6.2-astra",
+            "lock_provider": true,
+            "user_goal": "Burn Codex quota before reset"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let tick = runner.tick_trigger("locked-pull").await.unwrap();
+    assert_eq!(tick.fired_run_ids.len(), 1, "expected fired run, got {tick:?}");
+    let run_id = &tick.fired_run_ids[0];
+    let done = wait_for_run_status(&db, &sink, run_id, "completed").await;
+    assert_eq!(done.status, "completed");
+
+    let recorded = seen_models.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![
+            "gpt-6.2-astra".to_string(),
+            "gpt-6.2-astra".to_string(),
+            "gpt-6.2-sol".to_string(),
+        ]
+    );
+
+    // Persisted definition_json must already hold the locked provider & tiered models for crash/gate resume.
+    let persisted_def: WorkflowDefinition = serde_json::from_str(&done.definition_json).unwrap();
+    for (step, expected_model) in persisted_def
+        .steps
+        .iter()
+        .zip(["gpt-6.2-astra", "gpt-6.2-astra", "gpt-6.2-sol"])
+    {
+        match step {
+            WorkflowStepDef::Skill {
+                provider, model, ..
+            } => {
+                assert_eq!(provider.as_deref(), Some("codex"));
+                assert_eq!(model.as_deref(), Some(expected_model));
+            }
+            other => panic!("expected Skill step, got {other:?}"),
+        }
+    }
 
     let _ = std::fs::remove_dir_all(&root);
 }

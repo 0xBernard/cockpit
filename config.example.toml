@@ -13,6 +13,10 @@ default_effort = "high"
 [providers.codex]
 transport = "codex_cli"
 binary = "codex"
+[providers.codex.tiers]
+heavy = "gpt-6.2-astra"
+medium = "gpt-6.2-astra"
+light = "gpt-6.2-sol"
 
 [providers.opencode]
 transport = "opencode_cli"
