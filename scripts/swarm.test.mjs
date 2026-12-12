@@ -1,0 +1,99 @@
+// Exercise the real daemon, including parallel HTTP streams, without external inference.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { spawn } from 'node:child_process';
+import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { setTimeout as wait } from 'node:timers/promises';
+
+test('driver fans out to eight concurrent workers and two independent verifiers', { timeout: 30000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'cockpit-swarm-'));
+  const exe = process.env.COCKPIT_TEST_DAEMON || resolve('target/release', process.platform === 'win32' ? 'cockpitd.exe' : 'cockpitd');
+  const workers = Array.from({length: 8}, (_, n) => ({name:'worker-' + n, role:'@driver', task:'Investigate component ' + n}));
+  const checks = [0, 4].map(i => ({name:'verify-' + i, role:'review', task:'Validate reports', checks:workers.slice(i, i+4).map(w=>w.name)}));
+  let running = 0, peak = 0, synthesized = false, consulted = false;
+  const fixture = createServer(async (req, res) => {
+    if (req.method === 'GET') return res.end(JSON.stringify({data:[{id:'model'}]}));
+    let data = '';
+    for await (const chunk of req) data += chunk;
+    const body = JSON.parse(data);
+    const last = body.messages.at(-1);
+    const prompt = last.content;
+    let content = 'Worker evidence';
+    let tool;
+    if (prompt.startsWith('COCKPIT SWARM PLAN')) {
+      content = JSON.stringify([...workers, ...checks]);
+    } else if (prompt.includes('Swarm delegation is complete')) {
+      synthesized = prompt.includes('Independent check') && prompt.includes('Worker evidence');
+      content = 'Final report';
+    } else if (prompt.includes('Independently verify the following')) {
+      assert.equal(body.model, 'review-model');
+      assert.ok(prompt.includes('Worker evidence'));
+      content = JSON.stringify({summary:'Independent check', fixes:{}});
+    } else if (last.role === 'tool') {
+      consulted = prompt === 'Worker evidence';
+      content = 'Consultation complete';
+    } else if (prompt.endsWith('native consultation')) {
+      assert.ok(body.tools.some(t=>t.function.name === 'consult_role'));
+      tool = [{index:0, id:'ask-1', type:'function', function:{name:'consult_role', arguments:JSON.stringify({role:'review',task:'Is it sound?'})}}];
+    } else {
+      running++;
+      peak = Math.max(peak,running);
+      await wait(200);
+      running--;
+    }
+    res.writeHead(200, {'content-type':'text/event-stream'});
+    res.end('data: ' + JSON.stringify({choices:[{delta:tool ? {tool_calls:tool} : {content},finish_reason:tool?'tool_calls':'stop'}]}) + '\n\ndata: [DONE]\n\n');
+  });
+  fixture.listen(0,'127.0.0.1');
+  await once(fixture,'listening');
+  const config = join(root,'config.toml');
+  await writeFile(config, '[providers.fixture]\ntransport="openai_compat"\nbase_url="http://127.0.0.1:' + fixture.address().port + '/v1"\n');
+  const child = spawn(exe, ['--data-dir',root,'--config',config,'--bind','127.0.0.1:0'], {
+    windowsHide:true, stdio:['ignore','ignore','inherit'], env:{...process.env, COCKPIT_DATA_DIR:root, COCKPIT_DAEMON_TOKEN:''}
+  });
+  t.after(async () => {
+    if (child.exitCode === null && child.pid) {
+      const exited = once(child,'exit');
+      child.kill();
+      await exited;
+    }
+    fixture.close();
+    await rm(root,{recursive:true,force:true,maxRetries:4});
+  });
+  async function until(read) {
+    for (let i=0;i<200;i++) {
+      const result=await read();
+      if (result) return result;
+      await wait(40);
+    }
+    throw new Error('Timed out waiting for local daemon or turn');
+  }
+  const disc = await until(()=>readFile(join(root,'daemon.json'),'utf8').then(JSON.parse).catch(()=>null));
+  const token=(await readFile(join(root,'daemon.token'),'utf8')).trim();
+  async function api(path,body) {
+    const res=await fetch(disc.base_url + '/api/sessions' + path, {method:body?'POST':'GET',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(body)});
+    assert.ok(res.ok,'Unexpected HTTP status '+res.status);
+    return res.json();
+  }
+  const session = await api('',{mode:'chat',title:'Test swarm'});
+  const base = '/'+session.id;
+  await api(base+'/board',{action:'role',role:{name:'review',model:'review-model',provider:'fixture',instructions:'Check independently.'}});
+  async function turn(user_text) {
+    await api(base+'/turns',{provider_id:'fixture',model_id:'model',mode:'chat',user_text});
+    const board=await until(async()=>{const b=await api(base+'/board');return b.status!=='streaming'&&b;});
+    assert.equal(board.status,'idle');
+    return board;
+  }
+  const board=await turn('/swarm review all components');
+  assert.equal(board.cards.length,10);
+  assert.equal(new Set(board.cards.map(c=>c.session_id)).size,10);
+  assert.ok(board.cards.every(c=>c.status==='done'));
+  assert.equal(peak,8);
+  assert.ok(synthesized);
+  assert.equal((await turn('native consultation')).cards.length,11);
+  assert.ok(consulted);
+});

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import Icon from './Icon.svelte';
+  import Whiteboard from './Whiteboard.svelte';
 
   let editingTitle = $state(false);
   let draftTitle = $state('');
@@ -104,6 +105,9 @@
     </div>
 
     <div class="flex items-center gap-0.5 border-l border-[var(--border-subtle)] pl-1.5">
+      {#key cockpit.activeSession.id}
+        <Whiteboard session={cockpit.activeSession.id} />
+      {/key}
       <button
         type="button"
         class="flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium transition {cockpit.rightDrawerOpen &&

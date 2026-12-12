@@ -2,6 +2,14 @@
 # Extra read-only directories containing `<skill-name>/SKILL.md` folders:
 # skill_dirs = ["/path/to/skills"]
 
+# Optional adviser routing budget per provider. Use a quoted "provider:model"
+# key for a model-specific override. These are example values, not provider prices.
+# [consultation.gemini]
+# max_context_tokens = 24000
+# [consultation."gemini:gemini-4-neon"]
+# max_context_tokens = 32000
+# cached_input_ratio = 0.10  # cached price / regular input price, omit if unknown
+
 [providers.gemini]
 # Antigravity's ToS (§6) permits wrapping the unmodified harness via ACP,
 # so agy ACP is the sanctioned Gemini path. No Google-side approval needed.

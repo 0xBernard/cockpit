@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ChatGptAccount from './ChatGptAccount.svelte';
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import { formatRelativeTime } from '$lib/utils/format';
   import Icon from './Icon.svelte';
@@ -18,6 +19,9 @@
       {/if}
       <Icon name="cpu" size={16} class="text-[var(--accent-blue)]" />
       <h1 class="text-sm font-semibold text-[var(--text-primary)]">Providers</h1>
+      {#if cockpit.isDesktop && cockpit.liveProviderIds.length}
+        <button class="rounded px-2 py-1 text-xs text-[var(--accent-blue)] hover:bg-[var(--bg-hover)]" onclick={() => cockpit.setupOpen = true}>Setup guide</button>
+      {/if}
     </div>
 
     <button
@@ -50,6 +54,9 @@
                   <p class="mt-0.5 text-[0.7rem] text-[var(--text-muted)]">
                     {provider.health.version ?? '—'} · {formatRelativeTime(provider.health.checked_at)}
                   </p>
+                  {#if provider.enabled && provider.transport === 'codex_cli' && provider.health.reachable}
+                    <p class="text-xs text-[var(--text-secondary)]">{provider.health.authenticated === true ? 'Signed in' : provider.health.authenticated === false ? 'Run codex login, then check again' : 'Login status unknown'}</p>
+                  {/if}
                   {#if provider.health.message}
                     <p class="font-mono-code mt-0.5 truncate text-[0.64rem] text-[var(--text-muted)]" title={provider.health.message}>
                       {provider.health.message}
@@ -70,6 +77,7 @@
             </div>
 
             <div class="mt-3.5 space-y-2.5 text-xs">
+              {#if provider.id === 'chatgpt'}<ChatGptAccount />{/if}
               {#if provider.available_transports}
                 <div>
                   <label

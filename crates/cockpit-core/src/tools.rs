@@ -1,6 +1,34 @@
 //! Typed file tools for the stateless backend's workspace tool loop.
 
-use crate::backend::ToolSpec;
+use crate::backend::{SandboxPolicy, ToolSpec, TurnRequest};
+
+/// All native tool adapters enforce the same offer list and workspace permissions.
+pub async fn execute_call(name: &str, args: &Value, req: &TurnRequest) -> ToolOutput {
+    if !req.tools.iter().any(|spec| spec.name == name) {
+        return ToolOutput::error(format!("tool was not offered: {name}"));
+    }
+    if name == crate::team::TOOL {
+        let Some(team) = &req.team else {
+            return ToolOutput::error("No assigned roles");
+        };
+        let Ok(job) = serde_json::from_value(args.clone()) else {
+            return ToolOutput::error("Expected role and task");
+        };
+        return team.run(job).await;
+    }
+    let Some(root) = req.workspace_root.as_deref() else {
+        return ToolOutput::error("workspace root required");
+    };
+    if req.sandbox_policy == Some(SandboxPolicy::ReadOnly) && matches!(name, "Write" | "Edit") {
+        return ToolOutput::error("workspace is read-only for this turn");
+    }
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        execute(name, args, root),
+    )
+    .await
+    .unwrap_or_else(|_| ToolOutput::error("tool timed out after 60 seconds"))
+}
 use serde_json::{json, Value};
 use std::{
     fs::{self, File},
@@ -645,7 +673,8 @@ fn grep(args: &Value, root: &Path, path: &Path, cancel: &Cancellation) -> Result
         let relative = file
             .strip_prefix(root)
             .map_err(|_| "path escapes the workspace root")?
-            .display();
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/");
         let file_error = |e: std::io::Error| format!("{relative}: {e}");
         let mut reader = BufReader::new(File::open(&file).map_err(file_error)?);
         if reader.fill_buf().map_err(file_error)?.contains(&0) {
@@ -744,7 +773,10 @@ fn glob(args: &Value, root: &Path, path: &Path, cancel: &Cancellation) -> Result
     }
     let mut lines: Vec<_> = newest
         .into_iter()
-        .map(|(_, path)| path.display().to_string())
+        .map(|(_, path)| {
+            path.to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/")
+        })
         .collect();
     if capped {
         lines.push(format!("… (truncated to {LIMIT} paths)"));

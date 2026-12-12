@@ -146,7 +146,29 @@ impl Backend for CodexCliAdapter {
     }
 
     fn health_check(&self) -> BackendFuture<'_, BackendHealth> {
-        Box::pin(async move { Ok(probe_cli_version(&self.binary, &["--version"]).await) })
+        Box::pin(async move {
+            let mut health = probe_cli_version(&self.binary, &["--version"]).await;
+            if health.reachable {
+                if let Some(binary) = resolve_binary(&self.binary) {
+                    // Never capture the account name, key fragment or CLI diagnostics.
+                    use std::process::Stdio;
+                    let mut cmd = super::build_command(&binary, &["login".into(), "status".into()]);
+                    cmd.stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null());
+                    if let Ok(Ok(status)) =
+                        tokio::time::timeout(std::time::Duration::from_secs(4), cmd.status()).await
+                    {
+                        health.authenticated = match status.code() {
+                            Some(0) => Some(true),
+                            Some(1) => Some(false),
+                            _ => None,
+                        };
+                    }
+                }
+            }
+            Ok(health)
+        })
     }
 
     fn list_models(&self) -> BackendFuture<'_, Vec<ModelSpec>> {
@@ -257,6 +279,7 @@ mod tests {
             user_text: "hello".into(),
             attachments: Vec::new(),
             mcp_binding: None,
+            team: None,
             tools: Vec::new(),
             reasoning_effort: None,
             env: std::collections::BTreeMap::new(),
