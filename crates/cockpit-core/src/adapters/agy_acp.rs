@@ -700,7 +700,7 @@ impl AgyAcpAdapter {
         }
         let resolved = resolve_binary(&self.binary).ok_or_else(|| {
             format!(
-                "agy binary not found at '{}'. Install agy or configure the path in Providers.",
+                "agy binary not found at '{}'.",
                 self.binary.display()
             )
         })?;

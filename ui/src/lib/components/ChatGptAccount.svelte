@@ -33,7 +33,6 @@
 {#if provider && cockpit.daemonMode?.startsWith('local_')}
   <div class="my-3 space-y-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 text-xs">
     <p class="font-semibold">ChatGPT plan · Direct access</p>
-    <p class="text-[var(--text-secondary)]">Uses your eligible ChatGPT allowance or credits, including for workers on this provider. Manage access and usage in ChatGPT settings.</p>
     {#if pending}
       <p role="status">{pending}</p>
     {:else}

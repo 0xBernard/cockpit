@@ -541,7 +541,7 @@
                 <textarea
                   bind:value={draftGlobalContent}
                   rows="5"
-                  placeholder="Global instructions injected across all projects and models (~/.config/cockpit/{editingGlobal})…"
+                  placeholder="Global instructions"
                   aria-label="Global {editingGlobal}"
                   class="mc-mono block w-full resize-y bg-white p-2.5 text-[11.5px] leading-relaxed text-[#111111] outline-none placeholder:text-[#706B64]"
                 ></textarea>
@@ -550,7 +550,7 @@
 
             {#if instructions.length === 0}
               <div class="rounded-[var(--radius-panel)] border border-[var(--line)] bg-[var(--bg-surface)] px-3 py-2 text-[11.5px] text-[var(--text-muted)]">
-                No AGENTS.md or CLAUDE.md found yet. Click <strong class="text-[var(--text-secondary)]">Edit global</strong> to create one.
+                No AGENTS.md or CLAUDE.md
               </div>
             {:else}
               <div class="divide-y divide-[var(--line-muted)] rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-surface)]">

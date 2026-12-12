@@ -127,7 +127,7 @@
         >
           <FigurePlate title="Workflows" />
           <p class="mt-2 text-[12px] text-[var(--text-muted)]">
-            No workflows found in <span class="mc-mono text-[11px]">~/.config/cockpit/workflows/</span>
+            No workflows
           </p>
           <button
             type="button"
@@ -144,7 +144,7 @@
             {#if selectedWorkflow}
               <strong>{cockpit.activeWorkspace?.name}</strong> · {selectedWorkflow.title} ({selectedScope})
             {:else}
-              Workflow unavailable for this project. Select a workflow to continue.
+              Workflow unavailable for this project
             {/if}
           </p>
           <div class="max-h-[190px] divide-y divide-[var(--line-muted)] overflow-y-auto rounded-[var(--radius-panel)] border border-[var(--border-strong)]">

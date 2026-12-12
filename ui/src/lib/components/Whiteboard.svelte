@@ -22,9 +22,9 @@
     p.models.map(m => ({id: JSON.stringify([p.id,m.model_id]), provider:p.id, model:m.model_id, label:p.name + ' / ' + m.display_name}))));
   let selected = $derived(board?.roles.find(r => r.name === assigned));
   let lanes = $derived([
-    {label:'Notes', color:'var(--accent-amber)', empty:'Add a task or a question to get started.', cards:board?.cards.filter(c => c.status === 'note') ?? []},
-    {label:'In progress', color:'var(--accent-blue)', empty:'Consultations appear here while they run.',cards:board?.cards.filter(c => c.status === 'running') ?? []},
-    {label:'Results', color:'var(--accent-green)', empty:'Completed answers and interrupted calls appear here.', cards:board?.cards.filter(c => !['note','running'].includes(c.status)) ?? []}
+    {label:'Notes', color:'var(--accent-amber)', cards:board?.cards.filter(c => c.status === 'note') ?? []},
+    {label:'In progress', color:'var(--accent-blue)', cards:board?.cards.filter(c => c.status === 'running') ?? []},
+    {label:'Results', color:'var(--accent-green)', cards:board?.cards.filter(c => !['note','running'].includes(c.status)) ?? []}
   ]);
   $effect(() => {
     if (cockpit.boardRequest === session) {
@@ -120,12 +120,12 @@
     {#if editor}
       {@const existing = board?.roles.find(r=>r.name===name.trim())}
       <div class="grid gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 sm:grid-cols-2">
-        <input aria-label="Role name" placeholder="Role name, e.g. Reviewer" bind:value={name} maxlength="60"/>
+        <input aria-label="Role name" placeholder="Role name" bind:value={name} maxlength="60"/>
         <select aria-label="Assigned model" bind:value={target}>
           <option value="">Choose a model</option>
           {#each modelOptions as m}<option value={m.id}>{m.label}</option>{/each}
         </select>
-        <textarea class="sm:col-span-2" rows="2" placeholder="What should this adviser focus on?" aria-label="Role instructions" bind:value={instructions}></textarea>
+        <textarea class="sm:col-span-2" rows="2" placeholder="Role instructions" aria-label="Role instructions" bind:value={instructions}></textarea>
         <div class="flex flex-wrap gap-2 sm:col-span-2">
           <button class="active" disabled={saving || !name.trim() || !instructions.trim() || !target} onclick={saveRole}>{existing ? 'Update role' : 'Save role'}</button>
           <button onclick={() => editor=false}>Cancel</button>
@@ -136,7 +136,7 @@
       </div>
     {/if}
     <div class="flex flex-wrap items-center gap-2">
-      <textarea rows="2" class="min-w-48 flex-1" aria-label="Task" placeholder="Write a task or a follow-up…" bind:value={task}></textarea>
+      <textarea rows="2" class="min-w-48 flex-1" aria-label="Task" placeholder="Task" bind:value={task}></textarea>
       <button disabled={saving || !task.trim() || !board} onclick={async () => {
         const prompt = task;
         if(await refresh({action:'note',prompt}) && task===prompt)task='';
@@ -144,7 +144,7 @@
       <button class="active" disabled={!selected || running.includes(assigned) || !task.trim()} onclick={() => send(task)}>Ask {assigned || 'selected role'}</button>
     </div>
     <SwarmStatus expanded />
-    <p class="muted">{selected ? selected.instructions : 'Select a role to send a task. Saving a note or assigning a role makes no model calls.'} Advisers receive enabled memory excerpts.</p>
+    {#if selected?.instructions}<p class="muted">{selected.instructions}</p>{/if}
     {#if problem}<p role="alert" class="text-[var(--accent-red)]">{problem}</p>{/if}
     <div class="grid gap-3 md:grid-cols-3">
       {#each lanes as lane}
@@ -173,7 +173,7 @@
                 {/if}
               {/if}
             </article>
-          {:else}<p class="muted">{lane.empty}</p>{/each}
+          {/each}
         </section>
       {/each}
     </div>

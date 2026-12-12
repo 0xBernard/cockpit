@@ -353,7 +353,7 @@
                 d.description = val;
               });
             }}
-            placeholder="What does this workflow automate?"
+            placeholder="Description"
             class="w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
           ></textarea>
         </div>
@@ -827,7 +827,7 @@
                 if (s.kind === 'skill') s.prompt = val;
               });
             }}
-            placeholder="Instructions for this agent turn…"
+            placeholder="Prompt"
             class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-2 text-[11.5px] leading-relaxed text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
           ></textarea>
           {#if upstreamArtifacts.length > 0}
@@ -1080,7 +1080,6 @@
             <option value="medium">Medium</option>
             <option value="heavy">Heavy</option>
           </select>
-          <p class="mt-1 text-[11px] text-[var(--text-muted)]">Used when the provider is locked or no provider or model is pinned.</p>
         </div>
 
         <!-- Collapsible Advanced flags -->
@@ -1269,7 +1268,7 @@
                 if (s.kind === 'gate') s.description = val || null;
               });
             }}
-            placeholder="Guidance shown to the operator at this gate…"
+            placeholder="Description"
             class="w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
           ></textarea>
         </div>
@@ -1330,7 +1329,7 @@
               <input
                 type="text"
                 bind:value={choiceInputText}
-                placeholder="Add choice (e.g. defer)"
+                placeholder="Choice"
                 onkeydown={(e) => {
                   if (e.key === 'Enter') {
                     e.preventDefault();
@@ -1479,7 +1478,7 @@
                 </div>
               {:else}
                 <p class="text-[11px] text-[var(--text-muted)]">
-                  {gateStep.description || 'Operator confirms to proceed or requests a revision.'}
+                  {gateStep.description || 'Approval'}
                 </p>
               {/if}
               <div class="flex gap-1.5 pt-1">

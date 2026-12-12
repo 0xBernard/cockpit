@@ -153,6 +153,7 @@ pub fn resolve_binary(configured: &Path) -> Option<PathBuf> {
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             let l = PathBuf::from(local);
             dirs.push(l.join("agy").join("bin"));
+            dirs.push(l.join("Programs").join("OpenAI").join("Codex").join("bin"));
             dirs.push(l.join("Programs").join("Antigravity").join("bin"));
             dirs.push(
                 l.join("Programs")

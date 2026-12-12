@@ -684,6 +684,7 @@ mod tests {
         assert!(defaults.providers["gemini"].enabled);
         assert_eq!(defaults.providers["gemini"].transport, "agy_acp");
         assert!(defaults.providers["codex"].enabled);
+        assert_eq!(defaults.providers["codex"].transport, "codex_cli");
         assert!(defaults.providers["opencode"].enabled);
         assert!(defaults.providers["ollama"].enabled);
         assert!(!defaults.providers["claude"].enabled);

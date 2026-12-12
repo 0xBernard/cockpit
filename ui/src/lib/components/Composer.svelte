@@ -230,10 +230,6 @@
           <strong>Swarm · {cockpit.activeModel.display_name} leads</strong>
           <button class="text-[var(--accent-blue)]" onclick={() => cockpit.boardRequest = cockpit.activeSession.id}>Manage roles</button>
         </div>
-        <p class="my-1 text-[var(--text-secondary)]">
-          The driver selects 2–16 independent workers and up to 8 verifiers. Each uses quota. Workers share briefs and enabled memory.
-          {cockpit.activeSession.mode === 'work' ? 'Workers can edit this project concurrently.' : 'Chat only. No project files.'}
-        </p>
         <div class="flex flex-wrap gap-1">
           <span class="rounded-md bg-[var(--bg-surface)] px-2 py-1">Default · {cockpit.activeModel.display_name}</span>
           {#if rosterStatus !== 'ready'}<span>{rosterStatus === 'loading' ? 'Loading…' : 'Board unavailable'}</span>{/if}
@@ -300,7 +296,7 @@
           ? blockingWorkflow.status === 'awaiting_decision'
             ? 'Waiting on decision gate…'
             : blockingWorkflow.status === 'unknown'
-              ? 'Unknown workflow state — confirm resume or abort above'
+              ? 'Unknown workflow state'
               : `Chain active · ${blockingWorkflow.workflow_title}`
           : 'Message…'}
         aria-label="Message input"
@@ -347,7 +343,6 @@
             {#if cockpit.isDesktop}<ContextPreview {draft} />{/if}
             <button class="rounded-md px-2 py-1 text-xs hover:bg-[var(--bg-hover)]" style:color={swarm ? 'var(--accent-blue)' : undefined}
               aria-pressed={swarm} disabled={isStreaming || Boolean(blockingWorkflow)}
-              title="Split this task across parallel workers with independent verification"
               onclick={() => { draft = swarm ? draft.trimStart().slice(6).trimStart() : '/swarm ' + draft; textareaEl?.focus(); }}>/swarm</button>
           {/key}
 

@@ -21,11 +21,10 @@
     } catch(e) { error = String(e); }
   }
 </script>
-<button class="rounded-md px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]" onclick={inspect} title="Inspect outgoing driver context without calling a model">Context</button>
+<button class="rounded-md px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]" onclick={inspect}>Context</button>
 <dialog bind:this={dialog} aria-label="Driver context" class="m-auto max-h-[85vh] w-[min(90vw,720px)] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-5 text-xs text-[var(--text-primary)] backdrop:bg-black/50">
   <div class="mb-3 flex justify-between gap-3"><strong class="text-sm">Driver context · {title}</strong><button onclick={() => dialog.close()}>Close</button></div>
   {#if snapshot}
-    <p class="mb-3 text-[var(--text-secondary)]">Snapshot of Cockpit’s outgoing text. Excludes attachments, tool schemas, generated worker briefs and any context retained by the provider.</p>
     <div class="space-y-3">
       <details>
         <summary class="cursor-pointer font-semibold">History · {snapshot.history.length} messages {snapshot.synced ? 'since #' + snapshot.synced : ''}</summary>

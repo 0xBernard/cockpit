@@ -233,9 +233,6 @@
         {#if definition.steps.length === 0}
           <div class="rounded-[var(--radius-panel)] border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface)] px-4 py-8 text-center">
             <p class="mc-label text-[var(--text-muted)]">FIG. 00 — EMPTY SEQUENCE</p>
-            <p class="mt-1.5 text-[12.5px] text-[var(--text-secondary)]">
-              Insert a step below to begin drafting this workflow.
-            </p>
           </div>
         {:else}
           {#each definition.steps as step, idx (`${idx}-${step.kind}`)}
@@ -626,7 +623,6 @@
           <button
             type="button"
             class="mc-mono flex items-center gap-1.5 rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[10.5px] uppercase text-[var(--text-primary)] transition-colors duration-100 hover:border-[var(--border-focus)] hover:bg-[var(--bg-hover)]"
-            title={km.summary}
             onclick={() => onInsertStep(definition.steps.length, k)}
           >
             <Icon name={km.icon} size={11} />

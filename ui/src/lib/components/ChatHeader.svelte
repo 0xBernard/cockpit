@@ -118,7 +118,6 @@
           ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)]'
           : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'}"
         onclick={() => cockpit.switchMode('chat')}
-        title="Chat mode — direct Q&A without workspace tools"
       >
         <Icon name="message" size={13} />
         <span>Chat</span>
@@ -129,7 +128,6 @@
           ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)]'
           : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'}"
         onclick={() => cockpit.switchMode('work')}
-        title="Work mode — project files, tools, and skill chains"
       >
         <Icon name="folder" size={13} />
         <span>Work</span>

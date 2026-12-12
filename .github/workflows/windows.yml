@@ -1,0 +1,39 @@
+name: Windows release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build versioned installer
+        shell: pwsh
+        run: |
+          $config = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          $config.version = "0.1.$env:GITHUB_RUN_NUMBER"
+          $config | ConvertTo-Json -Depth 32 | Set-Content src-tauri/tauri.conf.json
+          "VERSION=$($config.version)" >> $env:GITHUB_ENV
+          ./scripts/build-windows.ps1
+      - name: Publish installer and checksums
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $base = "Cockpit_${env:VERSION}_x64"
+          gh release create "v$env:VERSION" --target $env:GITHUB_SHA --title "Cockpit $env:VERSION" --generate-notes "target/release/bundle/nsis/$base-setup.exe" "target/release/bundle/$base-portable.zip" target/release/bundle/SHA256SUMS.txt

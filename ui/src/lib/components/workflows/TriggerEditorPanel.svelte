@@ -185,10 +185,6 @@
     {#if !detail || !draftTrigger}
       <div class="rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-6">
         <FigurePlate title="FIG. 00 — TRIGGERS" meta="POLLING AUTOMATION" />
-        <p class="mt-3 text-[13px] text-[var(--text-secondary)]">
-          Select a trigger on the left or create a new standalone trigger under
-          <span class="mc-mono text-[11.5px]">~/.config/cockpit/workflows/triggers/</span>.
-        </p>
       </div>
     {:else}
       <form
@@ -280,9 +276,7 @@
 
         {#if detail.is_inline}
           <p class="text-[12px] text-[var(--text-secondary)]">
-            This trigger is declared inline inside workflow
-            <span class="mc-mono text-[var(--text-primary)]">{detail.workflow_id}</span>. Open that
-            workflow to modify its <span class="mc-mono">[trigger]</span> settings.
+            Inline · {detail.workflow_id}
           </p>
         {/if}
 
@@ -394,9 +388,7 @@
                 class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)]"
               />
               {#if draftTrigger.workspace_id && !workspace}
-                <p class="text-xs text-[var(--accent-amber-badge)]">Unknown workspace ID {draftTrigger.workspace_id}. Select a project or edit the path.</p>
-              {:else if !workspace && draftTrigger.workspace_path}
-                <p class="text-xs text-[var(--text-muted)]">Only global workflows are listed for an unregistered folder.</p>
+                <p class="text-xs text-[var(--accent-amber-badge)]">Unknown workspace ID {draftTrigger.workspace_id}</p>
               {/if}
               {#if cockpit.workspaces.length > 0}
                 <div class="mt-1 flex flex-wrap gap-1">

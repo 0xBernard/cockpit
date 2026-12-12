@@ -1,90 +1,211 @@
 <script lang="ts">
-  import ChatGptAccount from './ChatGptAccount.svelte';
   import { onMount } from 'svelte';
   import { cockpit } from '$lib/stores/cockpit.svelte';
+  import type { ProviderProfile } from '$lib/types/cockpit';
+  import Icon from './Icon.svelte';
+
+  const tour = [
+    {
+      icon: 'message', title: 'One chat, several models',
+      body: 'Start a plan with Gemini, then switch to Codex to implement it. The new model can receive earlier messages. Start a new chat to keep conversations separate.',
+      action: 'Press Ctrl + M to switch models. Choose Consult to ask for a second opinion while keeping your current model in charge.'
+    },
+    {
+      icon: 'layers', title: 'Carry decisions across chats',
+      body: 'Save a decision once and reuse it across sessions. Keep project notes in their workspace or share a preference across Cockpit.',
+      action: 'Open Wiki & Memory → New page. Save a page called Build steps, then type [[Build steps]] in a prompt. Choose Context to preview the outgoing text.'
+    },
+    {
+      icon: 'bot', title: 'Delegate across providers',
+      body: 'Your lead model can call models from other providers as subagents or assign them tasks. For example, Codex can ask Gemini to review a patch while it works on the tests.',
+      action: 'Open Board → Assign role. Name the role Reviewer, choose Gemini and save its instructions. Ask Codex to consult the reviewer, or send a task directly with Ask Reviewer. Advisers can receive shared memory and use their provider quota.'
+    },
+    {
+      icon: 'git-branch', title: 'Split work across a team',
+      body: 'A swarm divides a task among parallel workers, then asks verifiers to check their results. Each model call can count toward your usage.',
+      action: 'Try /swarm Review this plan for risks and missing tests. Open Board to follow assignments and results.'
+    },
+    {
+      icon: 'folder', title: 'Move from planning to code',
+      body: 'Use Chat to explore an idea. In Work mode, workers can edit the same project at the same time. Start with a clean working tree so changes are easy to review.',
+      action: 'Use the + beside Projects to add a workspace. Ask the model to review the code before making changes.'
+    },
+    {
+      icon: 'layers', title: 'Chain skills into a workflow',
+      body: 'Turn a repeated process into a Flight Plan. One skill can draft a change, a second can review its output, and a Human Gate can pause the run for your decision.',
+      action: 'Open Workflows and create a plan. Select + Skill twice, choose an Attached skill for each, and connect the first output to the next step’s inputs. Select + Gate, then save and run the plan in your project.'
+    }
+  ] as const;
+  let step = $state(localStorage.getItem('cockpit.setup.v1') ? tour.length : 0);
 
   let dialog: HTMLDialogElement;
-  let chosen = $state('');
+  let heading = $state<HTMLHeadingElement>();
+  let providerId = $state('');
+  let modelId = $state('');
   let checking = $state(false);
+  let saving = $state(false);
+  let checkFailed = $state(false);
   let error = $state('');
-  const providers = $derived(cockpit.providers.filter(p => cockpit.liveProviderIds.includes(p.id) && p.enabled));
-  const remote = $derived(cockpit.daemonMode?.startsWith('remote'));
+  const providers = $derived(cockpit.providers.filter(p =>
+    cockpit.liveProviderIds.includes(p.id) && p.enabled && p.transport !== 'chatgpt_plan'
+  ));
+  const selected = $derived(providers.find(p => p.id === providerId));
+  const host = $derived(cockpit.daemonMode?.startsWith('remote') ? 'the daemon host' : 'this computer');
+  const ready = $derived(!checkFailed && selected && selected.health.reachable && selected.health.authenticated !== false);
   onMount(() => dialog.showModal());
 
-  async function refresh() {
-    chosen = '';
+  function name(p: ProviderProfile) {
+    if (p.transport === 'agy_acp') return 'Antigravity · ACP';
+    if (p.transport === 'agy_cli') return 'Antigravity · CLI';
+    if (p.transport === 'codex_cli') return 'Codex · CLI';
+    return p.name;
+  }
+
+  function status(p: ProviderProfile) {
+    if (!p.health.reachable) return 'Unavailable';
+    if (p.health.authenticated === false) return 'Login required';
+    if (p.transport === 'agy_acp') return 'ACP connected';
+    if (p.health.authenticated) return 'Signed in';
+    return p.transport.endsWith('_cli') ? 'CLI detected' : 'Reachable';
+  }
+
+  function choose(p?: ProviderProfile) {
+    checkFailed = false;
+    providerId = p?.id ?? '';
+    modelId = p?.models[0]?.model_id ?? '';
+    error = '';
+    heading?.focus();
+  }
+
+  async function refresh(p: ProviderProfile, install = false) {
     checking = true;
     error = '';
     try {
-      for (const p of providers) await cockpit.checkProviderHealth(p.id);
+      if (install) await cockpit.installCli(p);
+      else await cockpit.checkProviderHealth(p.id);
+      checkFailed = false;
+      if (!p.models.some(m => m.model_id === modelId)) modelId = p.models[0]?.model_id ?? '';
     } catch (e) {
+      checkFailed = true;
       error = String(e);
+      modelId = '';
     } finally {
       checking = false;
     }
   }
 
   function finish(view?: 'chat' | 'providers') {
-    if (view === 'chat') {
-      const [provider, model] = JSON.parse(chosen);
-      cockpit.selectModel(provider, model);
-    }
     if (view) cockpit.activeView = view;
     cockpit.setupOpen = false;
     localStorage.setItem('cockpit.setup.v1', 'done');
   }
+
+  async function start() {
+    if (!selected || !ready || saving || checking) return;
+    saving = true;
+    if (await cockpit.selectModel(selected.id, modelId)) finish('chat');
+    else error = 'Could not save this model. Check the daemon connection and try again.';
+    saving = false;
+  }
 </script>
 
-<dialog bind:this={dialog} aria-labelledby="setup-heading" oncancel={() => finish()}
-  class="m-auto max-h-[90vh] w-[540px] max-w-[94vw] rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-6 text-sm text-[var(--text-primary)] shadow-2xl backdrop:bg-black/60">
-  <div class="flex items-center justify-between text-xs">
-    <span class="font-semibold tracking-widest text-[var(--accent-blue)]">COCKPIT / SETUP</span>
-    <button onclick={() => finish()}>Skip for now</button>
-  </div>
-  <h1 id="setup-heading" class="mt-4 text-xl font-semibold">Choose a model for this chat</h1>
-  <p class="mt-1 text-[var(--text-secondary)]">Your driver can consult other models you assign. Each model receives the context shared with it, including any attached memory.</p>
-  <div class="my-4 rounded-lg border border-[var(--border-subtle)] p-3 text-xs">
-    <div class="mb-2 flex justify-between font-semibold">
-      <span>{remote ? 'Remote daemon' : 'This computer'}</span>
-      <button class="text-[var(--accent-blue)]" disabled={checking} onclick={refresh}>{checking ? 'Checking…' : 'Check again'}</button>
+<dialog bind:this={dialog} aria-labelledby="setup-heading" oncancel={(e) => saving ? e.preventDefault() : finish()}
+  class="m-auto max-h-[90vh] w-[520px] max-w-[94vw] rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-6 text-sm text-[var(--text-primary)] shadow-2xl backdrop:bg-black/60">
+  {#if step < tour.length}
+    {@const slide = tour[step]}
+    <div class="flex items-center justify-between text-xs">
+      <span class="font-semibold tracking-widest text-[var(--accent-blue)]">COCKPIT TOUR / {step + 1} OF {tour.length}</span>
+      <button onclick={() => step = tour.length}>Skip tour</button>
     </div>
-    {#each providers as p (p.id)}
-      <div class="flex justify-between gap-2 py-1">
-        <span>{p.name}</span>
-        <span class="text-[var(--text-secondary)]">
-          {!p.health.reachable ? 'Unavailable' : p.health.authenticated === false ? 'Login required' : p.health.authenticated ? 'Signed in' : p.transport.endsWith('_cli') ? 'CLI detected' : 'Reachable'}
-        </span>
-      </div>
-    {:else}
-      Enable a provider in the daemon configuration to get started.
-    {/each}
-    {#if error}<p role="alert">{error}</p>{/if}
-  </div>
-  <ChatGptAccount />
-  {#if providers.some(p => p.transport === 'codex_cli')}
-    <details open={providers.some(p => p.transport === 'codex_cli' && !p.health.authenticated)} class="mb-4 text-xs">
-      <summary class="cursor-pointer font-semibold">Using ChatGPT through Codex CLI</summary>
-      <p class="mt-2 leading-relaxed text-[var(--text-secondary)]">
-        On {remote ? 'the daemon host' : 'this computer'}, install the official Codex CLI if needed.
-        Run <code>codex login</code> in a terminal and finish in your browser.
-        Select Check again after sign-in. Restart the daemon if PATH changed.
-        Keep credentials out of chat.
-      </p>
-    </details>
-  {/if}
-  <select aria-label="Model for current chat" bind:value={chosen} disabled={checking}
-    class="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] p-2">
-    <option value="">Select a model…</option>
-    {#each providers.filter(p => p.health.reachable && p.health.authenticated !== false) as p}
-      {#each p.models as m}
-        <option value={JSON.stringify([p.id, m.model_id])}>{p.name} / {m.display_name || m.model_id}</option>
+    <div class="mt-5 flex gap-1" aria-hidden="true">
+      {#each tour as _, i}
+        <div class="h-1 flex-1 rounded-full" style:background={i <= step ? 'var(--accent-blue)' : 'var(--border-strong)'}></div>
       {/each}
-    {/each}
-  </select>
-  <div class="mt-5 flex items-center justify-between">
-    <button onclick={() => finish('providers')}>Configure providers</button>
-    <button class="rounded-lg bg-[var(--accent-blue)] px-4 py-2 font-semibold text-black disabled:opacity-40"
-      disabled={!chosen || checking || !cockpit.activeSession} onclick={() => finish('chat')}>Use model</button>
+    </div>
+    <div aria-live="polite" class="mt-6">
+      <Icon name={slide.icon} size={28} class="text-[var(--accent-blue)]" />
+      <h1 id="setup-heading" class="my-3 text-xl font-semibold">{slide.title}</h1>
+      <p class="leading-relaxed text-[var(--text-secondary)]">{slide.body}</p>
+      <p class="my-5 rounded-lg bg-[var(--bg-canvas)] p-4 leading-relaxed">{slide.action}</p>
+    </div>
+    <div class="flex items-center justify-between">
+      <button class="disabled:invisible" disabled={!step} onclick={() => step--}>Back</button>
+      <button class="rounded-lg bg-[var(--btn-primary-bg)] px-4 py-2 font-semibold text-[var(--btn-primary-text)]" onclick={() => step++}>
+        {step === tour.length - 1 ? 'Set up providers' : 'Next'}
+      </button>
+    </div>
+  {:else}
+  <div class="flex items-center justify-between text-xs">
+    <span class="font-semibold tracking-widest text-[var(--accent-blue)]">COCKPIT / {selected ? '2' : '1'} OF 2</span>
+    <button disabled={saving} onclick={() => finish()}>Skip for now</button>
   </div>
-  <p class="mt-3 text-xs text-[var(--text-muted)]">Reopen this guide from Providers anytime.</p>
+  <h1 bind:this={heading} tabindex="-1" id="setup-heading" class="mt-4 text-xl font-semibold outline-none">
+    {selected ? name(selected) : 'Choose a provider'}
+  </h1>
+  {#if !selected}
+    <p class="mt-1 text-[var(--text-secondary)]">
+      {#if providers.some(p => cockpit.canInstallCli(p))}
+        Selecting a row marked Install CLI runs the provider’s installer in PowerShell on this computer.
+      {:else}
+        Choose what powers this chat. Cockpit checks the tools on {host}.
+      {/if}
+    </p>
+    <div class="my-5 grid gap-2">
+      {#each providers as p (p.id)}
+        <button class="flex items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] p-3 text-left hover:bg-[var(--bg-hover)]"
+          disabled={!!cockpit.installingProviderId && !!cockpit.canInstallCli(p)}
+          onclick={() => { choose(p); if (cockpit.canInstallCli(p)) void refresh(p, true); }}>
+          <span class="font-medium">{name(p)}</span>
+          <span class="text-xs text-[var(--text-secondary)]">{cockpit.canInstallCli(p) ? 'Install CLI' : status(p)} ›</span>
+        </button>
+      {:else}
+        <p>Enable a provider on {host} to get started.</p>
+      {/each}
+    </div>
+    <button class="text-[var(--accent-blue)]" onclick={() => finish('providers')}>Configure providers</button>
+    <button class="ml-4 text-[var(--text-secondary)]" onclick={() => step = 0}>Replay tour</button>
+    <p class="mt-3 text-xs text-[var(--text-muted)]">Reopen this guide from Providers anytime.</p>
+  {:else}
+    <div class="my-4 rounded-lg border border-[var(--border-subtle)] p-3">
+      <div class="flex justify-between gap-2 font-medium">
+        <span aria-live="polite">{cockpit.installingProviderId === selected.id ? 'Installing…' : checking ? 'Checking…' : checkFailed ? 'Unavailable' : status(selected)}</span>
+        <button class="text-[var(--accent-blue)]" disabled={checking || saving} onclick={() => selected && refresh(selected)}>Check again</button>
+      </div>
+      <p class="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
+        {#if selected.transport === 'agy_acp' || selected.transport === 'agy_cli'}
+          {#if selected.transport === 'agy_acp'}Cockpit connects to Gemini through <code>agy acp --stdio</code>.{/if}
+          Run <code>agy</code> in a terminal on {host} to sign in.
+        {:else if selected.transport === 'codex_cli'}
+          Run <code>codex login</code> in a terminal on {host}. Cockpit uses the CLI’s existing sign-in.
+        {:else}
+          Check {selected.name} settings on {host}.
+        {/if}
+        {#if !ready}Restart the daemon if PATH changed, then select Check again.{/if}
+      </p>
+      {#if error}<p role="alert" class="mt-2 text-xs">{error}</p>{/if}
+      {#if cockpit.canInstallCli(selected) && !checking}
+        <button class="mt-2 font-medium" disabled={!!cockpit.installingProviderId} onclick={() => selected && refresh(selected, true)}>Install CLI</button>
+      {/if}
+    </div>
+    {#if ready && selected.models.length}
+      <label for="setup-model" class="font-medium">Model for this chat</label>
+      <select id="setup-model" bind:value={modelId} disabled={checking || saving}
+        class="mt-2 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] p-2">
+        {#each selected.models as m}
+          <option value={m.model_id}>{m.display_name || m.model_id}</option>
+        {/each}
+      </select>
+      <p class="mt-2 text-xs text-[var(--text-muted)]">The selected model receives shared chat context and attached memory.</p>
+    {:else}
+      {#if ready}<p class="mb-2">No models available. Check again or configure this provider.</p>{/if}
+      <button class="text-[var(--accent-blue)]" onclick={() => finish('providers')}>Configure providers</button>
+    {/if}
+    <div class="mt-5 flex items-center justify-between">
+      <button disabled={checking || saving} onclick={() => choose()}>Back</button>
+      <button class="rounded-lg bg-[var(--btn-primary-bg)] px-4 py-2 font-semibold text-[var(--btn-primary-text)] disabled:opacity-40"
+        disabled={!ready || checking || saving || !cockpit.activeSession || !selected.models.some(m => m.model_id === modelId)}
+        onclick={start}>{saving ? 'Saving…' : 'Use model'}</button>
+    </div>
+  {/if}
+  {/if}
 </dialog>

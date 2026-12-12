@@ -23,7 +23,6 @@
         oninput={(e) => update({ window_hours: e.currentTarget.valueAsNumber || 0 })} />
     </label>
   </div>
-  <p class="text-[11px] text-[var(--text-muted)]">Leave max runs blank for no window limit.</p>
   <label class="flex items-center gap-2">
     <input type="checkbox" checked={trigger.lock_provider ?? false}
       onchange={(e) => update({ lock_provider: e.currentTarget.checked })} />

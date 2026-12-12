@@ -9,7 +9,7 @@
       "../config.example.toml": "config.example.toml"
     },
     "windows": {
-      "nsis": { "installMode": "currentUser" },
+      "nsis": { "installMode": "currentUser", "installerHooks": "installer-hooks.nsh" },
       "webviewInstallMode": { "type": "downloadBootstrapper", "silent": true }
     }
   }

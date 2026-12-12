@@ -1328,10 +1328,6 @@
       <div class="nasa-grid-canvas flex flex-1 items-center justify-center p-8">
         <div class="max-w-[420px] rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-5">
           <p class="mc-label text-[var(--text-muted)]">FIG. 00 — NO WORKFLOW SELECTED</p>
-          <p class="mt-2 text-[13px] text-[var(--text-secondary)]">
-            Choose an existing workflow from the inventory or start a new one from a Flight Plan
-            template.
-          </p>
           <div class="mt-4 flex flex-wrap gap-2">
             {#each WORKFLOW_TEMPLATES.slice(0, 2) as tpl (tpl.key)}
               <button

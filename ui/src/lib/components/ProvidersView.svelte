@@ -431,7 +431,6 @@
                     id="new-prov-models"
                     type="text"
                     bind:value={draftModels}
-                    placeholder="Auto-fetched via /models if empty"
                     class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
                   />
                 </div>
@@ -581,7 +580,7 @@
                   <ChatGptAccount />
                 {/if}
                 {#if provider.enabled && provider.transport === 'codex_cli' && provider.health.reachable}
-                  <p class="mt-1 text-xs text-[var(--text-secondary)]">{provider.health.authenticated === true ? 'Signed in' : provider.health.authenticated === false ? 'Run codex login, then check again' : 'Login status unknown'}</p>
+                  <p class="mt-1 text-xs text-[var(--text-secondary)]">{provider.health.authenticated === true ? 'Signed in' : provider.health.authenticated === false ? 'Login required' : 'Login status unknown'}</p>
                 {/if}
                 {#if provider.health.message}
                   <p
@@ -823,6 +822,13 @@
                 {/if}
               </span>
               <div class="flex items-center gap-1.5">
+                {#if cockpit.canInstallCli(provider)}
+                  <button class="mc-label px-2 py-1 hover:bg-[var(--bg-hover)]"
+                    disabled={!!cockpit.installingProviderId || checking}
+                    onclick={() => cockpit.installCli(provider).catch(e => cockpit.pushToast(String(e), 'error'))}>
+                    {cockpit.installingProviderId === provider.id ? 'Installing…' : 'Install CLI'}
+                  </button>
+                {/if}
                 <button
                   type="button"
                   class="rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-input)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"

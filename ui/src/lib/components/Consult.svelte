@@ -103,11 +103,7 @@
     <h2 class="font-semibold">Consult models</h2>
     <button type="button" onclick={() => dialog.close()}>{controller ? 'Hide' : 'Close'}</button>
   </div>
-  <p class="my-2 text-xs text-[var(--text-secondary)]">
-    Each selected adviser receives your draft, its role and any enabled shared memory.
-    Provider charges and CLI permissions apply.
-  </p>
-  <div class="max-h-24 overflow-auto whitespace-pre-wrap rounded-lg bg-[var(--bg-canvas)] p-3 text-xs">{question.trim() || 'Write a draft in the composer first.'}</div>
+  <div class="max-h-24 overflow-auto whitespace-pre-wrap rounded-lg bg-[var(--bg-canvas)] p-3 text-xs">{question.trim() || 'Empty draft'}</div>
   <div class="mt-3 grid grid-cols-2 gap-3 text-xs">
     <label>Session policy
       <select bind:value={policy} disabled={!!controller}
@@ -123,12 +119,6 @@
         class="mt-1 w-full rounded-lg border border-[var(--border-strong)] bg-transparent p-2" />
     </label>
   </div>
-  <p class="mt-1 text-xs text-[var(--text-secondary)]">
-    {#if policy === 'fresh'}A successful answer replaces this name’s active thread.
-    {:else if policy === 'resume'}Requires a saved thread. Provider sessions can still expire.
-    {:else if policy === 'compact'}Start a new chat with excerpts from the first and latest messages.
-    {:else}Use the same named chat. Cache estimates are advisory.{/if}
-  </p>
   <input type="search" placeholder="Filter models" aria-label="Filter models" bind:value={query}
     class="mt-3 w-full rounded-lg border border-[var(--border-strong)] bg-transparent px-3 py-2" />
   <div class="my-2 max-h-40 overflow-auto">
@@ -167,7 +157,7 @@
     {/if}
   {/if}
   {#if !cockpit.isDesktop}
-    <p class="text-xs">Connect the desktop app to consult live providers.</p>
+    <p class="text-xs">Desktop offline</p>
   {/if}
   <div class="flex items-center justify-between gap-2">
     <span class="text-xs text-[var(--text-secondary)]">{targets.length} of 3 selected</span>

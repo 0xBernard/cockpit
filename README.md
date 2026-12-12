@@ -14,15 +14,23 @@ the entire ZIP and run `cockpit-desktop.exe` alongside `cockpitd.exe` and
 any bundled DLLs. Portable builds still use the normal user data directory.
 Local builds are unsigned unless you configure code signing.
 
-On first launch, check the providers detected by the daemon. For Codex,
-[install the official CLI](https://developers.openai.com/codex/cli/), run
+On first launch, take the six-step tour or select **Skip tour** to go
+straight to provider setup. The tour covers model handoffs, memory,
+cross-provider delegation, swarms, projects and skill chains in Workflows.
+On local Windows connections, selecting a provider marked **Install CLI**
+starts its installer in PowerShell and rechecks the connection. Antigravity,
+Codex and Claude Code use their official Windows scripts. OpenCode uses npm.
+Remote daemons and custom binary paths require separate installation.
+
+Antigravity defaults to ACP. Run `agy` on the daemon host to sign in.
+For Codex, run
 `codex login` on the machine running the daemon, and select **Check again**.
 Restart the daemon if PATH changed. The login check uses only the exit
 status of `codex login status`. A successful check does not guarantee quota
 or access to every model. Select a model for the current chat or open
-**Configure providers**. Reopen onboarding from **Providers → Setup guide**.
-The provider CLIs and the optional Node.js runtime for `consult.mjs` are
-installed separately.
+**Configure providers**. Reopen onboarding from **Providers → Setup guide**
+and select **Replay tour** to revisit the walkthrough.
+The optional Node.js runtime for `consult.mjs` is installed separately.
 
 To rebuild on Windows x64 with Node.js 22+, npm, and a native Rust toolchain,
 run `./scripts/build-windows.ps1` from PowerShell. The script installs locked
@@ -30,6 +38,20 @@ UI dependencies, checks and builds the UI, builds both Rust executables,
 then produces the portable ZIP, NSIS installer and SHA256SUMS.txt under
 `target/release/bundle`. Packaging uses a separate Tauri config so development
 builds do not require a prebuilt release daemon.
+
+### Windows updates
+
+Once the Windows release workflow is on `main`, pushes to that branch build
+an installer and portable ZIP and publish a private GitHub release tagged
+`v0.1.<workflow run number>`. The workflow needs GitHub Actions enabled
+and permission to write repository contents.
+
+On the desktop PC, sign into GitHub CLI with `gh auth login` using an
+account with access to `miranorthstar/cockpit`. Open **Settings → Check for
+updates**, then select **Download installer**. Cockpit checks the SHA-256
+digest against the release checksum file before saving to Downloads.
+Close Cockpit and run the installer yourself. The checksum verifies the
+download against the published file. These builds are unsigned.
 
 ### Direct ChatGPT access
 

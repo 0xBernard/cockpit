@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod updates;
+mod provider_install;
+
 use cockpit_core::{
     config::{Config, DaemonConfig},
     default_data_dir,
@@ -357,6 +360,9 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            updates::check_update,
+            provider_install::install_cli,
+            updates::download_update,
             get_daemon_connection,
             chatgpt_account
         ])

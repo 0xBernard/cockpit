@@ -4,6 +4,7 @@
   import CornerTicks from './CornerTicks.svelte';
   import FigurePlate from './FigurePlate.svelte';
   import Icon from './Icon.svelte';
+  import Updates from './Updates.svelte';
   import WormWordmark from './WormWordmark.svelte';
 
   let copiedConfig = $state(false);
@@ -109,6 +110,7 @@
 
     <!-- Ruled specification body -->
     <div class="relative z-10 flex-1 space-y-5 overflow-y-auto bg-[#FFFFFF] px-7 py-5 text-[13px]">
+      {#if cockpit.isDesktop}<Updates />{/if}
       <!-- Display Theme -->
       <section>
         <FigurePlate title="Display theme" meta={cockpit.theme.toUpperCase()} />

@@ -66,7 +66,7 @@
     {#if wiki && !editing}<button class="action" onclick={() => open()}>+ New page</button>{/if}
   </div>
   {#if !cockpit.isDesktop}
-    <p>Connect to the desktop daemon to use shared memory.</p>
+    <p>Desktop offline</p>
   {:else if wiki}
     {#if editing}
       <div class="flex justify-between">
@@ -86,9 +86,8 @@
           <option value={false}>Harness · all chats</option>
           {#if wiki.workspace_id}<option value={true}>Project · {cockpit.activeWorkspace?.name}</option>{/if}
         </select>
-        <textarea rows="10" aria-label="Page content" placeholder="Markdown notes. Link with [[Page title]]." bind:value={body}></textarea>
+        <textarea rows="10" aria-label="Page content" placeholder="Markdown" bind:value={body}></textarea>
         <label><input type="checkbox" bind:checked={pinned} /> Pin for recall</label>
-        <p class="muted">Saved excerpts can reach selected models. Keep secrets out. Only save information you want shared.</p>
         <div class="flex items-center justify-between">
           <button disabled={busy || !title.trim() || !body.trim()} class="action" onclick={save}>Save page</button>
           {#if selected}
@@ -104,7 +103,6 @@
         onchange={e => change({action:'settings',enabled:e.currentTarget.checked,advisers:wiki?.advisers})}/> Recall in this chat</label>
       <label><input type="checkbox" checked={wiki.advisers && wiki.enabled} disabled={busy || !wiki.enabled}
         onchange={e => change({action:'settings',enabled:true,advisers:e.currentTarget.checked})}/> Share recall with advisers</label>
-      <p class="muted">Pinned and matching excerpts accompany new turns. Use [[Page title]] for priority. Earlier messages retain their context.</p>
       <input aria-label="Search memory" type="search" placeholder="Search wiki" bind:value={search} />
       {#each pages as p (p.id)}
         <button class="page" onclick={() => open(p)}>
@@ -113,7 +111,7 @@
           <span class="muted block truncate">{p.body}</span>
         </button>
       {:else}
-        <p class="muted">{search ? 'No matching pages.' : 'Save preferences here. Attach a project for project-only notes.'}</p>
+        <p class="muted">{search ? 'No matching pages.' : 'No pages'}</p>
       {/each}
     {/if}
   {/if}

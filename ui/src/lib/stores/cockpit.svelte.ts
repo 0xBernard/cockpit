@@ -1,3 +1,4 @@
+import { invoke } from '@tauri-apps/api/core';
 import {
   INITIAL_PROVIDERS,
   INITIAL_QUOTAS,
@@ -198,6 +199,7 @@ class CockpitStore {
   private pendingTurns = new Map<string, TurnEventEnvelope[]>();
   liveProviderIds = $state<string[]>([]);
   checkingProviderId = $state<string | null>(null);
+  installingProviderId = $state<string | null>(null);
   checkingQuotas = $state(false);
   toasts = $state<ToastNotice[]>([]);
 
@@ -846,7 +848,7 @@ class CockpitStore {
     session.approval_policy = policy;
   }
 
-  selectModel(providerId: string, modelId: string, effort?: ReasoningEffort) {
+  async selectModel(providerId: string, modelId: string, effort?: ReasoningEffort) {
     const session = this.activeSession;
     if (!session) return;
 
@@ -859,6 +861,12 @@ class CockpitStore {
       return;
     }
 
+    try {
+      await transport.updateSessionModel(session.id, providerId, modelId);
+    } catch (error) {
+      this.pushToast(`Could not save model: ${String(error)}`, 'error');
+      return false;
+    }
     session.active_provider = providerId;
     session.active_model = modelId;
     if (effort) {
@@ -866,7 +874,6 @@ class CockpitStore {
     } else if (targetProvider.default_effort) {
       session.reasoning_effort = targetProvider.default_effort;
     }
-    void transport.updateSessionModel(session.id, providerId, modelId);
 
     if ((prevProvider !== providerId || prevModel !== modelId) && session.messages.length > 0) {
       const existingWarm = session.bindings.find(
@@ -907,6 +914,7 @@ class CockpitStore {
     }
 
     this.modelPickerOpen = false;
+    return true;
   }
 
   setReasoningEffort(effort: ReasoningEffort) {
@@ -1415,6 +1423,28 @@ class CockpitStore {
     this.expandedProjects = { ...this.expandedProjects, [ws.id]: true };
     await this.createSession('work', ws.id);
     void this.refreshWorkspaceSnapshot(ws.id);
+  }
+
+  canInstallCli(p: ProviderProfile) {
+    const binaries: Record<string, string> = {
+      agy_acp: 'agy', agy_cli: 'agy', codex_cli: 'codex', claude_cli: 'claude', opencode_cli: 'opencode'
+    };
+    const binary = binaries[p.transport];
+    return this.isDesktop && this.daemonMode?.startsWith('local_') && /Windows/i.test(navigator.userAgent)
+      && this.liveProviderIds.includes(p.id) && p.enabled && !p.health.reachable
+      && !!binary && (!p.binary || p.binary === binary)
+      && /^(agy )?binary not found/i.test(p.health.message ?? '');
+  }
+
+  async installCli(p: ProviderProfile) {
+    if (!this.canInstallCli(p) || this.installingProviderId) return;
+    this.installingProviderId = p.id;
+    try {
+      await invoke('install_cli', { transport: p.transport });
+      await this.checkProviderHealth(p.id);
+    } finally {
+      this.installingProviderId = null;
+    }
   }
 
   async checkProviderHealth(providerId: string) {
