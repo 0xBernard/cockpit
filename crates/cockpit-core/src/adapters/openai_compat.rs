@@ -1,8 +1,8 @@
-use crate::tools::{self, ToolOutput};
+use crate::tools::execute_call;
 use crate::{
     config::ProviderConfig, Backend, BackendCapabilities, BackendFuture, BackendHealth,
-    BackendResult, HistoryRole, ModelSpec, ProviderId, SandboxPolicy, TurnEvent, TurnHandle,
-    TurnRequest, UsageGranularity,
+    BackendResult, HistoryRole, ModelSpec, ProviderId, TurnEvent, TurnHandle, TurnRequest,
+    UsageGranularity,
 };
 use futures_util::{future::join_all, StreamExt};
 use reqwest::{
@@ -19,7 +19,7 @@ use std::{
 use tokio::sync::{mpsc, watch};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-const TOOL_TIMEOUT: Duration = Duration::from_secs(60);
+
 const MAX_ROUNDS: usize = 16;
 
 pub struct OpenAiCompatAdapter {
@@ -168,7 +168,7 @@ impl Backend for OpenAiCompatAdapter {
             supports_mcp_injection: false,
             supports_attachments: true,
             supports_tool_disable: true,
-            supports_readonly_sandbox: false,
+            supports_readonly_sandbox: true,
             usage_granularity: UsageGranularity::ExactTokens,
         }
     }
@@ -448,7 +448,7 @@ async fn dispatch_tools(
                 call_id: redact(&call.id, credential),
                 name: redact(&call.name, credential),
                 args_json,
-                is_subagent: false,
+                is_subagent: call.name == crate::team::TOOL,
             })
             .await;
         assistant_calls.push(json!({
@@ -480,21 +480,6 @@ async fn dispatch_tools(
             })
             .await;
     }
-}
-
-async fn execute_call(name: &str, args: &Value, req: &TurnRequest) -> ToolOutput {
-    let Some(root) = req.workspace_root.as_deref() else {
-        return ToolOutput::error("workspace root required");
-    };
-    if !req.tools.iter().any(|spec| spec.name == name) {
-        return ToolOutput::error(format!("tool was not offered: {name}"));
-    }
-    if req.sandbox_policy == Some(SandboxPolicy::ReadOnly) && matches!(name, "Write" | "Edit") {
-        return ToolOutput::error("workspace is read-only for this turn");
-    }
-    tokio::time::timeout(TOOL_TIMEOUT, tools::execute(name, args, root))
-        .await
-        .unwrap_or_else(|_| ToolOutput::error("tool timed out after 60 seconds"))
 }
 
 async fn stream_round(
@@ -608,7 +593,9 @@ async fn process_line(
     if let Some(usage) = chunk.get_mut("usage").filter(|usage| usage.is_object()) {
         let input = usage["prompt_tokens"].as_u64();
         let output = usage["completion_tokens"].as_u64();
-        let cache_read = usage["prompt_tokens_details"]["cached_tokens"].as_u64();
+        let cache_read = usage["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .or_else(|| usage["prompt_cache_hit_tokens"].as_u64());
         let reasoning = usage["completion_tokens_details"]["reasoning_tokens"].as_u64();
         let raw_json = usage.take();
         let raw_json = match credential {

@@ -2310,14 +2310,8 @@ async fn slice4_concurrent_worktree_runs_isolate_edits_and_propagate_workspace_e
     for req in seen.iter() {
         assert_ne!(req.workspace_root.as_deref(), Some(repo.as_path()));
         assert_eq!(
-            req.env.get("CARGO_TARGET_DIR").map(String::as_str),
-            Some(
-                data_dir
-                    .join("shared-target")
-                    .display()
-                    .to_string()
-                    .as_str()
-            )
+            req.env.get("CARGO_TARGET_DIR").map(PathBuf::from),
+            Some(data_dir.join("shared-target"))
         );
         assert!(req.env.contains_key("COCKPIT_WORKTREE_PATH"));
         assert_eq!(

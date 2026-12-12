@@ -8,6 +8,7 @@
   } from '$lib/utils/format';
   import { renderMarkdown } from '$lib/utils/markdown';
   import Icon from './Icon.svelte';
+  import WikiPanel from './WikiPanel.svelte';
 
   let workspace = $derived(cockpit.activeWorkspace);
   let subagents = $derived(cockpit.activeSessionSubagents);
@@ -84,7 +85,7 @@
                 <div class="flex items-center gap-1.5">
                   <span class="h-1.5 w-1.5 rounded-full prov-dot-{prov?.accent ?? 'opencode'}"></span>
                   <span class="truncate font-medium text-[var(--text-primary)]">
-                    {mod?.display_name ?? shortModelLabel(sub.target_model ?? null)}
+                    {sub.tool_name.startsWith('swarm/@') ? sub.tool_name.slice(6) : sub.tool_name === 'consult_role' ? sub.args_json.role : mod?.display_name ?? shortModelLabel(sub.target_model ?? null)}
                   </span>
                 </div>
                 <div class="mt-0.5 text-[0.66rem] text-[var(--text-muted)]">
@@ -158,18 +159,10 @@
         {/if}
       {/if}
     {:else}
-      {#if cockpit.activeSession.mode === 'chat' || !workspace}
-        <div class="flex h-full flex-col items-center justify-center gap-3">
-          <span class="text-xs text-[var(--text-muted)]">Chat mode</span>
-          <button
-            type="button"
-            class="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-            onclick={() => cockpit.switchMode('work')}
-          >
-            Attach project
-          </button>
-        </div>
-      {:else}
+      {#key cockpit.activeSession.id + ':' + cockpit.activeSession.workspace_id + ':' + cockpit.activeSession.mode}
+        <WikiPanel session={cockpit.activeSession.id} />
+      {/key}
+      {#if workspace && cockpit.activeSession.mode === 'work'}
         <div class="space-y-4">
           <div class="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
             <div class="flex items-center justify-between gap-2">
@@ -189,14 +182,6 @@
             <p class="font-mono-code mt-1.5 break-all text-[0.65rem] leading-snug text-[var(--text-muted)]">
               {workspace.root_path}
             </p>
-          </div>
-
-          <div class="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 text-[0.72rem] leading-relaxed text-[var(--text-secondary)]">
-            <div class="mb-1 font-semibold text-[var(--text-primary)]">Workspace Context</div>
-            Shared workspace memory editing is not enabled yet. Workflows automatically read
-            <code class="font-mono-code text-[var(--text-primary)]">AGENTS.md</code>,
-            <code class="font-mono-code text-[var(--text-primary)]">CLAUDE.md</code>, or
-            <code class="font-mono-code text-[var(--text-primary)]">README.md</code> from the workspace root.
           </div>
 
           {#if workspace.git_changes.length > 0}

@@ -1,0 +1,93 @@
+# Cockpit handoff · December 11, 2026
+
+**Start here on the next machine.** Check out `main` and run the local tests
+below. The next priority is a real Windows ChatGPT sign-in and a small
+read-only swarm. Use a disposable project for the first editing run.
+
+## Recreate the development environment
+
+Use Git, Node.js 22+ with npm, and a native Rust toolchain. For the Windows
+desktop, use x64 Windows with WebView2. From the repository root in PowerShell
+
+```powershell
+git pull --ff-only
+npm --prefix ui ci
+npm --prefix ui run check
+npm --prefix ui run build
+cargo test --locked -p cockpit-core -p cockpitd
+cargo build --locked -p cockpitd
+cargo build --locked --release -p cockpitd -p cockpit-desktop
+node --test scripts/consult.test.mjs scripts/swarm.test.mjs
+.\target\release\cockpit-desktop.exe
+```
+
+The consultation test uses the debug daemon. The swarm test uses release
+by default and accepts `COCKPIT_TEST_DAEMON` for a packaged binary. Both use
+loopback fixtures. Run `.\scripts\build-windows.ps1` for the installer, portable
+ZIP and checksums in `target/release/bundle`. Local builds are unsigned.
+
+Git carries source and these notes. Chat history, memory, role assignments,
+local config and credentials stay on the original computer. Set up providers
+again on the new machine. Never copy the daemon token or Windows DPAPI file.
+Use `config.example.toml` as a reference for `~/.config/cockpit/config.toml`.
+Back up existing data with the daemon stopped before upgrading. Migrations
+006–008 advance SQLite to version 8. Older builds reject newer databases.
+
+## Current behavior and decisions
+
+- The user or driver selects models. No background model routing or silent
+  fallback to paid API usage. The harness may decide how to reuse an already
+  chosen adviser's context. A resumed session never guarantees a cache hit.
+- Normal consultations can continue an adviser thread. A new `/swarm`
+  starts fresh workers, defaults to the driver model and can reuse a Board
+  role for multiple workers. The driver chooses 2–16 workers and 1–8 verifiers.
+  Each verifier checks up to four workers. One correction pass can resume
+  the original worker. Use `/swarm board` to inspect the run.
+- Work mode shares the project directory. File ownership is advisory.
+  Stop cancels outstanding calls but does not roll back edits. Chat mode
+  gives workers no project tools. The coordinator stays busy until synthesis.
+- Harness and project wiki pages are explicitly curated. Keep the local wiki
+  and visible sharing controls. No Honcho dependency. Benchmarking is low priority.
+- Ordinary direct ChatGPT and OpenAI-compatible drivers can use
+  `consult_role`. CLI drivers still use the MCP bridge outside swarms.
+  See the [README](../../README.md) for usage and context limits.
+
+## Next work, in order
+
+1. **Validate direct ChatGPT on Windows.** In Providers choose Continue with
+   ChatGPT. Confirm consent, catalog, a short streamed reply, reported usage,
+   a file read and a role call. Verify restart, token renewal, denied consent,
+   quota exhaustion and sign-out. Keep secrets out of logs. Live eligibility
+   and billing behavior remain unverified. The current implementation supports
+   one registration and text input. Check [OpenAI's current contract](https://developers.openai.com/siwc/token-sharing-open-source)
+   before broader distribution. Leave the repository private pending a
+   separate licensing, history and secret review.
+2. **Make swarm edits safer.** Reuse existing worktree support. Test two
+   workers editing the same file, require review before merging, preserve
+   dirty work on cancel and add checkpoints. Recheck corrections before
+   reporting them as verified.
+3. **Keep the coordinator available.** Persist run, worker and assignment
+   state. Add a shared chronological board with mentions, targeted wake-ups,
+   individual stop and pause on quota errors. Recover after daemon restart
+   without repeating writes. Use [Antigravity Swarm](https://antigravity.google/docs/swarm/)
+   as the reference. Add explicit per-run worker and token budgets.
+4. **Improve continuity.** Verify cross-provider handoff on long chats and
+   surface truncation. Add session branches, reusable team presets, memory
+   proposals with provenance and Markdown export. Keep model choice explicit.
+5. **Distribution.** Test clean install, upgrade and uninstall on a second
+   Windows machine before signing releases or adding updates.
+
+## Implementation map and evidence
+
+- `crates/cockpit-core/src/team.rs` handles plans, parallel work and review.
+  `crates/cockpitd/src/routes.rs` resolves roles and starts child turns.
+- `crates/cockpit-core/src/adapters/chatgpt.rs` and `chatgpt/auth.rs` implement
+  Responses streaming and Windows login. Shared tools live in `src/tools.rs`
+  in the same crate. Session policy and wiki storage live under `src/store/`.
+- In `ui/src/lib/components/`, start with `Composer.svelte`, `SwarmStatus.svelte`,
+  `Whiteboard.svelte`, `ContextPreview.svelte` and `ChatGptAccount.svelte`.
+- Last Windows run passed 110 Rust tests, both Node integration tests and
+  UI check/build. One live Codex test was ignored. The extracted installer
+  launched and shut down its daemon cleanly. A local fixture measured eight
+  concurrent workers and two independent verifiers on the packaged daemon.
+  No real provider login or full installer lifecycle was tested.

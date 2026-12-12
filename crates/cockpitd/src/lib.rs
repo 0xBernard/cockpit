@@ -27,6 +27,7 @@ use webhooks::{DaemonBroadcastEvent, DaemonEventSink};
 pub const EVENT_CHANNEL_CAPACITY: usize = 512;
 
 pub struct DaemonState {
+    consult_locks: std::sync::Mutex<std::collections::HashSet<String>>,
     pub db: Arc<CockpitDb>,
     pub data_dir: PathBuf,
     pub home_dir: PathBuf,
@@ -80,6 +81,7 @@ impl DaemonState {
         );
 
         Arc::new(Self {
+            consult_locks: Default::default(),
             db,
             data_dir,
             home_dir,

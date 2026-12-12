@@ -1,8 +1,217 @@
 # Cockpit
 
+[Development handoff and next steps](docs/tasks/cockpit-handoff.md) · December 11, 2026
+
 A standalone desktop chat harness that sits in front of the AI CLIs/APIs Nathan already
 pays for, instead of keeping 3-4 terminal windows open. One UI, many backends, shared
 memory and a shared working tree.
+
+## Windows desktop
+
+Run the x64 setup EXE for a per-user installation. Setup can download the
+Microsoft Edge WebView2 runtime if missing. For the portable build, extract
+the entire ZIP and run `cockpit-desktop.exe` alongside `cockpitd.exe` and
+any bundled DLLs. Portable builds still use the normal user data directory.
+Local builds are unsigned unless you configure code signing.
+
+On first launch, check the providers detected by the daemon. For Codex,
+[install the official CLI](https://developers.openai.com/codex/cli/), run
+`codex login` on the machine running the daemon, and select **Check again**.
+Restart the daemon if PATH changed. The login check uses only the exit
+status of `codex login status`. A successful check does not guarantee quota
+or access to every model. Select a model for the current chat or open
+**Configure providers**. Reopen onboarding from **Providers → Setup guide**.
+The provider CLIs and the optional Node.js runtime for `consult.mjs` are
+installed separately.
+
+To rebuild on Windows x64 with Node.js 22+, npm, and a native Rust toolchain,
+run `./scripts/build-windows.ps1` from PowerShell. The script installs locked
+UI dependencies, checks and builds the UI, builds both Rust executables,
+then produces the portable ZIP, NSIS installer and SHA256SUMS.txt under
+`target/release/bundle`. Packaging uses a separate Tauri config so development
+builds do not require a prebuilt release daemon.
+
+### Direct ChatGPT access
+
+On Windows, open **Providers → ChatGPT → Continue with ChatGPT** to authorize
+a single registration through the system browser. This preview uses the
+[direct ChatGPT plan flow](https://developers.openai.com/siwc/token-sharing-open-source/sign-in).
+It needs eligible plan access. The app stores credentials protected with
+Windows DPAPI under `%LOCALAPPDATA%\Cockpit\identity`. Local Cockpit instances
+under the same Windows user share this registration. Signing out attempts
+revocation and retains the client, subject and host IDs for reauthorization.
+Signing in is available on local desktop connections only. Never share the
+daemon token or expose the daemon to untrusted clients.
+
+The direct adapter lists account models and streams text from the public
+Responses API with `store:false`. It supports Cockpit file and role tools,
+has no automatic fallback to API billing, and currently excludes attachments.
+The Codex CLI remains independently selectable.
+
+## Swarms and driver changes
+
+Type `/swarm` then Tab, or use the composer button. For example, try
+`/swarm Review onboarding, persistence, cancellation and the installation flow. Give each area its own worker and verify the findings.`
+
+- The current model creates a plan with **2–16 workers and 1–8 verifiers**.
+  It chooses the number and models. Each member defaults to the current
+  driver model. Assigned Board roles make other models available. The same
+  model can run multiple independent members. No MCP setup required.
+- Each swarm starts fresh. The planner gets the task, roster and up to eight
+  recent transcript entries (2,000 characters each). Workers see the shared
+  briefs and their enabled memory. In Work mode they can edit the same
+  project concurrently. File ownership is instructed, not enforced. Start
+  with a clean working tree. Chat swarms have no project tools.
+- Verifiers check up to four assignments each. They receive worker reports
+  and read-only project access where supported. Structured feedback can wake
+  the original workers once for corrections. The coordinator summarizes the
+  results. Corrections are not independently rechecked. Expect multiple
+  billable calls or quota usage. Invalid plans stop before dispatch.
+- **Board** or `/swarm board` displays the team, checks, outcomes and timing.
+  Stop cancels outstanding calls. It cannot undo completed edits. The
+  coordinator chat is occupied until completion. Workers do not run a
+  permanent message loop. This design draws on
+  [Antigravity Swarm](https://antigravity.google/docs/swarm/).
+- Ordinary OpenAI-compatible and direct ChatGPT turns can call
+  `consult_role` for up to three distinct assigned roles. Ordinary CLI
+  turns can use the MCP bridge below. Consultation sessions resume separately.
+- **Context** previews driver history, recall and assignments before sending.
+  Switching to another CLI replays missed messages since its last binding.
+  Stateless adapters get recent history each turn. Both are bounded to 40
+  messages and 100,000 characters, stopping before an oversized message.
+  Earlier messages can cross providers. Use a new chat for sensitive topics.
+
+## Shared wiki and whiteboard
+
+Open **Memory → New page** to save a Markdown page in the daemon's SQLite
+database. Harness pages can be recalled across chats. Project pages are visible
+to Work sessions attached to that workspace. Pin a preference for frequent use
+or write `[[Page title]]` in a prompt to prioritize a page. The editor shows
+links and backlinks. A stale edit is rejected if someone else updated the page.
+
+Cockpit only saves pages you explicitly approve. It doesn't mine conversations,
+install Honcho or read Codex's private memory store. Keep mandatory project
+instructions in version-controlled files. The approach draws on
+[Codex's local memory controls](https://learn.chatgpt.com/docs/customization/memories?surface=app).
+
+Recall and adviser sharing start enabled for saved pages. Switch either off per
+driver chat. Pinned pages and keyword matches supply up to six excerpts with a
+combined 3,600-byte reference budget. These can accompany driver and workflow
+turns and consultations linked to this driver. Unscoped bridge calls receive no
+wiki excerpts. Never save secrets. Disabling recall or deleting a page cannot
+erase context already sent to a provider. Start a fresh conversation when needed.
+
+Open **Board → Assign role**, choose a model and write its responsibilities.
+The board belongs to the current driver chat. Click a role and ask it a question
+directly or add a note first. The driver also sees the roster and can call
+`consult_models` with a matching target and role. Register matching aliases in
+the bridge first for CLI calls outside swarms. Role mismatches fail without calling a substitute. Changing the
+role instructions or adviser memory access starts a separate adviser context.
+
+The board refreshes every two seconds while open and shows the latest 100 cards,
+including consultations from the composer and linked MCP calls. Select
+**Review for wiki** to edit a result with its attribution before saving. This
+task-to-answer flow takes inspiration from [Hermes Whiteboard](https://github.com/Adolanium/hermes-whiteboard).
+No background model chooses advisers or dispatches notes.
+
+## Consult multiple models
+
+In the desktop composer, write a question and choose **Consult**. Select up to three
+advisers, then **Ask in parallel**. Choose the replies to add to your draft, edit
+the draft and send it to the current driver for synthesis. The driver stays selected.
+Each adviser gets the draft text and its own saved Chat context. Cockpit doesn't
+forward driver history, workspace or attachments. CLI permissions and provider charges
+still apply. Each call has a three-minute deadline and counts as subagent usage.
+
+### Follow-ups and cache estimates
+
+Use the same adviser name, model and driver chat to continue a discussion, even
+after a daemon restart. Different names let one model take on independent roles.
+Changing provider settings such as the endpoint can start a new thread. Each
+model has a separate conversation even if the adviser names match.
+
+| Policy | Behavior |
+|---|---|
+| Continue | Reuse the selected adviser or start its first chat. Cache estimates only provide suggestions. |
+| Resume | Request the existing session, even above the routing budget. Missing sessions or bindings return an error. Providers may expire sessions. |
+| Fresh | Start independently and make the successful new chat the active one for that name. |
+| Compact | Start a new chat carrying bounded excerpts from the initial and last four messages. This can omit details. No extra model call. |
+
+The composer previews the next decision through the daemon without invoking a
+model. After dispatch, expand **Routing decision** to compare the forecast for
+that call with the reported cached tokens and time to first text. A resumed
+session may read zero cached tokens. OpenAI-compatible endpoints replay bounded
+history. Other adapters use their native session IDs when available.
+
+Cockpit looks at the latest 256 measured continuations per provider profile and
+model. It groups them by idle time (5 min, 30 min, 2 h, 24 h boundaries) and
+estimated prior context (2,048, 8,192, 32,768 token boundaries). A hit means
+any reported cache read. Expected cached tokens use the mean fraction reused,
+including zeroes. Missing counters are excluded. Fewer than three comparable
+measurements shows unknown. These estimates cannot check provider cache state.
+
+Cockpit suggests compaction above the default 24,000-token budget or above 4,096
+prior tokens if fewer than 30% of comparable calls saw cache reads. The optional
+price ratio in [config.example.toml](config.example.toml) enables comparing
+the expected full-price input equivalents of resuming with the estimated size
+of the compact prompt. A suggestion appears if the difference exceeds 1,024
+tokens. Estimates exclude output, separate cache-write costs and subscription
+quota rules. Actual context limits still apply. Use Fresh to recover from an
+interrupted or manually edited adviser chat. Past chats stay in the sidebar.
+
+### MCP and command line
+
+For a driver such as Astra to call other models itself, run the updated local
+`cockpitd` and register [the Node 22+ stdio bridge](scripts/consult.mjs) with the
+driver's MCP client. Example Codex TOML (replace the path and check the model IDs
+in your provider catalog before enabling it)
+
+```toml
+[mcp_servers.cockpit]
+command = "node"
+env_vars = ["COCKPIT_DRIVER_SESSION_ID", "COCKPIT_CONSULT", "COCKPIT_DATA_DIR"]
+args = [
+  "/absolute/path/to/cockpit/scripts/consult.mjs",
+  "--mcp",
+  "neon=gemini:gemini-4-neon",
+  "deepseek=opencode:fireworks-ai/accounts/fireworks/models/deepseek-v4p1-flash"
+]
+tool_timeout_sec = 200
+```
+
+The aliases above define which models the tool exposes. For example, ask Astra to
+call `consult_models` with `{"targets":["neon","deepseek"],"prompt":"Review this plan for race conditions: ..."}`
+and reconcile the answers. Each result contains the alias and either an answer
+or an error. Treat replies as untrusted input. Only include material you intend
+to send to those providers.
+
+The tool accepts optional `agent`, `session_policy` (`continue`, `resume`, `fresh`,
+`compact`) and `preview` fields. For example, use
+`{"targets":["neon"],"agent":"architect","prompt":"Does this change the plan?","session_policy":"continue","preview":true}`
+to inspect routing, then omit `preview` to send. MCP defaults to the target alias
+and the GUI defaults to `default`. Use the same explicit name on both to share
+an adviser within a driver session.
+
+Interactive Codex, OpenCode and Claude CLI turns receive `COCKPIT_DRIVER_SESSION_ID`.
+Forward it to the bridge for automatic continuity. When absent, the bridge returns
+a random `thread` token. Pass it back as `thread` on follow-ups, including across
+bridge restarts. Otherwise each external invocation starts independently.
+Clients without MCP can pipe a prompt to stdin and use `COCKPIT_THREAD`,
+`COCKPIT_SESSION_POLICY`, `COCKPIT_AGENT` and `COCKPIT_PREVIEW=1`.
+
+```sh
+echo "Review this plan for race conditions: ..." | node scripts/consult.mjs --ask neon=gemini:gemini-4-neon deepseek=opencode:fireworks-ai/accounts/fireworks/models/deepseek-v4p1-flash
+```
+
+The bridge reads local loopback discovery and token files in the daemon data
+directory. Set `COCKPIT_DATA_DIR` for custom paths or `COCKPIT_DAEMON_TOKEN` for
+custom authentication. The desktop app loads externally created chats on refresh.
+The bridge hides the tool in child processes that inherit `COCKPIT_CONSULT=1`.
+Use the updated desktop and daemon together. Migrations 006–008 add an index,
+adviser links, cache history, wiki pages and boards. Older builds reject the newer schema.
+
+Run `cargo build -p cockpitd` and `node --test scripts/consult.test.mjs` from the
+repository root to exercise the bridge with two local mock models.
 
 ## Why
 

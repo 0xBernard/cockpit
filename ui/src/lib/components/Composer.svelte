@@ -1,9 +1,13 @@
 <script lang="ts">
+  import SwarmStatus from './SwarmStatus.svelte';
+  import ContextPreview from './ContextPreview.svelte';
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import type { AttachmentItem } from '$lib/types/cockpit';
   import { formatCacheRate, formatTokens } from '$lib/utils/format';
   import Icon from './Icon.svelte';
   import ModelSelector from './ModelSelector.svelte';
+  import Consult from './Consult.svelte';
+  import {transport, type BoardRole} from '$lib/transport/client';
   import WorkflowLauncher from './WorkflowLauncher.svelte';
 
   let {
@@ -93,17 +97,59 @@
     attachments = attachments.filter((a) => a.id !== id);
   }
 
+  let swarm = $derived(/^\s*\/swarm(?:\s|$)/.test(draft));
+  let roles = $state<BoardRole[]>([]);
+  let rosterStatus = $state<'loading' | 'ready' | 'failed'>('loading');
+  $effect(() => {
+    if (!swarm) return;
+    const id = cockpit.activeSession.id;
+    void cockpit.boardRevision;
+    let active = true;
+    roles = [];
+    rosterStatus = 'loading';
+    void transport.board(id).then(b => {
+      if (active) { roles = b.roles; rosterStatus = 'ready'; }
+    }).catch(() => { if (active) rosterStatus = 'failed'; });
+    return () => { active = false; };
+  });
+
   function submit() {
+    if (/^\/swarm\s+board$/.test(draft.trim())) {
+      cockpit.boardRequest = cockpit.activeSession.id;
+      draft = '';
+      return;
+    }
     if (isStreaming || blockingWorkflow || unsupportedAttachmentWarning) return;
     if (!draft.trim() && attachments.length === 0) return;
+    const { active_provider, active_model } = cockpit.activeSession;
+    if (!cockpit.getProvider(active_provider)?.enabled || !cockpit.getModel(active_provider, active_model)) {
+      cockpit.pushToast('Choose an available model before sending.', 'warning');
+      cockpit.modelPickerOpen = true;
+      return;
+    }
+    if (swarm && !draft.trim().slice(6).trim()) {
+      cockpit.pushToast('Describe the task after /swarm, or type /swarm board.', 'warning');
+      return;
+    }
     const text = draft;
+    const id = cockpit.activeSession.id;
     const attached = [...attachments];
     draft = '';
     attachments = [];
-    cockpit.sendUserMessage(text, attached);
+    void cockpit.sendUserMessage(text, attached).then(sent => {
+      if (!sent && !draft && !attachments.length && cockpit.activeSession.id === id) {
+        draft = text;
+        attachments = attached;
+      }
+    });
   }
 
   function handleKeydown(e: KeyboardEvent) {
+    if (e.key === 'Tab' && !e.shiftKey && /^\/s(?:w(?:a(?:r(?:m)?)?)?)?$/.test(draft)) {
+      e.preventDefault();
+      draft = '/swarm ';
+      return;
+    }
     if (mentionCandidates.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -166,6 +212,27 @@
       >
         <Icon name="alert" size={13} />
         <span>{unsupportedAttachmentWarning}</span>
+      </div>
+    {/if}
+
+    <SwarmStatus />
+    {#if swarm}
+      <div class="mb-2 rounded-xl border border-[var(--accent-blue)]/40 bg-[var(--accent-blue-soft)] px-3 py-2 text-xs">
+        <div class="flex items-center justify-between gap-2">
+          <strong>Swarm · {cockpit.activeModel.display_name} leads</strong>
+          <button class="text-[var(--accent-blue)]" onclick={() => cockpit.boardRequest = cockpit.activeSession.id}>Manage roles</button>
+        </div>
+        <p class="my-1 text-[var(--text-secondary)]">
+          The driver selects 2–16 independent workers and up to 8 verifiers. Each uses quota. Workers share briefs and enabled memory.
+          {cockpit.activeSession.mode === 'work' ? 'Workers can edit this project concurrently.' : 'Chat only. No project files.'}
+        </p>
+        <div class="flex flex-wrap gap-1">
+          <span class="rounded-md bg-[var(--bg-surface)] px-2 py-1">Default · {cockpit.activeModel.display_name}</span>
+          {#if rosterStatus !== 'ready'}<span>{rosterStatus === 'loading' ? 'Loading…' : 'Board unavailable'}</span>{/if}
+          {#each roles as r}
+            <span title={r.instructions} class="rounded-md bg-[var(--bg-surface)] px-2 py-1">{r.name} · {r.model}</span>
+          {/each}
+        </div>
       </div>
     {/if}
 
@@ -263,6 +330,15 @@
               <ModelSelector />
             {/if}
           </div>
+
+          {#key cockpit.activeSession.id}
+            <Consult bind:draft blocked={Boolean(blockingWorkflow) || isStreaming} />
+            {#if cockpit.isDesktop}<ContextPreview {draft} />{/if}
+            <button class="rounded-md px-2 py-1 text-xs hover:bg-[var(--bg-hover)]" style:color={swarm ? 'var(--accent-blue)' : undefined}
+              aria-pressed={swarm} disabled={isStreaming || Boolean(blockingWorkflow)}
+              title="Split this task across parallel workers with independent verification"
+              onclick={() => { draft = swarm ? draft.trimStart().slice(6).trimStart() : '/swarm ' + draft; textareaEl?.focus(); }}>/swarm</button>
+          {/key}
 
           <input
             bind:this={fileInputEl}

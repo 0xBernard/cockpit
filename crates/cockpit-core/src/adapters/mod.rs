@@ -1,5 +1,7 @@
 pub mod agy;
 pub mod agy_acp;
+#[cfg(windows)]
+pub mod chatgpt;
 pub mod claude;
 pub mod codex;
 pub mod openai_compat;
@@ -70,6 +72,8 @@ pub fn build_backend_for_config(
     cfg: &ProviderConfig,
 ) -> Option<Arc<dyn Backend>> {
     match cfg.transport.as_str() {
+        #[cfg(windows)]
+        "chatgpt_plan" if provider_id == "chatgpt" => Some(Arc::new(chatgpt::ChatGpt)),
         "agy_acp" => Some(Arc::new(agy_acp::AgyAcpAdapter::new(
             provider_id.to_string(),
             cfg.binary.clone().unwrap_or_else(|| PathBuf::from("agy")),

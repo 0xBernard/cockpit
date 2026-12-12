@@ -142,6 +142,7 @@ fn request() -> TurnRequest {
         user_text: "latest user message".into(),
         attachments: Vec::new(),
         mcp_binding: None,
+        team: None,
         tools: Vec::new(),
         reasoning_effort: None,
         env: std::collections::BTreeMap::new(),

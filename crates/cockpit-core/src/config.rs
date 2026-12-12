@@ -158,6 +158,8 @@ impl Default for DaemonConfig {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
+    pub consultation: BTreeMap<String, crate::store::consultations::Tuning>,
+    #[serde(default)]
     pub providers: BTreeMap<String, ProviderConfig>,
     #[serde(default)]
     pub skill_dirs: Vec<PathBuf>,
@@ -456,6 +458,23 @@ impl Config {
                 model_catalog: Vec::new(),
             },
         );
+        #[cfg(windows)]
+        providers.insert(
+            "chatgpt".into(),
+            ProviderConfig {
+                enabled: true,
+                transport: "chatgpt_plan".into(),
+                binary: None,
+                base_url: None,
+                api_key_env: None,
+                api_key_file: None,
+                auth_source: None,
+                default_effort: None,
+                permission_mode: None,
+                allowed_tools: Vec::new(),
+                model_catalog: Vec::new(),
+            },
+        );
         providers.insert(
             "claude".into(),
             ProviderConfig {
@@ -474,6 +493,7 @@ impl Config {
         );
         Self {
             providers,
+            consultation: BTreeMap::new(),
             skill_dirs: Vec::new(),
             daemon: DaemonConfig::default(),
             worktrees: WorktreesConfig::default(),
@@ -495,6 +515,7 @@ impl Config {
                 base.providers.insert(k, v);
             }
             base.skill_dirs = loaded.skill_dirs;
+            base.consultation = loaded.consultation;
             base.daemon = loaded.daemon;
             base.worktrees = loaded.worktrees;
             base.workspace_defaults = loaded.workspace_defaults;
@@ -623,8 +644,8 @@ WS_ONLY = "${WORKSPACE_ROOT}/sub"
             Some("/Users/test/data/shared-target")
         );
         assert_eq!(
-            resolved.get("SCCACHE_DIR").map(String::as_str),
-            Some("/Users/test/sccache")
+            resolved.get("SCCACHE_DIR").map(PathBuf::from),
+            Some(home.join("sccache"))
         );
         assert_eq!(
             resolved.get("SHARED_KEY").map(String::as_str),
