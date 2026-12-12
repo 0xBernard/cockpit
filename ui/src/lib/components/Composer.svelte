@@ -399,7 +399,8 @@
                   : 'border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'} disabled:opacity-45"
                 onclick={() => {
                   cockpit.modelPickerOpen = false;
-                  cockpit.workflowPickerOpen = !cockpit.workflowPickerOpen;
+                  if (cockpit.workflowPickerOpen) cockpit.workflowPickerOpen = false;
+                  else void cockpit.openWorkflowLauncher();
                 }}
                 title="Start Supervised Skill Chain"
               >

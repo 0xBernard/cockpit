@@ -77,7 +77,11 @@
         label: `Start Chain: ${wf.title}`,
         hint: `${wf.step_count}S · ${wf.gate_count}G`,
         icon: 'layers',
-        run: () => cockpit.openWorkflowLauncher(wf.id)
+        run: () => cockpit.openWorkflowLauncher({
+          id: wf.id,
+          scope: wf.scope ?? 'global',
+          workspaceId: wf.workspace_id ?? cockpit.activeWorkspace?.id ?? null
+        })
       });
     }
 

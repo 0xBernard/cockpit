@@ -1,4 +1,5 @@
 pub mod auth;
+mod editor_toml;
 pub mod lock;
 pub mod routes;
 pub mod webhooks;

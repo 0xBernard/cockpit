@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import FigurePlate from './FigurePlate.svelte';
   import Icon from './Icon.svelte';
@@ -13,20 +12,13 @@
   } = $props();
 
   let activeTab = $state<'workflows' | 'skills'>('workflows');
-  let selectedId = $state(cockpit.preselectedWorkflowId || '');
+  const workspaceId = cockpit.launchTarget?.workspaceId ?? cockpit.activeWorkspace?.id;
+  let selectedId = $state(cockpit.launchTarget?.id ?? cockpit.workflows[0]?.id);
+  let selectedScope = $state(cockpit.launchTarget?.scope ?? cockpit.workflows[0]?.scope ?? 'global');
+  let lockProvider = $state(false);
   let goalText = $state('');
   let skillSearch = $state('');
   let starting = $state(false);
-
-  onMount(() => {
-    void cockpit.refreshWorkflowsAndSkills();
-  });
-
-  $effect(() => {
-    if (cockpit.workflows.length > 0 && !cockpit.workflows.some((w) => w.id === selectedId)) {
-      selectedId = cockpit.workflows[0].id;
-    }
-  });
 
   $effect(() => {
     if (initialGoal.trim() && !goalText.trim()) {
@@ -35,7 +27,10 @@
   });
 
   let selectedWorkflow = $derived(
-    cockpit.workflows.find((w) => w.id === selectedId) ?? cockpit.workflows[0] ?? null
+    workspaceId && cockpit.activeWorkspace?.id === workspaceId
+      ? cockpit.workflows.find((w) => w.id === selectedId && (w.scope ?? 'global') === selectedScope &&
+          (selectedScope !== 'workspace' || w.workspace_id === workspaceId))
+      : null
   );
 
   let filteredSkills = $derived.by(() => {
@@ -51,10 +46,12 @@
 
   async function handleStart(e: SubmitEvent) {
     e.preventDefault();
-    if (starting || !selectedWorkflow || !goalText.trim()) return;
+    if (starting || !workspaceId || !selectedWorkflow || !goalText.trim()) return;
     starting = true;
     try {
-      const ok = await cockpit.startWorkflow(selectedWorkflow.id, goalText);
+      const ok = await cockpit.startWorkflow(selectedWorkflow.id, goalText, {
+        scope: selectedScope, workspaceId, lockProvider
+      });
       if (ok) {
         onStarted?.();
       }
@@ -143,9 +140,16 @@
         </div>
       {:else}
         <form onsubmit={handleStart} class="space-y-3">
+          <p class="text-xs text-[var(--text-secondary)]" role="status">
+            {#if selectedWorkflow}
+              <strong>{cockpit.activeWorkspace?.name}</strong> · {selectedWorkflow.title} ({selectedScope})
+            {:else}
+              Workflow unavailable for this project. Select a workflow to continue.
+            {/if}
+          </p>
           <div class="max-h-[190px] divide-y divide-[var(--line-muted)] overflow-y-auto rounded-[var(--radius-panel)] border border-[var(--border-strong)]">
             {#each cockpit.workflows as wf (wf.id)}
-              {@const active = wf.id === selectedId}
+              {@const active = wf === selectedWorkflow}
               <div
                 class="group flex items-stretch border-l-2 transition-colors duration-100 ease-out {active
                   ? 'border-l-[var(--active-rail)] bg-[var(--bg-active)]'
@@ -154,7 +158,10 @@
                 <button
                   type="button"
                   class="min-w-0 flex-1 px-3 py-2 text-left"
-                  onclick={() => (selectedId = wf.id)}
+                  onclick={() => {
+                    selectedId = wf.id;
+                    selectedScope = wf.scope ?? 'global';
+                  }}
                 >
                   <div class="flex items-center justify-between gap-2">
                     <span class="nasa-title truncate text-[13px] text-[var(--text-primary)]">{wf.title}</span>
@@ -204,6 +211,10 @@
             ></textarea>
           </div>
 
+          <label class="flex items-center gap-2 text-[12px] text-[var(--text-secondary)]">
+            <input type="checkbox" bind:checked={lockProvider} />
+            Use {cockpit.activeProvider.name} for all skills
+          </label>
           <div class="flex items-center justify-between gap-2 border-t border-[var(--line)] pt-2.5">
             <button
               type="button"
@@ -220,7 +231,7 @@
             </button>
             <button
               type="submit"
-              disabled={starting || !goalText.trim()}
+              disabled={starting || !selectedWorkflow || !goalText.trim()}
               class="mc-label flex shrink-0 items-center gap-1.5 rounded-[var(--radius-ctrl)] bg-[var(--btn-primary-bg)] px-3 py-1.5 text-[10px] text-[var(--btn-primary-text)] transition-colors duration-100 ease-out hover:bg-[var(--btn-primary-hover)] disabled:opacity-45"
             >
               <Icon name="zap" size={11} />

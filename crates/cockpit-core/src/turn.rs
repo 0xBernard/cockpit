@@ -6,8 +6,8 @@
 
 use crate::{
     store::{new_id, MessageRecord},
-    ApprovalPolicy, Attachment, Backend, CancelToken, CockpitDb, Mode, SandboxPolicy, SessionId, TurnEvent,
-    TurnRequest, UsageGranularity,
+    ApprovalPolicy, Attachment, Backend, CancelToken, CockpitDb, Mode, SandboxPolicy, SessionId,
+    TurnEvent, TurnRequest, UsageGranularity,
 };
 use serde::{Deserialize, Serialize};
 use std::{

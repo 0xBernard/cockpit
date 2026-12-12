@@ -28,7 +28,7 @@
     });
 
     const onKeydown = (e: KeyboardEvent) => {
-      if (cockpit.setupOpen) return;
+      if (cockpit.setupOpen || document.querySelector('dialog[open]')) return;
       const mod = e.ctrlKey || e.metaKey;
 
       if (mod && e.key.toLowerCase() === 'k') {

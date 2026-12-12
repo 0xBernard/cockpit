@@ -3782,6 +3782,21 @@ prompt = "Inspect workspace A"
     assert_eq!(started.run.workflow_title, "Workspace A Local");
     wait_for_run_status(&db, &sink, &started.run.id, "completed").await;
 
+    // A session for A must not silently substitute its project for the requested B.
+    let mismatch = runner
+        .start_run_idempotent(StartWorkflowRequest {
+            session_id: started.run.session_id.clone(),
+            workspace_id: Some(ws_b.id.clone()),
+            workflow_id: "global-only".into(),
+            expected_scope: Some("global".into()),
+            provider_id: "codex".into(),
+            model_id: "gpt-5.3-codex".into(),
+            user_goal: "Wrong project".into(),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(matches!(mismatch, WorkflowError::InvalidState(_)));
+
     let _ = std::fs::remove_dir_all(&root);
 }
 

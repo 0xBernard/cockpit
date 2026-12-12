@@ -1754,6 +1754,11 @@ fn validate_workspace_write_fix_step(
     fix_step: &str,
     step_positions: &HashMap<&str, (usize, &WorkflowStepDef)>,
 ) -> Result<(), String> {
+    if fix_step.trim().is_empty() {
+        return Err(format!(
+            "{kind_label} '{id}' needs a fix target. Add an earlier skill with write access, then select it as the fix target."
+        ));
+    }
     let Some(&(target_idx, target_step)) = step_positions.get(fix_step) else {
         return Err(format!(
             "{kind_label} '{id}' references unknown fix_step '{fix_step}'"

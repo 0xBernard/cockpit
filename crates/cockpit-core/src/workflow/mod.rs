@@ -31,9 +31,9 @@ pub use schema::{
     default_workflows_dir, find_standalone_trigger_file, find_workflow_file, load_triggers,
     load_workflows, load_workspace_workflows, validate_workflow_id, workspace_workflows_dir,
     write_toml_atomic, CountFilter, FailureHookDef, GateForm, GateSkipCondition, ModelTier,
-    OutputSchema,
-    OutputSpec, ResolvedTriggerDef, StandaloneTriggerDef, TriggerDef, WorkflowDefinition,
-    WorkflowStepDef, WorkflowStepSummary, WorkflowSummary, WorkflowValidationIssue,
+    OutputSchema, OutputSpec, ResolvedTriggerDef, StandaloneTriggerDef, TriggerDef,
+    WorkflowDefinition, WorkflowStepDef, WorkflowStepSummary, WorkflowSummary,
+    WorkflowValidationIssue,
 };
 pub use skills::{discover_skills, SkillSummary};
 pub use triggers::{
@@ -107,6 +107,8 @@ pub struct StartWorkflowRequest {
     /// Required when `session_id` is empty (autonomous/headless run auto-creates a Work session).
     pub workspace_id: Option<String>,
     pub workflow_id: String,
+    /// If set by the editor, fail when a local override appears or disappears before launch.
+    pub expected_scope: Option<String>,
     pub provider_id: String,
     pub model_id: String,
     /// When true, every skill step in the workflow is locked to `provider_id` and resolves

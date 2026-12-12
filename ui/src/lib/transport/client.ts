@@ -870,6 +870,8 @@ export class CockpitTransport {
   async saveWorkflow(
     workflowId: string,
     payload: {
+      create_only?: boolean;
+      source_toml?: string;
       scope: 'global' | 'workspace' | string;
       workspace_id?: string | null;
       definition?: WorkflowDefinition;
@@ -898,6 +900,7 @@ export class CockpitTransport {
   }
 
   async validateWorkflow(payload: {
+    source_toml?: string;
     definition?: WorkflowDefinition;
     raw_toml?: string;
     base_provider?: string | null;
@@ -924,6 +927,8 @@ export class CockpitTransport {
   async saveTrigger(
     triggerId: string,
     payload: {
+      create_only?: boolean;
+      source_toml?: string;
       title?: string | null;
       workflow_id?: string | null;
       trigger?: TriggerDef;
@@ -967,6 +972,9 @@ export class CockpitTransport {
 
   async startWorkflowRun(params: {
     sessionId: string;
+    workspaceId: string;
+    expectedScope?: string;
+    lockProvider?: boolean;
     workflowId: string;
     providerId: string;
     modelId: string;
@@ -977,6 +985,9 @@ export class CockpitTransport {
   }): Promise<WorkflowRun> {
     return await this.requestJson<WorkflowRun>('POST', '/api/runs', {
       session_id: params.sessionId,
+      workspace_id: params.workspaceId,
+      expected_scope: params.expectedScope,
+      lock_provider: params.lockProvider ?? false,
       workflow_id: params.workflowId,
       provider_id: params.providerId,
       model_id: params.modelId,

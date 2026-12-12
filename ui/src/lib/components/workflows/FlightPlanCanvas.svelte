@@ -258,7 +258,7 @@
                 <div class="h-full w-px bg-[var(--border-strong)]"></div>
                 <button
                   type="button"
-                  class="mc-mono ml-3 flex items-center gap-1 rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-canvas)] px-1.5 py-0 text-[9.5px] uppercase tracking-[0.06em] text-[var(--text-muted)] opacity-0 transition-opacity duration-100 hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] group-hover/wire:opacity-100 focus-visible:opacity-100 {insertMenuIdx === idx ? '!opacity-100 border-[var(--border-focus)] text-[var(--text-primary)]' : ''}"
+                  class="mc-mono ml-3 flex items-center gap-1 rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-canvas)] px-2 py-1 text-[10px] uppercase tracking-[0.06em] text-[var(--text-secondary)] opacity-60 transition-opacity duration-100 hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] group-hover/wire:opacity-100 focus-visible:opacity-100 {insertMenuIdx === idx ? '!opacity-100 border-[var(--border-focus)] text-[var(--text-primary)]' : ''}"
                   onclick={() => (insertMenuIdx = insertMenuIdx === idx ? null : idx)}
                 >
                   <Icon name="plus" size={10} />
@@ -330,7 +330,7 @@
                     : 'border-[var(--border-strong)] bg-[var(--bg-surface)] hover:border-[var(--border-interactive)]'} {dragOverIdx === idx ? 'ring-1 ring-[var(--border-focus)]' : ''} {draggingIdx === idx ? 'opacity-50' : ''}"
             >
               <!-- Top row: number, kind, title, id, actions -->
-              <div class="flex items-start justify-between gap-2">
+              <div class="flex flex-wrap items-start justify-between gap-2">
                 <div class="flex min-w-0 flex-wrap items-center gap-2">
                   <span class="mc-mono text-[11px] font-semibold text-[var(--text-muted)]">
                     {stepPad(idx)}
@@ -373,7 +373,7 @@
                     <button
                       type="button"
                       disabled={idx === 0}
-                      class="rounded-[var(--radius-ctrl)] p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-25"
+                      class="rounded-[var(--radius-ctrl)] min-h-6 min-w-6 p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-25"
                       title="Move up (Alt+Up)"
                       aria-label="Move step up"
                       onclick={(e) => {
@@ -386,7 +386,7 @@
                     <button
                       type="button"
                       disabled={idx === definition.steps.length - 1}
-                      class="rounded-[var(--radius-ctrl)] p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-25"
+                      class="rounded-[var(--radius-ctrl)] min-h-6 min-w-6 p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-25"
                       title="Move down (Alt+Down)"
                       aria-label="Move step down"
                       onclick={(e) => {
@@ -398,7 +398,7 @@
                     </button>
                     <button
                       type="button"
-                      class="rounded-[var(--radius-ctrl)] p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      class="rounded-[var(--radius-ctrl)] min-h-6 min-w-6 p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                       title="Duplicate step"
                       aria-label="Duplicate step"
                       onclick={(e) => {
@@ -410,7 +410,7 @@
                     </button>
                     <button
                       type="button"
-                      class="rounded-[var(--radius-ctrl)] p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent-red)]"
+                      class="rounded-[var(--radius-ctrl)] min-h-6 min-w-6 p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent-red)]"
                       title="Delete step"
                       aria-label="Delete step"
                       onclick={(e) => {

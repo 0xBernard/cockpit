@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy, onMount, tick, untrack } from 'svelte';
   import Icon from '$lib/components/Icon.svelte';
   import TitleBlockRail from '$lib/components/TitleBlockRail.svelte';
   import WormWordmark from '$lib/components/WormWordmark.svelte';
@@ -29,8 +29,23 @@
   let railTab = $state<RailTab>('workflows');
   let editorMode = $state<EditorMode>('schematic');
   let filterWorkspaceId = $state<string>(
-    cockpit.activeWorkspace?.id ?? cockpit.workspaces[0]?.id ?? ''
+    cockpit.editingWorkflowTarget?.workspaceId ?? cockpit.activeWorkspace?.id ?? cockpit.workspaces[0]?.id ?? ''
   );
+
+  // Reclaim the navigation column for Split on laptop displays. Restore the
+  // user's sidebar preference when leaving Split, resizing or closing the editor.
+  $effect(() => {
+    if (editorMode !== 'split' || railTab !== 'workflows') return;
+    const compact = window.matchMedia('(max-width: 1540px)');
+    const previous = untrack(() => cockpit.sidebarCollapsed);
+    const resize = () => { cockpit.sidebarCollapsed = compact.matches || previous; };
+    resize();
+    compact.addEventListener('change', resize);
+    return () => {
+      compact.removeEventListener('change', resize);
+      cockpit.sidebarCollapsed = previous;
+    };
+  });
 
   // Active workflow editor state
   let definition = $state<WorkflowDefinition | null>(null);
@@ -39,11 +54,13 @@
   let activeScope = $state<'global' | 'workspace'>('global');
   let activeWorkspaceId = $state<string | null>(null);
   let activeSourcePath = $state<string | null>(null);
+  let savedWorkflowId = $state<string | null>(null);
   let isNewWorkflow = $state(false);
   let selectedStepIdx = $state<number | null>(null);
   let issues = $state<WorkflowValidationIssue[]>([]);
   let dirty = $state(false);
   let loadingWorkflow = $state(false);
+  let changingProject = $state(false);
   let savingWorkflow = $state(false);
   let validating = $state(false);
   let showFaultsPopover = $state(false);
@@ -60,6 +77,15 @@
   let activeTriggerDetail = $state<TriggerDetail | null>(null);
   let isNewTrigger = $state(false);
 
+  let triggerDirty = $state(false);
+  let triggerSaving = $state(false);
+  let loadingTrigger = $state(false);
+  let launching = $state(false);
+  let pendingDiscard: (() => void) | null = null;
+  let discardDialog: HTMLDialogElement;
+  let discardLabel = $state('');
+  let loadSeq = 0;
+  let triggerSeq = 0;
   let validateTimer: ReturnType<typeof setTimeout> | null = null;
   let validateSeq = 0;
 
@@ -81,6 +107,42 @@
       : null
   );
 
+  // Keep workflow edits while inspecting triggers. Ask before replacing either draft.
+  function confirmDiscard(label: string, proceed: () => void) {
+    if (discardDialog.open) return;
+    discardLabel = label;
+    pendingDiscard = proceed;
+    discardDialog.showModal();
+  }
+
+  $effect(() => {
+    if (savingWorkflow || triggerSaving) {
+      cockpit.workflowExitGuard = () => cockpit.pushToast('Wait for Save to finish.', 'info');
+    } else if (dirty || triggerDirty) {
+      const label = dirty && triggerDirty ? 'workflow and trigger' : dirty ? 'workflow' : 'trigger';
+      cockpit.workflowExitGuard = (proceed) => confirmDiscard(label, proceed);
+    } else {
+      cockpit.workflowExitGuard = null;
+    }
+    return () => { cockpit.workflowExitGuard = null; };
+  });
+
+  function showWorkflows() {
+    if (triggerDirty) {
+      confirmDiscard('trigger', () => {
+        triggerDirty = false;
+        if (isNewTrigger) {
+          isNewTrigger = false;
+          activeTriggerDetail = null;
+          selectedTriggerId = null;
+        }
+        railTab = 'workflows';
+      });
+    } else {
+      railTab = 'workflows';
+    }
+  }
+
   function wfKey(wf: WorkflowSummary): string {
     return `${wf.scope ?? 'global'}:${wf.workspace_id ?? ''}:${wf.id}`;
   }
@@ -88,27 +150,63 @@
   function isWfSelected(wf: WorkflowSummary): boolean {
     if (!definition || isNewWorkflow) return false;
     return (
-      definition.id === wf.id &&
+      savedWorkflowId === wf.id &&
       activeScope === (wf.scope === 'workspace' ? 'workspace' : 'global') &&
       (activeWorkspaceId ?? null) === (wf.workspace_id ?? null)
     );
   }
 
   async function refreshInventory() {
-    await cockpit.refreshWorkflowsAndSkills(filterWorkspaceId || null);
+    return cockpit.refreshWorkflowsAndSkills(filterWorkspaceId || null);
+  }
+
+  async function changeProject(next: string, discard = false) {
+    if (filterWorkspaceId === next) return;
+    const closingLocalPlan = definition && activeScope === 'workspace' && activeWorkspaceId !== next;
+    if (closingLocalPlan && dirty && !discard) {
+      confirmDiscard('workflow', () => void changeProject(next, true));
+      return;
+    }
+    changingProject = true;
+    try {
+      if (!(await cockpit.refreshWorkflowsAndSkills(next || null))) return;
+      filterWorkspaceId = next;
+      if (closingLocalPlan) {
+        cancelValidation();
+        savedWorkflowId = null;
+        activeSourcePath = null;
+        activeWorkspaceId = null;
+        definition = null;
+        rawToml = '';
+        issues = [];
+        dirty = false;
+        isNewWorkflow = false;
+        tomlEditedDirectly = false;
+      }
+    } finally {
+      changingProject = false;
+    }
   }
 
   async function loadWorkflow(
     id: string,
     scope: 'global' | 'workspace' = 'global',
-    workspaceId: string | null = null
+    workspaceId: string | null = null,
+    discard = false,
+    showSettings = false
   ) {
+    if (dirty && !discard) {
+      confirmDiscard('workflow', () => void loadWorkflow(id, scope, workspaceId, true, showSettings));
+      return;
+    }
+    const seq = ++loadSeq;
     railTab = 'workflows';
     creatingWorkflow = false;
     confirmDeleteKey = null;
     showFaultsPopover = false;
 
     if (!cockpit.isDesktop) {
+      savedWorkflowId = id;
       const tpl = WORKFLOW_TEMPLATES[0].build(id);
       definition = tpl;
       rawToml = '';
@@ -126,24 +224,38 @@
     loadingWorkflow = true;
     try {
       const detail = await transport.getWorkflow(id, { scope, workspaceId });
+      if (seq !== loadSeq) return;
+      cancelValidation();
+      savedWorkflowId = detail.id;
       definition = detail.definition;
       rawToml = detail.raw_toml;
       activeScope = detail.scope === 'workspace' ? 'workspace' : 'global';
       activeWorkspaceId = detail.workspace_id ?? null;
       activeSourcePath = detail.source;
       isNewWorkflow = false;
-      selectedStepIdx = detail.definition.steps.length > 0 ? 0 : null;
+      selectedStepIdx = !showSettings && detail.definition.steps.length > 0 ? 0 : null;
       issues = detail.issues;
       dirty = false;
       tomlEditedDirectly = false;
     } catch (error: unknown) {
       cockpit.pushToast(String(error), 'error');
     } finally {
-      loadingWorkflow = false;
+      if (seq === loadSeq) loadingWorkflow = false;
     }
   }
 
-  function startNewWorkflow(templateKey: string, requestedId: string, scope: 'global' | 'workspace') {
+  function startNewWorkflow(templateKey: string, requestedId: string, scope: 'global' | 'workspace', discard = false) {
+    if (dirty && !discard) {
+      confirmDiscard('workflow', () => startNewWorkflow(templateKey, requestedId, scope, true));
+      return;
+    }
+    if (scope === 'workspace' && !filterWorkspaceId) {
+      cockpit.pushToast('Select a project before creating a workspace workflow.', 'warning');
+      return;
+    }
+    ++loadSeq;
+    loadingWorkflow = false;
+    savedWorkflowId = null;
     const tpl = WORKFLOW_TEMPLATES.find((t) => t.key === templateKey) ?? WORKFLOW_TEMPLATES[0];
     const baseId = slugifyWorkflowId(requestedId) || tpl.key;
     let candidate = baseId;
@@ -153,10 +265,7 @@
       n += 1;
     }
 
-    const wsId =
-      scope === 'workspace'
-        ? (filterWorkspaceId || cockpit.workspaces[0]?.id || null)
-        : null;
+    const wsId = scope === 'workspace' ? filterWorkspaceId || null : null;
     const def = tpl.build(candidate);
     railTab = 'workflows';
     creatingWorkflow = false;
@@ -173,13 +282,21 @@
     scheduleValidation('definition');
   }
 
-  async function duplicateWorkflow(wf: WorkflowSummary) {
+  async function duplicateWorkflow(wf: WorkflowSummary, discard = false) {
     if (!cockpit.isDesktop) return;
+    if (dirty && !discard) {
+      confirmDiscard('workflow', () => void duplicateWorkflow(wf, true));
+      return;
+    }
+    const seq = ++loadSeq;
+    loadingWorkflow = true;
     try {
       const detail = await transport.getWorkflow(wf.id, {
         scope: wf.scope === 'workspace' ? 'workspace' : 'global',
         workspaceId: wf.workspace_id ?? null
       });
+      if (seq !== loadSeq) return;
+      savedWorkflowId = null;
       let copyId = `${wf.id}-copy`;
       let n = 2;
       while (cockpit.workflows.some((w) => w.id === copyId)) {
@@ -190,7 +307,7 @@
       cloned.id = copyId;
       cloned.title = `${cloned.title} (Copy)`;
       definition = cloned;
-      rawToml = '';
+      rawToml = detail.raw_toml;
       activeScope = detail.scope === 'workspace' ? 'workspace' : 'global';
       activeWorkspaceId = detail.workspace_id ?? null;
       activeSourcePath = null;
@@ -202,20 +319,30 @@
       cockpit.pushToast(`Duplicated "${wf.id}" as unsaved draft "${copyId}".`, 'info');
     } catch (error: unknown) {
       cockpit.pushToast(String(error), 'error');
+    } finally {
+      if (seq === loadSeq) loadingWorkflow = false;
     }
   }
 
-  async function deleteWorkflow(wf: WorkflowSummary) {
+  async function deleteWorkflow(wf: WorkflowSummary, discard = false) {
     if (!cockpit.isDesktop) return;
+    if (isWfSelected(wf) && dirty && !discard) {
+      confirmDiscard('workflow', () => void deleteWorkflow(wf, true));
+      return;
+    }
+    savingWorkflow = true;
     const scope = wf.scope === 'workspace' ? 'workspace' : 'global';
     try {
       await transport.deleteWorkflow(wf.id, { scope, workspaceId: wf.workspace_id ?? null });
       cockpit.pushToast(`Deleted workflow "${wf.id}".`, 'info');
       confirmDeleteKey = null;
       const wasSelected = isWfSelected(wf);
-      await refreshInventory();
+      const refreshed = await refreshInventory();
       if (wasSelected) {
-        const next = cockpit.workflows[0];
+        cancelValidation();
+        savedWorkflowId = null;
+        dirty = false;
+        const next = refreshed && cockpit.workflows[0];
         if (next) {
           await loadWorkflow(
             next.id,
@@ -231,50 +358,69 @@
       }
     } catch (error: unknown) {
       cockpit.pushToast(String(error), 'error');
+    } finally {
+      savingWorkflow = false;
     }
   }
 
-  function scheduleValidation(source: 'definition' | 'raw_toml') {
-    if (!cockpit.isDesktop) return;
+  // Invalidate on edit, not after the debounce. An older response must never replace
+  // a newer keystroke or the definition of a different workflow.
+  function cancelValidation() {
+    ++validateSeq;
     if (validateTimer) clearTimeout(validateTimer);
-    validateTimer = setTimeout(() => {
-      void runValidation(source);
-    }, 240);
+    validateTimer = null;
+    validating = false;
   }
 
-  async function runValidation(source: 'definition' | 'raw_toml'): Promise<boolean> {
+  function scheduleValidation(source: 'definition' | 'raw_toml') {
+    cancelValidation();
+    if (!cockpit.isDesktop) return;
+    validating = true;
+    validateTimer = setTimeout(() => void runValidation(source), 240);
+  }
+
+  async function runValidation(source: 'definition' | 'raw_toml', format = false): Promise<boolean> {
+    cancelValidation();
     if (!cockpit.isDesktop) return true;
-    const seq = ++validateSeq;
+    if (!definition) return false;
+    const seq = validateSeq;
     validating = true;
     try {
-      const payload =
-        source === 'raw_toml'
-          ? { raw_toml: rawToml, base_provider: cockpit.activeProvider?.id ?? null }
-          : definition
-            ? { definition, base_provider: cockpit.activeProvider?.id ?? null }
-            : null;
-      if (!payload) return false;
-      const res = await transport.validateWorkflow(payload);
-      if (seq !== validateSeq) return res.valid;
+      const res = await transport.validateWorkflow({
+        ...(source === 'raw_toml' ? { raw_toml: rawToml } : { definition, source_toml: rawToml }),
+        base_provider: cockpit.activeProvider?.id ?? null
+      });
+      if (seq !== validateSeq) return false;
       issues = res.issues;
-      if (source === 'definition' && res.formatted_toml) {
-        rawToml = res.formatted_toml;
-      } else if (source === 'raw_toml' && res.definition) {
+      if (source === 'raw_toml' && res.definition) {
         definition = res.definition;
-        if (selectedStepIdx !== null && selectedStepIdx >= res.definition.steps.length) {
-          selectedStepIdx = res.definition.steps.length > 0 ? res.definition.steps.length - 1 : null;
+        if (selectedStepIdx !== null && selectedStepIdx >= definition.steps.length) {
+          selectedStepIdx = definition.steps.length ? definition.steps.length - 1 : null;
+        }
+        if (savedWorkflowId && definition.id.trim() !== savedWorkflowId) {
+          issues = [...issues, { field: 'id', severity: 'error',
+            message: 'The ID of a saved workflow cannot change. Duplicate it to use a new ID.' }];
+          return false;
         }
       }
+      if ((source === 'definition' || format) && res.formatted_toml) {
+        if (format && rawToml !== res.formatted_toml) dirty = true;
+        rawToml = res.formatted_toml;
+      }
       return res.valid;
-    } catch {
+    } catch (error) {
+      if (seq === validateSeq) issues = [{ severity: 'error', field: source, message: String(error) }];
       return false;
     } finally {
       if (seq === validateSeq) validating = false;
     }
   }
 
+  let visualLocked = $derived(tomlEditedDirectly &&
+    (validating || errorIssues.some((issue) => issue.field === 'raw_toml' || issue.field === 'id')));
+
   function mutateDefinition(mutator: (def: WorkflowDefinition) => void) {
-    if (!definition) return;
+    if (!definition || visualLocked || savingWorkflow) return;
     const next = structuredClone($state.snapshot(definition));
     mutator(next);
     definition = next;
@@ -371,14 +517,14 @@
 
   async function switchEditorMode(nextMode: EditorMode) {
     if (nextMode === editorMode) return;
-    if (editorMode === 'toml' && tomlEditedDirectly) {
-      const ok = await runValidation('raw_toml');
-      if (!ok && nextMode === 'schematic') {
-        cockpit.pushToast('Fix TOML syntax errors before switching to Schematic view.', 'warning');
+    if (tomlEditedDirectly && nextMode === 'schematic') {
+      if (!(await runValidation('raw_toml'))) {
+        cockpit.pushToast('Resolve TOML errors before switching to Schematic.', 'warning');
         return;
       }
-    } else if (nextMode !== 'schematic' && definition && !rawToml) {
+    } else if (!tomlEditedDirectly && nextMode !== 'schematic' && definition && (!rawToml || validating)) {
       await runValidation('definition');
+      if (validating || !rawToml) return;
     }
     editorMode = nextMode;
   }
@@ -389,28 +535,28 @@
       cockpit.pushToast('Launch Cockpit desktop app to save workflows to disk.', 'warning');
       return false;
     }
-    const cleanId = definition.id.trim();
-    if (!cleanId) {
-      cockpit.pushToast('Workflow ID is required before saving.', 'warning');
-      selectedStepIdx = null;
-      return false;
-    }
+    if (loadingWorkflow || changingProject) return false;
     savingWorkflow = true;
     try {
-      const payload =
-        tomlEditedDirectly && editorMode === 'toml'
-          ? {
-              scope: activeScope,
-              workspace_id: activeScope === 'workspace' ? activeWorkspaceId : null,
-              raw_toml: rawToml
-            }
-          : {
-              scope: activeScope,
-              workspace_id: activeScope === 'workspace' ? activeWorkspaceId : null,
-              definition
-            };
-
-      const saved = await transport.saveWorkflow(cleanId, payload);
+      // The source remains authoritative in Split and after changing views.
+      if (tomlEditedDirectly && !(await runValidation('raw_toml'))) {
+        showFaultsPopover = true;
+        return false;
+      }
+      cancelValidation();
+      const cleanId = savedWorkflowId ?? definition.id.trim();
+      if (!cleanId || definition.id.trim() !== cleanId) {
+        cockpit.pushToast('Choose a unique ID for a new workflow. Saved IDs cannot change.', 'warning');
+        selectedStepIdx = null;
+        return false;
+      }
+      const saved = await transport.saveWorkflow(cleanId, {
+        scope: activeScope,
+        workspace_id: activeScope === 'workspace' ? activeWorkspaceId : null,
+        create_only: isNewWorkflow,
+        ...(tomlEditedDirectly || (!dirty && rawToml) ? { raw_toml: rawToml } : { definition, source_toml: rawToml })
+      });
+      savedWorkflowId = saved.id;
       definition = saved.definition;
       rawToml = saved.raw_toml;
       activeScope = saved.scope === 'workspace' ? 'workspace' : 'global';
@@ -420,12 +566,13 @@
       issues = saved.issues;
       dirty = false;
       tomlEditedDirectly = false;
+      if (activeWorkspaceId) filterWorkspaceId = activeWorkspaceId;
       await refreshInventory();
       cockpit.pushToast(`Saved workflow "${saved.id}".`, 'success');
       return true;
     } catch (error: unknown) {
       cockpit.pushToast(String(error), 'error');
-      await runValidation(tomlEditedDirectly && editorMode === 'toml' ? 'raw_toml' : 'definition');
+      await runValidation(tomlEditedDirectly ? 'raw_toml' : 'definition');
       return false;
     } finally {
       savingWorkflow = false;
@@ -433,12 +580,21 @@
   }
 
   async function handleRunNow() {
-    if (!definition) return;
-    if (dirty || isNewWorkflow) {
-      const saved = await saveCurrentWorkflow();
-      if (!saved) return;
+    if (!definition || launching || loadingWorkflow || changingProject) return;
+    const workspaceId = activeScope === 'workspace' ? activeWorkspaceId : filterWorkspaceId;
+    if (!workspaceId) {
+      cockpit.pushToast('Choose a project in the workflow filter before running.', 'warning');
+      return;
     }
-    cockpit.openWorkflowLauncher(definition.id);
+    launching = true;
+    try {
+      if ((dirty || isNewWorkflow) && !(await saveCurrentWorkflow())) return;
+      // Let Svelte release the editor exit guard after a successful save.
+      await tick();
+      await cockpit.openWorkflowLauncher({ id: definition.id, scope: activeScope, workspaceId });
+    } finally {
+      launching = false;
+    }
   }
 
   function jumpToIssue(issue: WorkflowValidationIssue) {
@@ -453,27 +609,44 @@
   }
 
   // Trigger rail helpers
-  async function loadTrigger(triggerId: string) {
+  async function loadTrigger(triggerId: string, discard = false) {
+    if (triggerDirty && !discard) {
+      confirmDiscard('trigger', () => void loadTrigger(triggerId, true));
+      return;
+    }
     railTab = 'triggers';
-    selectedTriggerId = triggerId;
-    isNewTrigger = false;
     if (!cockpit.isDesktop) return;
+    const seq = ++triggerSeq;
+    loadingTrigger = true;
     try {
-      activeTriggerDetail = await transport.getTrigger(triggerId);
+      const detail = await transport.getTrigger(triggerId);
+      if (seq !== triggerSeq) return;
+      selectedTriggerId = triggerId;
+      isNewTrigger = false;
+      triggerDirty = false;
+      activeTriggerDetail = detail;
     } catch (error: unknown) {
       cockpit.pushToast(String(error), 'error');
+    } finally {
+      if (seq === triggerSeq) loadingTrigger = false;
     }
   }
 
-  function startNewTrigger() {
+  function startNewTrigger(discard = false) {
+    if (triggerDirty && !discard) {
+      confirmDiscard('trigger', () => startNewTrigger(true));
+      return;
+    }
+    ++triggerSeq;
+    loadingTrigger = false;
+    triggerDirty = true;
     railTab = 'triggers';
     const wsPath =
-      cockpit.workspaces.find((w) => w.id === filterWorkspaceId)?.root_path ??
-      cockpit.workspaces[0]?.root_path ??
-      '';
+      cockpit.workspaces.find((w) => w.id === filterWorkspaceId)?.root_path ?? '';
     const prov = cockpit.activeProvider?.id ?? cockpit.providers[0]?.id ?? 'claude';
     const mod = cockpit.activeModel?.model_id ?? cockpit.providers[0]?.models[0]?.model_id ?? '';
-    const firstWf = cockpit.workflows[0]?.id;
+    const firstWf = definition && !isNewWorkflow && cockpit.workflows.some(isWfSelected)
+      ? savedWorkflowId : null;
 
     let id = 'new-trigger';
     let n = 2;
@@ -502,10 +675,10 @@
 
   onMount(() => {
     void (async () => {
-      await refreshInventory();
       const target = cockpit.editingWorkflowTarget;
+      cockpit.editingWorkflowTarget = null;
+      if (!(await refreshInventory()) || loadSeq || railTab !== 'workflows') return;
       if (target) {
-        cockpit.editingWorkflowTarget = null;
         await loadWorkflow(target.id, target.scope, target.workspaceId ?? null);
       } else if (cockpit.workflows.length > 0) {
         const first = cockpit.workflows[0];
@@ -518,6 +691,7 @@
     })();
 
     const onKeydown = (e: KeyboardEvent) => {
+      if (discardDialog.open || changingProject || launching) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         if (railTab === 'workflows' && definition) {
           e.preventDefault();
@@ -525,16 +699,45 @@
         }
       }
     };
+    const beforeUnload = (event: BeforeUnloadEvent) => {
+      if (!dirty && !triggerDirty) return;
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener('beforeunload', beforeUnload);
     window.addEventListener('keydown', onKeydown);
-    return () => window.removeEventListener('keydown', onKeydown);
+    return () => {
+      window.removeEventListener('beforeunload', beforeUnload);
+      window.removeEventListener('keydown', onKeydown);
+    };
   });
 
   onDestroy(() => {
-    if (validateTimer) clearTimeout(validateTimer);
+    ++loadSeq;
+    ++triggerSeq;
+    cancelValidation();
   });
 </script>
 
-<div class="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
+<dialog
+  bind:this={discardDialog}
+  aria-labelledby="discard-heading"
+  class="m-auto max-w-sm rounded-[var(--radius-dialog)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-5 text-[var(--text-primary)] backdrop:bg-black/60"
+  onclose={() => { pendingDiscard = null; }}
+>
+  <h2 id="discard-heading" class="nasa-title text-base">Discard unsaved {discardLabel} changes?</h2>
+  <p class="mt-2 text-sm text-[var(--text-secondary)]">Your edits will be lost if you continue.</p>
+  <div class="mt-5 flex justify-end gap-3 text-sm">
+    <button class="border border-[var(--border-interactive)] px-3 py-1.5" onclick={() => discardDialog.close()}>Keep editing</button>
+    <button class="bg-[var(--btn-danger-bg)] px-3 py-1.5 text-[var(--btn-danger-text)]" onclick={() => {
+      const proceed = pendingDiscard;
+      discardDialog.close();
+      proceed?.();
+    }}>Discard changes</button>
+  </div>
+</dialog>
+
+<div inert={savingWorkflow || triggerSaving || launching || changingProject} class="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
   <!-- 44px Mission Control Annunciator Strip -->
   <header class="flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-strong)] bg-[var(--bg-surface)]">
     <div class="flex h-full min-w-0 items-center">
@@ -565,7 +768,7 @@
             Workflows
           {/if}
         </h1>
-        {#if railTab === 'workflows' && dirty}
+        {#if railTab === 'workflows' ? dirty : triggerDirty}
           <span class="mc-mono shrink-0 rounded-[var(--radius-ctrl)] border border-[var(--accent-amber-border)] bg-[var(--accent-amber-soft)] px-1.5 py-0 text-[9.5px] font-semibold uppercase text-[var(--accent-amber-badge)]">
             UNSAVED
           </span>
@@ -669,7 +872,7 @@
         <!-- Run button -->
         <button
           type="button"
-          disabled={errorIssues.length > 0 || savingWorkflow}
+          disabled={(!validating && errorIssues.length > 0) || savingWorkflow || loadingWorkflow}
           class="flex h-full items-center gap-1.5 border-l border-[var(--line)] px-3 text-[12px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           title="Save and launch workflow"
           onclick={handleRunNow}
@@ -681,7 +884,7 @@
         <!-- Save button -->
         <button
           type="button"
-          disabled={savingWorkflow || errorIssues.length > 0}
+          disabled={savingWorkflow || loadingWorkflow || (!validating && errorIssues.length > 0)}
           class="mc-label flex h-full items-center gap-1.5 border-l border-[var(--line)] px-3.5 text-[10.5px] transition-colors {dirty
             ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)] hover:bg-[var(--btn-primary-hover)]'
             : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'}"
@@ -706,10 +909,10 @@
   </header>
 
   <!-- Main 3-Pane Body + Right Drawing Title Block -->
-  <div class="flex min-h-0 flex-1 overflow-hidden">
+  <div class="editor-body flex min-h-0 flex-1 overflow-hidden">
     <!-- Left Inventory Rail -->
     <aside
-      class="flex h-full w-[252px] shrink-0 flex-col border-r border-[var(--border-strong)] bg-[var(--bg-sidebar)]"
+      class="inventory flex h-full w-[252px] shrink-0 flex-col border-r border-[var(--border-strong)] bg-[var(--bg-sidebar)]"
       aria-label="Workflows and triggers inventory"
     >
       <!-- Workflows | Triggers tabs -->
@@ -719,7 +922,7 @@
           class="mc-label border-b-2 py-2 text-[10px] transition-colors {railTab === 'workflows'
             ? 'border-b-[var(--active-rail)] bg-[var(--bg-active)] text-[var(--text-primary)]'
             : 'border-b-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]'}"
-          onclick={() => (railTab = 'workflows')}
+          onclick={showWorkflows}
         >
           WORKFLOWS · {cockpit.workflows.length}
         </button>
@@ -766,8 +969,13 @@
           {#if cockpit.workspaces.length > 0}
             <select
               aria-label="Workspace workflow filter"
-              bind:value={filterWorkspaceId}
-              onchange={refreshInventory}
+              value={filterWorkspaceId}
+              disabled={loadingWorkflow}
+              onchange={(e) => {
+                const next = e.currentTarget.value;
+                e.currentTarget.value = filterWorkspaceId;
+                void changeProject(next);
+              }}
               class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-input)] px-2 py-1 text-[10.5px] text-[var(--text-secondary)] outline-none focus:border-[var(--border-focus)]"
             >
               <option value="">Global workflows only</option>
@@ -889,7 +1097,7 @@
                         {wf.title}
                       </span>
                       <span class="mc-mono shrink-0 text-[10px] text-[var(--text-muted)] group-hover:hidden">
-                        {wf.step_count}S·{wf.gate_count}G
+                        {wf.step_count}S·{wf.gate_count}G{wf.has_auto_check ? ' incl. auto' : ''}
                       </span>
                     </div>
                     <div class="mc-mono mt-0.5 truncate text-[10px] text-[var(--text-muted)]">
@@ -966,7 +1174,7 @@
                         {wf.title}
                       </span>
                       <span class="mc-mono shrink-0 text-[10px] text-[var(--text-muted)] group-hover:hidden">
-                        {wf.step_count}S·{wf.gate_count}G
+                        {wf.step_count}S·{wf.gate_count}G{wf.has_auto_check ? ' incl. auto' : ''}
                       </span>
                     </div>
                     <div class="mc-mono mt-0.5 truncate text-[10px] text-[var(--text-muted)]">
@@ -1023,7 +1231,7 @@
           <button
             type="button"
             class="mc-label flex flex-1 items-center justify-center gap-1.5 rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[10px] text-[var(--text-primary)] hover:border-[var(--border-focus)] hover:bg-[var(--bg-hover)]"
-            onclick={startNewTrigger}
+            onclick={() => startNewTrigger()}
           >
             <Icon name="plus" size={11} />
             <span>NEW TRIGGER</span>
@@ -1084,16 +1292,21 @@
     <!-- Center + Right Workspace -->
     {#if railTab === 'triggers'}
       <TriggerEditorPanel
+        busy={loadingTrigger}
+        onDirty={(value) => (triggerDirty = value)}
+        onSaving={(value) => (triggerSaving = value)}
         detail={activeTriggerDetail}
         summary={selectedTriggerSummary}
         isNew={isNewTrigger}
         onSaved={async (saved) => {
+          triggerDirty = false;
           activeTriggerDetail = saved;
           selectedTriggerId = saved.trigger_id;
           isNewTrigger = false;
           await cockpit.refreshTriggers();
         }}
         onDeleted={async () => {
+          triggerDirty = false;
           await cockpit.refreshTriggers();
           if (cockpit.triggers.length > 0) {
             await loadTrigger(cockpit.triggers[0].trigger_id);
@@ -1103,11 +1316,7 @@
             isNewTrigger = false;
           }
         }}
-        onJumpToWorkflow={(wfId) => {
-          void loadWorkflow(wfId, 'global', null).then(() => {
-            selectedStepIdx = null;
-          });
-        }}
+        onJumpToWorkflow={(wfId) => void loadWorkflow(wfId, 'global', null, false, true)}
       />
     {:else if loadingWorkflow}
       <div class="nasa-grid-canvas flex flex-1 items-center justify-center">
@@ -1138,40 +1347,40 @@
       </div>
     {:else}
       <!-- Center Canvas (Schematic / Split / Raw TOML) -->
-      <div class="flex min-w-0 flex-1 overflow-hidden">
+      <div class="flex min-w-0 flex-1 overflow-hidden" class:split-panes={editorMode === 'split'}>
         {#if editorMode === 'schematic' || editorMode === 'split'}
-          <FlightPlanCanvas
-            {definition}
-            scope={activeScope}
-            workspaceName={activeWorkspaceName}
-            {selectedStepIdx}
-            {issues}
-            onSelectWorkflowSettings={() => (selectedStepIdx = null)}
-            onSelectStep={(idx) => (selectedStepIdx = idx)}
-            onInsertStep={handleInsertStep}
-            onDeleteStep={handleDeleteStep}
-            onDuplicateStep={handleDuplicateStep}
-            onMoveStep={handleMoveStep}
-          />
+          <div class="contents" inert={visualLocked}>
+            <FlightPlanCanvas
+              {definition}
+              scope={activeScope}
+              workspaceName={activeWorkspaceName}
+              {selectedStepIdx}
+              {issues}
+              onSelectWorkflowSettings={() => (selectedStepIdx = null)}
+              onSelectStep={(idx) => (selectedStepIdx = idx)}
+              onInsertStep={handleInsertStep}
+              onDeleteStep={handleDeleteStep}
+              onDuplicateStep={handleDuplicateStep}
+              onMoveStep={handleMoveStep}
+            />
+          </div>
         {/if}
 
         {#if editorMode === 'toml' || editorMode === 'split'}
           <div
-            class="flex min-h-0 flex-1 flex-col bg-[var(--bg-code)] {editorMode === 'split'
+            class="source-pane flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--bg-code)] {editorMode === 'split'
               ? 'max-w-[48%] border-l border-[var(--border-strong)]'
               : ''}"
           >
             <div class="flex shrink-0 items-center justify-between border-b border-[var(--line)] bg-[var(--bg-code-header)] px-3.5 py-1.5">
-              <span class="mc-label text-[10px] text-[var(--text-secondary)]">
+              <span class="mc-label truncate text-[10px] text-[var(--text-secondary)]">
                 RAW TOML · {definition.id || 'draft'}.toml
               </span>
               <button
                 type="button"
                 class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--line)] px-2 py-0.5 text-[9.5px] uppercase text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-                onclick={() => {
-                  tomlEditedDirectly = false;
-                  void runValidation('definition');
-                }}
+                title="Format TOML source"
+                onclick={() => void runValidation(tomlEditedDirectly ? 'raw_toml' : 'definition', true)}
               >
                 Format
               </button>
@@ -1179,6 +1388,7 @@
             <textarea
               aria-label="Workflow TOML source"
               spellcheck="false"
+              readonly={!tomlEditedDirectly && validating}
               bind:value={rawToml}
               oninput={() => {
                 dirty = true;
@@ -1193,22 +1403,25 @@
 
       <!-- Right Inspector (shown in Schematic and Split modes) -->
       {#if editorMode !== 'toml'}
-        <StepInspector
-          {definition}
-          scope={activeScope}
-          workspaceId={activeWorkspaceId}
-          isNew={isNewWorkflow}
-          sourcePath={activeSourcePath}
-          {selectedStepIdx}
-          {issues}
-          onMutateDefinition={mutateDefinition}
-          onChangeScope={(nextScope, nextWsId) => {
-            activeScope = nextScope;
-            activeWorkspaceId = nextWsId;
-            dirty = true;
-          }}
-          onRenameStepId={handleRenameStepId}
-        />
+        <div class="contents" inert={visualLocked}>
+          <StepInspector
+            {definition}
+            scope={activeScope}
+            workspaceId={activeWorkspaceId}
+            projectId={filterWorkspaceId}
+            isNew={isNewWorkflow}
+            sourcePath={activeSourcePath}
+            {selectedStepIdx}
+            {issues}
+            onMutateDefinition={mutateDefinition}
+            onChangeScope={(nextScope, nextWsId) => {
+              activeScope = nextScope;
+              activeWorkspaceId = nextWsId;
+              dirty = true;
+            }}
+            onRenameStepId={handleRenameStepId}
+          />
+        </div>
       {/if}
     {/if}
 
@@ -1221,3 +1434,21 @@
     />
   </div>
 </div>
+
+<style>
+  .editor-body { container-type: inline-size; }
+
+  @container (max-width: 1320px) {
+    .inventory { width: 218px; }
+    .editor-body :global(aside[aria-label='Workflow inspector']) { width: 326px; }
+  }
+
+  @container (max-width: 1140px) {
+    .split-panes { flex-direction: column; }
+    .split-panes .source-pane {
+      max-width: none;
+      border-left: none;
+      border-top: 1px solid var(--border-strong);
+    }
+  }
+</style>

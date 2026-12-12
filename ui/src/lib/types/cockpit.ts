@@ -528,6 +528,8 @@ export interface TriggerDef {
   allowed_workflows: string[];
   max_concurrent_runs: number;
   max_runs_per_window?: number | null;
+  lock_provider?: boolean;
+  on_start_failure?: FailureHookDef | null;
   window_hours: number;
   enabled: boolean;
 }
@@ -544,6 +546,7 @@ export interface SkillStepDef {
   include_diff: boolean;
   provider?: string | null;
   model?: string | null;
+  tier?: 'heavy' | 'medium' | 'light' | null;
   verify?: string | null;
   network: boolean;
   inputs: string[];

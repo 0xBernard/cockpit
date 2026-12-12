@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte';
+  import TriggerRunSettings from './TriggerRunSettings.svelte';
   import FigurePlate from '$lib/components/FigurePlate.svelte';
   import Icon from '$lib/components/Icon.svelte';
   import { cockpit } from '$lib/stores/cockpit.svelte';
@@ -25,6 +26,7 @@
     definition,
     scope,
     workspaceId,
+    projectId,
     isNew = false,
     sourcePath = null,
     selectedStepIdx,
@@ -36,6 +38,7 @@
     definition: WorkflowDefinition;
     scope: 'global' | 'workspace';
     workspaceId: string | null;
+    projectId: string;
     isNew?: boolean;
     sourcePath?: string | null;
     selectedStepIdx: number | null;
@@ -223,7 +226,7 @@
   function toggleInlineTrigger(enabled: boolean) {
     onMutateDefinition((def) => {
       if (enabled) {
-        const wsPath = cockpit.activeWorkspace?.root_path ?? cockpit.workspaces[0]?.root_path ?? '';
+        const wsPath = cockpit.workspaces.find((w) => w.id === projectId)?.root_path ?? '';
         const prov = cockpit.activeProvider?.id ?? cockpit.providers[0]?.id ?? 'claude';
         const mod = cockpit.activeModel?.model_id ?? cockpit.providers[0]?.models[0]?.model_id ?? '';
         def.trigger = createDefaultTriggerDef({
@@ -378,7 +381,7 @@
               onclick={() =>
                 onChangeScope(
                   'workspace',
-                  workspaceId ?? cockpit.activeWorkspace?.id ?? cockpit.workspaces[0]?.id ?? null
+                  workspaceId || projectId || cockpit.workspaces[0]?.id || null
                 )}
             >
               Workspace
@@ -674,10 +677,11 @@
                   <input
                     id="itrig-ws"
                     type="text"
-                    value={definition.trigger.workspace_path ?? ''}
+                    value={cockpit.workspaces.find((ws) => ws.id === definition.trigger?.workspace_id)?.root_path ?? definition.trigger.workspace_path ?? ''}
                     oninput={(e) => {
                       const val = (e.currentTarget as HTMLInputElement).value;
                       updateInlineTrigger((t) => {
+                        t.workspace_id = null;
                         t.workspace_path = val || null;
                       });
                     }}
@@ -685,6 +689,22 @@
                     class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
                   />
                 </div>
+                <div class="grid grid-cols-2 gap-2 text-[12px] text-[var(--text-secondary)]">
+                  <label>
+                    Timeout (seconds)
+                    <input class="mc-mono mt-1 w-full border border-[var(--border-strong)] bg-[var(--bg-input)] p-1.5"
+                      type="number" min="1" value={definition.trigger.timeout_secs}
+                      oninput={(e) => updateInlineTrigger((t) => { t.timeout_secs = e.currentTarget.valueAsNumber || 0; })} />
+                  </label>
+                  <label>
+                    Max concurrent
+                    <input class="mc-mono mt-1 w-full border border-[var(--border-strong)] bg-[var(--bg-input)] p-1.5"
+                      type="number" min="1" value={definition.trigger.max_concurrent_runs}
+                      oninput={(e) => updateInlineTrigger((t) => { t.max_concurrent_runs = e.currentTarget.valueAsNumber || 0; })} />
+                  </label>
+                </div>
+                <TriggerRunSettings trigger={definition.trigger}
+                  update={(patch) => updateInlineTrigger((t) => Object.assign(t, patch))} />
               </div>
             {/if}
           </div>
@@ -1038,6 +1058,29 @@
               />
             {/if}
           </div>
+        </div>
+
+        <div>
+          <label for="skill-tier" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
+            MODEL TIER
+          </label>
+          <select id="skill-tier" value={skillStep.tier ?? ''}
+            class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1.5 text-[12px]"
+            onchange={(e) => {
+              const tier = e.currentTarget.value;
+              updateStep((step) => {
+                if (step.kind === 'skill') {
+                  step.tier = tier === 'light' || tier === 'medium' || tier === 'heavy' ? tier : null;
+                }
+              });
+            }}
+          >
+            <option value="">Default</option>
+            <option value="light">Light</option>
+            <option value="medium">Medium</option>
+            <option value="heavy">Heavy</option>
+          </select>
+          <p class="mt-1 text-[11px] text-[var(--text-muted)]">Used when the provider is locked or no provider or model is pinned.</p>
         </div>
 
         <!-- Collapsible Advanced flags -->

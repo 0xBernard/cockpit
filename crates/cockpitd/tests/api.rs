@@ -2430,7 +2430,7 @@ async fn workflow_and_trigger_editor_crud_and_validate_api() {
     let put_res = client
         .put(format!("{}/api/workflows/demo-plan", daemon.base_url))
         .bearer_auth(&daemon.token)
-        .json(&json!({ "scope": "global", "definition": wf_def }))
+        .json(&json!({ "scope": "global", "create_only": true, "definition": wf_def }))
         .send()
         .await
         .unwrap();
@@ -2439,6 +2439,34 @@ async fn workflow_and_trigger_editor_crud_and_validate_api() {
     assert_eq!(saved["id"], json!("demo-plan"));
     assert_eq!(saved["scope"], json!("global"));
     assert!(workflows_dir.join("demo-plan.toml").is_file());
+
+    // An ID entered after creating a draft must not overwrite another workflow.
+    let mut replacement = wf_def.clone();
+    replacement["title"] = json!("Accidental replacement");
+    let duplicate = client
+        .put(format!("{}/api/workflows/demo-plan", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&json!({"scope": "global", "create_only": true, "definition": replacement}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        fs::read_to_string(workflows_dir.join("demo-plan.toml")).unwrap(),
+        saved["raw_toml"].as_str().unwrap()
+    );
+    let source = format!(
+        "# Keep this comment\n{}",
+        saved["raw_toml"].as_str().unwrap()
+    );
+    let edit = client
+        .put(format!("{}/api/workflows/demo-plan", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&json!({"scope": "global", "raw_toml": source}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(edit.status(), StatusCode::OK);
 
     // 3. GET /api/workflows/{id} preserves unexpanded verify shorthand.
     let fetched: Value = client
@@ -2450,6 +2478,7 @@ async fn workflow_and_trigger_editor_crud_and_validate_api() {
         .json()
         .await
         .unwrap();
+    assert_eq!(fetched["raw_toml"], json!(source));
     assert_eq!(fetched["definition"]["steps"].as_array().unwrap().len(), 3);
     assert_eq!(fetched["definition"]["steps"][2]["verify"], json!("auto"));
 
@@ -2487,6 +2516,21 @@ async fn workflow_and_trigger_editor_crud_and_validate_api() {
     assert_eq!(ws_put.status(), StatusCode::OK);
     assert!(ws_dir.join(".cockpit/workflows/local-wf.toml").is_file());
 
+    // A same-ID local/global substitution must be rejected before a run is created.
+    for (id, scope) in [("local-wf", "global"), ("demo-plan", "workspace")] {
+        let start = client
+            .post(format!("{}/api/runs", daemon.base_url))
+            .bearer_auth(&daemon.token)
+            .json(&json!({
+                "workspace_id": ws_id, "workflow_id": id, "expected_scope": scope,
+                "provider_id": "codex", "model_id": "gpt-5", "user_goal": "Wrong target"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(start.status(), StatusCode::CONFLICT);
+    }
+
     let ws_del = client
         .delete(format!(
             "{}/api/workflows/local-wf?scope=workspace&workspace_id={ws_id}",
@@ -2505,6 +2549,7 @@ async fn workflow_and_trigger_editor_crud_and_validate_api() {
         .bearer_auth(&daemon.token)
         .json(&json!({
             "title": "Watch PRs",
+            "create_only": true,
             "workflow_id": "demo-plan",
             "trigger": {
                 "kind": "script",
@@ -2526,6 +2571,19 @@ async fn workflow_and_trigger_editor_crud_and_validate_api() {
     assert_eq!(trig_put.status(), StatusCode::OK);
     assert!(workflows_dir.join("triggers/watch-pr.toml").is_file());
 
+    let existing: Value = trig_put.json().await.unwrap();
+    let duplicate = client
+        .put(format!("{}/api/triggers/watch-pr", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&json!({
+            "title": "Replacement", "workflow_id": "demo-plan",
+            "trigger": existing["trigger"], "create_only": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+
     let trig_get: Value = client
         .get(format!("{}/api/triggers/watch-pr", daemon.base_url))
         .bearer_auth(&daemon.token)
@@ -2535,6 +2593,7 @@ async fn workflow_and_trigger_editor_crud_and_validate_api() {
         .json()
         .await
         .unwrap();
+    assert_eq!(trig_get["title"], json!("Watch PRs"));
     assert_eq!(trig_get["trigger_id"], json!("watch-pr"));
     assert_eq!(trig_get["is_inline"], json!(false));
 

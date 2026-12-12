@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TriggerRunSettings from './TriggerRunSettings.svelte';
   import CornerTicks from '$lib/components/CornerTicks.svelte';
   import FigurePlate from '$lib/components/FigurePlate.svelte';
   import Icon from '$lib/components/Icon.svelte';
@@ -8,6 +9,7 @@
     TriggerDef,
     TriggerDetail,
     TriggerSummary,
+    WorkflowSummary,
     TriggerTickOutcome
   } from '$lib/types/cockpit';
   import { formatRelativeTime } from '$lib/utils/format';
@@ -16,6 +18,9 @@
     detail,
     summary = null,
     isNew = false,
+    busy,
+    onDirty,
+    onSaving,
     onSaved,
     onDeleted,
     onJumpToWorkflow
@@ -23,6 +28,9 @@
     detail: TriggerDetail | null;
     summary?: TriggerSummary | null;
     isNew?: boolean;
+    busy: boolean;
+    onDirty: (dirty: boolean) => void;
+    onSaving: (saving: boolean) => void;
     onSaved: (saved: TriggerDetail) => void;
     onDeleted: (triggerId: string) => void;
     onJumpToWorkflow: (workflowId: string) => void;
@@ -53,6 +61,42 @@
     }
   });
 
+  let changed = $derived(Boolean(detail && (isNew ||
+    draftId !== detail.trigger_id || draftTitle !== detail.title ||
+    draftWorkflowId !== (detail.workflow_id ?? '') ||
+    JSON.stringify(draftTrigger) !== JSON.stringify(detail.trigger))));
+  $effect(() => onDirty(changed));
+
+  let choices = $state<WorkflowSummary[]>([]);
+  let loadingChoices = $state(false);
+  let workspace = $derived(cockpit.workspaces.find((ws) =>
+    draftTrigger?.workspace_id ? ws.id === draftTrigger.workspace_id :
+      ws.root_path === draftTrigger?.workspace_path?.trim().replace(/[\\/]+$/, '')
+  ));
+  let workspaceId = $derived(workspace?.id ?? null);
+
+  $effect(() => {
+    const target = workspaceId;
+    let disposed = false;
+    if (!cockpit.isDesktop) {
+      choices = cockpit.workflows.filter((wf) => wf.scope !== 'workspace' || wf.workspace_id === target);
+      return;
+    }
+    choices = [];
+    loadingChoices = true;
+    void transport.listWorkflows(target)
+      .then((workflows) => { if (!disposed) choices = workflows; })
+      .catch((error) => { if (!disposed) cockpit.pushToast(String(error), 'error'); })
+      .finally(() => { if (!disposed) loadingChoices = false; });
+    return () => { disposed = true; };
+  });
+
+  function setPath(path: string) {
+    if (!draftTrigger) return;
+    draftTrigger.workspace_id = null;
+    draftTrigger.workspace_path = path || null;
+  }
+
   function modelsForProvider(providerId: string) {
     return cockpit.providers.find((p) => p.id === providerId)?.models ?? [];
   }
@@ -75,8 +119,11 @@
       return;
     }
     saving = true;
+    onSaving(true);
     try {
       const saved = await transport.saveTrigger(cleanId, {
+        create_only: isNew,
+        source_toml: detail?.raw_toml,
         title: draftTitle.trim() || null,
         workflow_id: draftWorkflowId.trim() || null,
         trigger: draftTrigger
@@ -87,11 +134,13 @@
       cockpit.pushToast(String(error), 'error');
     } finally {
       saving = false;
+      onSaving(false);
     }
   }
 
   async function handleDelete() {
     if (!detail || detail.is_inline) return;
+    onSaving(true);
     try {
       await transport.deleteTrigger(detail.trigger_id);
       cockpit.pushToast(`Deleted trigger "${detail.trigger_id}".`, 'info');
@@ -99,6 +148,7 @@
     } catch (error: unknown) {
       cockpit.pushToast(String(error), 'error');
     } finally {
+      onSaving(false);
       confirmDelete = false;
     }
   }
@@ -142,6 +192,7 @@
       </div>
     {:else}
       <form
+        inert={busy}
         onsubmit={handleSave}
         class="space-y-5 rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-5"
       >
@@ -154,7 +205,8 @@
               {#if !isNew}
                 <button
                   type="button"
-                  disabled={ticking}
+                  disabled={ticking || changed}
+                  title={changed ? 'Save changes before polling' : 'Poll the saved trigger'}
                   class="mc-mono flex items-center gap-1 rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[10px] uppercase text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                   onclick={handleTickNow}
                 >
@@ -285,7 +337,7 @@
             />
           </div>
 
-          <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          <div class="grid grid-cols-2 gap-3 sm:grid-cols-3">
             <div>
               <label for="trig-every" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
                 EVERY (MIN)
@@ -322,19 +374,11 @@
                 class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1.5 text-[12px] text-[var(--text-primary)]"
               />
             </div>
-            <div>
-              <label for="trig-win" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
-                WINDOW (HRS)
-              </label>
-              <input
-                id="trig-win"
-                type="number"
-                min="1"
-                bind:value={draftTrigger.window_hours}
-                class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1.5 text-[12px] text-[var(--text-primary)]"
-              />
-            </div>
           </div>
+
+          <TriggerRunSettings trigger={draftTrigger} update={(patch) => {
+            if (draftTrigger) Object.assign(draftTrigger, patch);
+          }} />
 
           <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
@@ -344,24 +388,24 @@
               <input
                 id="trig-ws"
                 type="text"
-                value={draftTrigger.workspace_path ?? ''}
-                oninput={(e) => {
-                  if (draftTrigger) {
-                    draftTrigger.workspace_path =
-                      (e.currentTarget as HTMLInputElement).value || null;
-                  }
-                }}
+                value={workspace?.root_path ?? draftTrigger.workspace_path ?? ''}
+                oninput={(e) => setPath(e.currentTarget.value)}
                 placeholder="/path/to/repo"
                 class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)]"
               />
+              {#if draftTrigger.workspace_id && !workspace}
+                <p class="text-xs text-[var(--accent-amber-badge)]">Unknown workspace ID {draftTrigger.workspace_id}. Select a project or edit the path.</p>
+              {:else if !workspace && draftTrigger.workspace_path}
+                <p class="text-xs text-[var(--text-muted)]">Only global workflows are listed for an unregistered folder.</p>
+              {/if}
               {#if cockpit.workspaces.length > 0}
                 <div class="mt-1 flex flex-wrap gap-1">
-                  {#each cockpit.workspaces.slice(0, 4) as ws (ws.id)}
+                  {#each cockpit.workspaces as ws (ws.id)}
                     <button
                       type="button"
                       class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--line)] px-1.5 py-0 text-[9.5px] text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
                       onclick={() => {
-                        if (draftTrigger) draftTrigger.workspace_path = ws.root_path;
+                        setPath(ws.root_path);
                       }}
                     >
                       {ws.name}
@@ -379,9 +423,9 @@
                 <select
                   id="trig-prov"
                   bind:value={draftTrigger.provider}
-                  onchange={() => {
+                  onchange={(e) => {
                     if (!draftTrigger) return;
-                    const first = modelsForProvider(draftTrigger.provider)[0]?.model_id;
+                    const first = modelsForProvider(e.currentTarget.value)[0]?.model_id;
                     if (first) draftTrigger.model = first;
                   }}
                   class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1.5 text-[11.5px] text-[var(--text-primary)]"
@@ -413,11 +457,16 @@
               </label>
               <select
                 id="trig-default-wf"
-                bind:value={draftWorkflowId}
+                disabled={loadingChoices}
+                value={draftWorkflowId}
+                onchange={(e) => (draftWorkflowId = e.currentTarget.value)}
                 class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)]"
               >
                 <option value="">— Route via event.workflow_id —</option>
-                {#each cockpit.workflows as wf (wf.id)}
+                {#if draftWorkflowId && !choices.some((wf) => wf.id === draftWorkflowId)}
+                  <option value={draftWorkflowId}>{draftWorkflowId} · {loadingChoices ? 'loading' : 'unavailable here'}</option>
+                {/if}
+                {#each choices as wf (wf.id)}
                   <option value={wf.id}>{wf.id} · {wf.title}</option>
                 {/each}
               </select>
@@ -427,7 +476,13 @@
                 ALLOWED WORKFLOWS
               </span>
               <div class="flex flex-wrap gap-1.5">
-                {#each cockpit.workflows as wf (wf.id)}
+                {#if !loadingChoices}
+                  {#each draftTrigger.allowed_workflows.filter((id) => !choices.some((wf) => wf.id === id)) as id}
+                    <button type="button" class="border border-[var(--accent-amber-border)] px-2 py-1 text-xs text-[var(--accent-amber-badge)]"
+                      onclick={() => toggleAllowedWorkflow(id)}>Remove {id} (unavailable here)</button>
+                  {/each}
+                {/if}
+                {#each choices as wf (wf.id)}
                   {@const active = draftTrigger.allowed_workflows.includes(wf.id)}
                   <button
                     type="button"

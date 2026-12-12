@@ -510,7 +510,10 @@ impl ProviderConfig {
 }
 
 pub fn is_builtin_provider(id: &str) -> bool {
-    matches!(id, "gemini" | "codex" | "opencode" | "ollama" | "claude" | "chatgpt")
+    matches!(
+        id,
+        "gemini" | "codex" | "opencode" | "ollama" | "claude" | "chatgpt"
+    )
 }
 
 impl Config {

@@ -191,15 +191,24 @@ impl PipelineRunner {
         workflow_id: &str,
         workspace_root: Option<&Path>,
     ) -> Option<WorkflowDefinition> {
+        self.scoped_definition(workflow_id, workspace_root)
+            .map(|(def, _)| def)
+    }
+
+    fn scoped_definition(
+        &self,
+        workflow_id: &str,
+        workspace_root: Option<&Path>,
+    ) -> Option<(WorkflowDefinition, &'static str)> {
         if let Some(root) = workspace_root {
             if let Some((def, _)) = load_workspace_workflows(root)
                 .into_iter()
                 .find(|(def, _)| def.id == workflow_id)
             {
-                return Some(def);
+                return Some((def, "workspace"));
             }
         }
-        self.find_definition(workflow_id)
+        self.find_definition(workflow_id).map(|def| (def, "global"))
     }
 
     fn lookup_request_workspace_root(&self, req: &StartWorkflowRequest) -> Option<PathBuf> {
@@ -260,11 +269,21 @@ impl PipelineRunner {
         req: StartWorkflowRequest,
     ) -> Result<StartRunResult, WorkflowError> {
         let ws_root = self.lookup_request_workspace_root(&req);
-        let mut def = self
-            .find_definition_for_workspace(&req.workflow_id, ws_root.as_deref())
+        let (mut def, scope) = self
+            .scoped_definition(&req.workflow_id, ws_root.as_deref())
             .ok_or_else(|| {
                 WorkflowError::NotFound(format!("Workflow '{}' not found", req.workflow_id))
             })?;
+        if req
+            .expected_scope
+            .as_deref()
+            .is_some_and(|expected| expected != scope)
+        {
+            return Err(WorkflowError::InvalidState(
+                "The workflow scope changed. Refresh the list and select the workflow again."
+                    .into(),
+            ));
+        }
         self.start_with_definition(def.clone(), &mut def, req)
     }
 
@@ -394,6 +413,15 @@ impl PipelineRunner {
                         "Attach a workspace before starting a workflow.".into(),
                     ));
                 };
+                if req
+                    .workspace_id
+                    .as_ref()
+                    .is_some_and(|expected| expected != &ws_id)
+                {
+                    return Err(WorkflowError::InvalidState(
+                        "The session project changed. Select the project again.".into(),
+                    ));
+                }
                 let ws = self
                     .db
                     .get_workspace(&ws_id)

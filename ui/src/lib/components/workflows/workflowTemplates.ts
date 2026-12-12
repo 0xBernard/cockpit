@@ -482,7 +482,7 @@ export const WORKFLOW_TEMPLATES: WorkflowTemplate[] = [
   {
     key: 'triage-fix-ship',
     label: 'Fetch · Triage · Fix · Draft · Push',
-    tagline: 'Deterministic script intake, read-only validation, triage & edit gates, and publish',
+    tagline: 'Example only. Replace the Fetch and Publish commands before use.',
     build: (id) => ({
       id,
       title: 'Triage & Ship Pipeline',
@@ -495,7 +495,7 @@ export const WORKFLOW_TEMPLATES: WorkflowTemplate[] = [
         {
           kind: 'script',
           id: 'fetch',
-          title: 'Fetch Items',
+          title: 'Fetch Items (example)',
           command: 'echo "{\\"items\\":[]}"',
           timeout_secs: 60,
           side_effecting: false,
@@ -590,7 +590,7 @@ export const WORKFLOW_TEMPLATES: WorkflowTemplate[] = [
         {
           kind: 'script',
           id: 'publish',
-          title: 'Publish Changes',
+          title: 'Publish Changes (example)',
           command: 'echo "{\\"ok\\":true}"',
           timeout_secs: 120,
           side_effecting: true,
@@ -736,6 +736,8 @@ export function createDefaultTriggerDef(opts: {
     reasoning_effort: null,
     allowed_workflows: opts.allowedWorkflows ?? [],
     max_concurrent_runs: 1,
+    lock_provider: false,
+    on_start_failure: null,
     max_runs_per_window: 6,
     window_hours: 24,
     enabled: false

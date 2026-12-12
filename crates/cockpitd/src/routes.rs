@@ -32,9 +32,9 @@ use cockpit_core::{
     ApprovalPolicy, Attachment, BackendCapabilities, BackendHealth, BackendRegistry, GateAnswer,
     InstructionDoc, Mode, ModelSpec, ProviderQuota, SessionWorktreeRequest, SkillSummary,
     StandaloneTriggerDef, StartWorkflowRequest, TriggerDef, TurnInput, WorkflowDefinition,
-    WorkflowError, WorkflowSummary, WorkflowValidationIssue, WorktreeCleanupOptions,
-    WorktreeCleanupOutcome, WorktreeManager, WorktreeOrphanRecord, WorktreeRunOverride,
-    WorktreeStatusView, WorkspaceSnapshot,
+    WorkflowError, WorkflowSummary, WorkflowValidationIssue, WorkspaceSnapshot,
+    WorktreeCleanupOptions, WorktreeCleanupOutcome, WorktreeManager, WorktreeOrphanRecord,
+    WorktreeRunOverride, WorktreeStatusView,
 };
 use futures_util::{
     future::join_all,
@@ -186,6 +186,10 @@ struct WorkflowDetailResponse {
 #[derive(Clone, Debug, Deserialize)]
 struct SaveWorkflowBody {
     #[serde(default)]
+    source_toml: Option<String>,
+    #[serde(default)]
+    create_only: bool,
+    #[serde(default)]
     scope: Option<String>,
     #[serde(default)]
     workspace_id: Option<String>,
@@ -197,6 +201,8 @@ struct SaveWorkflowBody {
 
 #[derive(Clone, Debug, Deserialize)]
 struct ValidateWorkflowBody {
+    #[serde(default)]
+    source_toml: Option<String>,
     #[serde(default)]
     definition: Option<WorkflowDefinition>,
     #[serde(default)]
@@ -230,6 +236,10 @@ struct TriggerDetailResponse {
 #[derive(Clone, Debug, Deserialize)]
 struct SaveTriggerBody {
     #[serde(default)]
+    source_toml: Option<String>,
+    #[serde(default)]
+    create_only: bool,
+    #[serde(default)]
     title: Option<String>,
     #[serde(default)]
     workflow_id: Option<String>,
@@ -252,6 +262,8 @@ struct GatesQuery {
 
 #[derive(Clone, Debug, Deserialize)]
 struct StartRunBody {
+    #[serde(default)]
+    expected_scope: Option<String>,
     #[serde(default)]
     session_id: Option<String>,
     #[serde(default)]
@@ -895,7 +907,11 @@ async fn validate_workflow(Json(body): Json<ValidateWorkflowBody>) -> Response {
 
     let issues = definition.validate_all(base_provider);
     let valid = !issues.iter().any(|i| i.severity == "error");
-    let formatted_toml = definition.to_pretty_toml().ok();
+    let source = body.raw_toml.as_deref().or(body.source_toml.as_deref());
+    let formatted_toml = definition
+        .to_pretty_toml()
+        .ok()
+        .map(|text| crate::editor_toml::with_comments(text, source));
 
     Json(ValidateWorkflowResponse {
         valid,
@@ -904,6 +920,28 @@ async fn validate_workflow(Json(body): Json<ValidateWorkflowBody>) -> Response {
         formatted_toml,
     })
     .into_response()
+}
+
+/// Drafts must never replace another file, even if two clients save the same ID at once.
+fn save_editor_toml(path: &StdPath, contents: &str, create_only: bool) -> Result<(), Response> {
+    let io_error = |msg| error_response(StatusCode::INTERNAL_SERVER_ERROR, "io_error", msg);
+    if !create_only {
+        return write_toml_atomic(path, contents).map_err(io_error);
+    }
+    // Publish a complete file without replacing the destination. The loader ignores .tmp.
+    let temp = path.with_file_name(format!(".{}.tmp", new_id()));
+    write_toml_atomic(&temp, contents).map_err(io_error)?;
+    let result = std::fs::hard_link(&temp, path);
+    let _ = std::fs::remove_file(temp);
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(error_response(
+            StatusCode::CONFLICT,
+            "already_exists",
+            "This ID already exists. Choose a different ID or open the saved file to edit it.",
+        )),
+        Err(e) => Err(io_error(e.to_string())),
+    }
 }
 
 async fn save_workflow(
@@ -974,6 +1012,7 @@ async fn save_workflow(
                 return error_response(StatusCode::UNPROCESSABLE_ENTITY, "invalid_workflow", e)
             }
         };
+        let formatted = crate::editor_toml::with_comments(formatted, body.source_toml.as_deref());
         (def, formatted)
     } else {
         return error_response(
@@ -997,8 +1036,8 @@ async fn save_workflow(
 
     let target_path =
         find_workflow_file(&dir, &clean_id).unwrap_or_else(|| dir.join(format!("{clean_id}.toml")));
-    if let Err(e) = write_toml_atomic(&target_path, &final_toml) {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "io_error", e);
+    if let Err(response) = save_editor_toml(&target_path, &final_toml, body.create_only) {
+        return response;
     }
 
     Json(WorkflowDetailResponse {
@@ -1124,6 +1163,7 @@ async fn start_run(
         session_id: body.session_id.unwrap_or_default(),
         workspace_id: body.workspace_id,
         workflow_id: body.workflow_id,
+        expected_scope: body.expected_scope,
         provider_id: body.provider_id,
         model_id: body.model_id,
         lock_provider: body.lock_provider,
@@ -1490,6 +1530,7 @@ async fn save_trigger(
                 return error_response(StatusCode::UNPROCESSABLE_ENTITY, "invalid_trigger", e)
             }
         };
+        let formatted = crate::editor_toml::with_comments(formatted, body.source_toml.as_deref());
         (standalone, formatted)
     } else {
         return error_response(
@@ -1508,8 +1549,8 @@ async fn save_trigger(
 
     let target_path = standalone_existing
         .unwrap_or_else(|| gdir.join("triggers").join(format!("{clean_id}.toml")));
-    if let Err(e) = write_toml_atomic(&target_path, &final_toml) {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "io_error", e);
+    if let Err(response) = save_editor_toml(&target_path, &final_toml, body.create_only) {
+        return response;
     }
 
     Json(TriggerDetailResponse {

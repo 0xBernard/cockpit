@@ -152,7 +152,18 @@ class CockpitStore {
     workspaceId?: string | null;
   } | null>(null);
 
-  activeView = $state<ActiveView>('chat');
+  private view = $state<ActiveView>('chat');
+  workflowExitGuard: ((proceed: () => void) => void) | null = null;
+  get activeView() {
+    return this.view;
+  }
+  set activeView(next: ActiveView) {
+    if (this.view === 'workflows' && next !== 'workflows' && this.workflowExitGuard) {
+      this.workflowExitGuard(() => { this.view = next; });
+      return;
+    }
+    this.view = next;
+  }
   activeSessionId = $state<string>(INITIAL_SESSIONS[0].id);
   workspaceFilter = $state<string>('all');
   sidebarSearch = $state('');
@@ -167,7 +178,8 @@ class CockpitStore {
 
   modelPickerOpen = $state(false);
   workflowPickerOpen = $state(false);
-  preselectedWorkflowId = $state<string>('feature-delivery');
+  launchTarget = $state<{ id: string; scope: string; workspaceId: string } | null>(null);
+  private inventoryRequest = 0;
   submittingGateRunId = $state<string | null>(null);
   settingsOpen = $state(false);
   commandPaletteOpen = $state(false);
@@ -501,7 +513,7 @@ class CockpitStore {
     if (data.quotas.length > 0) {
       this.quotas = data.quotas;
     }
-    if (data.workflows) {
+    if (data.workflows && this.activeView !== 'workflows' && !this.workflowPickerOpen) {
       this.workflows = data.workflows;
     }
     if (data.workflow_runs) {
@@ -510,7 +522,7 @@ class CockpitStore {
     if (data.skill_dirs) {
       this.skillDirs = data.skill_dirs;
     }
-    if (data.skills) {
+    if (data.skills && this.activeView !== 'workflows' && !this.workflowPickerOpen) {
       this.skills = data.skills;
     }
 
@@ -678,6 +690,14 @@ class CockpitStore {
   }
 
   selectSession(sessionId: string) {
+    if (this.activeView === 'workflows' && this.workflowExitGuard) {
+      this.workflowExitGuard(() => {
+        this.view = 'chat';
+        this.selectSession(sessionId);
+      });
+      return;
+    }
+    if (this.activeSessionId !== sessionId) this.workflowPickerOpen = false;
     this.activeSessionId = sessionId;
     this.activeView = 'chat';
     const session = this.sessions.find((s) => s.id === sessionId);
@@ -691,6 +711,13 @@ class CockpitStore {
   }
 
   async createSession(mode: Mode, workspaceId?: string | null) {
+    if (this.activeView === 'workflows' && this.workflowExitGuard) {
+      this.workflowExitGuard(() => {
+        this.view = 'chat';
+        void this.createSession(mode, workspaceId);
+      });
+      return;
+    }
     const ws =
       mode === 'work'
         ? this.getWorkspace(workspaceId ?? this.workspaces[0]?.id ?? null)
@@ -751,6 +778,7 @@ class CockpitStore {
       };
     }
 
+    this.workflowPickerOpen = false;
     this.sessions = [newSession, ...this.sessions];
     this.activeSessionId = newSession.id;
     this.activeView = 'chat';
@@ -1850,29 +1878,60 @@ class CockpitStore {
       ? { id: workflowId, scope, workspaceId: workspaceId ?? null }
       : null;
     this.activeView = 'workflows';
-    void this.refreshWorkflowsAndSkills(workspaceId ?? this.activeSession?.workspace_id ?? null);
   }
 
-  openWorkflowLauncher(workflowId?: string) {
-    this.activeView = 'chat';
-    if (this.activeSession.mode !== 'work') {
-      if (this.workspaces.length > 0) {
-        this.switchMode('work', this.workspaces[0].id);
-      } else {
-        this.pushToast('Add and select a project folder in the sidebar first.', 'warning');
+  async openWorkflowLauncher(target?: { id: string; scope: string; workspaceId: string | null }) {
+    if (this.activeView === 'workflows' && this.workflowExitGuard) {
+      this.workflowExitGuard(() => {
+        this.view = 'chat';
+        void this.openWorkflowLauncher(target);
+      });
+      return;
+    }
+    const workspaceId = target
+      ? target.workspaceId
+      : this.activeWorkspace?.id ?? this.workspaces[0]?.id;
+    if (!workspaceId || !this.getWorkspace(workspaceId)) {
+      this.pushToast('Select a project before running this workflow.', 'warning');
+      return;
+    }
+
+    const view = this.activeView;
+    const sessionId = this.activeSessionId;
+    if (!(await this.refreshWorkflowsAndSkills(workspaceId))) return;
+    if (this.activeView !== view || this.activeSessionId !== sessionId) return;
+    const requested = target && this.workflows.find((w) =>
+      w.id === target.id && (w.scope ?? 'global') === target.scope &&
+      (target.scope !== 'workspace' || w.workspace_id === workspaceId)
+    );
+    if (target && !requested) {
+      this.pushToast(`Workflow "${target.id}" is unavailable in this project. Refresh and select it again.`, 'warning');
+      return;
+    }
+
+    try {
+      const current = this.activeSession;
+      if (current?.mode !== 'work' || current.workspace_id !== workspaceId ||
+          current.status === 'streaming' || this.getSessionBlockingWorkflowRun(current.id)) {
+        // Keep the existing conversation intact when launching into another project.
+        await this.createSession('work', workspaceId);
+      }
+      if (this.activeSession?.mode !== 'work' || this.activeWorkspace?.id !== workspaceId) {
+        this.pushToast('Could not open a work session in the selected project.', 'error');
         return;
       }
+      this.launchTarget = target ? { ...target, workspaceId } : null;
+      this.activeView = 'chat';
+      this.modelPickerOpen = false;
+      this.workflowPickerOpen = true;
+    } catch (error) {
+      this.pushToast(String(error), 'error');
     }
-    if (workflowId) {
-      this.preselectedWorkflowId = workflowId;
-    }
-    this.modelPickerOpen = false;
-    this.workflowPickerOpen = true;
-    void this.refreshWorkflowsAndSkills();
   }
 
-  async refreshWorkflowsAndSkills(workspaceId?: string | null) {
-    if (!this.isDesktop) return;
+  async refreshWorkflowsAndSkills(workspaceId?: string | null): Promise<boolean> {
+    if (!this.isDesktop) return true;
+    const request = ++this.inventoryRequest;
     const wsId = workspaceId === undefined ? (this.activeSession?.workspace_id ?? null) : workspaceId;
     try {
       const [wfs, discovered, trigs] = await Promise.all([
@@ -1880,11 +1939,14 @@ class CockpitStore {
         transport.listSkills(wsId),
         transport.listTriggers()
       ]);
+      if (request !== this.inventoryRequest) return false;
       this.workflows = wfs;
       this.skills = discovered;
       this.triggers = trigs;
-    } catch {
-      // Keep existing state on transient error.
+      return true;
+    } catch (error) {
+      if (request === this.inventoryRequest) this.pushToast(`Could not refresh workflows: ${error}`, 'error');
+      return false;
     }
   }
 
@@ -1934,13 +1996,22 @@ class CockpitStore {
   async startWorkflow(
     workflowId: string,
     userGoal: string,
-    checkCommands?: Record<string, string>,
-    skipChecks?: string[]
+    target: {
+      scope: string;
+      workspaceId: string;
+      lockProvider: boolean;
+      checkCommands?: Record<string, string>;
+      skipChecks?: string[];
+    }
   ) {
     const session = this.activeSession;
     if (!session) return false;
     if (session.mode !== 'work' || !session.workspace_id) {
       this.pushToast('Switch to a Work project session before starting a workflow.', 'warning');
+      return false;
+    }
+    if (target.workspaceId !== session.workspace_id) {
+      this.pushToast('The project changed. Select the workflow again.', 'warning');
       return false;
     }
     const cleanGoal = userGoal.trim();
@@ -1960,8 +2031,8 @@ class CockpitStore {
     }
 
     const cleanedCommands: Record<string, string> = {};
-    if (checkCommands) {
-      for (const [stepId, cmd] of Object.entries(checkCommands)) {
+    if (target.checkCommands) {
+      for (const [stepId, cmd] of Object.entries(target.checkCommands)) {
         const trimmed = cmd.trim();
         if (trimmed) cleanedCommands[stepId] = trimmed;
       }
@@ -1970,13 +2041,16 @@ class CockpitStore {
     try {
       const run = await transport.startWorkflowRun({
         sessionId: session.id,
+        workspaceId: session.workspace_id,
+        expectedScope: target.scope,
+        lockProvider: target.lockProvider,
         workflowId,
         providerId: provider.id,
         modelId: model.model_id,
         userGoal: cleanGoal,
         reasoningEffort: session.reasoning_effort,
         checkCommands: cleanedCommands,
-        skipChecks: skipChecks ?? []
+        skipChecks: target.skipChecks ?? []
       });
       this.upsertWorkflowRun(run);
       this.workflowPickerOpen = false;
