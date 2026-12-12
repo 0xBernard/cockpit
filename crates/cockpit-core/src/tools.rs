@@ -228,8 +228,19 @@ fn confined(root: &Path, path: &Path) -> Result<PathBuf, String> {
             return Err("too many symbolic links".into());
         }
 
-        let mut current = PathBuf::new();
-        for part in path.components() {
+        // The workspace can be accessible even when its parents cannot be
+        // opened. Match the canonical root (including Windows path aliases)
+        // and still check each component below it, including dangling links.
+        let relative = path.strip_prefix(root).or_else(|_| {
+            let prefix = path
+                .ancestors()
+                .skip(1)
+                .find(|p| p.canonicalize().is_ok_and(|real| real == root))
+                .ok_or(ESCAPE)?;
+            path.strip_prefix(prefix).map_err(|_| ESCAPE)
+        })?;
+        let mut current = root.to_path_buf();
+        for part in relative.components() {
             match part {
                 Component::CurDir => continue,
                 Component::ParentDir => {

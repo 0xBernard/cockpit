@@ -955,6 +955,33 @@ mod tests {
         (db, sess.id)
     }
 
+    #[test]
+    fn driver_preview_flags_only_omitted_eligible_messages() {
+        let (db, id) = setup_db_and_session();
+        let add = |role: &str, text: &str| {
+            db.append_message(&id, role, None, None, text, "[]")
+                .unwrap()
+                .seq
+        };
+        let preview = |after| db.driver_history_preview(&id, after, i64::MAX).unwrap();
+        add("handoff", "ignored");
+        add("assistant", "");
+        let first = add("user", "one");
+        for _ in 1..MAX_HISTORY_MESSAGES {
+            add("assistant", "reply");
+        }
+        assert!(!preview(0).1);
+        let last = add("user", "next");
+        assert!(preview(0).1);
+        assert!(!preview(first).1);
+        let exact = add("assistant", &"\u{e9}".repeat(MAX_HISTORY_CHARS));
+        assert!(!preview(last).1);
+        assert!(preview(first).1);
+        add("user", &"x".repeat(MAX_HISTORY_CHARS + 1));
+        let (history, truncated) = preview(exact);
+        assert!(truncated && history.is_empty());
+    }
+
     #[tokio::test]
     async fn openai_compat_replays_bounded_history_without_a_session_binding() {
         let (db, session_id) = setup_db_and_session();

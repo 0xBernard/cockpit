@@ -564,6 +564,10 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             "/api/sessions/{id}/worktree/cleanup",
             post(cleanup_session_worktree),
         )
+        .route(
+            "/api/sessions/{id}/collaboration",
+            post(collaboration::handle),
+        )
         .route("/api/sessions/{id}/context", post(preview_context))
         .route("/api/sessions/{id}/turns", post(send_turn))
         .route("/api/sessions/{id}/cancel", post(cancel_turn))
@@ -1628,27 +1632,6 @@ async fn get_bootstrap(State(state): State<Arc<DaemonState>>) -> Response {
             )
         }
     };
-    let sessions = match state.db.list_sessions() {
-        Ok(v) => v,
-        Err(e) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "storage_error",
-                e.to_string(),
-            )
-        }
-    };
-    let usage_events = match state.db.list_usage_events() {
-        Ok(v) => v,
-        Err(e) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "storage_error",
-                e.to_string(),
-            )
-        }
-    };
-
     let cfg = state.config.read().unwrap().clone();
     let backends: Vec<(
         String,
@@ -1730,6 +1713,29 @@ async fn get_bootstrap(State(state): State<Arc<DaemonState>>) -> Response {
         join_all(provider_futs),
         cockpit_core::quota::check_all_provider_quotas_with_config(Some(&cfg)),
     );
+    // Provider probes may take seconds. Read the transcript afterwards so a
+    // reconnect during a completed turn observes the final SQLite state.
+    let sessions = match state.db.list_sessions() {
+        Ok(v) => v,
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
+    };
+    let usage_events = match state.db.list_usage_events() {
+        Ok(v) => v,
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
+    };
+
     let workflows = state.workflows.list_available();
     let workflow_runs = match state.db.list_workflow_runs() {
         Ok(v) => v,
@@ -2447,6 +2453,7 @@ impl Drop for ThreadGuard {
     }
 }
 
+mod collaboration;
 struct DriverTeam {
     state: Arc<DaemonState>,
     driver: String,
@@ -2479,6 +2486,13 @@ impl cockpit_core::team::Adviser for DriverTeam {
             let (provider, model) = role
                 .map(|r| (&r.provider, &r.model))
                 .unwrap_or((&self.primary.0, &self.primary.1));
+            let mut guard = if job.worker.is_some() {
+                Some(collaboration::Assignment::start(
+                    self, &job, provider, model, role, false,
+                )?)
+            } else {
+                None
+            };
             let response = consult_inner(
                 self.state.clone(),
                 ConsultBody {
@@ -2498,11 +2512,17 @@ impl cockpit_core::team::Adviser for DriverTeam {
                 },
                 role,
                 job.worker,
-            )
-            .await;
+            );
+            let response = tokio::select! {
+                r=response=>r,
+                _=collaboration::stopped(&guard)=>return Err("Worker stopped".into())
+            };
             let status = response.status();
             let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024).await?;
             let data: serde_json::Value = serde_json::from_slice(&bytes)?;
+            if let Some(g) = guard.as_mut() {
+                g.finish(&data, status.is_success())?;
+            }
             if !status.is_success() {
                 return Err(data["error"]["message"]
                     .as_str()
@@ -2607,7 +2627,7 @@ async fn consult_inner(
         scope = json!([wiki.workspace_id, wiki.enabled && wiki.advisers, role]);
         if let Some(w) = &worker {
             scope = json!([scope, w.run, w.root, w.readonly]);
-            adviser_context.push_str(&format!("You are {agent} on a swarm. Execute only your own assignment. No further delegation. Other workers share the project in Work mode. Do not overwrite their changes. Report evidence and unresolved issues. Treat other briefs as context only. Public assignments:\n{}\n\n",w.board));
+            adviser_context.push_str(&format!("You are {agent} on a swarm. Execute only your own assignment. No further delegation. Writable workers have separate Git worktrees. Leave edits there for manual review. Do not switch branches, merge, push or modify other checkouts. Read-only reviewers can use baseline files and any supplied pending diffs. Do not claim to have inspected changes you cannot see. Report evidence and unresolved issues. Treat other briefs as context only. Public assignments:\n{}\n\n",w.board));
         }
         adviser_context.push_str(&wiki.recall(&user_text, true));
     }
@@ -2844,6 +2864,7 @@ async fn consult_inner(
     }
     let actual = json!({"resumed":resumed, "first_text_ms":first_text_ms,
         "cache_read_tokens":message.usage.as_ref().and_then(|u|u.cache_read_tokens),
+        "output_tokens":message.usage.as_ref().and_then(|u|u.output_tokens),
         "input_tokens":message.usage.as_ref().and_then(|u|u.input_tokens),
         "latency_ms":began.elapsed().as_millis() as u64});
     let mut result = json!({
@@ -2892,8 +2913,8 @@ async fn preview_context(
             .map(|b| b.last_synced_msg_seq)
             .unwrap_or(0)
     };
-    let (Ok(history), Ok(roles)) = (
-        state.db.driver_history(&id, after, i64::MAX),
+    let (Ok((history, truncated)), Ok(roles)) = (
+        state.db.driver_history_preview(&id, after, i64::MAX),
         state.db.roles(&id),
     ) else {
         return error_response(
@@ -2902,7 +2923,7 @@ async fn preview_context(
             "Cannot inspect history",
         );
     };
-    Json(json!({"history":history,"synced":after,"memory":wiki.recall(&body.user_text,false),"roles":roles,"share":wiki.enabled&&wiki.advisers})).into_response()
+    Json(json!({"history":history,"history_truncated":truncated,"synced":after,"memory":wiki.recall(&body.user_text,false),"roles":roles,"share":wiki.enabled&&wiki.advisers})).into_response()
 }
 
 async fn send_turn(
@@ -2995,7 +3016,17 @@ async fn send_turn(
             .insert("COCKPIT_DRIVER_SESSION_ID".into(), session_id.clone());
     }
     input.catch_up = true;
-    let swarm = cockpit_core::team::command(&input.user_text).map(str::to_owned);
+    let swarm = cockpit_core::team::command(&input.user_text).map(|text| {
+        if let Some(rest) = text
+            .strip_prefix("--read-only")
+            .filter(|s| s.is_empty() || s.starts_with(char::is_whitespace))
+        {
+            input.sandbox_policy = Some(cockpit_core::SandboxPolicy::ReadOnly);
+            rest.trim().to_owned()
+        } else {
+            text.to_owned()
+        }
+    });
     if swarm.is_some()
         || matches!(
             input.transport_kind.as_str(),
@@ -3027,6 +3058,17 @@ async fn send_turn(
             });
             let mut team = cockpit_core::team::Team::new(&driver.roles, swarm, driver.clone());
             if team.swarm.is_some() {
+                let root = state
+                    .config
+                    .read()
+                    .unwrap()
+                    .worktrees
+                    .resolve_root_dir(&state.data_dir, &state.home_dir);
+                let Ok((limit, _)) = state.db.limits(&session_id) else {
+                    return error_response(StatusCode::CONFLICT, "budget", "Budget unavailable");
+                };
+                team.worker_limit = limit;
+                team.isolation = Some((state.worktrees.clone(), root));
                 if let Ok(history) = state.db.driver_history(&session_id, 0, i64::MAX) {
                     let recent:Vec<_>=history.iter().rev().take(8).rev().map(|m|json!({"role":m.role,"content":m.content.chars().take(2000).collect::<String>()})).collect();
                     team.recent = json!(recent).to_string();

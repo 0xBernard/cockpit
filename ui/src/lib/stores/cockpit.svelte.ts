@@ -128,7 +128,7 @@ function mapRustSession(s: RustSessionRecord): Session {
     active_provider: s.active_provider ?? 'codex',
     active_model: s.active_model ?? 'gpt-6.2-astra',
     reasoning_effort: 'high',
-    status: s.status === 'streaming' ? 'idle' : s.status,
+    status: s.status,
     created_at: s.created_at,
     updated_at: s.updated_at,
     messages: s.messages.map(mapRustMessage),
@@ -190,7 +190,7 @@ class CockpitStore {
   defaultApprovalPolicy = $state<ApprovalPolicy>('manual');
 
   isDesktop = $state(transport.isDesktop);
-  daemonStatus = $state<DaemonConnectionStatus>('connected');
+  daemonStatus = $state<DaemonConnectionStatus>(transport.isDesktop ? 'disconnected' : 'connected');
   daemonMode = $state<string | null>(null);
   bootstrapped = $state(false);
   setupOpen = $state(false);
@@ -535,10 +535,16 @@ class CockpitStore {
       this.providers[0];
     if (data.sessions.length > 0) {
       this.sessions = data.sessions.map(mapRustSession);
+      if (!preserveSelection && this.daemonMode === 'remote') {
+        const last = localStorage.getItem('cockpit.session:' + this.daemonHost);
+        this.activeSessionId = this.sessions.find(s => s.id === last)?.id
+          ?? this.sessions.find(s => s.status === 'streaming')?.id ?? this.sessions[0].id;
+        preserveSelection = true;
+      }
       if (!preserveSelection || !this.sessions.some((s) => s.id === this.activeSessionId)) {
         this.activeSessionId = this.sessions[0].id;
       }
-    } else if (!preserveSelection) {
+    } else {
       const created = await transport.createSession({
         workspace_id: null,
         mode: 'chat',
@@ -554,18 +560,65 @@ class CockpitStore {
     }
   }
 
-  private async resyncFromDaemon() {
-    if (!this.isDesktop || this.resyncInFlight) return;
+  daemonHost = $state('');
+  syncProblem = $state('');
+  private retrySync: ReturnType<typeof setTimeout> | undefined;
+  private syncAgain = false;
+  private reattached = new Set<string>();
+  private disposed = false;
+
+  private scheduleSync(delay = 250) {
+    if (this.disposed || this.retrySync !== undefined) return;
+    this.retrySync = setTimeout(() => {
+      this.retrySync = undefined;
+      void this.resyncFromDaemon();
+    }, delay);
+  }
+
+  async resyncFromDaemon() {
+    if (!this.isDesktop || this.disposed) return;
+    if (this.resyncInFlight) {
+      this.syncAgain = true;
+      return;
+    }
+    if (this.pendingTurns.size) {
+      this.scheduleSync();
+      return;
+    }
+    clearTimeout(this.retrySync);
+    this.retrySync = undefined;
     this.resyncInFlight = true;
     try {
+      const conn = await transport.getConnection();
+      if (!conn) throw new Error('No daemon connection');
+      this.daemonMode = conn.mode;
+      this.daemonHost = conn.label || new URL(conn.base_url).host;
       const data = await transport.bootstrap();
-      if (data) {
-        await this.hydrateFromBootstrap(data, true);
+      if (this.disposed || !data) return;
+      if (this.pendingTurns.size) {
+        this.syncAgain = true;
+        return;
       }
-    } catch {
-      // SSE reconnect loop will retry automatically.
+      await this.hydrateFromBootstrap(data, this.bootstrapped);
+      if (!this.bootstrapped) {
+        const initialWsId = this.activeSession?.workspace_id ?? this.workspaces[0]?.id;
+        if (initialWsId) void this.refreshWorkspaceSnapshot(initialWsId);
+        this.setupOpen = !!this.liveProviderIds.length && !localStorage.getItem('cockpit.setup.v1');
+      }
+      // Streaming text is finalized in SQLite at turn completion. Replace
+      // partial deltas with the authoritative transcript after reattachment.
+      this.reattached = new Set(data.sessions.filter(s => s.status === 'streaming').map(s => s.id));
+      this.syncProblem = '';
+      this.bootstrapped = true;
+    } catch (error) {
+      this.syncProblem = String(error);
+      this.scheduleSync(5000);
     } finally {
       this.resyncInFlight = false;
+      if (this.syncAgain) {
+        this.syncAgain = false;
+        this.scheduleSync();
+      }
     }
   }
 
@@ -576,8 +629,21 @@ class CockpitStore {
       return () => {};
     }
 
+    this.disposed = false;
+    let hiddenAt = Date.now();
+    const resume = (event: Event) => {
+      if (document.visibilityState !== 'visible') {
+        hiddenAt = Date.now();
+      } else if (event.type === 'online' || Date.now() - hiddenAt > 15000 || this.daemonStatus !== 'connected') {
+        // Resync once the new stream is listening, closing the snapshot/event gap.
+        transport.reconnect();
+      }
+    };
+    window.addEventListener('online', resume);
+    document.addEventListener('visibilitychange', resume);
     this.unlistenStatus = transport.subscribeConnectionStatus((status) => {
       this.daemonStatus = status;
+      if (status === 'connected' && this.bootstrapped && this.syncProblem) this.scheduleSync();
     });
 
     this.unlistenResync = transport.subscribeResync(() => {
@@ -589,12 +655,21 @@ class CockpitStore {
     });
 
     this.unlistenTurns = await transport.subscribeTurnEvents((env) => {
+      const terminal = env.event.type === 'turn_complete' || env.event.type === 'turn_error';
+      if (terminal && (this.reattached.delete(env.session_id) || this.resyncInFlight)) {
+        this.scheduleSync();
+      }
       const session = this.sessions.find((s) => s.id === env.session_id);
-      if (!session) return;
+      if (!session) {
+        if (terminal) this.scheduleSync();
+        return;
+      }
       const msg = session.messages.find((m) => m.id === env.message_id);
       if (!msg) {
         // The daemon can emit the first tool events before the HTTP acknowledgement.
-        this.pendingTurns.get(session.id)?.push(env);
+        const pending = this.pendingTurns.get(session.id);
+        if (pending) pending.push(env);
+        else if (terminal) this.scheduleSync();
         return;
       }
       const provider = this.getProvider(msg.provider_id) ?? this.activeProvider;
@@ -603,25 +678,14 @@ class CockpitStore {
       this.applyTurnEvent(session, msg, provider, model, env.event, startedAt);
     });
 
-    try {
-      const conn = await transport.getConnection();
-      this.daemonMode = conn?.mode ?? null;
-      const data = await transport.bootstrap();
-      if (data) {
-        await this.hydrateFromBootstrap(data, false);
-        // Inspect active workspace (or first workspace) for live branch, git status, files, and LLM wiki.
-        const initialWsId = this.activeSession?.workspace_id ?? this.workspaces[0]?.id ?? null;
-        if (initialWsId) {
-          void this.refreshWorkspaceSnapshot(initialWsId);
-        }
-      }
-    } catch (error: unknown) {
-      this.pushToast(`Bootstrap failed: ${String(error)}`, 'error');
-    } finally {
-      this.bootstrapped = true;
-    }
+    await this.resyncFromDaemon();
 
     return () => {
+      this.disposed = true;
+      clearTimeout(this.retrySync);
+      this.retrySync = undefined;
+      window.removeEventListener('online', resume);
+      document.removeEventListener('visibilitychange', resume);
       this.unlistenTurns?.();
       this.unlistenTurns = null;
       this.unlistenWorkflows?.();
@@ -701,6 +765,7 @@ class CockpitStore {
     }
     if (this.activeSessionId !== sessionId) this.workflowPickerOpen = false;
     this.activeSessionId = sessionId;
+    if (this.daemonMode === 'remote') localStorage.setItem('cockpit.session:' + this.daemonHost, sessionId);
     this.activeView = 'chat';
     const session = this.sessions.find((s) => s.id === sessionId);
     if (session?.mode === 'chat') {
@@ -783,6 +848,7 @@ class CockpitStore {
     this.workflowPickerOpen = false;
     this.sessions = [newSession, ...this.sessions];
     this.activeSessionId = newSession.id;
+    if (this.daemonMode === 'remote') localStorage.setItem('cockpit.session:' + this.daemonHost, newSession.id);
     this.activeView = 'chat';
     if (ws) {
       this.expandedProjects = { ...this.expandedProjects, [ws.id]: true };
@@ -965,6 +1031,10 @@ class CockpitStore {
       return;
     }
 
+    if (this.daemonStatus !== 'connected' || this.syncProblem || this.resyncInFlight) {
+      this.pushToast('Waiting for the daemon to sync. Your draft is saved here.', 'warning');
+      return false;
+    }
     session.status = 'streaming';
     const early: TurnEventEnvelope[] = [];
     this.pendingTurns.set(session.id, early);
@@ -998,7 +1068,9 @@ class CockpitStore {
       return true;
     } catch (error: unknown) {
       session.status = 'error';
+      this.syncProblem = 'Checking whether the server accepted the turn.';
       this.pushToast(String(error), 'error');
+      this.scheduleSync();
       return false;
     } finally {
       this.pendingTurns.delete(session.id);

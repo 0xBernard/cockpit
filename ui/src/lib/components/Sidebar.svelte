@@ -189,7 +189,7 @@
             <input
               type="text"
               bind:value={newProjPath}
-              placeholder="/path/to/repo"
+              placeholder={cockpit.daemonMode === 'remote' ? 'Remote path' : '/path/to/repo'}
               aria-label="Path"
               class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)] placeholder:text-[var(--text-muted)]"
             />

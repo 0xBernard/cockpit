@@ -1,4 +1,5 @@
 <script lang="ts">
+  import RunDesk from './RunDesk.svelte';
   import SwarmStatus from './SwarmStatus.svelte';
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import { transport, type Board, type BoardCard, type BoardRole } from '$lib/transport/client';
@@ -91,7 +92,7 @@
   }
   function remember(card:BoardCard) {
     cockpit.wikiDraft = {session, title:card.prompt.replace(/[\[\]\r\n]/g,' ').slice(0,48),
-      body:(card.answer || card.prompt) + (card.answer ? '\n\nSource: ' + card.agent + ' · ' + card.model + ' · ' + card.created_at : '')};
+      body:(card.answer || card.prompt) + (card.answer ? '\n\nSource: ' + card.agent + ' · ' + card.model + ' · ' + card.created_at : '\n\nBoard note') + '\nSession ' + session + ' / card ' + card.id + (card.session_id ? ' / thread ' + card.session_id : '')};
     cockpit.rightDrawerOpen = true;
     cockpit.rightDrawerTab = 'memory';
     panel.close();
@@ -109,6 +110,9 @@
     <button onclick={() => panel.close()}>Close</button>
   </header>
   <div class="space-y-3 p-5 text-xs">
+    {#if open && board}
+      <RunDesk {session} {board} close={() => panel.close()} reload={() => refresh()} />
+    {/if}
     <div class="flex flex-wrap items-center gap-2">
       <strong>Roles</strong>
       {#each board?.roles ?? [] as role (role.name)}

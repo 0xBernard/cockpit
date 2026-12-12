@@ -1,0 +1,17 @@
+[Unit]
+Description=Cockpit development server
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:%h/.opencode/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=-%h/.config/cockpit/devbox.env
+ExecStart=%h/.local/bin/cockpitd-devbox --bind 127.0.0.1:7420 --data-dir %h/.local/share/cockpit-devbox --config %h/.config/cockpit/devbox.toml
+Restart=on-failure
+RestartSec=5
+UMask=0077
+TimeoutStopSec=45
+
+[Install]
+WantedBy=default.target

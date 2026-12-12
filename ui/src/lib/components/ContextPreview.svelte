@@ -26,6 +26,11 @@
   <div class="mb-3 flex justify-between gap-3"><strong class="text-sm">Driver context · {title}</strong><button onclick={() => dialog.close()}>Close</button></div>
   {#if snapshot}
     <div class="space-y-3">
+      {#if snapshot.history_truncated}
+        <p role="status" class="border-l-2 border-[var(--accent-blue)] pl-3">
+          {snapshot.history.length ? 'Earlier messages were left out of this handoff.' : 'The latest message is too long to include. No history will be sent.'}
+        </p>
+      {/if}
       <details>
         <summary class="cursor-pointer font-semibold">History · {snapshot.history.length} messages {snapshot.synced ? 'since #' + snapshot.synced : ''}</summary>
         {#each snapshot.history as item}

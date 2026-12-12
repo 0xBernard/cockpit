@@ -1,5 +1,6 @@
 // Exercise the real daemon, including parallel HTTP streams, without external inference.
 import { test } from 'node:test';
+import { randomBytes } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
@@ -14,6 +15,7 @@ test('driver fans out to eight concurrent workers and two independent verifiers'
   const exe = process.env.COCKPIT_TEST_DAEMON || resolve('target/release', process.platform === 'win32' ? 'cockpitd.exe' : 'cockpitd');
   const workers = Array.from({length: 8}, (_, n) => ({name:'worker-' + n, role:'@driver', task:'Investigate component ' + n}));
   const checks = [0, 4].map(i => ({name:'verify-' + i, role:'review', task:'Validate reports', checks:workers.slice(i, i+4).map(w=>w.name)}));
+  let corrections = 0, rechecks = 0;
   let running = 0, peak = 0, synthesized = false, consulted = false;
   const fixture = createServer(async (req, res) => {
     if (req.method === 'GET') return res.end(JSON.stringify({data:[{id:'model'}]}));
@@ -28,11 +30,26 @@ test('driver fans out to eight concurrent workers and two independent verifiers'
       content = JSON.stringify([...workers, ...checks]);
     } else if (prompt.includes('Swarm delegation is complete')) {
       synthesized = prompt.includes('Independent check') && prompt.includes('Worker evidence');
+      assert.ok(prompt.includes('"verified":true'));
+      assert.ok(prompt.includes('"verified":false'));
       content = 'Final report';
+    } else if (prompt.includes('Recheck corrections against')) {
+      rechecks++;
+      assert.equal(body.model, 'review-model');
+      assert.ok(prompt.includes('Corrected evidence'));
+      assert.ok(prompt.includes('Check edge case'));
+      content = JSON.stringify({summary:'Only the first fix passed',verified:['worker-0']});
+    } else if (prompt.includes('Correct confirmed issues')) {
+      corrections++;
+      assert.equal(body.model, 'model');
+      content = 'Corrected evidence';
     } else if (prompt.includes('Independently verify the following')) {
       assert.equal(body.model, 'review-model');
       assert.ok(prompt.includes('Worker evidence'));
-      content = JSON.stringify({summary:'Independent check', fixes:{}});
+      const reports = JSON.parse(prompt.split('Do not edit.\n').at(-1));
+      const fixes = reports.some(report => report.name === 'worker-0')
+        ? {'worker-0':'Check edge case','worker-1':'Check output'} : {};
+      content = JSON.stringify({summary:'Independent check', fixes});
     } else if (last.role === 'tool') {
       consulted = prompt === 'Worker evidence';
       content = 'Consultation complete';
@@ -51,7 +68,10 @@ test('driver fans out to eight concurrent workers and two independent verifiers'
   fixture.listen(0,'127.0.0.1');
   await once(fixture,'listening');
   const config = join(root,'config.toml');
-  await writeFile(config, '[providers.fixture]\ntransport="openai_compat"\nbase_url="http://127.0.0.1:' + fixture.address().port + '/v1"\n');
+  const token = randomBytes(32).toString('hex');
+  const keyFile = join(root,'devbox.key');
+  await writeFile(keyFile,token+'\n',{mode:0o600});
+  await writeFile(config, '[daemon]\nauth_token_file='+JSON.stringify(keyFile)+'\n[providers.fixture]\ntransport="openai_compat"\nbase_url="http://127.0.0.1:' + fixture.address().port + '/v1"\n');
   const child = spawn(exe, ['--data-dir',root,'--config',config,'--bind','127.0.0.1:0'], {
     windowsHide:true, stdio:['ignore','ignore','inherit'], env:{...process.env, COCKPIT_DATA_DIR:root, COCKPIT_DAEMON_TOKEN:''}
   });
@@ -73,7 +93,8 @@ test('driver fans out to eight concurrent workers and two independent verifiers'
     throw new Error('Timed out waiting for local daemon or turn');
   }
   const disc = await until(()=>readFile(join(root,'daemon.json'),'utf8').then(JSON.parse).catch(()=>null));
-  const token=(await readFile(join(root,'daemon.token'),'utf8')).trim();
+  const unauthorized = await fetch(disc.base_url+'/api/sessions',{headers:{Authorization:'Bearer wrong'}});
+  assert.equal(unauthorized.status,401);
   async function api(path,body) {
     const res=await fetch(disc.base_url + '/api/sessions' + path, {method:body?'POST':'GET',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(body)});
     assert.ok(res.ok,'Unexpected HTTP status '+res.status);
@@ -89,11 +110,13 @@ test('driver fans out to eight concurrent workers and two independent verifiers'
     return board;
   }
   const board=await turn('/swarm review all components');
-  assert.equal(board.cards.length,10);
+  assert.equal(board.cards.length,13);
   assert.equal(new Set(board.cards.map(c=>c.session_id)).size,10);
   assert.ok(board.cards.every(c=>c.status==='done'));
   assert.equal(peak,8);
+  assert.equal(corrections,2);
+  assert.equal(rechecks,1);
   assert.ok(synthesized);
-  assert.equal((await turn('native consultation')).cards.length,11);
+  assert.equal((await turn('native consultation')).cards.length,14);
   assert.ok(consulted);
 });

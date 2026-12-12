@@ -946,20 +946,37 @@ impl CockpitDb {
         after: i64,
         before: i64,
     ) -> SqlResult<Vec<crate::HistoryMessage>> {
+        self.driver_history_preview(id, after, before)
+            .map(|(messages, _)| messages)
+    }
+
+    /// The flag is true only if another eligible message would exceed a limit.
+    pub fn driver_history_preview(
+        &self,
+        id: &str,
+        after: i64,
+        before: i64,
+    ) -> SqlResult<(Vec<crate::HistoryMessage>, bool)> {
         let conn = self.conn.lock().unwrap();
         let mut stmt=conn.prepare_cached("SELECT role,content_md FROM messages WHERE session_id=?1 AND seq>?2 AND seq<?3 AND role IN ('user','assistant') AND content_md!='' ORDER BY seq DESC LIMIT ?4")?;
         let mut rows = stmt.query(params![
             id,
             after,
             before,
-            crate::turn::MAX_HISTORY_MESSAGES
+            crate::turn::MAX_HISTORY_MESSAGES + 1
         ])?;
+        let mut truncated = false;
         let mut remaining = crate::turn::MAX_HISTORY_CHARS;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
+            if out.len() == crate::turn::MAX_HISTORY_MESSAGES {
+                truncated = true;
+                break;
+            }
             let content: String = row.get(1)?;
             let len = content.chars().take(remaining + 1).count();
             if len > remaining {
+                truncated = true;
                 break;
             }
             remaining -= len;
@@ -971,7 +988,7 @@ impl CockpitDb {
             out.push(crate::HistoryMessage { role, content });
         }
         out.reverse();
-        Ok(out)
+        Ok((out, truncated))
     }
 
     pub fn list_session_messages(&self, session_id: &str) -> SqlResult<Vec<(String, String, i64)>> {
@@ -2933,3 +2950,5 @@ mod tests {
         assert!(!db.has_blocking_workflow_run(&s1.id).unwrap());
     }
 }
+
+pub mod collaboration;

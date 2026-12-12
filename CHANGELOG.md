@@ -1,0 +1,46 @@
+# Cockpit changelog
+
+## Unreleased · 2026-12-12
+
+This update adds remote development, background teams and reviewed Git integration. It covers the changes since `763eaf1` on `feat/remote-dev-box`.
+
+### Keep work running on a dev box
+
+The Linux daemon owns the repositories, provider processes, worktrees and session database. Connect from Windows with [Connect-Cockpit.ps1](scripts/Connect-Cockpit.ps1) over SSH. After the daemon accepts a turn, closing the client or switching networks leaves that turn running. Reconnecting reloads server state without resending the prompt.
+
+- Follow the [dev-box setup guide](docs/deploy/dev-box.md) to install the systemd user service, configure SSH and test reconnects.
+- Keep the server awake and enable user lingering for unattended sessions. Unsent drafts and local attachments stay on the client.
+- After a daemon restart, interrupted assignments require a new instruction. Check the retained worktree before resuming a task that could have changed files.
+
+### Run a team alongside the main conversation
+
+Open **Board → Run a background swarm** from an idle conversation. The new linked conversation starts read-only by default. You can continue chatting in the original session. Inline `/swarm` still runs in the current conversation.
+
+- Track assignments and reported token use by run. Stop one worker, prepare an @mention from the timeline or send a new instruction to a specific worker. Quota errors pause the affected worker.
+- Set a worker limit and a reported-token threshold. Reviewers are separate from the worker count. The threshold gates further assignments using completed worker and reviewer calls. Concurrent calls can exceed it. Driver calls and unreported usage are excluded.
+- Save a role lineup as a local preset and reuse its instructions, providers and models in another conversation.
+
+### Review changes before integrating
+
+Writable workers start in separate Git worktrees. Read-only verifiers receive bounded text diffs for their assignments and recheck corrections once. Choose trusted review providers because these diffs can include project source.
+
+1. Open a worker checkout on the linked board. Inspect the proposed diff and the destination branch.
+2. Approve integration explicitly. The destination must be clean. Changes to the worker snapshot, target branch or target commit invalidate approval. Conflicts leave the destination untouched.
+3. Use **Revert integration** while the integration is still at HEAD to restore the previous tree in a new commit. The worker checkout and Git checkpoint remain available.
+
+Ignored files stay outside the snapshot. Binary, submodule and oversized changes require manual Git review. Use `/swarm --read-only` for analysis without writable worktrees.
+
+### Conversation continuity and fixes
+
+- Branch an idle conversation with its transcript, selected model, roles and recall settings. Provider bindings, tool records, reasoning, attachments and usage records stay with the original. Branching from an isolated checkout is disabled.
+- Review a memory draft with its source session and board card before saving. Export the conversation and up to 100 recent board cards as Markdown.
+- Context previews now flag omitted history at both the character and message limits during provider handoff.
+- Workspace tools resolve missing paths from the accessible project root.
+
+### Upgrade and validation
+
+Back up the stopped daemon's data directory before upgrading. Use matching desktop and daemon builds. [Migration 009](crates/cockpit-core/migrations/009_collaboration.sql) adds branches, assignments and team presets. Older builds reject newer database versions. Restore the backup if you roll back the binaries.
+
+The Windows development build passed 120 Rust tests and 3 Node tests. Svelte reported zero errors or warnings and the production UI build passed. One live Codex test was skipped.
+
+Live ChatGPT consent and renewal, SSH reconnect after laptop sleep, desktop launch and a second-machine installer lifecycle remain unverified. The [Windows lifecycle script](scripts/Test-WindowsLifecycle.ps1) checks installation, upgrade and removal in a disposable environment. This build is unsigned.

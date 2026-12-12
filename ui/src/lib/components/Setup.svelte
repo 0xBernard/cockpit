@@ -27,8 +27,8 @@
     },
     {
       icon: 'folder', title: 'Move from planning to code',
-      body: 'Use Chat to explore an idea. In Work mode, workers can edit the same project at the same time. Start with a clean working tree so changes are easy to review.',
-      action: 'Use the + beside Projects to add a workspace. Ask the model to review the code before making changes.'
+      body: 'Use Chat to explore an idea. In Work mode, editing swarm workers each get a separate branch and worktree. Start from a clean Git repository. Review pending changes on Board before integrating them.',
+      action: 'Use the + beside Projects to add a workspace. Try /swarm --read-only Review this project. To keep chatting while a team works, open Board → Run a background swarm.'
     },
     {
       icon: 'layers', title: 'Chain skills into a workflow',

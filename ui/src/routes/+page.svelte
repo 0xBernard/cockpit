@@ -22,13 +22,10 @@
     let cleanupDesktop: (() => void) | undefined;
     void cockpit.initDesktop().then((fn) => {
       cleanupDesktop = fn;
-      if (cockpit.isDesktop && cockpit.liveProviderIds.length) {
-        cockpit.setupOpen = !localStorage.getItem('cockpit.setup.v1');
-      }
     });
 
     const onKeydown = (e: KeyboardEvent) => {
-      if (cockpit.setupOpen || document.querySelector('dialog[open]')) return;
+      if (cockpit.setupOpen || (cockpit.isDesktop && !cockpit.bootstrapped) || document.querySelector('dialog[open]')) return;
       const mod = e.ctrlKey || e.metaKey;
 
       if (mod && e.key.toLowerCase() === 'k') {
@@ -93,6 +90,18 @@
   <title>Cockpit</title>
 </svelte:head>
 
+{#if cockpit.isDesktop && !cockpit.bootstrapped}
+  <main class="grid h-screen place-items-center bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <section class="max-w-lg space-y-3 p-6">
+      <h1 class="nasa-title text-lg">Connecting to {cockpit.daemonHost || 'Cockpit'}</h1>
+      {#if cockpit.syncProblem || cockpit.daemonStatus === 'reconnecting'}
+        <p role="status" class="text-sm text-[var(--text-secondary)]">Reconnecting…</p>
+        {#if cockpit.syncProblem}<p class="break-words text-xs">{cockpit.syncProblem}</p>{/if}
+        <button class="text-sm text-[var(--accent-blue)]" onclick={() => cockpit.resyncFromDaemon()}>Retry now</button>
+      {/if}
+    </section>
+  </main>
+{:else}
 <div class="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
   <!-- Signature Move 2: Full-width continuous NASA-red 4px structural band -->
   <div class="nasa-top-band" aria-hidden="true"></div>
@@ -103,13 +112,20 @@
     {/if}
 
     <main class="flex min-w-0 flex-1 flex-col overflow-hidden">
-      {#if cockpit.isDesktop && cockpit.daemonStatus === 'reconnecting'}
+      {#if cockpit.isDesktop && (cockpit.daemonStatus !== 'connected' || cockpit.syncProblem)}
         <div
           role="status"
           class="mc-mono flex items-center justify-center gap-2 border-b border-[var(--accent-amber-border)] bg-[var(--accent-amber-soft)] px-3 py-1.5 text-[11px] font-medium text-[var(--accent-amber-badge)]"
         >
           <span class="mc-lamp animate-pulse-dot bg-[var(--accent-amber)]"></span>
-          <span>Reconnecting to Cockpit daemon… active runs continue in the background.</span>
+          <span>Reconnecting to {cockpit.daemonHost || 'Cockpit'}…</span>
+          <button class="mc-label underline" onclick={() => cockpit.resyncFromDaemon()}>Refresh</button>
+        </div>
+      {/if}
+      {#if cockpit.daemonMode === 'remote'}
+        <div class="mc-mono flex items-center justify-between gap-3 border-b border-[var(--line)] px-4 py-1.5 text-xs text-[var(--text-secondary)]">
+          <span>Remote · {cockpit.daemonHost}</span>
+          <button class="mc-label text-[var(--accent-paper)]" onclick={() => cockpit.resyncFromDaemon()}>Refresh sessions</button>
         </div>
       {/if}
 
@@ -146,6 +162,8 @@
 
 {#if cockpit.commandPaletteOpen}
   <CommandPalette />
+{/if}
+
 {/if}
 
 {#if cockpit.toasts.length > 0}

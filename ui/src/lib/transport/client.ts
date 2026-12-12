@@ -28,6 +28,7 @@ import type {
 } from '$lib/types/cockpit';
 
 export interface DaemonConnection {
+  label?: string;
   base_url: string;
   token: string;
   mode: 'remote' | 'local_attached' | 'local_spawned' | 'dev_env' | string;
@@ -281,7 +282,12 @@ export class CockpitTransport {
 
   private sseAbort: AbortController | null = null;
   private sseRunning = false;
-  private sseEverConnected = false;
+  private streamAttempt: AbortController | null = null;
+
+  reconnect() {
+    this.streamAttempt?.abort();
+    this.ensureSseLoop();
+  }
 
   constructor() {
     const inTauri = typeof window !== 'undefined' && isTauri();
@@ -303,7 +309,12 @@ export class CockpitTransport {
         return readDevEnvConnection();
       })();
     }
-    return await this.connectionPromise;
+    try {
+      return await this.connectionPromise;
+    } catch (error) {
+      this.connectionPromise = null;
+      throw error;
+    }
   }
 
   private async requestJson<T>(
@@ -326,6 +337,7 @@ export class CockpitTransport {
 
     const resp = await fetch(`${conn.base_url}${path}`, {
       signal,
+      redirect: 'error',
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined
@@ -390,25 +402,34 @@ export class CockpitTransport {
       let attempt = 0;
 
       while (!abort.signal.aborted) {
-        const conn = await this.getConnection().catch(() => null);
-        if (!conn || abort.signal.aborted) break;
-
+        const stream = new AbortController();
+        this.streamAttempt = stream;
+        const stop = () => stream.abort();
+        abort.signal.addEventListener('abort', stop, { once: true });
+        // The daemon sends a keepalive every 15 seconds. A sleeping laptop
+        // can retain a dead TCP connection indefinitely after a network change.
+        let expiry = setTimeout(stop, 45000);
+        const heartbeat = () => {
+          clearTimeout(expiry);
+          expiry = setTimeout(stop, 45000);
+        };
         try {
+          const conn = await this.getConnection();
+          if (!conn || stream.signal.aborted) throw new Error('No connection');
           const resp = await fetch(`${conn.base_url}/api/events`, {
             method: 'GET',
             headers: {
               Authorization: `Bearer ${conn.token}`,
               Accept: 'text/event-stream'
             },
-            signal: abort.signal
+            signal: stream.signal, redirect: 'error'
           });
 
           if (!resp.ok || !resp.body) {
             throw new Error(`SSE stream returned HTTP ${resp.status}`);
           }
 
-          const wasDisconnected = this.sseEverConnected && attempt > 0;
-          this.sseEverConnected = true;
+          const wasDisconnected = attempt > 0;
           attempt = 0;
           this.notifyStatus('connected');
 
@@ -418,9 +439,14 @@ export class CockpitTransport {
             }
           }
 
-          await this.consumeSseStream(resp.body, abort.signal);
+          heartbeat();
+          await this.consumeSseStream(resp.body, stream.signal, heartbeat);
         } catch {
           if (abort.signal.aborted) break;
+        } finally {
+          clearTimeout(expiry);
+          abort.signal.removeEventListener('abort', stop);
+          this.streamAttempt = null;
         }
 
         if (abort.signal.aborted) break;
@@ -428,15 +454,13 @@ export class CockpitTransport {
         this.notifyStatus('reconnecting');
         const delayMs = Math.min(5000, 500 * Math.pow(2, Math.min(attempt - 1, 4)));
         await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, delayMs);
-          abort.signal.addEventListener(
-            'abort',
-            () => {
-              clearTimeout(timer);
-              resolve();
-            },
-            { once: true }
-          );
+          const done = () => {
+            clearTimeout(timer);
+            abort.signal.removeEventListener('abort', done);
+            resolve();
+          };
+          const timer = setTimeout(done, delayMs);
+          abort.signal.addEventListener('abort', done, { once: true });
         });
       }
 
@@ -459,7 +483,8 @@ export class CockpitTransport {
 
   private async consumeSseStream(
     body: ReadableStream<Uint8Array>,
-    signal: AbortSignal
+    signal: AbortSignal,
+    heartbeat: () => void
   ): Promise<void> {
     const reader = body.getReader();
     const decoder = new TextDecoder('utf-8');
@@ -516,6 +541,7 @@ export class CockpitTransport {
       while (!signal.aborted) {
         const { value, done } = await reader.read();
         if (done) break;
+        heartbeat();
         buffer += decoder.decode(value, { stream: true });
 
         let nlIndex = buffer.indexOf('\n');
@@ -547,7 +573,7 @@ export class CockpitTransport {
 
   async bootstrap(): Promise<BootstrapPayload | null> {
     if (!this.isDesktop) return null;
-    return await this.requestJson<BootstrapPayload>('GET', '/api/bootstrap');
+    return await this.requestJson<BootstrapPayload>('GET', '/api/bootstrap', undefined, AbortSignal.timeout(30000));
   }
 
   async subscribeTurnEvents(
@@ -709,12 +735,16 @@ export class CockpitTransport {
   }
 
   previewContext(id: string, body: object) {
-    return this.requestJson<{history:{role:string; content:string}[]; synced:number; memory:string; roles:BoardRole[]; share:boolean}>(
+    return this.requestJson<{history:{role:string; content:string}[]; history_truncated?:boolean; synced:number; memory:string; roles:BoardRole[]; share:boolean}>(
       'POST', '/api/sessions/' + encodeURIComponent(id) + '/context', body);
   }
 
   wiki(id: string, edit?: object) {
     return this.requestJson<Wiki>(edit ? 'POST' : 'GET', '/api/sessions/' + encodeURIComponent(id) + '/wiki', edit);
+  }
+
+  collaborate<T>(id: string, body: object) {
+    return this.requestJson<T>('POST', '/api/sessions/' + encodeURIComponent(id) + '/collaboration', body);
   }
 
   board(id: string, edit?: object) {
@@ -750,7 +780,8 @@ export class CockpitTransport {
           media_type: a.media_type ?? null,
           display_name: a.name
         }))
-      }
+      },
+      AbortSignal.timeout(30000)
     );
   }
 

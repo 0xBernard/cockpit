@@ -104,6 +104,33 @@ impl Backend for StubBackend {
         Box::pin(async move {
             let (handle, tx, mut cancel) = TurnHandle::channel(16);
             tokio::spawn(async move {
+                if req.user_text.contains("You are @verify")
+                    && req.user_text.contains("Read-only pending diffs")
+                {
+                    assert!(req.user_text.contains("+worker change"));
+                    assert_eq!(
+                        req.sandbox_policy,
+                        Some(cockpit_core::SandboxPolicy::ReadOnly)
+                    );
+                }
+                if req.user_text.contains("You are @")
+                    && req.workspace_root.is_some()
+                    && req.user_text.contains("test checkout routing")
+                {
+                    let root = req.workspace_root.as_ref().unwrap();
+                    if req.sandbox_policy == Some(cockpit_core::SandboxPolicy::WorkspaceWrite) {
+                        fs::write(root.join("README.md"), "worker change").unwrap();
+                    } else {
+                        assert_eq!(
+                            req.sandbox_policy,
+                            Some(cockpit_core::SandboxPolicy::ReadOnly)
+                        );
+                        assert_eq!(
+                            fs::read_to_string(root.join("README.md")).unwrap().trim(),
+                            "api test"
+                        );
+                    }
+                }
                 if req.user_text.contains("You are @")
                     && req.user_text.contains("hold until cancelled")
                 {
@@ -122,7 +149,9 @@ impl Backend for StubBackend {
                     .send(TurnEvent::TextDelta {
                         text: if req.user_text.starts_with("COCKPIT SWARM PLAN") {
                             assert!(req.tools.is_empty() && req.team.is_none() && req.provider_session_id.is_none());
-                            if req.user_text.ends_with("cancel me") {
+                            if req.user_text.ends_with("test checkout routing") || req.user_text.ends_with("test background") {
+                                r#"[{"role":"@driver","name":"a","task":"test checkout routing"},{"role":"@driver","name":"b","task":"test checkout routing"},{"role":"@driver","name":"verify","task":"check","checks":["a","b"]}]"#.into()
+                            } else if req.user_text.ends_with("cancel me") {
                                 r#"[{"role":"@driver","name":"a","task":"hold until cancelled"},{"role":"@driver","name":"b","task":"hold until cancelled"},{"role":"@driver","name":"verify","task":"check","checks":["a","b"]}]"#.into()
                             } else if req.user_text.ends_with("invalid plan") {
                                 r#"[{"role":"review","task":"read"},{"role":"rogue","task":"skip"}]"#.into()
@@ -133,12 +162,20 @@ impl Backend for StubBackend {
                             r#"{"summary":"one correction","fixes":{"a":"correct spelling","rogue":"ignore"}}"#.into()
                         } else if req.user_text.contains("Swarm delegation is complete") {
                             assert!(req.user_text.contains("Detailed markdown"));
+                            assert!(req.user_text.contains(r#""verified":true"#));
                             "Synthesis".into()
+                        } else if req.user_text.contains("Recheck corrections against") {
+                            assert!(req.user_text.contains("correct spelling"));
+                            assert!(req.user_text.contains("Detailed markdown"));
+                            r#"{"summary":"spelling checked","verified":["a"]}"#.into()
                         } else {
                             format!("# Step {n} Output\n\nDetailed markdown output for step {n}.")
                         },
                     })
                     .await;
+                if req.user_text.ends_with("disconnect during turn") {
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                }
                 let _ = tx
                     .send(TurnEvent::UsageReport {
                         input: Some(120),
@@ -306,7 +343,7 @@ async fn swarm_uses_assigned_roles_reuses_threads_and_rejects_bad_plans() {
                     .iter()
                     .filter(|i| i.is_subagent)
                     .count(),
-                6
+                7
             );
             assert_eq!(
                 session.messages[session.messages.len() - 2].content_md,
@@ -315,7 +352,7 @@ async fn swarm_uses_assigned_roles_reuses_threads_and_rejects_bad_plans() {
         }
     }
     let cards = db.board(&id).unwrap().cards;
-    assert_eq!(cards.len(), 12);
+    assert_eq!(cards.len(), 14);
     assert_eq!(
         cards
             .iter()
@@ -331,8 +368,11 @@ async fn swarm_uses_assigned_roles_reuses_threads_and_rejects_bad_plans() {
             .filter(|c| c.agent.as_deref() == Some(role))
             .map(|c| &c.session_id)
             .collect();
-        assert_eq!(ids.len(), 2);
-        assert_ne!(ids[0], ids[1]);
+        assert_eq!(ids.len(), if role == "@verify" { 4 } else { 2 });
+        assert_eq!(
+            ids.iter().collect::<std::collections::HashSet<_>>().len(),
+            2
+        );
     }
     let preview = |model: &str| {
         client.post(format!("{}/api/sessions/{id}/context",daemon.base_url))
@@ -341,6 +381,7 @@ async fn swarm_uses_assigned_roles_reuses_threads_and_rejects_bad_plans() {
     let same: Value = preview("stub-model").await.unwrap().json().await.unwrap();
     let other: Value = preview("different").await.unwrap().json().await.unwrap();
     assert_eq!(same["history"], json!([]));
+    assert_eq!(same["history_truncated"], false);
     assert!(other["history"].as_array().unwrap().len() >= 4);
 
     send("/swarm cancel me")
@@ -2616,5 +2657,389 @@ async fn workflow_and_trigger_editor_crud_and_validate_api() {
     assert_eq!(del_res.status(), StatusCode::NO_CONTENT);
     assert!(!workflows_dir.join("demo-plan.toml").exists());
 
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn work_swarm_routes_writes_to_sibling_checkouts_only() {
+    let tmp = TempDir::new("swarm-routing");
+    let repo = tmp.path().join("repo");
+    init_git_repo_for_api(&repo);
+    let daemon = spawn_test_daemon(tmp.path(), Vec::new()).await;
+    let db = &daemon.state.db;
+    let ws = db
+        .upsert_workspace("test", repo.to_str().unwrap(), None, None)
+        .unwrap();
+    let client = reqwest::Client::new();
+    for (command, count) in [
+        ("/swarm --read-only test checkout routing", 0),
+        ("/swarm test checkout routing", 2),
+    ] {
+        let id = db
+            .create_session(
+                Some(&ws.id),
+                cockpit_core::Mode::Work,
+                "driver",
+                Some("stub"),
+                Some("stub-model"),
+            )
+            .unwrap()
+            .id;
+        client.post(format!("{}/api/sessions/{id}/turns",daemon.base_url))
+            .bearer_auth(&daemon.token).json(&json!({"provider_id":"stub","model_id":"stub-model","mode":"work","user_text":command}))
+            .send().await.unwrap().error_for_status().unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while db.board(&id).unwrap().status == "streaming" {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let session = db.get_session(&id).unwrap().unwrap();
+        let reply = session.messages.last().unwrap();
+        assert_eq!(reply.content_md, "Synthesis", "{reply:?}");
+        assert_eq!(
+            fs::read_to_string(repo.join("README.md")).unwrap().trim(),
+            "api test"
+        );
+        let output = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["worktree", "list", "--porcelain"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let list = String::from_utf8(output.stdout).unwrap();
+        let paths: Vec<_> = list
+            .lines()
+            .filter_map(|l| l.strip_prefix("worktree "))
+            .skip(1)
+            .collect();
+        let progress = db.progress(&id).unwrap();
+        assert_eq!(progress["changes"].as_array().unwrap().len(), count);
+        assert_eq!(progress["tasks"].as_array().unwrap().len(), 3);
+        if count > 0 {
+            let url = format!("{}/api/sessions/{id}/collaboration", daemon.base_url);
+            let call = &progress["changes"][0]["id"];
+            let preview: serde_json::Value = client
+                .post(&url)
+                .bearer_auth(&daemon.token)
+                .json(&json!({"action":"review","call":call}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert!(preview["patch"]
+                .as_str()
+                .unwrap()
+                .contains("+worker change"));
+            let stale = client
+                .post(&url)
+                .bearer_auth(&daemon.token)
+                .json(&json!({"action":"review","call":call,"approval":"stale"}))
+                .send()
+                .await
+                .unwrap();
+            assert!(!stale.status().is_success());
+            assert_eq!(
+                fs::read_to_string(repo.join("README.md")).unwrap().trim(),
+                "api test"
+            );
+        }
+        assert_eq!(paths.len(), count);
+        for dir in paths {
+            assert_eq!(
+                fs::read_to_string(Path::new(dir).join("README.md")).unwrap(),
+                "worker change"
+            );
+        }
+    }
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn disconnect_does_not_cancel_or_replay_a_remote_turn() {
+    let tmp = TempDir::new("remote-reconnect");
+    let daemon = spawn_test_daemon(tmp.path(), Vec::new()).await;
+    let id = daemon
+        .state
+        .db
+        .create_session(
+            None,
+            cockpit_core::Mode::Chat,
+            "remote",
+            Some("stub"),
+            Some("stub-model"),
+        )
+        .unwrap()
+        .id;
+    {
+        let laptop = reqwest::Client::new();
+        let mut stream = laptop
+            .get(format!("{}/api/events", daemon.base_url))
+            .bearer_auth(&daemon.token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        laptop
+            .post(format!("{}/api/sessions/{id}/turns", daemon.base_url))
+            .bearer_auth(&daemon.token)
+            .json(&json!({
+                "provider_id":"stub","model_id":"stub-model","mode":"chat",
+                "user_text":"disconnect during turn"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let chunk = tokio::time::timeout(Duration::from_secs(5), stream.chunk())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(chunk.is_some());
+        assert_eq!(
+            daemon.state.db.get_session(&id).unwrap().unwrap().status,
+            "streaming"
+        );
+        // Both the event stream and the original client drop here.
+    }
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while daemon.state.db.get_session(&id).unwrap().unwrap().status == "streaming" {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let second = reqwest::Client::new();
+    let endpoint = format!("{}/api/bootstrap", daemon.base_url);
+    assert_eq!(
+        second.get(&endpoint).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    for _ in 0..2 {
+        let state: Value = second
+            .get(&endpoint)
+            .bearer_auth(&daemon.token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let session = state["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == id)
+            .unwrap();
+        assert_eq!(session["status"], "idle");
+        assert_eq!(session["messages"].as_array().unwrap().len(), 2);
+        assert!(session["messages"][1]["content_md"]
+            .as_str()
+            .unwrap()
+            .contains("Detailed markdown"));
+    }
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn background_swarm_and_restart_controls() {
+    let tmp = TempDir::new("background");
+    let daemon = spawn_test_daemon(tmp.path(), Vec::new()).await;
+    let db = &daemon.state.db;
+    let parent = db
+        .create_session(
+            None,
+            cockpit_core::Mode::Chat,
+            "driver",
+            Some("stub"),
+            Some("stub-model"),
+        )
+        .unwrap()
+        .id;
+    let client = reqwest::Client::new();
+    let url = format!("{}/api/sessions/{parent}/collaboration", daemon.base_url);
+    let response=client.post(&url).bearer_auth(&daemon.token).json(&json!({"action":"background","workers":2,"tokens":1000,"turn":{"provider_id":"stub","model_id":"stub-model","mode":"chat","user_text":"/swarm test background"}})).send().await.unwrap().error_for_status().unwrap();
+    let data: serde_json::Value = response.json().await.unwrap();
+    let child = data["id"].as_str().unwrap();
+    assert_eq!(db.get_session(&parent).unwrap().unwrap().status, "idle");
+    assert_eq!(db.progress(&parent).unwrap()["branches"][0]["id"], child);
+    assert_eq!(db.limits(child).unwrap(), (2, 1000));
+    assert!(db
+        .begin_assignment(child, "manual", "one", "{}", false)
+        .unwrap());
+    assert!(!db
+        .begin_assignment(child, "manual", "one", "{}", true)
+        .unwrap());
+    db.end_assignment(child, "manual", "one", "done", 1000)
+        .unwrap();
+    assert!(!db
+        .begin_assignment(child, "manual", "two", "{}", false)
+        .unwrap());
+    assert_eq!(db.assignment(child, "manual", "two").unwrap().0, "budget");
+    assert!(db
+        .begin_assignment(&parent, "other", "one", "{}", false)
+        .unwrap());
+    db.end_assignment(&parent, "other", "one", "stopping", 0)
+        .unwrap();
+    db.end_assignment(&parent, "other", "one", "interrupted", 0)
+        .unwrap();
+    assert_eq!(db.assignment(&parent, "other", "one").unwrap().0, "stopped");
+    assert!(db
+        .begin_assignment(&parent, "other", "one", "{}", true)
+        .unwrap());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while db.board(child).unwrap().status == "streaming" {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    db.recover_assignments().unwrap();
+    assert_eq!(
+        db.assignment(&parent, "other", "one").unwrap().0,
+        "interrupted"
+    );
+    assert!(!db
+        .begin_assignment(&parent, "other", "one", "{}", false)
+        .unwrap());
+    assert!(db
+        .get_session(&parent)
+        .unwrap()
+        .unwrap()
+        .messages
+        .is_empty());
+    assert_eq!(
+        db.get_session(child)
+            .unwrap()
+            .unwrap()
+            .messages
+            .last()
+            .unwrap()
+            .content_md,
+        "Synthesis"
+    );
+    let progress = db.progress(child).unwrap();
+    let run = progress["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "a")
+        .unwrap()["run"]
+        .as_str()
+        .unwrap();
+    let post = |body: serde_json::Value| {
+        client
+            .post(format!(
+                "{}/api/sessions/{child}/collaboration",
+                daemon.base_url
+            ))
+            .bearer_auth(&daemon.token)
+            .json(&body)
+            .send()
+    };
+    post(json!({"action":"wake","run":run,"name":"a","instruction":"hold until cancelled"}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !db
+            .board(child)
+            .unwrap()
+            .cards
+            .iter()
+            .any(|c| c.status == "running" && c.agent.as_deref() == Some("@a"))
+        {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    post(json!({"action":"stop","run":run,"name":"a"}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while db.assignment(child, run, "a").unwrap().0 != "stopped" {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(db.assignment(child, run, "b").unwrap().0, "done");
+    let role = json!({"name":"Reviewer","provider":"stub","model":"stub-model","instructions":"Check facts"});
+    let board_url = format!("{}/api/sessions/{child}/board", daemon.base_url);
+    client
+        .post(&board_url)
+        .bearer_auth(&daemon.token)
+        .json(&json!({"action":"role","role":role}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    post(json!({"action":"preset","name":"Facts","save":true}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    db.team_preset(&parent, "Facts", false).unwrap();
+    assert_eq!(json!(db.roles(&parent).unwrap()[0]), role);
+    let copy = db.branch(child, 16, 0).unwrap();
+    let branched = db.get_session(&copy).unwrap().unwrap();
+    assert!(!branched.messages.is_empty());
+    assert!(branched.bindings.is_empty());
+    assert_ne!(
+        branched.messages[0].id,
+        db.get_session(child).unwrap().unwrap().messages[0].id
+    );
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn long_cross_provider_preview_keeps_recent_complete_turns() {
+    let tmp = TempDir::new("long-handoff");
+    let daemon = spawn_test_daemon(tmp.path(), Vec::new()).await;
+    let db = &daemon.state.db;
+    let id = db
+        .create_session(
+            None,
+            cockpit_core::Mode::Chat,
+            "driver",
+            Some("stub"),
+            Some("stub-model"),
+        )
+        .unwrap()
+        .id;
+    db.append_message(&id, "user", None, None, &"x".repeat(500000), "[]")
+        .unwrap();
+    db.append_message(
+        &id,
+        "assistant",
+        Some("stub"),
+        Some("stub-model"),
+        "recent answer",
+        "[]",
+    )
+    .unwrap();
+    db.append_message(&id, "user", None, None, "follow up", "[]")
+        .unwrap();
+    let response:serde_json::Value=reqwest::Client::new().post(format!("{}/api/sessions/{id}/context",daemon.base_url))
+        .bearer_auth(&daemon.token).json(&json!({"provider_id":"other-provider","model_id":"chosen-model","mode":"chat","user_text":"continue"}))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(response["history_truncated"], true);
+    assert_eq!(response["history"].as_array().unwrap().len(), 2);
+    assert_eq!(response["history"][0]["content"], "recent answer");
+    assert_eq!(response["history"][1]["content"], "follow up");
     daemon.shutdown().await.unwrap();
 }
