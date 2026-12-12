@@ -16,6 +16,7 @@ use tauri::{Manager, RunEvent, State};
 
 #[derive(Clone, Debug, Serialize)]
 struct DaemonConnection {
+    label: Option<String>,
     base_url: String,
     token: String,
     mode: String,
@@ -100,6 +101,44 @@ fn read_local_token(data_dir: &Path, daemon_cfg: &DaemonConfig) -> Result<String
         return Err(format!("Token file '{}' is empty.", token_path.display()));
     }
     Ok(trimmed)
+}
+
+fn desktop_config(
+    path: &Path,
+    override_url: Option<std::ffi::OsString>,
+) -> std::io::Result<Config> {
+    if let Some(raw) = override_url {
+        // A launcher override must never fall back to starting a local daemon.
+        let origin = remote_origin(&raw.to_string_lossy()).map_err(std::io::Error::other)?;
+        let mut cfg = Config::default_providers();
+        cfg.daemon.remote_url = Some(origin);
+        cfg.daemon.remote_token_env = Some("COCKPIT_REMOTE_TOKEN".into());
+        return Ok(cfg);
+    }
+    if !path.try_exists()? {
+        return Ok(Config::default_providers());
+    }
+    // Desktop needs only daemon settings. The server loads its own providers.
+    Config::load(path).map_err(|_| {
+        std::io::Error::other(
+            "Cannot read Cockpit config. Check ~/.config/cockpit/config.toml before starting.",
+        )
+    })
+}
+
+fn remote_origin(raw: &str) -> Result<String, String> {
+    let url = reqwest::Url::parse(raw).map_err(|_| "Invalid daemon.remote_url")?;
+    let loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost"));
+    if !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("Use an HTTPS daemon origin or a loopback SSH tunnel without credentials, path, query or fragment.".into());
+    }
+    Ok(url.origin().ascii_serialization())
 }
 
 fn read_remote_token(daemon_cfg: &DaemonConfig) -> Result<String, String> {
@@ -213,11 +252,13 @@ async fn resolve_daemon_connection(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        let base_url = remote_origin(remote_url)?;
         let token = read_remote_token(&config.daemon)?;
         return Ok((
             DaemonConnection {
-                base_url: remote_url.trim_end_matches('/').to_string(),
+                base_url,
                 token,
+                label: std::env::var("COCKPIT_REMOTE_LABEL").ok(),
                 mode: "remote".into(),
             },
             None,
@@ -234,6 +275,7 @@ async fn resolve_daemon_connection(
                 DaemonConnection {
                     base_url: disc.base_url.trim_end_matches('/').to_string(),
                     token,
+                    label: None,
                     mode: "local_attached".into(),
                 },
                 None,
@@ -265,6 +307,7 @@ async fn resolve_daemon_connection(
                     DaemonConnection {
                         base_url: candidate_url.trim_end_matches('/').to_string(),
                         token,
+                        label: None,
                         mode: "local_spawned".into(),
                     },
                     Some(child),
@@ -337,7 +380,7 @@ fn main() {
 
             let home_dir = app.path().home_dir().unwrap_or_else(|_| PathBuf::from("."));
             let config_path = Config::default_path(&home_dir);
-            let config = Config::load_or_default(&config_path);
+            let config = desktop_config(&config_path, std::env::var_os("COCKPIT_REMOTE_URL"))?;
 
             let (connection, spawned_child) = tauri::async_runtime::block_on(
                 resolve_daemon_connection(&data_dir, &config_path, &config),
@@ -366,4 +409,46 @@ fn main() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod remote_tests {
+    use super::*;
+
+    #[test]
+    fn remote_override_is_fail_closed() {
+        let path = Path::new("nonexistent-client-profile.toml");
+        assert!(desktop_config(path, Some("".into())).is_err());
+        let profile = desktop_config(path, Some("http://127.0.0.1:17420".into())).unwrap();
+        assert_eq!(
+            profile.daemon.remote_url.as_deref(),
+            Some("http://127.0.0.1:17420")
+        );
+        assert_eq!(
+            profile.daemon.remote_token_env.as_deref(),
+            Some("COCKPIT_REMOTE_TOKEN")
+        );
+    }
+
+    #[test]
+    fn accepts_tls_and_loopback_tunnels_only() {
+        assert_eq!(
+            remote_origin("https://dev.example.test/").unwrap(),
+            "https://dev.example.test"
+        );
+        assert_eq!(
+            remote_origin("http://127.0.0.1:17420").unwrap(),
+            "http://127.0.0.1:17420"
+        );
+        for bad in [
+            "http://dev.example.test",
+            "http://localhost.example.test",
+            "file:///example",
+            "https://dev.example.test/api",
+            "https://user@dev.example.test",
+            "https://dev.example.test/?key=1",
+        ] {
+            assert!(remote_origin(bad).is_err(), "{bad}");
+        }
+    }
 }

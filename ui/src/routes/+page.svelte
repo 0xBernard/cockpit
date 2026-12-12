@@ -25,7 +25,7 @@
     });
 
     const onKeydown = (e: KeyboardEvent) => {
-      if (cockpit.setupOpen) return;
+      if (cockpit.setupOpen || (cockpit.isDesktop && !cockpit.bootstrapped)) return;
       const mod = e.ctrlKey || e.metaKey;
 
       if (mod && e.key.toLowerCase() === 'k') {
@@ -86,22 +86,41 @@
   <title>Cockpit</title>
 </svelte:head>
 
+{#if cockpit.isDesktop && !cockpit.bootstrapped}
+  <main class="grid h-screen place-items-center bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <section class="max-w-lg space-y-3 p-6">
+      <h1 class="text-lg font-semibold">Connecting to {cockpit.daemonHost || 'Cockpit'}</h1>
+      {#if cockpit.syncProblem || cockpit.daemonStatus === 'reconnecting'}
+        <p role="status" class="text-sm text-[var(--text-secondary)]">Waiting for the daemon. Check your network and server connection. Cockpit will retry automatically.</p>
+        {#if cockpit.syncProblem}<p class="break-words text-xs">{cockpit.syncProblem}</p>{/if}
+        <button class="text-sm text-[var(--accent-blue)]" onclick={() => cockpit.resyncFromDaemon()}>Retry now</button>
+      {/if}
+    </section>
+  </main>
+{:else}
 <div class="flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
   {#if !cockpit.sidebarCollapsed}
     <Sidebar />
   {/if}
 
   <main class="flex min-w-0 flex-1 flex-col overflow-hidden">
-    {#if cockpit.isDesktop && cockpit.daemonStatus === 'reconnecting'}
+    {#if cockpit.isDesktop && (cockpit.daemonStatus !== 'connected' || cockpit.syncProblem)}
       <div
         role="status"
         class="flex items-center justify-center gap-2 border-b border-[var(--accent-amber)]/35 bg-[var(--accent-amber-soft)] px-3 py-1.5 text-xs font-medium text-[var(--accent-amber)]"
       >
         <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent-amber)]"></span>
-        <span>Reconnecting to Cockpit daemon… active runs continue in the background.</span>
+        <span>Reconnecting to {cockpit.daemonHost || 'Cockpit'}. Displayed results may be out of date.</span>
+        <button class="underline" onclick={() => cockpit.resyncFromDaemon()}>Refresh</button>
       </div>
     {/if}
 
+    {#if cockpit.daemonMode === 'remote'}
+      <div class="flex items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-4 py-1.5 text-xs text-[var(--text-secondary)]">
+        <span>Remote · {cockpit.daemonHost}</span>
+        <button class="text-[var(--accent-blue)]" onclick={() => cockpit.resyncFromDaemon()}>Refresh sessions</button>
+      </div>
+    {/if}
     {#if cockpit.activeView === 'chat'}
       <ChatHeader />
       <MessageStream />
@@ -128,6 +147,8 @@
 
 {#if cockpit.commandPaletteOpen}
   <CommandPalette />
+{/if}
+
 {/if}
 
 {#if cockpit.toasts.length > 0}

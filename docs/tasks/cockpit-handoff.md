@@ -4,6 +4,19 @@
 below. The next priority is a real Windows ChatGPT sign-in and a small
 read-only swarm. Use a disposable project for the first editing run.
 
+## December 12 remote development
+
+- See [the dev box setup](../deploy/dev-box.md). The Windows SSH launcher
+  selects a per-process remote profile. The server is a persistent Linux
+  user service. Remote direct ChatGPT registration remains unavailable.
+- Tested offline startup recovery, first connection after an outage, event
+  reconnection, dropped client during a running turn, repeated bootstrap,
+  invalid service credentials and the existing parallel swarm fixture.
+  117 Rust tests passed with one live test ignored. Three Node tests passed.
+- Next, validate the launcher and service across actual machines. Confirm
+  SSH reconnection after laptop sleep. An interrupted daemon does not resume
+  in-flight worker writes. Durable coordinator recovery is still pending.
+
 ## December 12 local update
 
 - Context warns when the replay limits omit eligible messages. A long live

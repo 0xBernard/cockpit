@@ -900,27 +900,6 @@ async fn get_bootstrap(State(state): State<Arc<DaemonState>>) -> Response {
             )
         }
     };
-    let sessions = match state.db.list_sessions() {
-        Ok(v) => v,
-        Err(e) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "storage_error",
-                e.to_string(),
-            )
-        }
-    };
-    let usage_events = match state.db.list_usage_events() {
-        Ok(v) => v,
-        Err(e) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "storage_error",
-                e.to_string(),
-            )
-        }
-    };
-
     let cfg = state.config.read().unwrap().clone();
     let backends: Vec<(
         String,
@@ -991,6 +970,29 @@ async fn get_bootstrap(State(state): State<Arc<DaemonState>>) -> Response {
         join_all(provider_futs),
         cockpit_core::quota::check_all_provider_quotas_with_config(Some(&cfg)),
     );
+    // Provider probes may take seconds. Read the transcript afterwards so a
+    // reconnect during a completed turn observes the final SQLite state.
+    let sessions = match state.db.list_sessions() {
+        Ok(v) => v,
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
+    };
+    let usage_events = match state.db.list_usage_events() {
+        Ok(v) => v,
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
+    };
+
     let workflows = state.workflows.list_available();
     let workflow_runs = match state.db.list_workflow_runs() {
         Ok(v) => v,

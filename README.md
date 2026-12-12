@@ -6,6 +6,13 @@ A standalone desktop chat harness that sits in front of the AI CLIs/APIs Nathan 
 pays for, instead of keeping 3-4 terminal windows open. One UI, many backends, shared
 memory and a shared working tree.
 
+## Remote development
+
+[Set up a persistent Linux dev box and Windows SSH client](docs/deploy/dev-box.md).
+The desktop can reconnect to an existing run after a network change. The server
+owns the project files and executes provider calls. To exercise the network
+switch fixture after installing UI dependencies, run `node --test ui/remote.test.mjs`.
+
 ## Windows desktop
 
 Run the x64 setup EXE for a per-user installation. Setup can download the

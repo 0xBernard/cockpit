@@ -1,5 +1,6 @@
 // Exercise the real daemon, including parallel HTTP streams, without external inference.
 import { test } from 'node:test';
+import { randomBytes } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
@@ -67,7 +68,10 @@ test('driver fans out to eight concurrent workers and two independent verifiers'
   fixture.listen(0,'127.0.0.1');
   await once(fixture,'listening');
   const config = join(root,'config.toml');
-  await writeFile(config, '[providers.fixture]\ntransport="openai_compat"\nbase_url="http://127.0.0.1:' + fixture.address().port + '/v1"\n');
+  const token = randomBytes(32).toString('hex');
+  const keyFile = join(root,'devbox.key');
+  await writeFile(keyFile,token+'\n',{mode:0o600});
+  await writeFile(config, '[daemon]\nauth_token_file='+JSON.stringify(keyFile)+'\n[providers.fixture]\ntransport="openai_compat"\nbase_url="http://127.0.0.1:' + fixture.address().port + '/v1"\n');
   const child = spawn(exe, ['--data-dir',root,'--config',config,'--bind','127.0.0.1:0'], {
     windowsHide:true, stdio:['ignore','ignore','inherit'], env:{...process.env, COCKPIT_DATA_DIR:root, COCKPIT_DAEMON_TOKEN:''}
   });
@@ -89,7 +93,8 @@ test('driver fans out to eight concurrent workers and two independent verifiers'
     throw new Error('Timed out waiting for local daemon or turn');
   }
   const disc = await until(()=>readFile(join(root,'daemon.json'),'utf8').then(JSON.parse).catch(()=>null));
-  const token=(await readFile(join(root,'daemon.token'),'utf8')).trim();
+  const unauthorized = await fetch(disc.base_url+'/api/sessions',{headers:{Authorization:'Bearer wrong'}});
+  assert.equal(unauthorized.status,401);
   async function api(path,body) {
     const res=await fetch(disc.base_url + '/api/sessions' + path, {method:body?'POST':'GET',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(body)});
     assert.ok(res.ok,'Unexpected HTTP status '+res.status);

@@ -163,6 +163,9 @@ impl Backend for StubBackend {
                         },
                     })
                     .await;
+                if req.user_text.ends_with("disconnect during turn") {
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                }
                 let _ = tx
                     .send(TurnEvent::UsageReport {
                         input: Some(120),
@@ -2103,6 +2106,96 @@ async fn work_swarm_routes_writes_to_sibling_checkouts_only() {
                 "worker change"
             );
         }
+    }
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn disconnect_does_not_cancel_or_replay_a_remote_turn() {
+    let tmp = TempDir::new("remote-reconnect");
+    let daemon = spawn_test_daemon(tmp.path(), Vec::new()).await;
+    let id = daemon
+        .state
+        .db
+        .create_session(
+            None,
+            cockpit_core::Mode::Chat,
+            "remote",
+            Some("stub"),
+            Some("stub-model"),
+        )
+        .unwrap()
+        .id;
+    {
+        let laptop = reqwest::Client::new();
+        let mut stream = laptop
+            .get(format!("{}/api/events", daemon.base_url))
+            .bearer_auth(&daemon.token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        laptop
+            .post(format!("{}/api/sessions/{id}/turns", daemon.base_url))
+            .bearer_auth(&daemon.token)
+            .json(&json!({
+                "provider_id":"stub","model_id":"stub-model","mode":"chat",
+                "user_text":"disconnect during turn"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let chunk = tokio::time::timeout(Duration::from_secs(5), stream.chunk())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(chunk.is_some());
+        assert_eq!(
+            daemon.state.db.get_session(&id).unwrap().unwrap().status,
+            "streaming"
+        );
+        // Both the event stream and the original client drop here.
+    }
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while daemon.state.db.get_session(&id).unwrap().unwrap().status == "streaming" {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let second = reqwest::Client::new();
+    let endpoint = format!("{}/api/bootstrap", daemon.base_url);
+    assert_eq!(
+        second.get(&endpoint).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    for _ in 0..2 {
+        let state: Value = second
+            .get(&endpoint)
+            .bearer_auth(&daemon.token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let session = state["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == id)
+            .unwrap();
+        assert_eq!(session["status"], "idle");
+        assert_eq!(session["messages"].as_array().unwrap().len(), 2);
+        assert!(session["messages"][1]["content_md"]
+            .as_str()
+            .unwrap()
+            .contains("Detailed markdown"));
     }
     daemon.shutdown().await.unwrap();
 }

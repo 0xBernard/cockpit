@@ -161,7 +161,7 @@
             <input
               type="text"
               bind:value={newProjPath}
-              placeholder="Path"
+              placeholder={cockpit.daemonMode === 'remote' ? 'Absolute path on the dev box' : 'Path'}
               class="font-mono-code w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 py-1 text-[0.7rem] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
             />
             <div class="flex justify-end gap-1">
