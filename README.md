@@ -48,17 +48,17 @@ builds do not require a prebuilt release daemon.
 
 ### Windows updates
 
-Once the Windows release workflow is on `main`, pushes to that branch build
-an installer and portable ZIP and publish a private GitHub release tagged
+Pushes to `main` build an installer and portable ZIP and publish a GitHub release tagged
 `v0.1.<workflow run number>`. The workflow needs GitHub Actions enabled
 and permission to write repository contents.
 
-On the desktop PC, sign into GitHub CLI with `gh auth login` using an
-account with access to `miranorthstar/cockpit`. Open **Settings → Check for
-updates**, then select **Download installer**. Cockpit checks the SHA-256
-digest against the release checksum file before saving to Downloads.
-Close Cockpit and run the installer yourself. The checksum verifies the
-download against the published file. These builds are unsigned.
+Open **Settings → Check for updates → Install and restart** on Windows.
+Cockpit reads the public [latest release](https://github.com/miranorthstar/cockpit/releases/latest)
+without signing in. It reuses an installer from Downloads only if the size
+and SHA-256 digest match the release asset. Otherwise it fetches a new copy.
+The installer runs from the app cache and reopens Cockpit on success.
+These builds are unsigned. Installing from a portable copy starts a per-user
+installation and leaves the portable folder unchanged.
 
 ### Direct ChatGPT access
 

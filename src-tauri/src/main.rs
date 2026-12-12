@@ -369,6 +369,7 @@ fn shutdown_spawned_child(runtime: &DaemonRuntime) {
 
 fn main() {
     let app = tauri::Builder::default()
+        .manage(updates::PendingUpdate::default())
         .setup(|app| {
             let data_dir = if std::env::var("COCKPIT_DATA_DIR")
                 .ok()
@@ -405,7 +406,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             updates::check_update,
             provider_install::install_cli,
-            updates::download_update,
+            updates::prepare_update,
+            updates::install_update,
             get_daemon_connection,
             chatgpt_account
         ])

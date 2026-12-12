@@ -2,25 +2,42 @@
   import { invoke } from '@tauri-apps/api/core';
   import { getVersion } from '@tauri-apps/api/app';
   import { onMount } from 'svelte';
+  import { cockpit } from '$lib/stores/cockpit.svelte';
 
+  let { hasDraft }: { hasDraft: boolean } = $props();
+  let mounted = false;
   let installed = $state('');
   let available = $state<string | null>(null);
   let busy = $state(false);
   let message = $state('');
+  const blocker = $derived(
+    hasDraft || cockpit.workflowExitGuard ? 'Unsaved draft' :
+    cockpit.installingProviderId ? 'CLI installation in progress' :
+    cockpit.daemonMode !== 'remote' && (cockpit.sessions.some(s => s.status === 'streaming') ||
+      cockpit.workflowRuns.some(r => r.status === 'running')) ? 'Local run in progress' : ''
+  );
   onMount(() => {
+    mounted = true;
     void getVersion().then(v => installed = v).catch(() => installed = '');
+    return () => { mounted = false; };
   });
 
   async function update() {
+    if (busy || (available && blocker)) return;
     busy = true;
     try {
       if (available) {
-        message = 'Downloading and verifying installer…';
-        const path = await invoke<string>('download_update', { version: available });
-        message = `Checksum verified. Close Cockpit and run ${path}`;
-        available = null;
+        const version = available;
+        message = `Preparing Cockpit ${version}…`;
+        await invoke('prepare_update', { version });
+        if (!mounted || !cockpit.settingsOpen || blocker) {
+          message = `Cockpit ${version} is available.`;
+          return;
+        }
+        message = 'Restarting…';
+        await invoke('install_update', { version });
       } else {
-        message = 'Checking GitHub releases…';
+        message = 'Checking…';
         available = await invoke<string | null>('check_update');
         message = available ? `Cockpit ${available} is available.` : 'No newer release found.';
       }
@@ -36,8 +53,8 @@
 <section class="text-[#111111]">
   <div class="flex items-center justify-between gap-3">
     <h3 class="font-semibold">Cockpit {installed}</h3>
-    <button class="rounded-lg border border-[var(--border-strong)] px-3 py-2 hover:bg-[#F3F2EE] disabled:opacity-50"
-      disabled={busy} onclick={update}>{available ? 'Download installer' : 'Check for updates'}</button>
+    <button class="border border-[#111111] px-3 py-2 font-medium hover:bg-[#111111] hover:text-white disabled:opacity-50"
+      disabled={busy || (!!available && !!blocker)} onclick={update}>{available ? 'Install and restart' : 'Check for updates'}</button>
   </div>
-  <p role="status" class="mt-1 break-all">{message}</p>
+  <p role="status" class="mt-1 break-words">{available && blocker ? blocker : message}</p>
 </section>

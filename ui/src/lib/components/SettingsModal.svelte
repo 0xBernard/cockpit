@@ -7,6 +7,7 @@
   import Updates from './Updates.svelte';
   import WormWordmark from './WormWordmark.svelte';
 
+  let { hasDraft }: { hasDraft: boolean } = $props();
   let copiedConfig = $state(false);
   let newSkillDir = $state('');
 
@@ -110,7 +111,7 @@
 
     <!-- Ruled specification body -->
     <div class="relative z-10 flex-1 space-y-5 overflow-y-auto bg-[#FFFFFF] px-7 py-5 text-[13px]">
-      {#if cockpit.isDesktop}<Updates />{/if}
+      {#if cockpit.isDesktop && /Windows/i.test(navigator.userAgent)}<Updates {hasDraft} />{/if}
       <!-- Display Theme -->
       <section>
         <FigurePlate title="Display theme" meta={cockpit.theme.toUpperCase()} />

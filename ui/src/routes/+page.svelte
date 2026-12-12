@@ -157,7 +157,7 @@
 {/if}
 
 {#if cockpit.settingsOpen}
-  <SettingsModal />
+  <SettingsModal hasDraft={!!composerDraft.trim()} />
 {/if}
 
 {#if cockpit.commandPaletteOpen}
