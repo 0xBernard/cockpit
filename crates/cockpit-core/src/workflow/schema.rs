@@ -132,6 +132,24 @@ pub struct GateSkipCondition {
     pub equals: Value,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelTier {
+    Heavy,
+    Medium,
+    Light,
+}
+
+impl ModelTier {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Heavy => "heavy",
+            Self::Medium => "medium",
+            Self::Light => "light",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TriggerDef {
     #[serde(default = "default_trigger_kind")]
@@ -160,6 +178,14 @@ pub struct TriggerDef {
     pub window_hours: u64,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// When true, every skill step in dispatched runs is locked to the run's provider
+    /// and resolves its model through `[providers.<id>.tiers]`.
+    #[serde(default)]
+    pub lock_provider: bool,
+    /// Optional fallback hook invoked when a trigger-claimed event fails to start
+    /// (for example when the requested workflow is missing or disallowed).
+    #[serde(default)]
+    pub on_start_failure: Option<FailureHookDef>,
 }
 
 impl TriggerDef {
@@ -215,6 +241,18 @@ impl TriggerDef {
             return Err(format!(
                 "Trigger '{trigger_id}' window_hours must be at least 1."
             ));
+        }
+        if let Some(ref hook) = self.on_start_failure {
+            if hook.command.trim().is_empty() {
+                return Err(format!(
+                    "Trigger '{trigger_id}' on_start_failure.command must not be empty."
+                ));
+            }
+            if hook.timeout_secs == 0 {
+                return Err(format!(
+                    "Trigger '{trigger_id}' on_start_failure.timeout_secs must be at least 1."
+                ));
+            }
         }
         Ok(())
     }
@@ -284,6 +322,10 @@ pub enum WorkflowStepDef {
         provider: Option<String>,
         #[serde(default)]
         model: Option<String>,
+        /// Optional model tier (`"heavy"`, `"medium"`, `"light"`) resolved via
+        /// `[providers.<id>.tiers]` when `lock_provider` is set or when no explicit model is pinned.
+        #[serde(default)]
+        tier: Option<ModelTier>,
         /// Optional inline verification command shorthand (e.g. `"auto"` or `"cargo check"`).
         /// Expands into a `Check` step immediately following this skill step.
         #[serde(default)]
@@ -1101,6 +1143,7 @@ impl WorkflowDefinition {
                     include_diff,
                     provider,
                     model,
+                    tier,
                     verify,
                     network,
                     inputs,
@@ -1134,6 +1177,9 @@ impl WorkflowDefinition {
                     }
                     if let Some(m) = model.as_deref().filter(|v| !v.trim().is_empty()) {
                         let _ = writeln!(out, "model = {}", toml_str(m));
+                    }
+                    if let Some(tier) = tier {
+                        let _ = writeln!(out, "tier = {}", toml_str(tier.as_str()));
                     }
                     if let Some(v) = verify.as_deref().filter(|v| !v.trim().is_empty()) {
                         let _ = writeln!(out, "verify = {}", toml_str(v));
@@ -1334,6 +1380,7 @@ impl WorkflowDefinition {
                     include_diff,
                     provider,
                     model,
+                    tier,
                     verify,
                     network,
                     inputs,
@@ -1358,6 +1405,7 @@ impl WorkflowDefinition {
                         include_diff,
                         provider,
                         model,
+                        tier,
                         verify: None,
                         network,
                         inputs,
@@ -2028,4 +2076,12 @@ fn write_trigger_table(out: &mut String, trig: &TriggerDef) {
         let _ = writeln!(out, "window_hours = {}", trig.window_hours);
     }
     let _ = writeln!(out, "enabled = {}", trig.enabled);
+    if trig.lock_provider {
+        out.push_str("lock_provider = true\n");
+    }
+    if let Some(hook) = &trig.on_start_failure {
+        out.push_str("\n[trigger.on_start_failure]\n");
+        let _ = writeln!(out, "command = {}", toml_str(&hook.command));
+        let _ = writeln!(out, "timeout_secs = {}", hook.timeout_secs);
+    }
 }

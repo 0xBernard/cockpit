@@ -2,6 +2,7 @@
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import Icon from './Icon.svelte';
   import WormWordmark from './WormWordmark.svelte';
+  import Whiteboard from './Whiteboard.svelte';
 
   let editingTitle = $state(false);
   let draftTitle = $state('');
@@ -166,6 +167,9 @@
     {/if}
 
     <div class="flex h-full items-stretch border-l border-[var(--line)]">
+      {#key cockpit.activeSession.id}
+        <Whiteboard session={cockpit.activeSession.id} />
+      {/key}
       <button
         type="button"
         class="flex h-full items-center gap-1.5 border-r border-[var(--line)] border-b-2 px-3 transition-colors duration-100 ease-out {cockpit.rightDrawerOpen &&

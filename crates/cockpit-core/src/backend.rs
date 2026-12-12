@@ -118,6 +118,9 @@ pub struct TurnRequest {
     pub user_text: String,
     pub attachments: Vec<Attachment>,
     pub mcp_binding: Option<McpBinding>,
+    /// Process-local capability, never part of the provider payload.
+    #[serde(skip)]
+    pub team: Option<crate::team::Team>,
     pub tools: Vec<ToolSpec>,
     pub reasoning_effort: Option<String>,
     #[serde(default)]

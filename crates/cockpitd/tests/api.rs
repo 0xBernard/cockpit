@@ -99,21 +99,44 @@ impl Backend for StubBackend {
         })
     }
 
-    fn send_turn(&self, _req: TurnRequest) -> BackendFuture<'_, TurnHandle> {
+    fn send_turn(&self, req: TurnRequest) -> BackendFuture<'_, TurnHandle> {
         let n = self.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
         Box::pin(async move {
-            let (handle, tx, _cancel) = TurnHandle::channel(16);
+            let (handle, tx, mut cancel) = TurnHandle::channel(16);
             tokio::spawn(async move {
+                if req.user_text.contains("You are @")
+                    && req.user_text.contains("hold until cancelled")
+                {
+                    let _ = cancel.changed().await;
+                    return;
+                }
                 let _ = tx
                     .send(TurnEvent::SessionBound {
-                        provider_session_id: format!("stub-thread-{n}"),
+                        provider_session_id: req
+                            .provider_session_id
+                            .clone()
+                            .unwrap_or_else(|| format!("stub-thread-{n}")),
                     })
                     .await;
                 let _ = tx
                     .send(TurnEvent::TextDelta {
-                        text: format!(
-                            "# Step {n} Output\n\nDetailed markdown output for step {n}."
-                        ),
+                        text: if req.user_text.starts_with("COCKPIT SWARM PLAN") {
+                            assert!(req.tools.is_empty() && req.team.is_none() && req.provider_session_id.is_none());
+                            if req.user_text.ends_with("cancel me") {
+                                r#"[{"role":"@driver","name":"a","task":"hold until cancelled"},{"role":"@driver","name":"b","task":"hold until cancelled"},{"role":"@driver","name":"verify","task":"check","checks":["a","b"]}]"#.into()
+                            } else if req.user_text.ends_with("invalid plan") {
+                                r#"[{"role":"review","task":"read"},{"role":"rogue","task":"skip"}]"#.into()
+                            } else {
+                                r#"[{"role":"@driver","name":"a","task":"check reasoning"},{"role":"@driver","name":"b","task":"check language"},{"role":"@driver","name":"c","task":"check spelling"},{"role":"@driver","name":"d","task":"find edge cases"},{"role":"@driver","name":"verify","task":"validate","checks":["a","b","c","d"]}]"#.into()
+                            }
+                        } else if req.user_text.contains("Independently verify the following") && !req.user_text.contains("Swarm delegation is complete") {
+                            r#"{"summary":"one correction","fixes":{"a":"correct spelling","rogue":"ignore"}}"#.into()
+                        } else if req.user_text.contains("Swarm delegation is complete") {
+                            assert!(req.user_text.contains("Detailed markdown"));
+                            "Synthesis".into()
+                        } else {
+                            format!("# Step {n} Output\n\nDetailed markdown output for step {n}.")
+                        },
                     })
                     .await;
                 let _ = tx
@@ -234,6 +257,278 @@ async fn wait_for_run_status(
         );
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
+}
+
+#[tokio::test]
+async fn swarm_uses_assigned_roles_reuses_threads_and_rejects_bad_plans() {
+    let dir = TempDir::new("swarm");
+    let daemon = spawn_test_daemon(dir.path(), Vec::new()).await;
+    let db = &daemon.state.db;
+    let id = db
+        .create_session(
+            None,
+            cockpit_core::Mode::Chat,
+            "driver",
+            Some("stub"),
+            Some("stub-model"),
+        )
+        .unwrap()
+        .id;
+    let client = reqwest::Client::new();
+    let send = |text: &str| {
+        client.post(format!("{}/api/sessions/{id}/turns",daemon.base_url))
+        .bearer_auth(&daemon.token).json(&json!({"provider_id":"stub","model_id":"stub-model","mode":"chat","user_text":text})).send()
+    };
+
+    assert_eq!(
+        send("/swarm").await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    for text in ["/swarm invalid plan", "/swarm check", "/swarm follow up"] {
+        send(text).await.unwrap().error_for_status().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while db.board(&id).unwrap().status == "streaming" {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let session = db.get_session(&id).unwrap().unwrap();
+        let reply = session.messages.last().unwrap();
+        if text.ends_with("invalid plan") {
+            assert_eq!(session.status, "error");
+            assert!(db.board(&id).unwrap().cards.is_empty());
+        } else {
+            assert_eq!(reply.content_md, "Synthesis");
+            assert_eq!(
+                reply
+                    .tool_invocations
+                    .iter()
+                    .filter(|i| i.is_subagent)
+                    .count(),
+                6
+            );
+            assert_eq!(
+                session.messages[session.messages.len() - 2].content_md,
+                text
+            );
+        }
+    }
+    let cards = db.board(&id).unwrap().cards;
+    assert_eq!(cards.len(), 12);
+    assert_eq!(
+        cards
+            .iter()
+            .filter(|c| c.agent.as_deref() == Some("@a"))
+            .map(|c| &c.session_id)
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        2
+    );
+    for role in ["@b", "@verify"] {
+        let ids: Vec<_> = cards
+            .iter()
+            .filter(|c| c.agent.as_deref() == Some(role))
+            .map(|c| &c.session_id)
+            .collect();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+    }
+    let preview = |model: &str| {
+        client.post(format!("{}/api/sessions/{id}/context",daemon.base_url))
+        .bearer_auth(&daemon.token).json(&json!({"provider_id":"stub","model_id":model,"mode":"chat","user_text":"continue"})).send()
+    };
+    let same: Value = preview("stub-model").await.unwrap().json().await.unwrap();
+    let other: Value = preview("different").await.unwrap().json().await.unwrap();
+    assert_eq!(same["history"], json!([]));
+    assert!(other["history"].as_array().unwrap().len() >= 4);
+
+    send("/swarm cancel me")
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while db
+            .board(&id)
+            .unwrap()
+            .cards
+            .iter()
+            .filter(|c| c.status == "running")
+            .count()
+            != 2
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(daemon.state.turns.cancel_session(&id));
+        while db.board(&id).unwrap().status == "streaming"
+            || db
+                .board(&id)
+                .unwrap()
+                .cards
+                .iter()
+                .any(|c| c.status == "running")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        db.board(&id)
+            .unwrap()
+            .cards
+            .iter()
+            .filter(|c| c.status == "cancelled")
+            .count(),
+        2
+    );
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn consult_is_authenticated_isolated_and_metered() {
+    let dir = TempDir::new("consult");
+    let daemon = spawn_test_daemon(dir.path(), Vec::new()).await;
+    let client = reqwest::Client::new();
+    let url = format!("{}/api/consult", daemon.base_url);
+    let body = json!({"provider_id":"stub","model_id":"stub-model","user_text":"review"});
+    let denied = client.post(&url).json(&body).send().await.unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    let ask = |body: Value| {
+        client
+            .post(&url)
+            .bearer_auth(&daemon.token)
+            .json(&body)
+            .send()
+    };
+    let mut invalid = body.clone();
+    invalid["workspace_id"] = json!("private");
+    assert_eq!(
+        ask(invalid).await.unwrap().status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let mut unknown = body.clone();
+    unknown["provider_id"] = json!("unknown");
+    assert_eq!(
+        ask(unknown).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    let (a, b) = tokio::join!(ask(body.clone()), ask(body));
+    let mut ids = Vec::new();
+    for response in [a, b] {
+        let result: Value = response
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(result["failure"].is_null());
+        let s = &result["session"];
+        ids.push(s["id"].clone());
+        assert_eq!(s["mode"], "chat");
+        assert!(s["workspace_id"].is_null());
+        assert_eq!(s["status"], "idle");
+        assert_eq!(s["messages"].as_array().unwrap().len(), 2);
+        let reply = &s["messages"][1];
+        assert!(reply["content_md"]
+            .as_str()
+            .unwrap()
+            .contains("Detailed markdown"));
+        assert_eq!(reply["usage"]["role_kind"], "subagent");
+        assert_eq!(reply["usage"]["input_tokens"], 120);
+    }
+    assert_ne!(ids[0], ids[1]);
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn named_advisers_resume_native_bindings_across_restarts_and_stay_isolated() {
+    let dir = TempDir::new("consult-resume");
+    let daemon = spawn_test_daemon(dir.path(), Vec::new()).await;
+    let client = reqwest::Client::new();
+    async fn ask(daemon: &RunningDaemon, body: &Value) -> Value {
+        reqwest::Client::new()
+            .post(format!("{}/api/consult", daemon.base_url))
+            .bearer_auth(&daemon.token)
+            .json(body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+    let mut drivers = Vec::new();
+    for _ in 0..2 {
+        let s: Value = client
+            .post(format!("{}/api/sessions", daemon.base_url))
+            .bearer_auth(&daemon.token)
+            .json(&json!({"mode":"chat","title":"Driver"}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        drivers.push(s["id"].clone());
+    }
+    let mut body = json!({"driver_id":drivers[0],"agent":"architect","provider_id":"stub",
+        "model_id":"stub-model","user_text":"first"});
+    let first = ask(&daemon, &body).await;
+    assert_eq!(first["decision"]["action"], "fresh");
+    assert_eq!(first["actual"]["cache_read_tokens"], 0);
+    let original = &first["session"]["id"];
+    body["driver_id"] = drivers[1].clone();
+    assert_ne!(ask(&daemon, &body).await["session"]["id"], *original);
+    body["driver_id"] = drivers[0].clone();
+    body["agent"] = json!("reviewer");
+    assert_ne!(ask(&daemon, &body).await["session"]["id"], *original);
+    daemon.shutdown().await.unwrap();
+    let daemon = spawn_test_daemon(dir.path(), Vec::new()).await;
+    body["agent"] = json!("architect");
+    body["user_text"] = json!("follow up");
+    body["preview"] = json!(true);
+    assert_eq!(ask(&daemon, &body).await["decision"]["action"], "resume");
+    body["preview"] = json!(false);
+    for i in 0..4 {
+        let result = ask(&daemon, &body).await;
+        assert_eq!(result["session"]["id"], *original);
+        assert_eq!(
+            result["session"]["messages"].as_array().unwrap().len(),
+            4 + 2 * i
+        );
+        assert_eq!(result["actual"]["resumed"], true);
+        assert_eq!(result["decision"]["forecast"]["samples"], i);
+        if i == 3 {
+            assert_eq!(result["decision"]["forecast"]["hit_percent"], 0);
+        } else {
+            assert!(result["decision"]["forecast"]["hit_percent"].is_null());
+        }
+    }
+    body["session_policy"] = json!("fresh");
+    let fresh = ask(&daemon, &body).await;
+    assert_ne!(fresh["session"]["id"], *original);
+    client
+        .delete(format!(
+            "{}/api/sessions/{}",
+            daemon.base_url,
+            fresh["session"]["id"].as_str().unwrap()
+        ))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    body["session_policy"] = json!("auto");
+    assert_eq!(ask(&daemon, &body).await["decision"]["action"], "fresh");
+    daemon.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1577,14 +1872,8 @@ form = "approve"
             Some(sess_wt_path.as_path())
         );
         assert_eq!(
-            seen[0].env.get("CARGO_TARGET_DIR").map(String::as_str),
-            Some(
-                data_dir
-                    .join("shared-target")
-                    .display()
-                    .to_string()
-                    .as_str()
-            )
+            seen[0].env.get("CARGO_TARGET_DIR").map(PathBuf::from),
+            Some(data_dir.join("shared-target"))
         );
         assert_eq!(
             seen[0].env.get("COCKPIT_WORKTREE_PATH").map(String::as_str),

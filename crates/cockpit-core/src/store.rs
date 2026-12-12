@@ -1,4 +1,6 @@
 use crate::{migrations, Mode};
+pub mod consultations;
+pub mod knowledge;
 use rusqlite::{params, Connection, OptionalExtension, Result as SqlResult};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -937,6 +939,41 @@ impl CockpitDb {
         })
     }
 
+    /// Read only the bounded tail required to catch up a driver. Never replay tool outputs.
+    pub fn driver_history(
+        &self,
+        id: &str,
+        after: i64,
+        before: i64,
+    ) -> SqlResult<Vec<crate::HistoryMessage>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt=conn.prepare_cached("SELECT role,content_md FROM messages WHERE session_id=?1 AND seq>?2 AND seq<?3 AND role IN ('user','assistant') AND content_md!='' ORDER BY seq DESC LIMIT ?4")?;
+        let mut rows = stmt.query(params![
+            id,
+            after,
+            before,
+            crate::turn::MAX_HISTORY_MESSAGES
+        ])?;
+        let mut remaining = crate::turn::MAX_HISTORY_CHARS;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let content: String = row.get(1)?;
+            let len = content.chars().take(remaining + 1).count();
+            if len > remaining {
+                break;
+            }
+            remaining -= len;
+            let role = if row.get::<_, String>(0)? == "user" {
+                crate::HistoryRole::User
+            } else {
+                crate::HistoryRole::Assistant
+            };
+            out.push(crate::HistoryMessage { role, content });
+        }
+        out.reverse();
+        Ok(out)
+    }
+
     pub fn list_session_messages(&self, session_id: &str) -> SqlResult<Vec<(String, String, i64)>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -1100,6 +1137,14 @@ impl CockpitDb {
             ],
         )?;
         Ok(id)
+    }
+
+    pub fn close_unfinished_tools(&self, message: &str) -> SqlResult<()> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE tool_invocations SET ended_at=?1,is_error=1,result_text='Turn interrupted' WHERE message_id=?2 AND ended_at IS NULL",
+            params![now_iso(),message],
+        )?;
+        Ok(())
     }
 
     pub fn record_tool_result(
@@ -1286,7 +1331,9 @@ impl CockpitDb {
             "SELECT id, workspace_id, mode, title, active_provider, active_model, status,
                     worktree_path, worktree_branch, worktree_base_ref, worktree_status, worktree_cleaned_at,
                     created_at, updated_at
-             FROM sessions ORDER BY updated_at DESC",
+             FROM sessions WHERE NOT (title LIKE 'Swarm · @%' AND EXISTS
+             (SELECT 1 FROM board_cards WHERE board_cards.session_id=sessions.id))
+             ORDER BY updated_at DESC",
         )?;
         let mut sessions = s_stmt
             .query_map([], Self::map_session_row)?
@@ -1354,14 +1401,14 @@ impl CockpitDb {
                 .collect::<SqlResult<Vec<_>>>()?;
 
             for msg in &mut messages {
-                let mut t_stmt = conn.prepare(
+                let mut t_stmt = conn.prepare_cached(
                     "SELECT id, session_id, message_id, call_id, tool_name, is_subagent,
                             target_provider, target_model, target_provider_session_id,
                             args_json, result_text, is_error, started_at, ended_at, duration_ms
-                     FROM tool_invocations WHERE message_id = ?1 ORDER BY started_at ASC",
+                     FROM tool_invocations WHERE session_id = ?1 AND message_id = ?2 ORDER BY started_at ASC",
                 )?;
                 msg.tool_invocations = t_stmt
-                    .query_map(params![&msg.id], |r| {
+                    .query_map(params![&msg.session_id, &msg.id], |r| {
                         let args_raw: String = r.get(9)?;
                         Ok(ToolInvocationRecord {
                             id: r.get(0)?,
@@ -1385,12 +1432,15 @@ impl CockpitDb {
                     .collect::<SqlResult<Vec<_>>>()?;
 
                 msg.usage = conn
-                    .query_row(
+                    .prepare_cached(
                         "SELECT id, session_id, message_id, tool_invocation_id, workspace_id,
                                 provider_id, model_id, role_kind, mode,
                                 input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
                                 latency_ms, usage_source, raw_usage_json, created_at
-                         FROM usage_events WHERE message_id = ?1 AND role_kind = 'driver' LIMIT 1",
+                         FROM usage_events WHERE message_id = ?1 AND tool_invocation_id IS NULL
+                         ORDER BY role_kind ASC LIMIT 1",
+                    )?
+                    .query_row(
                         params![&msg.id],
                         |r| {
                             Ok(UsageEventRecord {

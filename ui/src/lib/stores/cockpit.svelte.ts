@@ -10,6 +10,8 @@ import {
   GateConflictError,
   transport,
   type BootstrapPayload,
+  type ConsultRequest,
+  type TurnEventEnvelope,
   type DaemonConnectionStatus,
   type RustMessageRecord,
   type RustSessionRecord,
@@ -92,8 +94,10 @@ function mapRustMessage(m: RustMessageRecord): Message {
       started_at: t.started_at,
       ended_at: t.ended_at,
       duration_ms: t.duration_ms,
-      target_provider: t.target_provider ?? undefined,
-      target_model: t.target_model ?? undefined,
+      prompt_text: typeof t.args_json?.task === 'string' ? t.args_json.task : undefined,
+      target_mode: t.args_json?.mode === 'work' ? 'work' : 'readonly',
+      target_provider: t.target_provider ?? (typeof t.args_json?.provider === 'string' ? t.args_json.provider : undefined),
+      target_model: t.target_model ?? (typeof t.args_json?.model === 'string' ? t.args_json.model : undefined),
       target_provider_session_id: t.target_provider_session_id ?? undefined
     })),
     warnings: [],
@@ -176,6 +180,11 @@ class CockpitStore {
   daemonStatus = $state<DaemonConnectionStatus>('connected');
   daemonMode = $state<string | null>(null);
   bootstrapped = $state(false);
+  setupOpen = $state(false);
+  boardRequest = $state('');
+  boardRevision = $state(0);
+  private pendingTurns = new Map<string, TurnEventEnvelope[]>();
+  liveProviderIds = $state<string[]>([]);
   checkingProviderId = $state<string | null>(null);
   checkingQuotas = $state(false);
   toasts = $state<ToastNotice[]>([]);
@@ -207,7 +216,10 @@ class CockpitStore {
   get activeModel(): ModelSpec {
     const p = this.activeProvider;
     const s = this.activeSession;
-    return p.models.find((m) => m.model_id === s?.active_model) ?? p.models[0];
+    return p.models.find((m) => m.model_id === s?.active_model) ?? p.models[0] ?? {
+      provider_id: p.id, model_id: s?.active_model ?? '', display_name: s?.active_model || 'Select a model',
+      context_window: null, supports_attachments: false, supports_reasoning: false
+    };
   }
 
   get activeBinding(): SessionBinding | null {
@@ -360,6 +372,7 @@ class CockpitStore {
       'ollama',
       'claude'
     ];
+    this.liveProviderIds = data.providers.map(p => p.id);
     for (const bp of data.providers) {
       const hydratedModels: ModelSpec[] = bp.models.map((m) => ({
         provider_id: m.provider_id,
@@ -391,7 +404,7 @@ class CockpitStore {
           existing.capabilities = bp.capabilities;
         }
         existing.health = { ...bp.health, checked_at: nowIso };
-        if (hydratedModels.length > 0) {
+        if (hydratedModels.length > 0 || bp.transport === 'chatgpt_plan') {
           existing.models = hydratedModels;
         }
       } else {
@@ -416,7 +429,7 @@ class CockpitStore {
             .join(' ');
         this.providers.push({
           id: bp.id,
-          name: displayName || bp.id,
+          name: bp.transport === 'chatgpt_plan' ? 'ChatGPT' : displayName || bp.id,
           enabled: bp.enabled,
           is_builtin: bp.is_builtin,
           accent: accents[this.providers.length % accents.length],
@@ -507,15 +520,7 @@ class CockpitStore {
       this.providers.find((p) => p.enabled) ??
       this.providers[0];
     if (data.sessions.length > 0) {
-      this.sessions = data.sessions.map((raw) => {
-        const mapped = mapRustSession(raw);
-        const p = this.getProvider(mapped.active_provider);
-        if (p && !p.enabled && mapped.messages.length === 0) {
-          mapped.active_provider = fallbackProv.id;
-          mapped.active_model = fallbackProv.models[0]?.model_id ?? 'gpt-6.2-astra';
-        }
-        return mapped;
-      });
+      this.sessions = data.sessions.map(mapRustSession);
       if (!preserveSelection || !this.sessions.some((s) => s.id === this.activeSessionId)) {
         this.activeSessionId = this.sessions[0].id;
       }
@@ -573,7 +578,11 @@ class CockpitStore {
       const session = this.sessions.find((s) => s.id === env.session_id);
       if (!session) return;
       const msg = session.messages.find((m) => m.id === env.message_id);
-      if (!msg) return;
+      if (!msg) {
+        // The daemon can emit the first tool events before the HTTP acknowledgement.
+        this.pendingTurns.get(session.id)?.push(env);
+        return;
+      }
       const provider = this.getProvider(msg.provider_id) ?? this.activeProvider;
       const model = this.getModel(msg.provider_id, msg.model_id) ?? this.activeModel;
       const startedAt = this.turnStartTimes.get(env.message_id) ?? Date.now();
@@ -878,6 +887,18 @@ class CockpitStore {
     session.reasoning_effort = effort;
   }
 
+  async consult(request: ConsultRequest, signal: AbortSignal) {
+    const { session, failure, message_id, decision, actual } = await transport.consult(request, signal);
+    const reply = session.messages.find((m) => m.id === message_id);
+    this.sessions = [mapRustSession(session), ...this.sessions.filter((s) => s.id !== session.id)];
+    const usage = reply?.usage;
+    if (usage && !this.usageEvents.some((u) => u.id === usage.id)) {
+      this.usageEvents.unshift(usage);
+    }
+    if (failure || !reply) throw new Error(failure || 'No answer returned');
+    return { text: reply.content_md, decision, actual, sessionId: session.id };
+  }
+
   async sendUserMessage(text: string, attachments: AttachmentItem[] = []) {
     const session = this.activeSession;
     if (!session || session.status === 'streaming') return;
@@ -894,6 +915,10 @@ class CockpitStore {
     const provider = this.activeProvider;
     const model = this.activeModel;
 
+    if (!model || provider.id !== session.active_provider || model.model_id !== session.active_model) {
+      this.pushToast('The selected model is unavailable. Choose a model before sending.', 'warning');
+      return;
+    }
     if (!provider.enabled) {
       this.pushToast(`${provider.name} is disabled.`, 'warning');
       return;
@@ -905,6 +930,9 @@ class CockpitStore {
     }
 
     session.status = 'streaming';
+    const early: TurnEventEnvelope[] = [];
+    this.pendingTurns.set(session.id, early);
+    const started = Date.now();
     try {
       const ack = await transport.sendDesktopTurn({
         sessionId: session.id,
@@ -923,12 +951,21 @@ class CockpitStore {
       assistantMsg.transport_kind = provider.transport;
       assistantMsg.reasoning_effort = model.supports_reasoning ? session.reasoning_effort : null;
 
-      this.turnStartTimes.set(assistantMsg.id, Date.now());
+      this.turnStartTimes.set(assistantMsg.id, started);
       session.messages.push(userMsg, assistantMsg);
       session.updated_at = userMsg.created_at;
+      for (const env of early) {
+        if (env.message_id === assistantMsg.id) {
+          this.applyTurnEvent(session, assistantMsg, provider, model, env.event, started);
+        }
+      }
+      return true;
     } catch (error: unknown) {
       session.status = 'error';
       this.pushToast(String(error), 'error');
+      return false;
+    } finally {
+      this.pendingTurns.delete(session.id);
     }
   }
 
@@ -1085,6 +1122,7 @@ class CockpitStore {
       }
 
       case 'turn_complete': {
+        for (const inv of msg.tool_invocations) if (inv.status === 'running') inv.status = 'error';
         msg.stop_reason = event.stop_reason;
         session.status = 'idle';
         session.updated_at = nowIso;
@@ -1108,6 +1146,7 @@ class CockpitStore {
       }
 
       case 'turn_error': {
+        for (const inv of msg.tool_invocations) if (inv.status === 'running') inv.status = 'error';
         msg.warnings.push({ code: event.code, message: event.message });
         msg.stop_reason = 'error';
         session.status = 'error';
@@ -1294,6 +1333,8 @@ class CockpitStore {
     void this.saveWikiPage(workspaceId, 'log', compacted);
   }
 
+  wikiDraft = $state<{ session: string; title: string; body: string } | null>(null);
+
   invalidateBinding(bindingId: string) {
     const session = this.activeSession;
     if (!session) return;
@@ -1355,6 +1396,7 @@ class CockpitStore {
     try {
       const result = await transport.checkProviderHealth(provider);
       provider.health = result;
+      if (provider.transport === 'chatgpt_plan') provider.models = [];
       if (result.reachable) {
         const models = await transport.refreshProviderModels(providerId);
         if (models && models.length > 0) {

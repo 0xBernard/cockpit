@@ -202,6 +202,39 @@ export type RustWorkflowEvent =
   | { type: 'gate_awaiting_decision'; run: WorkflowRun; gate: WorkflowStepRun }
   | { type: 'check_completed'; run: WorkflowRun; step: WorkflowStepRun };
 
+export type ConsultPolicy = 'continue' | 'resume' | 'fresh' | 'compact';
+export type WikiPage = { id: string; project: boolean; title: string; body: string; pinned: boolean; updated_at: string; revision: number };
+export type Wiki = { enabled: boolean; advisers: boolean; workspace_id: string | null; pages: WikiPage[] };
+export type BoardRole = { name: string; provider: string; model: string; instructions: string };
+export type BoardCard = { id: string; prompt: string; agent: string | null; session_id: string | null;
+  provider: string | null; model: string | null; status: string; answer: string | null;
+  created_at: string; cache_read: number | null; first_text_ms: number | null };
+export type Board = { roles: BoardRole[]; cards: BoardCard[]; status: string };
+export interface ConsultRequest {
+  driver_id: string;
+  provider_id: string;
+  model_id: string;
+  agent: string;
+  session_policy: ConsultPolicy;
+  user_text: string;
+}
+export interface ConsultDecision {
+  action: 'resume' | 'compact' | 'fresh';
+  reason: string;
+  idle_secs: number | null;
+  context_tokens: number;
+  forecast: { samples: number; hit_percent: number | null; expected_cached_tokens: number | null };
+  resume_equivalent_tokens: number | null;
+  compact_tokens: number | null;
+}
+export interface ConsultActual {
+  resumed: boolean;
+  cache_read_tokens: number | null;
+  input_tokens: number | null;
+  first_text_ms: number | null;
+  latency_ms: number;
+}
+
 export interface SendTurnAck {
   session_title: string;
   user_message: RustMessageRecord;
@@ -276,7 +309,8 @@ export class CockpitTransport {
   private async requestJson<T>(
     method: string,
     path: string,
-    body?: unknown
+    body?: unknown,
+    signal?: AbortSignal
   ): Promise<T> {
     const conn = await this.getConnection();
     if (!conn) {
@@ -291,6 +325,7 @@ export class CockpitTransport {
     }
 
     const resp = await fetch(`${conn.base_url}${path}`, {
+      signal,
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined
@@ -673,6 +708,32 @@ export class CockpitTransport {
     await this.requestJson<void>('DELETE', `/api/bindings/${encodeURIComponent(bindingId)}`);
   }
 
+  previewContext(id: string, body: object) {
+    return this.requestJson<{history:{role:string; content:string}[]; synced:number; memory:string; roles:BoardRole[]; share:boolean}>(
+      'POST', '/api/sessions/' + encodeURIComponent(id) + '/context', body);
+  }
+
+  wiki(id: string, edit?: object) {
+    return this.requestJson<Wiki>(edit ? 'POST' : 'GET', '/api/sessions/' + encodeURIComponent(id) + '/wiki', edit);
+  }
+
+  board(id: string, edit?: object) {
+    return this.requestJson<Board>(edit ? 'POST' : 'GET', '/api/sessions/' + encodeURIComponent(id) + '/board', edit);
+  }
+
+  async previewConsult(request: ConsultRequest, signal: AbortSignal) {
+    return this.requestJson<{ decision: ConsultDecision }>(
+      'POST', '/api/consult', { ...request, preview: true }, signal
+    );
+  }
+
+  async consult(request: ConsultRequest, signal: AbortSignal) {
+    return this.requestJson<{ session: RustSessionRecord; failure: string | null;
+      message_id: string; decision: ConsultDecision; actual: ConsultActual }>(
+      'POST', '/api/consult', request, signal
+    );
+  }
+
   async sendDesktopTurn(params: SendTurnParams): Promise<SendTurnAck> {
     return await this.requestJson<SendTurnAck>(
       'POST',
@@ -746,7 +807,7 @@ export class CockpitTransport {
       display_name: r.display_name,
       context_window: r.context_window,
       supports_reasoning: Boolean(r.supports_reasoning),
-      supports_attachments: true
+      supports_attachments: providerId !== 'chatgpt'
     }));
   }
 

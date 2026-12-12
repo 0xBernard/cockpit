@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ChatGptAccount from './ChatGptAccount.svelte';
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import type { BillingMode } from '$lib/types/cockpit';
   import { formatRelativeTime, formatTokens, formatUsd } from '$lib/utils/format';
@@ -207,6 +208,9 @@
         <span class="mc-label text-[var(--text-muted)]">SYSTEM</span>
         <span class="mc-mono text-[11px] text-[var(--text-muted)]">·</span>
         <h1 class="nasa-title text-[14.5px] text-[var(--text-primary)]">Providers</h1>
+        {#if cockpit.isDesktop && cockpit.liveProviderIds.length}
+          <button class="mc-label px-2 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]" onclick={() => cockpit.setupOpen = true}>Setup guide</button>
+        {/if}
       </div>
     </div>
 
@@ -573,6 +577,12 @@
                   <span>{provider.health.version ?? 'VERSION —'}</span>
                   <span>CHECKED · {formatRelativeTime(provider.health.checked_at)}</span>
                 </div>
+                {#if provider.id === 'chatgpt'}
+                  <ChatGptAccount />
+                {/if}
+                {#if provider.enabled && provider.transport === 'codex_cli' && provider.health.reachable}
+                  <p class="mt-1 text-xs text-[var(--text-secondary)]">{provider.health.authenticated === true ? 'Signed in' : provider.health.authenticated === false ? 'Run codex login, then check again' : 'Login status unknown'}</p>
+                {/if}
                 {#if provider.health.message}
                   <p
                     class="mc-mono mt-1 truncate text-[11px] text-[var(--text-secondary)]"

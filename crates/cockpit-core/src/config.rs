@@ -158,6 +158,8 @@ impl Default for DaemonConfig {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
+    pub consultation: BTreeMap<String, crate::store::consultations::Tuning>,
+    #[serde(default)]
     pub providers: BTreeMap<String, ProviderConfig>,
     #[serde(default)]
     pub skill_dirs: Vec<PathBuf>,
@@ -363,6 +365,52 @@ fn default_enabled() -> bool {
     true
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelTiersConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heavy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub medium: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light: Option<String>,
+}
+
+impl ModelTiersConfig {
+    pub fn resolve(&self, tier: &str) -> Option<&str> {
+        let pick = match tier {
+            "heavy" => self.heavy.as_deref(),
+            "medium" => self.medium.as_deref(),
+            "light" => self.light.as_deref(),
+            _ => None,
+        };
+        pick.map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    pub fn merge_defaults(&mut self, defaults: &ModelTiersConfig) {
+        if self
+            .heavy
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            self.heavy = defaults.heavy.clone();
+        }
+        if self
+            .medium
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            self.medium = defaults.medium.clone();
+        }
+        if self
+            .light
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            self.light = defaults.light.clone();
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ProviderConfig {
     #[serde(default = "default_enabled")]
@@ -382,6 +430,8 @@ pub struct ProviderConfig {
     pub allowed_tools: Vec<String>,
     #[serde(default)]
     pub model_catalog: Vec<String>,
+    #[serde(default)]
+    pub tiers: ModelTiersConfig,
     #[serde(default)]
     pub billing_mode: Option<String>,
     #[serde(default)]
@@ -460,7 +510,7 @@ impl ProviderConfig {
 }
 
 pub fn is_builtin_provider(id: &str) -> bool {
-    matches!(id, "gemini" | "codex" | "opencode" | "ollama" | "claude")
+    matches!(id, "gemini" | "codex" | "opencode" | "ollama" | "claude" | "chatgpt")
 }
 
 impl Config {
@@ -481,6 +531,11 @@ impl Config {
                 display_name: Some("Gemini".into()),
                 binary: Some(PathBuf::from("agy")),
                 default_effort: Some("high".into()),
+                tiers: ModelTiersConfig {
+                    heavy: Some("gemini-4-neon".into()),
+                    medium: Some("gemini-4-neon".into()),
+                    light: Some("gemini-4-neon".into()),
+                },
                 billing_mode: Some("subscription".into()),
                 ..Default::default()
             },
@@ -493,6 +548,11 @@ impl Config {
                 display_name: Some("Codex".into()),
                 binary: Some(PathBuf::from("codex")),
                 default_effort: Some("high".into()),
+                tiers: ModelTiersConfig {
+                    heavy: Some("gpt-6.2-astra".into()),
+                    medium: Some("gpt-6.2-astra".into()),
+                    light: Some("gpt-6.2-sol".into()),
+                },
                 billing_mode: Some("subscription".into()),
                 ..Default::default()
             },
@@ -520,6 +580,17 @@ impl Config {
                 ..Default::default()
             },
         );
+        #[cfg(windows)]
+        providers.insert(
+            "chatgpt".into(),
+            ProviderConfig {
+                enabled: true,
+                transport: "chatgpt_plan".into(),
+                display_name: Some("ChatGPT".into()),
+                billing_mode: Some("subscription".into()),
+                ..Default::default()
+            },
+        );
         providers.insert(
             "claude".into(),
             ProviderConfig {
@@ -528,12 +599,18 @@ impl Config {
                 display_name: Some("Claude".into()),
                 binary: Some(PathBuf::from("claude")),
                 default_effort: Some("high".into()),
+                tiers: ModelTiersConfig {
+                    heavy: Some("claude-opus-5-5".into()),
+                    medium: Some("claude-sonnet-5-5".into()),
+                    light: Some("claude-sonnet-5-5".into()),
+                },
                 billing_mode: Some("subscription".into()),
                 ..Default::default()
             },
         );
         Self {
             providers,
+            consultation: BTreeMap::new(),
             skill_dirs: Vec::new(),
             daemon: DaemonConfig::default(),
             worktrees: WorktreesConfig::default(),
@@ -551,10 +628,14 @@ impl Config {
     pub fn load_or_default(path: impl AsRef<Path>) -> Self {
         let mut base = Self::default_providers();
         if let Ok(loaded) = Self::load(path) {
-            for (k, v) in loaded.providers {
+            for (k, mut v) in loaded.providers {
+                if let Some(default_prov) = base.providers.get(&k) {
+                    v.tiers.merge_defaults(&default_prov.tiers);
+                }
                 base.providers.insert(k, v);
             }
             base.skill_dirs = loaded.skill_dirs;
+            base.consultation = loaded.consultation;
             base.daemon = loaded.daemon;
             base.worktrees = loaded.worktrees;
             base.workspace_defaults = loaded.workspace_defaults;
@@ -683,8 +764,8 @@ WS_ONLY = "${WORKSPACE_ROOT}/sub"
             Some("/Users/test/data/shared-target")
         );
         assert_eq!(
-            resolved.get("SCCACHE_DIR").map(String::as_str),
-            Some("/Users/test/sccache")
+            resolved.get("SCCACHE_DIR").map(PathBuf::from),
+            Some(home.join("sccache"))
         );
         assert_eq!(
             resolved.get("SHARED_KEY").map(String::as_str),

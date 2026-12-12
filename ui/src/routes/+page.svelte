@@ -10,6 +10,7 @@
   import UsagePopover from '$lib/components/UsagePopover.svelte';
   import ProvidersView from '$lib/components/ProvidersView.svelte';
   import WorkflowsView from '$lib/components/workflows/WorkflowsView.svelte';
+  import Setup from '$lib/components/Setup.svelte';
   import SettingsModal from '$lib/components/SettingsModal.svelte';
   import CommandPalette from '$lib/components/CommandPalette.svelte';
   import Icon from '$lib/components/Icon.svelte';
@@ -21,9 +22,13 @@
     let cleanupDesktop: (() => void) | undefined;
     void cockpit.initDesktop().then((fn) => {
       cleanupDesktop = fn;
+      if (cockpit.isDesktop && cockpit.liveProviderIds.length) {
+        cockpit.setupOpen = !localStorage.getItem('cockpit.setup.v1');
+      }
     });
 
     const onKeydown = (e: KeyboardEvent) => {
+      if (cockpit.setupOpen) return;
       const mod = e.ctrlKey || e.metaKey;
 
       if (mod && e.key.toLowerCase() === 'k') {
@@ -129,6 +134,10 @@
 
 {#if cockpit.usagePopoverOpen}
   <UsagePopover />
+{/if}
+
+{#if cockpit.setupOpen}
+  <Setup />
 {/if}
 
 {#if cockpit.settingsOpen}

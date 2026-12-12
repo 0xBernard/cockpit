@@ -8,6 +8,8 @@
 :root,
 :root[data-theme='dark'] {
   color-scheme: dark;
+  --accent-blue: var(--accent-paper);
+  --accent-blue-soft: var(--accent-paper-soft);
 
   /* Surfaces (Moody Corporate Futurism 20 deepened toward Mission Control 15) */
   --bg-canvas: #0B0D10;

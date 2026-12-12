@@ -11,6 +11,7 @@
   import { renderMarkdown } from '$lib/utils/markdown';
   import FigurePlate from './FigurePlate.svelte';
   import Icon from './Icon.svelte';
+  import WikiPanel from './WikiPanel.svelte';
 
   let activeWikiSlug = $state<string>('index');
   let draftContent = $state('');
@@ -221,7 +222,7 @@
                 <div class="flex items-center gap-1.5">
                   <span class="mc-lamp prov-dot-{prov?.accent ?? 'opencode'}"></span>
                   <span class="mc-mono truncate text-[11px] font-medium uppercase text-[var(--text-primary)]">
-                    {mod?.display_name ?? shortModelLabel(sub.target_model ?? null)}
+                    {sub.tool_name.startsWith('swarm/@') ? sub.tool_name.slice(6) : sub.tool_name === 'consult_role' ? sub.args_json.role : mod?.display_name ?? shortModelLabel(sub.target_model ?? null)}
                   </span>
                 </div>
                 <div class="mc-mono mt-0.5 text-[10px] uppercase text-[var(--text-muted)]">
@@ -308,8 +309,11 @@
         {/if}
       {/if}
     {:else}
+      {#key cockpit.activeSession.id + ':' + cockpit.activeSession.workspace_id + ':' + cockpit.activeSession.mode}
+        <WikiPanel session={cockpit.activeSession.id} />
+      {/key}
       {#if cockpit.activeSession.mode === 'chat' || !workspace}
-        <div class="flex h-full items-center justify-center">
+        <div class="flex mt-4 items-center justify-center">
           <div class="w-full rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-4">
             <FigurePlate title="Workspace" />
             <p class="mt-2.5 text-[12px] text-[var(--text-muted)]">
