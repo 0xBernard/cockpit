@@ -224,7 +224,7 @@
         </div>
         <p class="my-1 text-[var(--text-secondary)]">
           The driver selects 2–16 independent workers and up to 8 verifiers. Each uses quota. Workers share briefs and enabled memory.
-          {cockpit.activeSession.mode === 'work' ? 'Workers can edit this project concurrently.' : 'Chat only. No project files.'}
+          {cockpit.activeSession.mode === 'work' ? 'Use /swarm --read-only for inspection. Editing requires a clean Git root. Review each worker branch before merging.' : 'Chat only. No project files.'}
         </p>
         <div class="flex flex-wrap gap-1">
           <span class="rounded-md bg-[var(--bg-surface)] px-2 py-1">Default · {cockpit.activeModel.display_name}</span>

@@ -240,6 +240,28 @@ impl WorktreeManager {
             .clone()
     }
 
+    /// Pin a single clean base before dispatch. Never broaden a subdirectory
+    /// workspace to the whole repository, or create checkouts inside it.
+    pub(crate) fn swarm_base(repo: &Path, root: &Path) -> Result<String, String> {
+        let top = resolve_git_toplevel(repo).map_err(|e| e.to_string())?;
+        let top = top.canonicalize().map_err(|e| e.to_string())?;
+        if repo.canonicalize().map_err(|e| e.to_string())? != top {
+            return Err("Open the Git repository root or use /swarm --read-only.".into());
+        }
+        if !root.is_absolute() || canonicalize_deepest_ancestor(root).starts_with(&top) {
+            return Err("Choose a worktree directory outside the project.".into());
+        }
+        let base = run_git(
+            repo,
+            &["rev-parse", "--verify", "HEAD^{commit}"],
+            GIT_OP_TIMEOUT,
+        )?;
+        if is_worktree_dirty(repo)? {
+            return Err("Commit or stash project changes first, or use /swarm --read-only.".into());
+        }
+        Ok(base.trim().to_owned())
+    }
+
     /// Computes `<worktrees_root>/<workspace_id>/sessions/<session_id>`.
     pub fn session_worktree_path(
         worktrees_root: &Path,

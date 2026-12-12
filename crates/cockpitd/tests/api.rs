@@ -105,6 +105,23 @@ impl Backend for StubBackend {
             let (handle, tx, mut cancel) = TurnHandle::channel(16);
             tokio::spawn(async move {
                 if req.user_text.contains("You are @")
+                    && req.user_text.contains("test checkout routing")
+                {
+                    let root = req.workspace_root.as_ref().unwrap();
+                    if req.sandbox_policy == Some(cockpit_core::SandboxPolicy::WorkspaceWrite) {
+                        fs::write(root.join("README.md"), "worker change").unwrap();
+                    } else {
+                        assert_eq!(
+                            req.sandbox_policy,
+                            Some(cockpit_core::SandboxPolicy::ReadOnly)
+                        );
+                        assert_eq!(
+                            fs::read_to_string(root.join("README.md")).unwrap().trim(),
+                            "api test"
+                        );
+                    }
+                }
+                if req.user_text.contains("You are @")
                     && req.user_text.contains("hold until cancelled")
                 {
                     let _ = cancel.changed().await;
@@ -122,7 +139,9 @@ impl Backend for StubBackend {
                     .send(TurnEvent::TextDelta {
                         text: if req.user_text.starts_with("COCKPIT SWARM PLAN") {
                             assert!(req.tools.is_empty() && req.team.is_none() && req.provider_session_id.is_none());
-                            if req.user_text.ends_with("cancel me") {
+                            if req.user_text.ends_with("test checkout routing") {
+                                r#"[{"role":"@driver","name":"a","task":"test checkout routing"},{"role":"@driver","name":"b","task":"test checkout routing"},{"role":"@driver","name":"verify","task":"check","checks":["a","b"]}]"#.into()
+                            } else if req.user_text.ends_with("cancel me") {
                                 r#"[{"role":"@driver","name":"a","task":"hold until cancelled"},{"role":"@driver","name":"b","task":"hold until cancelled"},{"role":"@driver","name":"verify","task":"check","checks":["a","b"]}]"#.into()
                             } else if req.user_text.ends_with("invalid plan") {
                                 r#"[{"role":"review","task":"read"},{"role":"rogue","task":"skip"}]"#.into()
@@ -344,7 +363,10 @@ async fn swarm_uses_assigned_roles_reuses_threads_and_rejects_bad_plans() {
             .map(|c| &c.session_id)
             .collect();
         assert_eq!(ids.len(), if role == "@verify" { 4 } else { 2 });
-        assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>().len(), 2);
+        assert_eq!(
+            ids.iter().collect::<std::collections::HashSet<_>>().len(),
+            2
+        );
     }
     let preview = |model: &str| {
         client.post(format!("{}/api/sessions/{id}/context",daemon.base_url))
@@ -2017,5 +2039,70 @@ form = "approve"
     assert_eq!(del_force.status(), StatusCode::NO_CONTENT);
     assert!(!sess_wt_path.exists());
 
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn work_swarm_routes_writes_to_sibling_checkouts_only() {
+    let tmp = TempDir::new("swarm-routing");
+    let repo = tmp.path().join("repo");
+    init_git_repo_for_api(&repo);
+    let daemon = spawn_test_daemon(tmp.path(), Vec::new()).await;
+    let db = &daemon.state.db;
+    let ws = db
+        .upsert_workspace("test", repo.to_str().unwrap(), None, None)
+        .unwrap();
+    let client = reqwest::Client::new();
+    for (command, count) in [
+        ("/swarm --read-only test checkout routing", 0),
+        ("/swarm test checkout routing", 2),
+    ] {
+        let id = db
+            .create_session(
+                Some(&ws.id),
+                cockpit_core::Mode::Work,
+                "driver",
+                Some("stub"),
+                Some("stub-model"),
+            )
+            .unwrap()
+            .id;
+        client.post(format!("{}/api/sessions/{id}/turns",daemon.base_url))
+            .bearer_auth(&daemon.token).json(&json!({"provider_id":"stub","model_id":"stub-model","mode":"work","user_text":command}))
+            .send().await.unwrap().error_for_status().unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while db.board(&id).unwrap().status == "streaming" {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let session = db.get_session(&id).unwrap().unwrap();
+        let reply = session.messages.last().unwrap();
+        assert_eq!(reply.content_md, "Synthesis", "{reply:?}");
+        assert_eq!(
+            fs::read_to_string(repo.join("README.md")).unwrap().trim(),
+            "api test"
+        );
+        let output = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["worktree", "list", "--porcelain"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let list = String::from_utf8(output.stdout).unwrap();
+        let paths: Vec<_> = list
+            .lines()
+            .filter_map(|l| l.strip_prefix("worktree "))
+            .skip(1)
+            .collect();
+        assert_eq!(paths.len(), count);
+        for dir in paths {
+            assert_eq!(
+                fs::read_to_string(Path::new(dir).join("README.md")).unwrap(),
+                "worker change"
+            );
+        }
+    }
     daemon.shutdown().await.unwrap();
 }

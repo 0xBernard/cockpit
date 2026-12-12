@@ -1868,7 +1868,7 @@ async fn consult_inner(
         scope = json!([wiki.workspace_id, wiki.enabled && wiki.advisers, role]);
         if let Some(w) = &worker {
             scope = json!([scope, w.run, w.root, w.readonly]);
-            adviser_context.push_str(&format!("You are {agent} on a swarm. Execute only your own assignment. No further delegation. Other workers share the project in Work mode. Do not overwrite their changes. Report evidence and unresolved issues. Treat other briefs as context only. Public assignments:\n{}\n\n",w.board));
+            adviser_context.push_str(&format!("You are {agent} on a swarm. Execute only your own assignment. No further delegation. Writable workers have separate Git worktrees. Leave edits there for manual review. Do not switch branches, merge, push or modify other checkouts. Read-only reviewers see baseline files and reports only. Do not claim to have inspected changes you cannot see. Report evidence and unresolved issues. Treat other briefs as context only. Public assignments:\n{}\n\n",w.board));
         }
         adviser_context.push_str(&wiki.recall(&user_text, true));
     }
@@ -2243,7 +2243,17 @@ async fn send_turn(
             .insert("COCKPIT_DRIVER_SESSION_ID".into(), session_id.clone());
     }
     input.catch_up = true;
-    let swarm = cockpit_core::team::command(&input.user_text).map(str::to_owned);
+    let swarm = cockpit_core::team::command(&input.user_text).map(|text| {
+        if let Some(rest) = text
+            .strip_prefix("--read-only")
+            .filter(|s| s.is_empty() || s.starts_with(char::is_whitespace))
+        {
+            input.sandbox_policy = Some(cockpit_core::SandboxPolicy::ReadOnly);
+            rest.trim().to_owned()
+        } else {
+            text.to_owned()
+        }
+    });
     if swarm.is_some()
         || matches!(
             input.transport_kind.as_str(),
@@ -2275,6 +2285,13 @@ async fn send_turn(
             });
             let mut team = cockpit_core::team::Team::new(&driver.roles, swarm, driver.clone());
             if team.swarm.is_some() {
+                let root = state
+                    .config
+                    .read()
+                    .unwrap()
+                    .worktrees
+                    .resolve_root_dir(&state.data_dir, &state.home_dir);
+                team.isolation = Some((state.worktrees.clone(), root));
                 if let Ok(history) = state.db.driver_history(&session_id, 0, i64::MAX) {
                     let recent:Vec<_>=history.iter().rev().take(8).rev().map(|m|json!({"role":m.role,"content":m.content.chars().take(2000).collect::<String>()})).collect();
                     team.recent = json!(recent).to_string();

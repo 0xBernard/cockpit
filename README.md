@@ -59,9 +59,22 @@ Type `/swarm` then Tab, or use the composer button. For example, try
   model can run multiple independent members. No MCP setup required.
 - Each swarm starts fresh. The planner gets the task, roster and up to eight
   recent transcript entries (2,000 characters each). Workers see the shared
-  briefs and their enabled memory. In Work mode they can edit the same
-  project concurrently. File ownership is instructed, not enforced. Start
-  with a clean working tree. Chat swarms have no project tools.
+  briefs and their enabled memory. Chat swarms have no project tools.
+  For inspection in Work mode, use `/swarm --read-only Review this project`.
+  Backends without read-only support receive no project tools.
+- For editing, open a clean Git repository root. Each worker starts on a
+  separate branch at the same commit. Untracked and ignored local files
+  are not copied. Corrections reuse the original checkout. Worktrees
+  separate edits but are not security boundaries. Reviewers see the
+  baseline project and reports, not the pending files.
+- Expand each worker on the Board for its path, branch and base commit.
+  Cockpit does not merge, commit or remove worker changes automatically.
+  Run `git worktree list` to recover locations after a stop or interrupted setup.
+  In each retained folder, inspect `git status --short` for new files and
+  `git diff HEAD` for tracked changes. Review any worker commits against
+  the recorded base too. Commit only approved changes before integrating
+  them manually. After review, use `git worktree remove <path>` from the
+  original checkout to release a clean worktree. Avoid forcing removal.
 - Verifiers check up to four assignments each. They receive worker reports
   and read-only project access where supported. Structured feedback can wake
   the original workers once for corrections. The coordinator summarizes the

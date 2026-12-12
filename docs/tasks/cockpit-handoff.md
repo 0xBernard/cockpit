@@ -10,11 +10,16 @@ read-only swarm. Use a disposable project for the first editing run.
   cross-provider session still needs manual validation.
 - The original verifier now rechecks successful corrections once, read-only.
   Only explicit, in-scope verdicts count. No second correction cycle runs.
-  Swarm edits still share a workspace and require the isolation work below.
+  Work swarms now isolate edits in retained Git worktrees. Board metadata
+  records the path, branch and base. Use /swarm --read-only for inspection.
 - File tools now resolve missing paths from the accessible workspace root.
-- Windows checks passed across 112 Rust tests and two Node loopback tests
+- Windows checks passed across 114 Rust tests and two Node loopback tests
   with the debug daemon. The live Codex test was ignored. UI checks and the
   production build passed using the Vite runner config loader locally.
+  The matching debug desktop and daemon compiled. The Windows sandbox
+  opened the desktop window but did not produce daemon.json within 30 seconds.
+  The standalone daemon passed the loopback suites. Verify automatic startup
+  and shutdown under the interactive Windows account before live sign-in.
   No live ChatGPT login, provider calls or release packaging were tested.
 
 ## Recreate the development environment
@@ -56,8 +61,8 @@ Back up existing data with the daemon stopped before upgrading. Migrations
   role for multiple workers. The driver chooses 2–16 workers and 1–8 verifiers.
   Each verifier checks up to four workers. One correction pass can resume
   the original worker. Use `/swarm board` to inspect the run.
-- Work mode shares the project directory. File ownership is advisory.
-  Stop cancels outstanding calls but does not roll back edits. Chat mode
+- Editing swarms require a clean Git root. Stop preserves worker changes.
+  Integration is manual. Read-only reviewers see baseline files and reports. Chat mode
   gives workers no project tools. The coordinator stays busy until synthesis.
 - Harness and project wiki pages are explicitly curated. Keep the local wiki
   and visible sharing controls. No Honcho dependency. Benchmarking is low priority.
@@ -75,10 +80,10 @@ Back up existing data with the daemon stopped before upgrading. Migrations
    one registration and text input. Check [OpenAI's current contract](https://developers.openai.com/siwc/token-sharing-open-source)
    before broader distribution. Leave the repository private pending a
    separate licensing, history and secret review.
-2. **Make swarm edits safer.** Reuse existing worktree support. Test two
-   workers editing the same file, require review before merging, preserve
-   dirty work on cancel and add checkpoints. Keep the read-only correction recheck
-   when introducing isolated worker worktrees.
+2. **Make swarm edits safer.** Add reviewed integration and explicit
+   checkpoints. Give verifiers read-only views of pending changes. Two workers
+   editing the same file and cancelled correction retention are tested.
+   Keep the existing no-automatic-merge behavior.
 3. **Keep the coordinator available.** Persist run, worker and assignment
    state. Add a shared chronological board with mentions, targeted wake-ups,
    individual stop and pause on quota errors. Recover after daemon restart

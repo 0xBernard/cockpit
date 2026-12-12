@@ -48,6 +48,14 @@
               <div class="mt-1 text-[var(--text-muted)]">{job.checks.length ? 'Verifies ' + job.checks.map(n => '@' + n).join(', ') : turns.length > 1 ? 'Correction' : 'Worker'}</div>
             </summary>
             <p class="my-2 whitespace-pre-wrap break-words">{job.task}</p>
+            {#if typeof last?.args_json.worktree === 'string'}
+              <div class="my-2 space-y-1 break-all">
+                <p class="font-semibold">Manual review required · no automatic merge</p>
+                <code class="block select-text">{last.args_json.branch}</code>
+                <code class="block select-text">{last.args_json.worktree}</code>
+                <p>Base commit {String(last.args_json.base_commit).slice(0, 12)}</p>
+              </div>
+            {/if}
             {#each turns as t}
               <p class="mt-1 text-[var(--text-muted)]">{t.duration_ms != null ? formatDuration(t.duration_ms) : t.status}</p>
               <p class="max-h-52 overflow-auto whitespace-pre-wrap break-words">{t.result_text ?? ''}</p>
