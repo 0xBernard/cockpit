@@ -645,7 +645,7 @@ export class CockpitTransport {
   }
 
   previewContext(id: string, body: object) {
-    return this.requestJson<{history:{role:string; content:string}[]; synced:number; memory:string; roles:BoardRole[]; share:boolean}>(
+    return this.requestJson<{history:{role:string; content:string}[]; history_truncated?:boolean; synced:number; memory:string; roles:BoardRole[]; share:boolean}>(
       'POST', '/api/sessions/' + encodeURIComponent(id) + '/context', body);
   }
 

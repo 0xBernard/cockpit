@@ -2153,8 +2153,8 @@ async fn preview_context(
             .map(|b| b.last_synced_msg_seq)
             .unwrap_or(0)
     };
-    let (Ok(history), Ok(roles)) = (
-        state.db.driver_history(&id, after, i64::MAX),
+    let (Ok((history, truncated)), Ok(roles)) = (
+        state.db.driver_history_preview(&id, after, i64::MAX),
         state.db.roles(&id),
     ) else {
         return error_response(
@@ -2163,7 +2163,7 @@ async fn preview_context(
             "Cannot inspect history",
         );
     };
-    Json(json!({"history":history,"synced":after,"memory":wiki.recall(&body.user_text,false),"roles":roles,"share":wiki.enabled&&wiki.advisers})).into_response()
+    Json(json!({"history":history,"history_truncated":truncated,"synced":after,"memory":wiki.recall(&body.user_text,false),"roles":roles,"share":wiki.enabled&&wiki.advisers})).into_response()
 }
 
 async fn send_turn(

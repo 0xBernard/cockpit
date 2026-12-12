@@ -79,7 +79,8 @@ Type `/swarm` then Tab, or use the composer button. For example, try
   Switching to another CLI replays missed messages since its last binding.
   Stateless adapters get recent history each turn. Both are bounded to 40
   messages and 100,000 characters, stopping before an oversized message.
-  Earlier messages can cross providers. Use a new chat for sensitive topics.
+  Context warns when history is omitted, including when the newest message
+  alone exceeds the limit. Earlier messages can cross providers. Use a new chat for sensitive topics.
 
 ## Shared wiki and whiteboard
 

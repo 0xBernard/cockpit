@@ -27,6 +27,12 @@
   {#if snapshot}
     <p class="mb-3 text-[var(--text-secondary)]">Snapshot of Cockpit’s outgoing text. Excludes attachments, tool schemas, generated worker briefs and any context retained by the provider.</p>
     <div class="space-y-3">
+      {#if snapshot.history_truncated}
+        <p role="status" class="border-l-2 border-[var(--accent-blue)] pl-3">
+          {snapshot.history.length ? 'Earlier messages were left out of this handoff.' : 'The latest message is too long to include. No history will be sent.'}
+          Cockpit sends up to 40 messages or 100,000 characters. Add any missing details to your draft.
+        </p>
+      {/if}
       <details>
         <summary class="cursor-pointer font-semibold">History · {snapshot.history.length} messages {snapshot.synced ? 'since #' + snapshot.synced : ''}</summary>
         {#each snapshot.history as item}
