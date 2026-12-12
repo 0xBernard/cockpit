@@ -9,7 +9,6 @@
   import UsageDashboard from '$lib/components/UsageDashboard.svelte';
   import UsagePopover from '$lib/components/UsagePopover.svelte';
   import ProvidersView from '$lib/components/ProvidersView.svelte';
-  import WorkflowsView from '$lib/components/workflows/WorkflowsView.svelte';
   import Setup from '$lib/components/Setup.svelte';
   import SettingsModal from '$lib/components/SettingsModal.svelte';
   import CommandPalette from '$lib/components/CommandPalette.svelte';
@@ -137,8 +136,16 @@
         <UsageDashboard />
       {:else if cockpit.activeView === 'providers'}
         <ProvidersView />
-      {:else if cockpit.activeView === 'workflows'}
-        <WorkflowsView />
+      {:else if cockpit.activeView === 'workflows' || cockpit.activeView === 'runs'}
+        {#await cockpit.activeView === 'runs'
+          ? import('$lib/components/workflows/WorkflowRunsView.svelte')
+          : import('$lib/components/workflows/WorkflowsView.svelte')}
+          <p role="status" class="m-auto text-sm text-[var(--text-secondary)]">Loading workflows…</p>
+        {:then { default: WorkflowView }}
+          <WorkflowView />
+        {:catch}
+          <p role="alert" class="m-auto text-sm text-[var(--text-secondary)]">Could not load workflows. Reopen Cockpit to try again.</p>
+        {/await}
       {/if}
     </main>
 

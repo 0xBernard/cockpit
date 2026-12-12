@@ -321,6 +321,17 @@ pub struct SessionRecord {
     pub bindings: Vec<SessionBindingRecord>,
 }
 
+/// The final usage report for this exact assistant message. Exclude tool calls
+/// and provider-specific raw payloads from workflow snapshots and events.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowStepUsage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub usage_source: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowStepRunRecord {
     pub id: String,
@@ -349,6 +360,12 @@ pub struct WorkflowStepRunRecord {
     pub assistant_message_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assistant_output_md: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<WorkflowStepUsage>,
     pub provider_session_id: Option<String>,
     pub decision: Option<String>,
     pub decision_note: Option<String>,
@@ -1928,6 +1945,9 @@ impl CockpitDb {
             user_message_id: None,
             assistant_message_id: None,
             assistant_output_md: None,
+            assistant_provider_id: None,
+            assistant_model_id: None,
+            usage: None,
             provider_session_id: None,
             decision: None,
             decision_note: None,
@@ -2636,9 +2656,15 @@ impl CockpitDb {
                     wsr.user_message_id, wsr.assistant_message_id, m.content_md,
                     wsr.provider_session_id, wsr.decision, wsr.decision_note,
                     wsr.check_command, wsr.check_exit_code, wsr.check_output,
-                    wsr.started_at, wsr.ended_at
+                    wsr.started_at, wsr.ended_at, m.provider_id, m.model_id,
+                    u.input_tokens, u.output_tokens, u.cache_read_tokens, u.reasoning_tokens, u.usage_source
              FROM workflow_step_runs wsr
              LEFT JOIN messages m ON m.id = wsr.assistant_message_id
+             LEFT JOIN usage_events u ON u.rowid = (
+                 SELECT rowid FROM usage_events
+                 WHERE message_id = wsr.assistant_message_id AND tool_invocation_id IS NULL
+                 ORDER BY rowid DESC LIMIT 1
+             )
              WHERE wsr.run_id = ?1
              ORDER BY wsr.rowid ASC",
         )?;
@@ -2673,6 +2699,18 @@ impl CockpitDb {
                     check_output: r.get(25)?,
                     started_at: r.get(26)?,
                     ended_at: r.get(27)?,
+                    assistant_provider_id: r.get(28)?,
+                    assistant_model_id: r.get(29)?,
+                    usage: match r.get::<_, Option<String>>(34)? {
+                        Some(usage_source) => Some(WorkflowStepUsage {
+                            input_tokens: r.get(30)?,
+                            output_tokens: r.get(31)?,
+                            cache_read_tokens: r.get(32)?,
+                            reasoning_tokens: r.get(33)?,
+                            usage_source,
+                        }),
+                        None => None,
+                    },
                 })
             })?
             .collect::<SqlResult<Vec<_>>>()?;

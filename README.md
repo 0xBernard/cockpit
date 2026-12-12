@@ -328,6 +328,26 @@ Copy [`config.example.toml`](config.example.toml) to `~/.config/cockpit/config.t
 - **Skills:** Discovered from `<dir>/<skill-name>/SKILL.md` across configured `skill_dirs` and `~/.agents/skills/` (the latter overrides identically named skills).
 - **Workflows:** Defined locally as TOML files in `~/.config/cockpit/workflows/*.toml` (no personal presets are bundled in the repo) and launched from Work mode in the desktop app.
 
+### Following a workflow
+
+Open **Workflow runs** in the sidebar or command palette. **View run** in a
+chat opens that session’s run. Runs waiting for a decision or recovery appear
+first. Search by goal, title or ID, or filter by project and status.
+
+Select a step to inspect its output, tool log, decision or earlier attempts.
+Text, Markdown, log and JSON files declared by the step have a 256 KiB preview.
+**Follow live** returns to the current step. **Review decision** returns to the
+approval form and keeps answers you typed while inspecting other steps.
+
+When a step fails, **Retry** shows where the workflow will restart and asks
+for a note. **Override** continues past the failure. If an interruption left
+the outcome unknown, check for changes before resuming to avoid repeating
+an action.
+
+Token counts include input and output across all skill attempts, including
+retries. A plus sign indicates partial reporting. Cost uses the current
+provider prices and stays blank when usage or rates are missing.
+
 ## Development
 
 ```sh

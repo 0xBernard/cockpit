@@ -157,6 +157,14 @@
         </div>
 
         <div class="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            class="mc-label flex items-center gap-1.5 border border-[var(--border-strong)] px-2.5 py-1 text-[10px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+            onclick={() => cockpit.openWorkflowRuns(activeRun.id)}
+          >
+            <Icon name="activity" size={12} />
+            View run
+          </button>
           {#if activeRun.status === 'unknown'}
             <button
               type="button"

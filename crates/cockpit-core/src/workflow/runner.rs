@@ -392,7 +392,7 @@ impl PipelineRunner {
         self.resolve_provider(&req.provider_id)?;
 
         // Resolve workspace & session (auto-create Work session when session_id is empty).
-        let (session_id, workspace_id, workspace, existing_session_meta) =
+        let (session_id, workspace_id, workspace, existing_session_meta, new_session) =
             if !req.session_id.trim().is_empty() {
                 let sid = req.session_id.trim().to_string();
                 let session = self
@@ -429,7 +429,7 @@ impl PipelineRunner {
                     .ok_or_else(|| {
                         WorkflowError::WorkModeRequired(format!("Workspace '{ws_id}' not found"))
                     })?;
-                (sid, ws_id, ws, Some(session))
+                (sid, ws_id, ws, Some(session), None)
             } else {
                 let ws_id = req
                     .workspace_id
@@ -486,7 +486,7 @@ impl PipelineRunner {
                         Some(&req.model_id),
                     )
                     .map_err(|e| WorkflowError::Storage(e.to_string()))?;
-                (created.id, ws_id, ws, None)
+                (created.id.clone(), ws_id, ws, None, Some(created))
             };
 
         // Check idempotency for session-scoped requests as well.
@@ -786,6 +786,12 @@ impl PipelineRunner {
             run.worktree_status = Some("active".into());
         }
 
+        // Clients already listening when a trigger fires need this session before
+        // they can attach the first step's text, tool and usage events.
+        if let Some(session) = new_session {
+            self.sink
+                .on_workflow_event(WorkflowEvent::SessionCreated { session });
+        }
         self.sink
             .on_workflow_event(WorkflowEvent::RunUpdated { run: run.clone() });
 

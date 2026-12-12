@@ -145,6 +145,9 @@ class CockpitStore {
   workflows = $state<WorkflowSummary[]>(structuredClone(INITIAL_WORKFLOWS));
   triggers = $state<TriggerSummary[]>([]);
   workflowRuns = $state<WorkflowRun[]>([]);
+  selectedRunId = $state<string | null>(null);
+  refreshingRuns = $state(false);
+  runsError = $state('');
   skillDirs = $state<string[]>([]);
   skills = $state<SkillSummary[]>([]);
   editingWorkflowTarget = $state<{
@@ -1881,6 +1884,52 @@ class CockpitStore {
     return null;
   }
 
+  openWorkflowRuns(runId?: string) {
+    this.usagePopoverOpen = false;
+    this.workflowPickerOpen = false;
+    this.modelPickerOpen = false;
+    this.selectedRunId = runId ?? null;
+    this.activeView = 'runs';
+  }
+
+  async refreshWorkflowRuns() {
+    if (!this.isDesktop || this.refreshingRuns) return;
+    this.refreshingRuns = true;
+    this.runsError = '';
+    const before = new Map(this.workflowRuns.map((run) => [run.id, run]));
+    try {
+      const runs = await transport.listWorkflowRuns();
+      // A workflow event can arrive while the list is in flight. Timestamps have
+      // second precision, so compare the actual snapshots, including new runs.
+      const current = new Map(this.workflowRuns.map((run) => [run.id, run]));
+      const merged = new Map(runs.map((run) => [run.id, run]));
+      for (const [id, run] of current) {
+        if (before.get(id) !== run) merged.set(id, run);
+      }
+      for (const id of before.keys()) {
+        if (!current.has(id)) merged.delete(id);
+      }
+      this.workflowRuns = Array.from(merged.values());
+    } catch (error) {
+      this.runsError = String(error);
+    } finally {
+      this.refreshingRuns = false;
+    }
+  }
+
+  async openRunSession(run: WorkflowRun) {
+    // Recover a session created while the event stream was disconnected.
+    if (!this.sessions.some((s) => s.id === run.session_id)) {
+      await this.resyncFromDaemon();
+      if (this.activeView !== 'runs' || this.selectedRunId !== run.id) return;
+    }
+    if (this.sessions.some((s) => s.id === run.session_id)) {
+      this.selectSession(run.session_id);
+    } else {
+      this.pushToast('This session is no longer available.', 'warning');
+    }
+  }
+
   private upsertWorkflowRun(run: WorkflowRun) {
     const idx = this.workflowRuns.findIndex((r) => r.id === run.id);
     if (idx >= 0) {
@@ -1905,6 +1954,13 @@ class CockpitStore {
 
   private applyWorkflowEvent(ev: RustWorkflowEvent) {
     switch (ev.type) {
+      case 'session_created': {
+        if (!this.sessions.some((s) => s.id === ev.session.id)) {
+          this.sessions.unshift(mapRustSession(ev.session));
+        }
+        break;
+      }
+
       case 'step_turn_started': {
         this.upsertWorkflowRun(ev.run);
         const session = this.sessions.find((s) => s.id === ev.run.session_id);
@@ -2154,7 +2210,8 @@ class CockpitStore {
         checkCommands: cleanedCommands,
         skipChecks: target.skipChecks ?? []
       });
-      this.upsertWorkflowRun(run);
+      // A short script can finish over SSE before the start request returns.
+      if (!this.workflowRuns.some((r) => r.id === run.id)) this.upsertWorkflowRun(run);
       this.workflowPickerOpen = false;
       return true;
     } catch (error: unknown) {
@@ -2172,8 +2229,9 @@ class CockpitStore {
     if (this.submittingGateRunId) return;
     this.submittingGateRunId = runId;
     try {
+      const before = this.workflowRuns.find((r) => r.id === runId);
       const updated = await transport.decideGate(runId, gateId, gateRevision, decision);
-      this.upsertWorkflowRun(updated);
+      if (this.workflowRuns.find((r) => r.id === runId) === before) this.upsertWorkflowRun(updated);
     } catch (error: unknown) {
       if (error instanceof GateConflictError) {
         this.upsertWorkflowRun(error.run);
@@ -2198,8 +2256,9 @@ class CockpitStore {
 
   async resumeWorkflow(runId: string, confirmUnknown = false) {
     try {
+      const before = this.workflowRuns.find((r) => r.id === runId);
       const resumed = await transport.resumeWorkflowRun(runId, confirmUnknown);
-      this.upsertWorkflowRun(resumed);
+      if (this.workflowRuns.find((r) => r.id === runId) === before) this.upsertWorkflowRun(resumed);
     } catch (error: unknown) {
       if (error instanceof GateConflictError) {
         this.upsertWorkflowRun(error.run);

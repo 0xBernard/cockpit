@@ -3,6 +3,7 @@
   import type { QuotaWindow, Session } from '$lib/types/cockpit';
   import { formatRelativeTime, formatTokens, formatUsd } from '$lib/utils/format';
   import Icon from './Icon.svelte';
+  import { needsAttention } from './workflows/runTimeline';
   import WormWordmark from './WormWordmark.svelte';
 
   let addingProject = $state(false);
@@ -625,6 +626,28 @@
       </span>
       <span class="mc-mono text-[11px] text-[var(--text-muted)]">
         {cockpit.workflows.length}
+      </span>
+    </button>
+
+    <button
+      type="button"
+      aria-current={cockpit.activeView === 'runs' ? 'page' : undefined}
+      class="flex w-full items-center justify-between border-l-2 px-3 py-2 text-left transition-colors {cockpit.activeView === 'runs'
+        ? 'border-l-[var(--active-rail)] bg-[var(--bg-active)] text-[var(--text-primary)]'
+        : 'border-l-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'}"
+      onclick={() => cockpit.openWorkflowRuns()}
+    >
+      <span class="ui-label flex items-center gap-2">
+        <Icon name="activity" size={14} />
+        Workflow runs
+      </span>
+      <span class="mc-mono flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+        {#if cockpit.workflowRuns.some((r) => needsAttention(r.status))}
+          <span class="mc-lamp bg-[var(--accent-amber)]" title="Needs attention"></span>
+        {:else if cockpit.workflowRuns.some((r) => r.status === 'running')}
+          <span class="mc-lamp bg-[var(--accent-green)]" title="Running"></span>
+        {/if}
+        {cockpit.workflowRuns.length}
       </span>
     </button>
 

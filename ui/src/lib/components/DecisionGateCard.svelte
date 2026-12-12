@@ -41,7 +41,9 @@
       : 'approve'
   );
 
+  let retry = $derived(gate.is_escalation && gateForm === 'approve');
   let gateFormLabel = $derived.by(() => {
+    if (retry) return 'REVIEW';
     switch (gateForm) {
       case 'pick_one':
         return 'PICK ONE';
@@ -77,7 +79,7 @@
     const payloadSummary = gatePayload.summary?.trim();
     if (payloadSummary) return payloadSummary;
     if (gate.is_escalation) {
-      return 'CHECK FAILED AFTER RETRY — REVIEW OUTPUT';
+      return 'STEP FAILED — REVIEW OUTPUT';
     }
     try {
       const parsed = JSON.parse(run.definition_json) as {
@@ -743,14 +745,14 @@
     {/if}
 
     <!-- Latest check / escalation command output -->
-    {#if latestCheckStep && latestCheckStep.check_command}
+    {#if latestCheckStep && (latestCheckStep.check_command || latestCheckStep.check_output)}
       <div
         class="rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-code)]"
       >
         <div
           class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--bg-code-header)] px-3 py-1.5"
         >
-          <div class="flex items-center gap-2">
+          <div class="flex min-w-0 items-center gap-2">
             <Icon
               name={latestCheckStep.check_exit_code === 0 ? 'check' : 'terminal'}
               size={12}
@@ -759,16 +761,17 @@
                 : 'text-[var(--accent-red)]'}
             />
             <span class="mc-mono text-[11.5px] text-[var(--text-primary)]">
-              {latestCheckStep.check_command}
+              {latestCheckStep.check_command || 'Step output'}
             </span>
-            <span
-              class="mc-mono rounded-[var(--radius-ctrl)] border px-1.5 py-0 text-[10px] font-semibold uppercase {latestCheckStep.check_exit_code ===
-              0
-                ? 'border-[var(--accent-green-border)] bg-[var(--accent-green-soft)] text-[var(--accent-green)]'
-                : 'border-[var(--accent-red-border)] bg-[var(--accent-red-soft)] text-[var(--accent-red)]'}"
-            >
-              EXIT {latestCheckStep.check_exit_code ?? 'TIMEOUT'}
-            </span>
+            {#if latestCheckStep.check_command || latestCheckStep.check_exit_code != null}
+              <span
+                class="mc-mono shrink-0 whitespace-nowrap rounded-[var(--radius-ctrl)] border px-1.5 py-0 text-[10px] font-semibold uppercase {latestCheckStep.check_exit_code === 0
+                  ? 'border-[var(--accent-green-border)] bg-[var(--accent-green-soft)] text-[var(--accent-green)]'
+                  : 'border-[var(--accent-red-border)] bg-[var(--accent-red-soft)] text-[var(--accent-red)]'}"
+              >
+                EXIT {latestCheckStep.check_exit_code ?? 'TIMEOUT'}
+              </span>
+            {/if}
           </div>
 
           {#if latestCheckStep.check_output}
@@ -791,6 +794,13 @@
       </div>
     {/if}
 
+    {#if retry && !revising}
+      <p class="text-xs leading-relaxed text-[var(--text-secondary)]">
+        {#if gate.revise_to_step_id}Retry restarts at <code>{gate.revise_to_step_id}</code>.{/if}
+        Override continues past this failure.
+      </p>
+    {/if}
+
     <!-- Action bar / Revise composer -->
     {#if revising}
       <div class="space-y-2 border-t border-[var(--line)] pt-3">
@@ -798,14 +808,14 @@
           for="gate-revise-note-{gate.id}"
           class="mc-label block text-[var(--text-secondary)]"
         >
-          REVISION{gate.revise_to_step_id ? ` → ${gate.revise_to_step_id}` : ''}
+          {retry ? 'RETRY' : 'REVISION'}{gate.revise_to_step_id ? ` → ${gate.revise_to_step_id}` : ''}
         </label>
         <textarea
           id="gate-revise-note-{gate.id}"
           bind:this={noteInputEl}
           bind:value={note}
           rows="3"
-          placeholder="REVISION NOTE…"
+          placeholder={retry ? 'Why retry this step?' : 'REVISION NOTE…'}
           class="w-full rounded-[var(--radius-ctrl)] border border-[var(--border-focus)] bg-[var(--bg-input)] px-3 py-2 text-xs leading-relaxed text-[var(--text-primary)] outline-none placeholder:font-mono placeholder:text-[11px] placeholder:text-[var(--text-muted)]"
         ></textarea>
         <div class="flex items-center justify-end gap-2">
@@ -824,7 +834,7 @@
             onclick={handleSubmitRevise}
           >
             <Icon name="refresh" size={11} />
-            <span>REVISE{gate.revise_to_step_id ? ` (${gate.revise_to_step_id})` : ''}</span>
+            <span>{retry ? 'RETRY' : 'REVISE'}{gate.revise_to_step_id ? ` (${gate.revise_to_step_id})` : ''}</span>
           </button>
         </div>
       </div>
@@ -860,8 +870,8 @@
               disabled={busy}
               onclick={beginRevise}
             >
-              <Icon name="edit" size={11} />
-              <span>REVISE</span>
+              <Icon name={retry ? 'refresh' : 'edit'} size={11} />
+              <span>{retry ? 'RETRY' : 'REVISE'}</span>
             </button>
           {/if}
 

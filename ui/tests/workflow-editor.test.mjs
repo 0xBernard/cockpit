@@ -1,21 +1,6 @@
 import assert from 'node:assert/strict';
-import { after, beforeEach, test } from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { svelte } from '@sveltejs/vite-plugin-svelte';
-import { createServer } from 'vite';
-
-// Compile the actual Svelte store without starting a web server or calling a provider.
-const server = await createServer({
-  root: fileURLToPath(new URL('../', import.meta.url)),
-  configFile: false,
-  plugins: [svelte()],
-  resolve: { alias: { $lib: fileURLToPath(new URL('../src/lib', import.meta.url)) } },
-  server: { middlewareMode: true, hmr: false, watch: null, ws: false },
-  optimizeDeps: { noDiscovery: true }
-});
-after(() => server.close());
-const { cockpit } = await server.ssrLoadModule('/src/lib/stores/cockpit.svelte.ts');
-const { transport } = await server.ssrLoadModule('/src/lib/transport/client.ts');
+import { beforeEach, test } from 'node:test';
+import { cockpit, transport } from './workflow-test-env.mjs';
 
 const target = { id: 'report', scope: 'workspace', workspaceId: 'atlas' };
 const local = { id: 'report', scope: 'workspace', workspace_id: 'atlas' };
@@ -89,4 +74,15 @@ test('switching projects after opening the launcher stops Start', async () => {
   cockpit.activeSession.workspace_id = 'beacon';
   assert.equal(await cockpit.startWorkflow(target.id, 'Test', { ...target, lockProvider: false }), false);
   assert.equal(started, false);
+});
+
+test('a fast workflow can finish over the event stream before Start returns', async () => {
+  await cockpit.openWorkflowLauncher(target);
+  transport.startWorkflowRun = async ({ sessionId }) => {
+    const run = { id: 'instant', session_id: sessionId, status: 'running' };
+    cockpit.applyWorkflowEvent({ type: 'run_updated', run: { ...run, status: 'completed' } });
+    return run;
+  };
+  assert.equal(await cockpit.startWorkflow(target.id, 'Test', { ...target, lockProvider: false }), true);
+  assert.deepEqual(cockpit.workflowRuns.map((r) => r.status), ['completed']);
 });

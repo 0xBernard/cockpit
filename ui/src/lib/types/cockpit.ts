@@ -6,7 +6,7 @@ export type Mode = 'chat' | 'work';
 export type ApprovalPolicy = 'manual' | 'yolo';
 export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh';
 export type UsageSource = 'exact' | 'estimated' | 'unavailable';
-export type ActiveView = 'chat' | 'usage' | 'providers' | 'workflows';
+export type ActiveView = 'chat' | 'usage' | 'providers' | 'workflows' | 'runs';
 export type RightDrawerTab = 'subagents' | 'memory';
 export type ThemePreference = 'dark' | 'light' | 'system';
 export type BillingMode = 'subscription' | 'payg' | 'local';
@@ -418,6 +418,9 @@ export interface WorkflowStepRun {
   user_message_id: string | null;
   assistant_message_id: string | null;
   assistant_output_md?: string | null;
+  assistant_provider_id?: string | null;
+  assistant_model_id?: string | null;
+  usage?: Pick<MessageUsage, 'input_tokens' | 'output_tokens' | 'cache_read_tokens' | 'reasoning_tokens' | 'usage_source'> | null;
   provider_session_id: string | null;
   decision: 'approved' | 'revise' | 'aborted' | null;
   decision_note: string | null;
@@ -441,6 +444,8 @@ export interface WorkflowRun {
   idempotency_key?: string | null;
   reasoning_effort?: string | null;
   run_dir?: string | null;
+  worktree_path?: string | null;
+  worktree_branch?: string | null;
   trigger_dedupe_key?: string | null;
   trigger_payload_json?: string | null;
   status: WorkflowRunStatus;

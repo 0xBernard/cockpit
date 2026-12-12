@@ -42,7 +42,7 @@ pub use triggers::{
 };
 
 use crate::{
-    store::{MessageRecord, WorkflowRunRecord, WorkflowStepRunRecord},
+    store::{MessageRecord, SessionRecord, WorkflowRunRecord, WorkflowStepRunRecord},
     worktree::WorktreeRunOverride,
     TurnEventEnvelope,
 };
@@ -68,6 +68,10 @@ pub enum GateDecision {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkflowEvent {
+    /// A workspace-scoped launch created this session. Sent before the first run event.
+    SessionCreated {
+        session: SessionRecord,
+    },
     StepTurnStarted {
         run: WorkflowRunRecord,
         step: WorkflowStepRunRecord,

@@ -472,6 +472,18 @@ async fn happy_path_feature_delivery_enforces_gates_sandboxes_and_binding_isolat
                     })
                     .await;
                 let _ = tx.send(TurnEvent::TextDelta { text: reply.into() }).await;
+                for input in [20, 120] {
+                    let _ = tx
+                        .send(TurnEvent::UsageReport {
+                            input: Some(input),
+                            output: Some(42),
+                            cache_read: Some(9),
+                            cache_write: None,
+                            reasoning: None,
+                            raw_json: None,
+                        })
+                        .await;
+                }
                 let _ = tx
                     .send(TurnEvent::TurnComplete {
                         stop_reason: Some("end_turn".into()),
@@ -500,6 +512,14 @@ async fn happy_path_feature_delivery_enforces_gates_sandboxes_and_binding_isolat
     // Pauses at Gate 1 (Approve Plan).
     let at_gate1 = wait_for_run_status(&db, &sink, &run.id, "awaiting_decision").await;
     assert_eq!(at_gate1.current_step_idx, 1);
+    // Multiple reports for the plan should not duplicate the step or leak into the gate.
+    assert_eq!(at_gate1.steps.len(), 2);
+    let plan = &at_gate1.steps[0];
+    assert_eq!(plan.assistant_provider_id.as_deref(), Some("codex"));
+    assert_eq!(plan.assistant_model_id.as_deref(), Some("gpt-5.3-codex"));
+    assert_eq!(plan.usage.as_ref().unwrap().input_tokens, Some(120));
+    assert_eq!(plan.usage.as_ref().unwrap().output_tokens, Some(42));
+    assert!(at_gate1.steps[1].usage.is_none());
     assert!(db.has_blocking_workflow_run(&session_id).unwrap());
 
     // Plan step must NOT have written to session_bindings.
@@ -1053,6 +1073,20 @@ async fn autonomous_start_idempotency_and_checked_gate_revision_concurrency() {
     let replay = runner.start_run_idempotent(base_req.clone()).unwrap();
     assert!(replay.replayed);
     assert_eq!(replay.run.id, first.run.id);
+    {
+        let events = sink.workflow_events.lock().unwrap();
+        assert!(matches!(
+            events.first(),
+            Some(WorkflowEvent::SessionCreated { session }) if session.id == first.run.session_id
+        ));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, WorkflowEvent::SessionCreated { .. }))
+                .count(),
+            1
+        );
+    }
 
     // Mismatched payload with same key returns IdempotencyConflict.
     let mut conflicting = base_req;
