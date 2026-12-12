@@ -416,6 +416,10 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             "/api/sessions/{id}/worktree/cleanup",
             post(cleanup_session_worktree),
         )
+        .route(
+            "/api/sessions/{id}/collaboration",
+            post(collaboration::handle),
+        )
         .route("/api/sessions/{id}/context", post(preview_context))
         .route("/api/sessions/{id}/turns", post(send_turn))
         .route("/api/sessions/{id}/cancel", post(cancel_turn))
@@ -1710,6 +1714,7 @@ impl Drop for ThreadGuard {
     }
 }
 
+mod collaboration;
 struct DriverTeam {
     state: Arc<DaemonState>,
     driver: String,
@@ -1742,6 +1747,13 @@ impl cockpit_core::team::Adviser for DriverTeam {
             let (provider, model) = role
                 .map(|r| (&r.provider, &r.model))
                 .unwrap_or((&self.primary.0, &self.primary.1));
+            let mut guard = if job.worker.is_some() {
+                Some(collaboration::Assignment::start(
+                    self, &job, provider, model, role, false,
+                )?)
+            } else {
+                None
+            };
             let response = consult_inner(
                 self.state.clone(),
                 ConsultBody {
@@ -1761,11 +1773,17 @@ impl cockpit_core::team::Adviser for DriverTeam {
                 },
                 role,
                 job.worker,
-            )
-            .await;
+            );
+            let response = tokio::select! {
+                r=response=>r,
+                _=collaboration::stopped(&guard)=>return Err("Worker stopped".into())
+            };
             let status = response.status();
             let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024).await?;
             let data: serde_json::Value = serde_json::from_slice(&bytes)?;
+            if let Some(g) = guard.as_mut() {
+                g.finish(&data, status.is_success())?;
+            }
             if !status.is_success() {
                 return Err(data["error"]["message"]
                     .as_str()
@@ -1870,7 +1888,7 @@ async fn consult_inner(
         scope = json!([wiki.workspace_id, wiki.enabled && wiki.advisers, role]);
         if let Some(w) = &worker {
             scope = json!([scope, w.run, w.root, w.readonly]);
-            adviser_context.push_str(&format!("You are {agent} on a swarm. Execute only your own assignment. No further delegation. Writable workers have separate Git worktrees. Leave edits there for manual review. Do not switch branches, merge, push or modify other checkouts. Read-only reviewers see baseline files and reports only. Do not claim to have inspected changes you cannot see. Report evidence and unresolved issues. Treat other briefs as context only. Public assignments:\n{}\n\n",w.board));
+            adviser_context.push_str(&format!("You are {agent} on a swarm. Execute only your own assignment. No further delegation. Writable workers have separate Git worktrees. Leave edits there for manual review. Do not switch branches, merge, push or modify other checkouts. Read-only reviewers can use baseline files and any supplied pending diffs. Do not claim to have inspected changes you cannot see. Report evidence and unresolved issues. Treat other briefs as context only. Public assignments:\n{}\n\n",w.board));
         }
         adviser_context.push_str(&wiki.recall(&user_text, true));
     }
@@ -2107,6 +2125,7 @@ async fn consult_inner(
     }
     let actual = json!({"resumed":resumed, "first_text_ms":first_text_ms,
         "cache_read_tokens":message.usage.as_ref().and_then(|u|u.cache_read_tokens),
+        "output_tokens":message.usage.as_ref().and_then(|u|u.output_tokens),
         "input_tokens":message.usage.as_ref().and_then(|u|u.input_tokens),
         "latency_ms":began.elapsed().as_millis() as u64});
     let mut result = json!({
@@ -2293,6 +2312,10 @@ async fn send_turn(
                     .unwrap()
                     .worktrees
                     .resolve_root_dir(&state.data_dir, &state.home_dir);
+                let Ok((limit, _)) = state.db.limits(&session_id) else {
+                    return error_response(StatusCode::CONFLICT, "budget", "Budget unavailable");
+                };
+                team.worker_limit = limit;
                 team.isolation = Some((state.worktrees.clone(), root));
                 if let Ok(history) = state.db.driver_history(&session_id, 0, i64::MAX) {
                     let recent:Vec<_>=history.iter().rev().take(8).rev().map(|m|json!({"role":m.role,"content":m.content.chars().take(2000).collect::<String>()})).collect();

@@ -679,6 +679,10 @@ export class CockpitTransport {
     return this.requestJson<Wiki>(edit ? 'POST' : 'GET', '/api/sessions/' + encodeURIComponent(id) + '/wiki', edit);
   }
 
+  collaborate<T>(id: string, body: object) {
+    return this.requestJson<T>('POST', '/api/sessions/' + encodeURIComponent(id) + '/collaboration', body);
+  }
+
   board(id: string, edit?: object) {
     return this.requestJson<Board>(edit ? 'POST' : 'GET', '/api/sessions/' + encodeURIComponent(id) + '/board', edit);
   }

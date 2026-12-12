@@ -6,6 +6,8 @@
     "resources": {
       "../target/release/cockpitd.exe": "cockpitd.exe",
       "../scripts/consult.mjs": "consult.mjs",
+      "../scripts/Connect-Cockpit.ps1": "Connect-Cockpit.ps1",
+      "../docs/deploy/dev-box.md": "dev-box.md",
       "../config.example.toml": "config.example.toml"
     },
     "windows": {

@@ -16,9 +16,12 @@ try {
     $base = "Cockpit_$($version)_x64"
     $installer = "$release\bundle\nsis\$base-setup.exe"
     $portable = "$release\bundle\$base-portable.zip"
-    $files = @("$release\cockpit-desktop.exe", "$release\cockpitd.exe", 'scripts\consult.mjs', 'config.example.toml')
+    $files = @("$release\cockpit-desktop.exe", "$release\cockpitd.exe", 'scripts\consult.mjs', 'scripts\Connect-Cockpit.ps1', 'docs\deploy\dev-box.md', 'config.example.toml')
     if (Test-Path "$release\WebView2Loader.dll") { $files += "$release\WebView2Loader.dll" }
     New-Item -ItemType Directory -Force "$release\bundle" | Out-Null
+    $source = Join-Path $release 'bundle\cockpit-source.tar.gz'
+    Invoke-BuildStep git @('archive','--format=tar.gz','--prefix=cockpit-devbox/',"--output=$source",'HEAD')
+    $files += $source
     # Bundle the unpatched binary before Tauri marks the installed copy as NSIS.
     Compress-Archive -LiteralPath $files -DestinationPath $portable -Force
     Push-Location src-tauri

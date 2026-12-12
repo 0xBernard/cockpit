@@ -1,0 +1,12 @@
+CREATE TABLE branches (
+ child TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+ parent TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+ workers INTEGER NOT NULL, tokens INTEGER NOT NULL
+);
+CREATE TABLE assignments (
+ driver TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+ run TEXT NOT NULL, name TEXT NOT NULL, payload TEXT NOT NULL,
+ status TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0, updated TEXT NOT NULL,
+ PRIMARY KEY(driver,run,name)
+);
+CREATE TABLE team_presets (name TEXT PRIMARY KEY, roles TEXT NOT NULL);
