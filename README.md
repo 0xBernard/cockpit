@@ -65,7 +65,8 @@ Type `/swarm` then Tab, or use the composer button. For example, try
 - Verifiers check up to four assignments each. They receive worker reports
   and read-only project access where supported. Structured feedback can wake
   the original workers once for corrections. The coordinator summarizes the
-  results. Corrections are not independently rechecked. Expect multiple
+  results. Original verifiers recheck successful corrections once in read-only mode.
+  Missing or invalid verdicts leave corrections unverified. Expect multiple
   billable calls or quota usage. Invalid plans stop before dispatch.
 - **Board** or `/swarm board` displays the team, checks, outcomes and timing.
   Stop cancels outstanding calls. It cannot undo completed edits. The

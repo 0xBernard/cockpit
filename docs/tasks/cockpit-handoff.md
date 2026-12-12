@@ -4,6 +4,19 @@
 below. The next priority is a real Windows ChatGPT sign-in and a small
 read-only swarm. Use a disposable project for the first editing run.
 
+## December 12 local update
+
+- Context warns when the replay limits omit eligible messages. A long live
+  cross-provider session still needs manual validation.
+- The original verifier now rechecks successful corrections once, read-only.
+  Only explicit, in-scope verdicts count. No second correction cycle runs.
+  Swarm edits still share a workspace and require the isolation work below.
+- File tools now resolve missing paths from the accessible workspace root.
+- Windows checks passed across 112 Rust tests and two Node loopback tests
+  with the debug daemon. The live Codex test was ignored. UI checks and the
+  production build passed using the Vite runner config loader locally.
+  No live ChatGPT login, provider calls or release packaging were tested.
+
 ## Recreate the development environment
 
 Use Git, Node.js 22+ with npm, and a native Rust toolchain. For the Windows
@@ -64,8 +77,8 @@ Back up existing data with the daemon stopped before upgrading. Migrations
    separate licensing, history and secret review.
 2. **Make swarm edits safer.** Reuse existing worktree support. Test two
    workers editing the same file, require review before merging, preserve
-   dirty work on cancel and add checkpoints. Recheck corrections before
-   reporting them as verified.
+   dirty work on cancel and add checkpoints. Keep the read-only correction recheck
+   when introducing isolated worker worktrees.
 3. **Keep the coordinator available.** Persist run, worker and assignment
    state. Add a shared chronological board with mentions, targeted wake-ups,
    individual stop and pause on quota errors. Recover after daemon restart

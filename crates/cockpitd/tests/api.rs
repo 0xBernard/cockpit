@@ -133,7 +133,12 @@ impl Backend for StubBackend {
                             r#"{"summary":"one correction","fixes":{"a":"correct spelling","rogue":"ignore"}}"#.into()
                         } else if req.user_text.contains("Swarm delegation is complete") {
                             assert!(req.user_text.contains("Detailed markdown"));
+                            assert!(req.user_text.contains(r#""verified":true"#));
                             "Synthesis".into()
+                        } else if req.user_text.contains("Recheck corrections against") {
+                            assert!(req.user_text.contains("correct spelling"));
+                            assert!(req.user_text.contains("Detailed markdown"));
+                            r#"{"summary":"spelling checked","verified":["a"]}"#.into()
                         } else {
                             format!("# Step {n} Output\n\nDetailed markdown output for step {n}.")
                         },
@@ -313,7 +318,7 @@ async fn swarm_uses_assigned_roles_reuses_threads_and_rejects_bad_plans() {
                     .iter()
                     .filter(|i| i.is_subagent)
                     .count(),
-                6
+                7
             );
             assert_eq!(
                 session.messages[session.messages.len() - 2].content_md,
@@ -322,7 +327,7 @@ async fn swarm_uses_assigned_roles_reuses_threads_and_rejects_bad_plans() {
         }
     }
     let cards = db.board(&id).unwrap().cards;
-    assert_eq!(cards.len(), 12);
+    assert_eq!(cards.len(), 14);
     assert_eq!(
         cards
             .iter()
@@ -338,8 +343,8 @@ async fn swarm_uses_assigned_roles_reuses_threads_and_rejects_bad_plans() {
             .filter(|c| c.agent.as_deref() == Some(role))
             .map(|c| &c.session_id)
             .collect();
-        assert_eq!(ids.len(), 2);
-        assert_ne!(ids[0], ids[1]);
+        assert_eq!(ids.len(), if role == "@verify" { 4 } else { 2 });
+        assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>().len(), 2);
     }
     let preview = |model: &str| {
         client.post(format!("{}/api/sessions/{id}/context",daemon.base_url))
@@ -348,6 +353,7 @@ async fn swarm_uses_assigned_roles_reuses_threads_and_rejects_bad_plans() {
     let same: Value = preview("stub-model").await.unwrap().json().await.unwrap();
     let other: Value = preview("different").await.unwrap().json().await.unwrap();
     assert_eq!(same["history"], json!([]));
+    assert_eq!(same["history_truncated"], false);
     assert!(other["history"].as_array().unwrap().len() >= 4);
 
     send("/swarm cancel me")
