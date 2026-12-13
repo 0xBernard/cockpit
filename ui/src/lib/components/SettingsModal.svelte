@@ -77,31 +77,27 @@
     onclick={() => (cockpit.settingsOpen = false)}
   ></button>
 
-  <!-- Literal 1976 NASA Graphics Standards Manual page (NHB 1430.2) -->
   <div
-    class="surface-printout relative z-10 flex max-h-[88vh] w-full max-w-[700px] flex-col overflow-hidden border border-[#111111]"
+    class="bg-[var(--bg-surface)] text-[var(--text-primary)] relative z-10 flex max-h-[88vh] w-full max-w-[700px] flex-col overflow-hidden border border-[var(--border-strong)]"
   >
-    <!-- Single NASA red 4px structural signature band -->
-    <div class="h-[4px] w-full shrink-0 bg-[#FC3D21]" aria-hidden="true"></div>
+    <div class="h-[4px] w-full shrink-0 bg-[var(--accent-red)]" aria-hidden="true"></div>
 
-    <!-- Corner registration ticks framing the manual sheet -->
     <div class="pointer-events-none absolute inset-x-0 top-[4px] bottom-0 z-20" aria-hidden="true">
       <CornerTicks inset={7} size={8} />
     </div>
 
-    <!-- Manual sheet header -->
-    <div class="relative z-10 flex items-center justify-between border-b border-[#111111] bg-[#FFFFFF] px-7 py-3.5">
+    <div class="relative z-10 flex items-center justify-between border-b border-[var(--border-strong)] bg-[var(--bg-surface)] px-7 py-3.5">
       <div class="flex items-center gap-3">
-        <WormWordmark width={104} class="text-[#FC3D21]" />
-        <span class="h-4 w-px bg-[#111111]" aria-hidden="true"></span>
-        <h2 class="nasa-title text-[19px] leading-none text-[#111111]">
+        <WormWordmark width={104} class="text-[var(--accent-red)]" />
+        <span class="h-4 w-px bg-[var(--border-strong)]" aria-hidden="true"></span>
+        <h2 class="nasa-title text-[19px] leading-none text-[var(--text-primary)]">
           Settings
         </h2>
       </div>
 
       <button
         type="button"
-        class="border border-[#111111] bg-[#FFFFFF] p-1.5 text-[#111111] transition-colors duration-100 ease-out hover:bg-[#111111] hover:text-white"
+        class="border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5 text-[var(--text-primary)] transition-colors duration-100 ease-out hover:bg-[var(--btn-primary-bg)] hover:text-[var(--btn-primary-text)]"
         aria-label="Close settings"
         onclick={() => (cockpit.settingsOpen = false)}
       >
@@ -109,25 +105,25 @@
       </button>
     </div>
 
-    <!-- Ruled specification body -->
-    <div class="relative z-10 flex-1 space-y-5 overflow-y-auto bg-[#FFFFFF] px-7 py-5 text-[13px]">
+    <div class="relative z-10 flex-1 space-y-5 overflow-y-auto bg-[var(--bg-surface)] px-7 py-5 text-[13px]">
       {#if cockpit.isDesktop && /Windows/i.test(navigator.userAgent)}<Updates {hasDraft} />{/if}
       <!-- Display Theme -->
       <section>
         <FigurePlate title="Display theme" meta={cockpit.theme.toUpperCase()} />
         <div class="mt-3 flex flex-wrap items-center justify-between gap-3">
-          <span class="nasa-title text-[14px] text-[#111111]">Appearance</span>
-          <div class="inline-flex border border-[#111111] divide-x divide-[#111111]">
+          <span class="nasa-title text-[14px] text-[var(--text-primary)]">Appearance</span>
+          <div class="inline-flex border border-[var(--border-strong)] divide-x divide-[var(--border-strong)]">
             {#each [
-              { id: 'dark', label: 'Dark console' },
-              { id: 'light', label: 'NASA manual' },
+              { id: 'dark', label: 'Dark' },
+              { id: 'light', label: 'Light' },
               { id: 'system', label: 'System' }
             ] as t (t.id)}
               <button
                 type="button"
                 class="px-3 py-1.5 text-[12px] font-medium transition-colors duration-100 ease-out {cockpit.theme === t.id
-                  ? 'bg-[#111111] text-white'
-                  : 'bg-white text-[#111111] hover:bg-[#F3F2EE]'}"
+                  ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)]'
+                  : 'bg-[var(--bg-input)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'}"
+                aria-pressed={cockpit.theme === t.id}
                 onclick={() => cockpit.setTheme(t.id as ThemePreference)}
               >
                 {t.label}
@@ -144,8 +140,8 @@
           meta={cockpit.defaultApprovalPolicy.toUpperCase()}
         />
         <div class="mt-3 flex flex-wrap items-center justify-between gap-3">
-          <span class="nasa-title text-[14px] text-[#111111]">Execution gate policy</span>
-          <div class="inline-flex border border-[#111111] divide-x divide-[#111111]">
+          <span class="nasa-title text-[14px] text-[var(--text-primary)]">Execution gate policy</span>
+          <div class="inline-flex border border-[var(--border-strong)] divide-x divide-[var(--border-strong)]">
             {#each [
               { id: 'manual', label: 'Manual' },
               { id: 'yolo', label: 'YOLO' }
@@ -154,9 +150,10 @@
                 type="button"
                 class="px-3.5 py-1.5 text-[12px] font-medium transition-colors duration-100 ease-out {cockpit.defaultApprovalPolicy === p.id
                   ? p.id === 'yolo'
-                    ? 'bg-[#FC3D21] text-white'
-                    : 'bg-[#111111] text-white'
-                  : 'bg-white text-[#111111] hover:bg-[#F3F2EE]'}"
+                    ? 'bg-[var(--btn-danger-bg)] text-[var(--btn-danger-text)]'
+                    : 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)]'
+                  : 'bg-[var(--bg-input)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'}"
+                aria-pressed={cockpit.defaultApprovalPolicy === p.id}
                 onclick={() => (cockpit.defaultApprovalPolicy = p.id as ApprovalPolicy)}
               >
                 {p.label}
@@ -174,15 +171,15 @@
         />
         <div class="mt-3 space-y-2">
           {#if cockpit.skillDirs.length > 0}
-            <div class="divide-y divide-[#C6C2BA] border border-[#111111] bg-[#FFFFFF]">
+            <div class="divide-y divide-[var(--line-muted)] border border-[var(--border-strong)] bg-[var(--bg-surface)]">
               {#each cockpit.skillDirs as dir (dir)}
                 <div class="flex items-center justify-between gap-2 px-2.5 py-1.5">
-                  <span class="mc-mono truncate text-[11.5px] text-[#111111]">
+                  <span class="mc-mono truncate text-[11.5px] text-[var(--text-primary)]">
                     {dir}
                   </span>
                   <button
                     type="button"
-                    class="shrink-0 p-0.5 text-[#706B64] transition-colors duration-100 ease-out hover:text-[#FC3D21]"
+                    class="shrink-0 p-0.5 text-[var(--text-muted)] transition-colors duration-100 ease-out hover:text-[var(--accent-red)]"
                     title="Remove skill directory"
                     aria-label="Remove {dir}"
                     onclick={() => cockpit.removeSkillDir(dir)}
@@ -200,12 +197,12 @@
               bind:value={newSkillDir}
               placeholder="/path/to/skills"
               aria-label="Add skill directory path"
-              class="mc-mono w-full border border-[#111111] bg-white px-2.5 py-1.5 text-[12px] text-[#111111] outline-none placeholder:text-[#706B64]"
+              class="mc-mono w-full border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
             />
             <button
               type="submit"
               disabled={!newSkillDir.trim()}
-              class="shrink-0 bg-[#111111] px-3.5 py-1.5 text-[12px] font-medium text-white transition-colors duration-100 ease-out hover:bg-[#2C2A27] disabled:opacity-35"
+              class="shrink-0 bg-[var(--btn-primary-bg)] px-3.5 py-1.5 text-[12px] font-medium text-[var(--btn-primary-text)] transition-colors duration-100 ease-out hover:bg-[var(--btn-primary-hover)] disabled:opacity-35"
             >
               Add
             </button>
@@ -219,12 +216,12 @@
           title="Keybindings"
           meta={`${SHORTCUTS.length} assigned`}
         />
-        <div class="mt-2 divide-y divide-[#C6C2BA] border-b border-[#111111]">
+        <div class="mt-2 divide-y divide-[var(--line-muted)] border-b border-[var(--border-strong)]">
           {#each SHORTCUTS as [keys, desc] (keys)}
             <div class="flex items-center justify-between py-1.5">
-              <span class="text-[13px] text-[#524E48]">{desc}</span>
+              <span class="text-[13px] text-[var(--text-secondary)]">{desc}</span>
               <kbd
-                class="mc-mono border border-[#111111] bg-[#FFFFFF] px-1.5 py-0.5 text-[10.5px] font-medium text-[#111111]"
+                class="mc-mono border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--text-primary)]"
               >
                 {keys}
               </kbd>
@@ -239,7 +236,7 @@
           {#snippet right()}
             <button
               type="button"
-              class="flex items-center gap-1 border border-[#111111] bg-white px-2.5 py-0.5 text-[11px] font-medium text-[#111111] transition-colors duration-100 ease-out hover:bg-[#111111] hover:text-white"
+              class="flex items-center gap-1 border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-primary)] transition-colors duration-100 ease-out hover:bg-[var(--btn-primary-bg)] hover:text-[var(--btn-primary-text)]"
               onclick={copyConfig}
             >
               <Icon name={copiedConfig ? 'check' : 'copy'} size={10} />
@@ -248,7 +245,7 @@
           {/snippet}
         </FigurePlate>
         <pre
-          class="mc-mono mt-2.5 overflow-x-auto border border-[#111111] bg-[#F6F5F1] p-3 text-[11.5px] leading-relaxed text-[#111111]">{configTomlPreview}</pre>
+          class="mc-mono mt-2.5 overflow-x-auto border border-[var(--border-strong)] bg-[var(--bg-code)] p-3 text-[11.5px] leading-relaxed text-[var(--text-primary)]">{configTomlPreview}</pre>
       </section>
     </div>
   </div>

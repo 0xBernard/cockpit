@@ -50,10 +50,10 @@
   }
 </script>
 
-<section class="text-[#111111]">
+<section class="text-[var(--text-primary)]">
   <div class="flex items-center justify-between gap-3">
     <h3 class="font-semibold">Cockpit {installed}</h3>
-    <button class="border border-[#111111] px-3 py-2 font-medium hover:bg-[#111111] hover:text-white disabled:opacity-50"
+    <button class="border border-[var(--border-strong)] px-3 py-2 font-medium hover:bg-[var(--btn-primary-bg)] hover:text-[var(--btn-primary-text)] disabled:opacity-50"
       disabled={busy || (!!available && !!blocker)} onclick={update}>{available ? 'Install and restart' : 'Check for updates'}</button>
   </div>
   <p role="status" class="mt-1 break-words">{available && blocker ? blocker : message}</p>

@@ -18,6 +18,11 @@
 
   onMount(() => {
     cockpit.initTheme();
+    const systemTheme = window.matchMedia('(prefers-color-scheme: light)');
+    const syncSystemTheme = () => {
+      if (cockpit.theme === 'system') cockpit.applyTheme();
+    };
+    systemTheme.addEventListener('change', syncSystemTheme);
     let cleanupDesktop: (() => void) | undefined;
     void cockpit.initDesktop().then((fn) => {
       cleanupDesktop = fn;
@@ -80,6 +85,7 @@
     window.addEventListener('keydown', onKeydown);
     return () => {
       window.removeEventListener('keydown', onKeydown);
+      systemTheme.removeEventListener('change', syncSystemTheme);
       cleanupDesktop?.();
     };
   });
