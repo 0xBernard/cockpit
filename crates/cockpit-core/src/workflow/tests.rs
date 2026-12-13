@@ -14,6 +14,8 @@ use std::{
 };
 use tokio::sync::Notify;
 
+mod correctness;
+
 type TurnScript =
     Box<dyn Fn(usize, TurnRequest) -> BackendFuture<'static, TurnHandle> + Send + Sync>;
 
@@ -472,6 +474,18 @@ async fn happy_path_feature_delivery_enforces_gates_sandboxes_and_binding_isolat
                     })
                     .await;
                 let _ = tx.send(TurnEvent::TextDelta { text: reply.into() }).await;
+                for input in [20, 120] {
+                    let _ = tx
+                        .send(TurnEvent::UsageReport {
+                            input: Some(input),
+                            output: Some(42),
+                            cache_read: Some(9),
+                            cache_write: None,
+                            reasoning: None,
+                            raw_json: None,
+                        })
+                        .await;
+                }
                 let _ = tx
                     .send(TurnEvent::TurnComplete {
                         stop_reason: Some("end_turn".into()),
@@ -500,6 +514,14 @@ async fn happy_path_feature_delivery_enforces_gates_sandboxes_and_binding_isolat
     // Pauses at Gate 1 (Approve Plan).
     let at_gate1 = wait_for_run_status(&db, &sink, &run.id, "awaiting_decision").await;
     assert_eq!(at_gate1.current_step_idx, 1);
+    // Multiple reports for the plan should not duplicate the step or leak into the gate.
+    assert_eq!(at_gate1.steps.len(), 2);
+    let plan = &at_gate1.steps[0];
+    assert_eq!(plan.assistant_provider_id.as_deref(), Some("codex"));
+    assert_eq!(plan.assistant_model_id.as_deref(), Some("gpt-5.3-codex"));
+    assert_eq!(plan.usage.as_ref().unwrap().input_tokens, Some(120));
+    assert_eq!(plan.usage.as_ref().unwrap().output_tokens, Some(42));
+    assert!(at_gate1.steps[1].usage.is_none());
     assert!(db.has_blocking_workflow_run(&session_id).unwrap());
 
     // Plan step must NOT have written to session_bindings.
@@ -746,8 +768,75 @@ async fn check_failure_retries_once_then_pauses_at_escalation_gate() {
 }
 
 #[tokio::test]
+async fn aborting_interrupted_history_leaves_a_new_turn_in_the_same_session_running() {
+    let (ready, mut turns_started) = tokio::sync::mpsc::unbounded_channel();
+    let (backend, _) = ScriptedBackend::new("codex", move |_, _| {
+        let (handle, output, cancelled) = TurnHandle::channel(8);
+        ready.send((output, cancelled)).unwrap();
+        Box::pin(async move { Ok(handle) })
+    });
+    let (db, turns, runner, _, tmp_ws, session_id) = setup_harness(backend.clone());
+    let workspace = db.list_workspaces().unwrap().remove(0);
+    let def = WorkflowDefinition::parse_toml(TEST_QUICK_CHANGE_TOML).unwrap();
+    let old = db
+        .create_workflow_run(
+            &session_id,
+            &workspace.id,
+            &def.id,
+            &def.title,
+            &serde_json::to_string(&def).unwrap(),
+            "sha",
+            "Earlier workflow",
+        )
+        .unwrap();
+    assert_eq!(db.recover_interrupted_workflow_runs().unwrap(), 1);
+    assert!(!db.has_blocking_workflow_run(&session_id).unwrap());
+
+    let chat = turns
+        .start_turn(
+            backend,
+            crate::TurnInput::new(
+                &session_id,
+                "codex",
+                "codex_cli",
+                "m",
+                Mode::Work,
+                "New chat",
+            ),
+        )
+        .unwrap();
+    let (output, cancelled) = tokio::time::timeout(Duration::from_secs(2), turns_started.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let aborted = runner.abort_run(&old.id, Some("Discard old run")).unwrap();
+    assert_eq!(aborted.status, "aborted");
+    assert!(
+        !*cancelled.borrow(),
+        "aborting history cancelled a new chat"
+    );
+    output
+        .send(TurnEvent::TurnComplete {
+            stop_reason: Some("end_turn".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        chat.completion.await.unwrap().status,
+        crate::TurnFinalStatus::Completed
+    );
+    let _ = std::fs::remove_dir_all(&tmp_ws);
+}
+
+#[tokio::test]
 async fn restart_at_gate_recovers_and_cancel_mid_run_aborts_cleanly() {
-    let (backend, _requests) = ScriptedBackend::new("codex", |idx, _req| {
+    let started = Arc::new(Notify::new());
+    let cancelled = Arc::new(Notify::new());
+    let started_signal = started.clone();
+    let cancelled_signal = cancelled.clone();
+    let (backend, _requests) = ScriptedBackend::new("codex", move |idx, _req| {
+        let started = started_signal.clone();
+        let cancelled = cancelled_signal.clone();
         Box::pin(async move {
             let (handle, tx, mut cancel_rx) = TurnHandle::channel(8);
             tokio::spawn(async move {
@@ -758,7 +847,11 @@ async fn restart_at_gate_recovers_and_cancel_mid_run_aborts_cleanly() {
                     .await;
                 if idx == 1 {
                     // Block on turn 2 (`implement`) until cancelled.
+                    started.notify_one();
                     let _ = cancel_rx.changed().await;
+                    if *cancel_rx.borrow() {
+                        cancelled.notify_one();
+                    }
                     let _ = tx
                         .send(TurnEvent::TurnComplete {
                             stop_reason: Some("cancelled".into()),
@@ -805,7 +898,11 @@ async fn restart_at_gate_recovers_and_cancel_mid_run_aborts_cleanly() {
     assert_eq!(after_boot.status, "awaiting_decision");
 
     let turns2 = Arc::new(TurnExecutor::new(db.clone()));
-    let cfg2 = Arc::new(RwLock::new(Config::default_providers()));
+    // Restart with the same skill directory as the original runner.
+    let mut cfg2 = Config::default_providers();
+    cfg2.skill_dirs
+        .push(tmp_ws.parent().unwrap().join("external-skills"));
+    let cfg2 = Arc::new(RwLock::new(cfg2));
     let mut reg = BackendRegistry::new();
     reg.register(backend);
     let sink2 = RecordingSink::new();
@@ -829,10 +926,14 @@ async fn restart_at_gate_recovers_and_cancel_mid_run_aborts_cleanly() {
         Some("Plan surviving restart")
     );
 
-    // Give `implement` a moment to start, then abort mid-run.
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("implement must start");
     let aborted = runner2.abort_run(&run.id, Some("User cancelled")).unwrap();
     assert_eq!(aborted.status, "aborted");
+    tokio::time::timeout(Duration::from_secs(2), cancelled.notified())
+        .await
+        .expect("aborting the active run must reach its provider");
     assert!(!db.has_blocking_workflow_run(&session_id).unwrap());
 
     let _ = std::fs::remove_dir_all(&tmp_ws);
@@ -1053,6 +1154,20 @@ async fn autonomous_start_idempotency_and_checked_gate_revision_concurrency() {
     let replay = runner.start_run_idempotent(base_req.clone()).unwrap();
     assert!(replay.replayed);
     assert_eq!(replay.run.id, first.run.id);
+    {
+        let events = sink.workflow_events.lock().unwrap();
+        assert!(matches!(
+            events.first(),
+            Some(WorkflowEvent::SessionCreated { session }) if session.id == first.run.session_id
+        ));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, WorkflowEvent::SessionCreated { .. }))
+                .count(),
+            1
+        );
+    }
 
     // Mismatched payload with same key returns IdempotencyConflict.
     let mut conflicting = base_req;
@@ -2412,6 +2527,7 @@ async fn slice4_concurrent_worktree_runs_isolate_edits_and_propagate_workspace_e
                 title: "Plan".into(),
                 skill: None,
                 prompt: "Inspect repo".into(),
+                instructions: String::new(),
                 sandbox: SandboxPolicy::ReadOnly,
                 fresh_context: false,
                 captures_plan: false,
@@ -2610,6 +2726,7 @@ async fn slice4_session_worktree_inheritance_and_missing_worktree_fail_fast() {
             title: "S1".into(),
             skill: None,
             prompt: "Hello".into(),
+            instructions: String::new(),
             sandbox: SandboxPolicy::ReadOnly,
             fresh_context: false,
             captures_plan: false,
@@ -3273,6 +3390,8 @@ form = "approve"
         .decide_gate(&ok_run.id, GateDecision::Approve { note: None })
         .unwrap();
     wait_for_run_status(&db, &sink, &ok_run.id, "completed").await;
+    let late = runner.abort_run(&ok_run.id, Some("Delayed abort")).unwrap();
+    assert_eq!(late.status, "completed");
     assert!(!hook_out.exists(), "on_failure must not fire on completion");
 
     // 2. Aborting at the gate triggers on_failure strictly once and records on_failure.log.
@@ -3855,6 +3974,7 @@ async fn manual_run_writes_run_json_and_exports_run_meta_and_user_goal() {
                 title: "Inspect Run Meta".into(),
                 skill: None,
                 prompt: "Read run.json.".into(),
+                instructions: String::new(),
                 sandbox: SandboxPolicy::ReadOnly,
                 fresh_context: false,
                 captures_plan: false,
@@ -3964,6 +4084,7 @@ fn workflow_pretty_toml_roundtrip_and_validate_all() {
                 title: "Fix".into(),
                 skill: Some("code-fix".into()),
                 prompt: "Line 1 with C:\\Users\\demo\\path\nLine 2 with \"quotes\"\n".into(),
+                instructions: String::new(),
                 sandbox: SandboxPolicy::WorkspaceWrite,
                 fresh_context: true,
                 captures_plan: false,
@@ -4037,6 +4158,7 @@ fn workflow_pretty_toml_roundtrip_and_validate_all() {
                 title: "Step 1".into(),
                 skill: None,
                 prompt: "Hello".into(),
+                instructions: String::new(),
                 sandbox: SandboxPolicy::ReadOnly,
                 fresh_context: false,
                 captures_plan: false,
@@ -4060,6 +4182,7 @@ fn workflow_pretty_toml_roundtrip_and_validate_all() {
                 title: "Step 2".into(),
                 skill: None,
                 prompt: "Switch provider".into(),
+                instructions: String::new(),
                 sandbox: SandboxPolicy::ReadOnly,
                 fresh_context: false,
                 captures_plan: false,

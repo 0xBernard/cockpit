@@ -5,7 +5,10 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateLink {
@@ -459,6 +462,26 @@ pub fn build_count_escalation_payload(
         items,
         ..Default::default()
     }
+}
+
+/// On an exhausted count rule only, a submitted "fix" means another pass through
+/// the fix target. Preserve the full decision, but send only chosen findings to it.
+pub(crate) fn selected_count_fixes(payload: &GatePayload, answer: &GateAnswer) -> Option<String> {
+    let fixes: HashMap<_, _> = answer
+        .items
+        .as_ref()?
+        .iter()
+        .filter(|a| a.choice == "fix")
+        .map(|a| (a.id.as_str(), &a.note))
+        .collect();
+    if fixes.is_empty() {
+        return None;
+    }
+    let selected = payload.items.iter().filter_map(|item| {
+        let note = fixes.get(item.id.as_str())?;
+        Some(json!({ "finding": item, "reviewer_note": note }))
+    });
+    Some(Value::Array(selected.collect()).to_string())
 }
 
 /// Validates a submitted `GateAnswer` against the open gate's form, payload, and `revise_to`.

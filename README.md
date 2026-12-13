@@ -328,6 +328,44 @@ Copy [`config.example.toml`](config.example.toml) to `~/.config/cockpit/config.t
 - **Skills:** Discovered from `<dir>/<skill-name>/SKILL.md` across configured `skill_dirs` and `~/.agents/skills/` (the latter overrides identically named skills).
 - **Workflows:** Defined locally as TOML files in `~/.config/cockpit/workflows/*.toml` (no personal presets are bundled in the repo) and launched from Work mode in the desktop app.
 
+### Configuring workflow steps
+
+With an attached skill, `prompt` is the fallback if Cockpit cannot load the skill.
+Use `instructions` for directions that should accompany either one on every attempt.
+A pinned model takes priority over the step’s tier. Locking the provider at launch
+uses that provider’s tier mapping and falls back to the launch model.
+
+For human review after a failed check or count, set `max_auto_fix_attempts = 0`
+and omit `fix_step`. A workflow with no AI steps can run without an AI provider.
+If a count has a fix target, **Fix selected** sends the chosen findings and notes
+back to that step and reruns the review. Ordinary triage records choices for
+later steps.
+
+The launcher asks for JSON when a step requires `trigger.json`. **Run trigger now**
+executes the saved command and can start real workflows. Pausing a trigger blocks
+manual and scheduled runs. Cockpit rejects unknown configuration fields, so
+correct any flagged names in the TOML file before saving or running it.
+
+### Following a workflow
+
+Open **Workflow runs** in the sidebar or command palette. **View run** in a
+chat opens that session’s run. Runs waiting for a decision or recovery appear
+first. Search by goal, title or ID, or filter by project and status.
+
+Select a step to inspect its output, tool log, decision or earlier attempts.
+Text, Markdown, log and JSON files declared by the step have a 256 KiB preview.
+**Follow live** returns to the current step. **Review decision** returns to the
+approval form and keeps answers you typed while inspecting other steps.
+
+When a step fails, **Retry** shows where the workflow will restart and asks
+for a note. **Override** continues past the failure. If an interruption left
+the outcome unknown, check for changes before resuming to avoid repeating
+an action.
+
+Token counts include input and output across all skill attempts, including
+retries. A plus sign indicates partial reporting. Cost uses the current
+provider prices and stays blank when usage or rates are missing.
+
 ## Development
 
 ```sh

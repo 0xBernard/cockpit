@@ -269,7 +269,9 @@ struct StartRunBody {
     #[serde(default)]
     workspace_id: Option<String>,
     workflow_id: String,
+    #[serde(default)]
     provider_id: String,
+    #[serde(default)]
     model_id: String,
     #[serde(default)]
     lock_provider: bool,

@@ -321,6 +321,17 @@ pub struct SessionRecord {
     pub bindings: Vec<SessionBindingRecord>,
 }
 
+/// The final usage report for this exact assistant message. Exclude tool calls
+/// and provider-specific raw payloads from workflow snapshots and events.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowStepUsage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub usage_source: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowStepRunRecord {
     pub id: String,
@@ -349,6 +360,12 @@ pub struct WorkflowStepRunRecord {
     pub assistant_message_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assistant_output_md: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<WorkflowStepUsage>,
     pub provider_session_id: Option<String>,
     pub decision: Option<String>,
     pub decision_note: Option<String>,
@@ -1783,6 +1800,7 @@ impl CockpitDb {
     ) -> SqlResult<()> {
         let conn = self.conn.lock().unwrap();
         let now = now_iso();
+        // Driver callbacks can still be unwinding after an abort.
         conn.execute(
             "UPDATE workflow_runs
              SET status = ?1,
@@ -1790,7 +1808,7 @@ impl CockpitDb {
                  approved_plan_md = COALESCE(?3, approved_plan_md),
                  updated_at = ?4,
                  completed_at = COALESCE(?5, completed_at)
-             WHERE id = ?6",
+             WHERE id = ?6 AND status NOT IN ('aborted', 'completed')",
             params![
                 status,
                 current_step_idx as i64,
@@ -1865,7 +1883,7 @@ impl CockpitDb {
         let conn = self.conn.lock().unwrap();
         let id = new_id();
         let now = now_iso();
-        conn.execute(
+        let inserted = conn.execute(
             "INSERT INTO workflow_step_runs (
                 id, run_id, session_id, step_idx, step_id, step_title, step_kind,
                 attempt, is_escalation, revise_to_step_id, status,
@@ -1873,13 +1891,15 @@ impl CockpitDb {
                 decision, decision_note, check_command, check_exit_code, check_output,
                 started_at, ended_at,
                 gate_form, gate_payload_json, gate_answer_json, artifact_dir, side_effecting
-             ) VALUES (
+             ) SELECT
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11,
                 NULL, NULL, NULL,
                 NULL, NULL, ?12, ?13, ?14,
                 ?15, NULL,
                 ?16, ?17, NULL, ?18, ?19
+             WHERE EXISTS (
+                 SELECT 1 FROM workflow_runs WHERE id = ?2 AND status NOT IN ('aborted', 'completed')
              )",
             params![
                 &id,
@@ -1903,6 +1923,9 @@ impl CockpitDb {
                 if side_effecting { 1 } else { 0 },
             ],
         )?;
+        if inserted == 0 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
         conn.execute(
             "UPDATE workflow_runs SET updated_at = ?1 WHERE id = ?2",
             params![&now, run_id],
@@ -1928,6 +1951,9 @@ impl CockpitDb {
             user_message_id: None,
             assistant_message_id: None,
             assistant_output_md: None,
+            assistant_provider_id: None,
+            assistant_model_id: None,
+            usage: None,
             provider_session_id: None,
             decision: None,
             decision_note: None,
@@ -2000,7 +2026,7 @@ impl CockpitDb {
         conn.execute(
             "UPDATE workflow_step_runs
              SET status = ?1, provider_session_id = ?2, ended_at = ?3
-             WHERE id = ?4",
+             WHERE id = ?4 AND status != 'aborted'",
             params![status, provider_session_id, &now, step_run_id],
         )?;
         Ok(())
@@ -2018,7 +2044,7 @@ impl CockpitDb {
         conn.execute(
             "UPDATE workflow_step_runs
              SET status = ?1, check_exit_code = ?2, check_output = ?3, ended_at = ?4
-             WHERE id = ?5",
+             WHERE id = ?5 AND status != 'aborted'",
             params![status, exit_code, output, &now, step_run_id],
         )?;
         Ok(())
@@ -2164,7 +2190,10 @@ impl CockpitDb {
                      decision = CASE WHEN step_kind = 'gate' THEN 'aborted' ELSE decision END,
                      decision_note = COALESCE(?1, decision_note),
                      ended_at = ?2
-                 WHERE run_id = ?3 AND status IN ('running', 'awaiting_decision', 'unknown')",
+                 WHERE run_id = ?3 AND status IN ('running', 'awaiting_decision', 'unknown')
+                   AND EXISTS (
+                       SELECT 1 FROM workflow_runs WHERE id = ?3 AND status NOT IN ('aborted', 'completed')
+                   )",
                 params![note, &now, run_id],
             )?;
             tx.execute(
@@ -2636,9 +2665,15 @@ impl CockpitDb {
                     wsr.user_message_id, wsr.assistant_message_id, m.content_md,
                     wsr.provider_session_id, wsr.decision, wsr.decision_note,
                     wsr.check_command, wsr.check_exit_code, wsr.check_output,
-                    wsr.started_at, wsr.ended_at
+                    wsr.started_at, wsr.ended_at, m.provider_id, m.model_id,
+                    u.input_tokens, u.output_tokens, u.cache_read_tokens, u.reasoning_tokens, u.usage_source
              FROM workflow_step_runs wsr
              LEFT JOIN messages m ON m.id = wsr.assistant_message_id
+             LEFT JOIN usage_events u ON u.rowid = (
+                 SELECT rowid FROM usage_events
+                 WHERE message_id = wsr.assistant_message_id AND tool_invocation_id IS NULL
+                 ORDER BY rowid DESC LIMIT 1
+             )
              WHERE wsr.run_id = ?1
              ORDER BY wsr.rowid ASC",
         )?;
@@ -2673,6 +2708,18 @@ impl CockpitDb {
                     check_output: r.get(25)?,
                     started_at: r.get(26)?,
                     ended_at: r.get(27)?,
+                    assistant_provider_id: r.get(28)?,
+                    assistant_model_id: r.get(29)?,
+                    usage: match r.get::<_, Option<String>>(34)? {
+                        Some(usage_source) => Some(WorkflowStepUsage {
+                            input_tokens: r.get(30)?,
+                            output_tokens: r.get(31)?,
+                            cache_read_tokens: r.get(32)?,
+                            reasoning_tokens: r.get(33)?,
+                            usage_source,
+                        }),
+                        None => None,
+                    },
                 })
             })?
             .collect::<SqlResult<Vec<_>>>()?;
@@ -2948,6 +2995,19 @@ mod tests {
         assert_eq!(aborted.status, "aborted");
         assert_eq!(aborted.steps[0].status, "aborted");
         assert!(!db.has_blocking_workflow_run(&s1.id).unwrap());
+
+        // A late step result or driver callback must not revive the aborted run.
+        db.finish_workflow_step_check(&aborted.steps[0].id, "completed", Some(0), "late")
+            .unwrap();
+        db.set_workflow_run_state(&run.id, "running", 1, None, None)
+            .unwrap();
+        assert!(db
+            .create_workflow_step_run(
+                &run.id, &s1.id, 1, "next", "Next", "skill", 1, false, None, "running", None, None,
+                None,
+            )
+            .is_err());
+        assert_eq!(db.get_workflow_run(&run.id).unwrap().unwrap(), aborted);
     }
 }
 

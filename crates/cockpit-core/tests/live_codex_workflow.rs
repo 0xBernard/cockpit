@@ -35,6 +35,9 @@ impl LiveTestSink {
 impl WorkflowEventSink for LiveTestSink {
     fn on_workflow_event(&self, event: WorkflowEvent) {
         let tag = match &event {
+            WorkflowEvent::SessionCreated { session } => {
+                format!("session_created:{}", session.id)
+            }
             WorkflowEvent::StepTurnStarted { step, .. } => {
                 format!("step_turn_started:{}:attempt={}", step.step_id, step.attempt)
             }

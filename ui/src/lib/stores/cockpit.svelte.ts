@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { SvelteSet } from 'svelte/reactivity';
 import {
   INITIAL_PROVIDERS,
   INITIAL_QUOTAS,
@@ -52,6 +53,20 @@ import type {
 import { computeCacheHitRate, quickHashHex } from '$lib/utils/format';
 
 const STORAGE_THEME_KEY = 'cockpit.theme.v1';
+
+function isFinalRun(run: WorkflowRun) {
+  return run.status === 'completed' || run.status === 'aborted';
+}
+
+// A history refresh can replace an unchanged object. Conversely, a new
+// attempt or gate revision can arrive within the same timestamp second.
+function sameRunProgress(a: WorkflowRun, b: WorkflowRun) {
+  const last = a.steps.at(-1);
+  const other = b.steps.at(-1);
+  return a.status === b.status && a.current_step_idx === b.current_step_idx &&
+    last?.id === other?.id && last?.status === other?.status &&
+    last?.gate_revision === other?.gate_revision;
+}
 
 function mapRustMessage(m: RustMessageRecord): Message {
   let attachments: AttachmentItem[] = [];
@@ -145,6 +160,9 @@ class CockpitStore {
   workflows = $state<WorkflowSummary[]>(structuredClone(INITIAL_WORKFLOWS));
   triggers = $state<TriggerSummary[]>([]);
   workflowRuns = $state<WorkflowRun[]>([]);
+  selectedRunId = $state<string | null>(null);
+  refreshingRuns = $state(false);
+  runsError = $state('');
   skillDirs = $state<string[]>([]);
   skills = $state<SkillSummary[]>([]);
   editingWorkflowTarget = $state<{
@@ -181,7 +199,7 @@ class CockpitStore {
   workflowPickerOpen = $state(false);
   launchTarget = $state<{ id: string; scope: string; workspaceId: string } | null>(null);
   private inventoryRequest = 0;
-  submittingGateRunId = $state<string | null>(null);
+  readonly pendingRunActions = new SvelteSet<string>();
   settingsOpen = $state(false);
   commandPaletteOpen = $state(false);
   usagePopoverOpen = $state(false);
@@ -518,9 +536,6 @@ class CockpitStore {
     if (data.workflows && this.activeView !== 'workflows' && !this.workflowPickerOpen) {
       this.workflows = data.workflows;
     }
-    if (data.workflow_runs) {
-      this.workflowRuns = data.workflow_runs;
-    }
     if (data.skill_dirs) {
       this.skillDirs = data.skill_dirs;
     }
@@ -593,12 +608,14 @@ class CockpitStore {
       if (!conn) throw new Error('No daemon connection');
       this.daemonMode = conn.mode;
       this.daemonHost = conn.label || new URL(conn.base_url).host;
+      const runsBefore = new Map(this.workflowRuns.map((run) => [run.id, run]));
       const data = await transport.bootstrap();
       if (this.disposed || !data) return;
       if (this.pendingTurns.size) {
         this.syncAgain = true;
         return;
       }
+      if (data.workflow_runs) this.mergeWorkflowRuns(data.workflow_runs, runsBefore);
       await this.hydrateFromBootstrap(data, this.bootstrapped);
       if (!this.bootstrapped) {
         const initialWsId = this.activeSession?.workspace_id ?? this.workspaces[0]?.id;
@@ -1060,6 +1077,7 @@ class CockpitStore {
       this.turnStartTimes.set(assistantMsg.id, started);
       session.messages.push(userMsg, assistantMsg);
       session.updated_at = userMsg.created_at;
+      this.pendingTurns.delete(session.id);
       for (const env of early) {
         if (env.message_id === assistantMsg.id) {
           this.applyTurnEvent(session, assistantMsg, provider, model, env.event, started);
@@ -1075,6 +1093,12 @@ class CockpitStore {
     } finally {
       this.pendingTurns.delete(session.id);
     }
+  }
+
+  stopActiveTurn() {
+    const run = this.getSessionBlockingWorkflowRun(this.activeSessionId);
+    if (run) return this.abortWorkflow(run.id);
+    this.cancelTurn();
   }
 
   cancelTurn(sessionId = this.activeSessionId) {
@@ -1232,10 +1256,12 @@ class CockpitStore {
       case 'turn_complete': {
         for (const inv of msg.tool_invocations) if (inv.status === 'running') inv.status = 'error';
         msg.stop_reason = event.stop_reason;
-        session.status = 'idle';
-        session.updated_at = nowIso;
         this.turnStartTimes.delete(msg.id);
         const isIsolated = this.isolatedTurnMessageIds.delete(msg.id);
+        // A cancelled turn can finish after the next message was sent.
+        if (this.pendingTurns.has(session.id) || session.messages.at(-1)?.id !== msg.id) break;
+        session.status = 'idle';
+        session.updated_at = nowIso;
         if (!isIsolated) {
           const binding = session.bindings.find(
             (b) =>
@@ -1257,10 +1283,11 @@ class CockpitStore {
         for (const inv of msg.tool_invocations) if (inv.status === 'running') inv.status = 'error';
         msg.warnings.push({ code: event.code, message: event.message });
         msg.stop_reason = 'error';
-        session.status = 'error';
-        session.updated_at = nowIso;
         this.turnStartTimes.delete(msg.id);
         this.isolatedTurnMessageIds.delete(msg.id);
+        if (this.pendingTurns.has(session.id) || session.messages.at(-1)?.id !== msg.id) break;
+        session.status = 'error';
+        session.updated_at = nowIso;
         this.activeControllers.delete(session.id);
         this.pushToast(event.message, 'error');
         break;
@@ -1881,6 +1908,57 @@ class CockpitStore {
     return null;
   }
 
+  openWorkflowRuns(runId?: string) {
+    this.usagePopoverOpen = false;
+    this.workflowPickerOpen = false;
+    this.modelPickerOpen = false;
+    this.selectedRunId = runId ?? null;
+    this.activeView = 'runs';
+  }
+
+  async refreshWorkflowRuns() {
+    if (!this.isDesktop || this.refreshingRuns) return;
+    this.refreshingRuns = true;
+    this.runsError = '';
+    const before = new Map(this.workflowRuns.map((run) => [run.id, run]));
+    try {
+      this.mergeWorkflowRuns(await transport.listWorkflowRuns(), before);
+    } catch (error) {
+      this.runsError = String(error);
+    } finally {
+      this.refreshingRuns = false;
+    }
+  }
+
+  private mergeWorkflowRuns(runs: WorkflowRun[], before: Map<string, WorkflowRun>) {
+    // Keep live updates and deletions that happened while the snapshot was in flight.
+    const current = new Map(this.workflowRuns.map((run) => [run.id, run]));
+    const merged = new Map(runs.map((run) => [run.id, run]));
+    for (const [id, run] of current) {
+      const snapshot = merged.get(id);
+      if (before.get(id) !== run || (snapshot && isFinalRun(run) && run.status !== snapshot.status)) {
+        merged.set(id, run);
+      }
+    }
+    for (const id of before.keys()) {
+      if (!current.has(id)) merged.delete(id);
+    }
+    this.workflowRuns = Array.from(merged.values());
+  }
+
+  async openRunSession(run: WorkflowRun) {
+    // Recover a session created while the event stream was disconnected.
+    if (!this.sessions.some((s) => s.id === run.session_id)) {
+      await this.resyncFromDaemon();
+      if (this.activeView !== 'runs' || this.selectedRunId !== run.id) return;
+    }
+    if (this.sessions.some((s) => s.id === run.session_id)) {
+      this.selectSession(run.session_id);
+    } else {
+      this.pushToast('This session is no longer available.', 'warning');
+    }
+  }
+
   private upsertWorkflowRun(run: WorkflowRun) {
     const idx = this.workflowRuns.findIndex((r) => r.id === run.id);
     if (idx >= 0) {
@@ -1904,7 +1982,18 @@ class CockpitStore {
   }
 
   private applyWorkflowEvent(ev: RustWorkflowEvent) {
+    if (ev.type !== 'session_created') {
+      const current = this.workflowRuns.find((r) => r.id === ev.run.id);
+      if (current && isFinalRun(current) && current.status !== ev.run.status) return;
+    }
     switch (ev.type) {
+      case 'session_created': {
+        if (!this.sessions.some((s) => s.id === ev.session.id)) {
+          this.sessions.unshift(mapRustSession(ev.session));
+        }
+        break;
+      }
+
       case 'step_turn_started': {
         this.upsertWorkflowRun(ev.run);
         const session = this.sessions.find((s) => s.id === ev.run.session_id);
@@ -1933,32 +2022,22 @@ class CockpitStore {
         break;
       }
 
-      case 'gate_awaiting_decision': {
-        this.upsertWorkflowRun(ev.run);
-        const session = this.sessions.find((s) => s.id === ev.run.session_id);
-        if (session && session.status === 'streaming') {
-          session.status = 'idle';
-        }
-        break;
-      }
-
       case 'check_completed': {
         this.upsertWorkflowRun(ev.run);
         break;
       }
 
+      case 'gate_awaiting_decision':
       case 'run_updated': {
         const prev = this.workflowRuns.find((r) => r.id === ev.run.id)?.status;
         this.upsertWorkflowRun(ev.run);
         const session = this.sessions.find((s) => s.id === ev.run.session_id);
-        if (
-          session &&
-          (ev.run.status === 'completed' ||
-            ev.run.status === 'aborted' ||
-            ev.run.status === 'interrupted' ||
-            ev.run.status === 'unknown')
-        ) {
-          if (session.status === 'streaming') session.status = 'idle';
+        // An old run can be aborted while a different turn is streaming here.
+        const latest = session?.messages.at(-1);
+        if (ev.run.status !== 'running' && session?.status === 'streaming' &&
+            !this.pendingTurns.has(session.id) && latest?.role === 'assistant' &&
+            ev.run.steps.some((step) => step.assistant_message_id === latest.id)) {
+          session.status = 'idle';
         }
         if (prev !== 'completed' && ev.run.status === 'completed') {
           this.pushToast(`Workflow "${ev.run.workflow_title}" completed.`, 'success');
@@ -2102,6 +2181,7 @@ class CockpitStore {
       scope: string;
       workspaceId: string;
       lockProvider: boolean;
+      payload?: unknown;
       checkCommands?: Record<string, string>;
       skipChecks?: string[];
     }
@@ -2121,10 +2201,16 @@ class CockpitStore {
       this.pushToast('Enter a task goal to start the workflow.', 'warning');
       return false;
     }
+    const workflow = this.workflows.find((wf) => wf.id === workflowId);
+    const needsProvider = workflow?.steps?.some((s) => s.kind === 'skill') ?? true;
+    if (workflow?.trigger_input_step && target.payload == null) {
+      this.pushToast(`Step ${workflow.trigger_input_step} requires trigger.json.`, 'warning');
+      return false;
+    }
     const provider = this.activeProvider;
-    const model = this.activeModel;
-    if (!provider.enabled) {
-      this.pushToast(`${provider.name} is disabled.`, 'warning');
+    const model = provider && this.activeModel;
+    if (needsProvider && !provider?.enabled) {
+      this.pushToast(provider ? `${provider.name} is disabled.` : 'Select a provider.', 'warning');
       return false;
     }
     if (!this.isDesktop) {
@@ -2147,14 +2233,16 @@ class CockpitStore {
         expectedScope: target.scope,
         lockProvider: target.lockProvider,
         workflowId,
-        providerId: provider.id,
-        modelId: model.model_id,
+        providerId: provider?.id ?? '',
+        modelId: model?.model_id ?? '',
         userGoal: cleanGoal,
+        payload: target.payload,
         reasoningEffort: session.reasoning_effort,
         checkCommands: cleanedCommands,
         skipChecks: target.skipChecks ?? []
       });
-      this.upsertWorkflowRun(run);
+      // A short script can finish over SSE before the start request returns.
+      if (!this.workflowRuns.some((r) => r.id === run.id)) this.upsertWorkflowRun(run);
       this.workflowPickerOpen = false;
       return true;
     } catch (error: unknown) {
@@ -2163,51 +2251,52 @@ class CockpitStore {
     }
   }
 
+  private async submitRunAction(runId: string, send: () => Promise<WorkflowRun>) {
+    const before = this.workflowRuns.find((r) => r.id === runId);
+    if (!before || isFinalRun(before) || this.pendingRunActions.has(runId)) return;
+    this.pendingRunActions.add(runId);
+    try {
+      const updated = await send();
+      return this.applyRunResponse(before, updated);
+    } catch (error: unknown) {
+      if (error instanceof GateConflictError) {
+        this.applyRunResponse(before, error.run);
+        this.pushToast(error.message, 'warning');
+      } else {
+        this.pushToast(String(error), 'error');
+      }
+    } finally {
+      this.pendingRunActions.delete(runId);
+    }
+  }
+
+  private applyRunResponse(before: WorkflowRun, updated: WorkflowRun) {
+    const current = this.workflowRuns.find((r) => r.id === before.id);
+    // Neither an acknowledgement nor a conflict may resurrect deleted history
+    // or overwrite a newer live step. Final outcomes cannot be reopened.
+    if (!current || isFinalRun(current)) return current;
+    if (!isFinalRun(updated) && !sameRunProgress(before, current)) return current;
+    this.upsertWorkflowRun(updated);
+    return updated;
+  }
+
   async decideWorkflowGate(
     runId: string,
     gateId: string,
     gateRevision: number,
     decision: GateDecisionPayload
   ) {
-    if (this.submittingGateRunId) return;
-    this.submittingGateRunId = runId;
-    try {
-      const updated = await transport.decideGate(runId, gateId, gateRevision, decision);
-      this.upsertWorkflowRun(updated);
-    } catch (error: unknown) {
-      if (error instanceof GateConflictError) {
-        this.upsertWorkflowRun(error.run);
-        this.pushToast('Gate was already updated elsewhere; refreshed to latest state.', 'warning');
-      } else {
-        this.pushToast(String(error), 'error');
-      }
-    } finally {
-      this.submittingGateRunId = null;
-    }
+    await this.submitRunAction(runId, () => transport.decideGate(runId, gateId, gateRevision, decision));
   }
 
   async abortWorkflow(runId: string, note?: string) {
-    try {
-      const aborted = await transport.abortWorkflowRun(runId, note ?? null);
-      this.upsertWorkflowRun(aborted);
-      this.pushToast('Workflow aborted.', 'info');
-    } catch (error: unknown) {
-      this.pushToast(String(error), 'error');
-    }
+    const run = await this.submitRunAction(runId, () => transport.abortWorkflowRun(runId, note ?? null));
+    if (run?.status === 'aborted') this.pushToast('Workflow aborted.', 'info');
+    if (run?.status === 'completed') this.pushToast('Workflow already completed.', 'info');
   }
 
   async resumeWorkflow(runId: string, confirmUnknown = false) {
-    try {
-      const resumed = await transport.resumeWorkflowRun(runId, confirmUnknown);
-      this.upsertWorkflowRun(resumed);
-    } catch (error: unknown) {
-      if (error instanceof GateConflictError) {
-        this.upsertWorkflowRun(error.run);
-        this.pushToast(error.message, 'warning');
-      } else {
-        this.pushToast(String(error), 'error');
-      }
-    }
+    await this.submitRunAction(runId, () => transport.resumeWorkflowRun(runId, confirmUnknown));
   }
 }
 

@@ -48,6 +48,13 @@
         run: () => cockpit.openWorkflowEditor()
       },
       {
+        id: 'open-workflow-runs',
+        group: 'Views',
+        label: 'Workflow runs',
+        icon: 'activity',
+        run: () => cockpit.openWorkflowRuns()
+      },
+      {
         id: 'open-providers',
         group: 'Views',
         label: 'Providers',

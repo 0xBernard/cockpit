@@ -81,12 +81,14 @@ impl OutputSchema {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OutputSpec {
     pub file: String,
     pub schema: OutputSchema,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CountFilter {
     pub field: String,
     #[serde(default, rename = "in")]
@@ -126,6 +128,7 @@ impl GateForm {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GateSkipCondition {
     pub source: String,
     pub field: String,
@@ -151,6 +154,7 @@ impl ModelTier {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TriggerDef {
     #[serde(default = "default_trigger_kind")]
     pub kind: String,
@@ -260,6 +264,7 @@ impl TriggerDef {
 
 /// Standalone trigger TOML file stored under `<workflows_dir>/triggers/*.toml`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StandaloneTriggerDef {
     pub id: String,
     #[serde(default)]
@@ -280,6 +285,7 @@ pub struct ResolvedTriggerDef {
 
 /// Optional generic hook command invoked when a workflow run aborts or stops abnormally.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FailureHookDef {
     pub command: String,
     #[serde(default = "default_script_timeout")]
@@ -287,6 +293,7 @@ pub struct FailureHookDef {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkflowDefinition {
     pub id: String,
     pub title: String,
@@ -302,7 +309,7 @@ pub struct WorkflowDefinition {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkflowStepDef {
     Skill {
         id: String,
@@ -311,6 +318,9 @@ pub enum WorkflowStepDef {
         skill: Option<String>,
         #[serde(default)]
         prompt: String,
+        /// Extra instructions accompany the resolved skill or its fallback prompt.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        instructions: String,
         sandbox: SandboxPolicy,
         #[serde(default)]
         fresh_context: bool,
@@ -371,6 +381,7 @@ pub enum WorkflowStepDef {
         timeout_secs: u64,
         #[serde(default = "default_max_auto_fix")]
         max_auto_fix_attempts: u32,
+        #[serde(default)]
         fix_step: String,
         #[serde(default)]
         skipped: bool,
@@ -405,6 +416,7 @@ pub enum WorkflowStepDef {
         max_count: usize,
         #[serde(default = "default_max_auto_fix")]
         max_auto_fix_attempts: u32,
+        #[serde(default)]
         fix_step: String,
     },
 }
@@ -454,6 +466,8 @@ pub struct WorkflowSummary {
     pub step_count: usize,
     pub gate_count: usize,
     pub has_auto_check: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_input_step: Option<String>,
     pub steps: Vec<WorkflowStepSummary>,
 }
 
@@ -858,6 +872,7 @@ impl WorkflowDefinition {
                     id,
                     command,
                     fix_step,
+                    max_auto_fix_attempts,
                     timeout_secs,
                     ..
                 } => {
@@ -877,9 +892,14 @@ impl WorkflowDefinition {
                             None,
                         ));
                     }
-                    if let Err(e) =
-                        validate_workspace_write_fix_step("Check", id, idx, fix_step, &step_positions)
-                    {
+                    if let Err(e) = validate_workspace_write_fix_step(
+                        "Check",
+                        id,
+                        idx,
+                        fix_step,
+                        *max_auto_fix_attempts,
+                        &step_positions,
+                    ) {
                         issues.push(WorkflowValidationIssue::error(
                             Some(id),
                             Some("fix_step"),
@@ -993,6 +1013,7 @@ impl WorkflowDefinition {
                     file,
                     items_field,
                     fix_step,
+                    max_auto_fix_attempts,
                     ..
                 } => {
                     match step_positions.get(source_step.as_str()) {
@@ -1043,9 +1064,14 @@ impl WorkflowDefinition {
                             None,
                         ));
                     }
-                    if let Err(e) =
-                        validate_workspace_write_fix_step("Count", id, idx, fix_step, &step_positions)
-                    {
+                    if let Err(e) = validate_workspace_write_fix_step(
+                        "Count",
+                        id,
+                        idx,
+                        fix_step,
+                        *max_auto_fix_attempts,
+                        &step_positions,
+                    ) {
                         issues.push(WorkflowValidationIssue::error(
                             Some(id),
                             Some("fix_step"),
@@ -1137,6 +1163,7 @@ impl WorkflowDefinition {
                     title,
                     skill,
                     prompt,
+                    instructions,
                     sandbox,
                     fresh_context,
                     captures_plan,
@@ -1208,6 +1235,10 @@ impl WorkflowDefinition {
                     if !prompt.is_empty() {
                         let _ = writeln!(out, "prompt = {}", toml_multiline_str(prompt));
                     }
+                    if !instructions.is_empty() {
+                        let _ =
+                            writeln!(out, "instructions = {}", toml_multiline_str(instructions));
+                    }
                     if *timeout_secs != default_skill_timeout() {
                         let _ = writeln!(out, "timeout_secs = {timeout_secs}");
                     }
@@ -1267,7 +1298,9 @@ impl WorkflowDefinition {
                     let _ = writeln!(out, "id = {}", toml_str(id));
                     let _ = writeln!(out, "title = {}", toml_str(title));
                     let _ = writeln!(out, "command = {}", toml_str(command));
-                    let _ = writeln!(out, "fix_step = {}", toml_str(fix_step));
+                    if !fix_step.is_empty() {
+                        let _ = writeln!(out, "fix_step = {}", toml_str(fix_step));
+                    }
                     if *max_auto_fix_attempts != default_max_auto_fix() {
                         let _ = writeln!(out, "max_auto_fix_attempts = {max_auto_fix_attempts}");
                     }
@@ -1355,7 +1388,9 @@ impl WorkflowDefinition {
                     if *max_auto_fix_attempts != default_max_auto_fix() {
                         let _ = writeln!(out, "max_auto_fix_attempts = {max_auto_fix_attempts}");
                     }
-                    let _ = writeln!(out, "fix_step = {}", toml_str(fix_step));
+                    if !fix_step.is_empty() {
+                        let _ = writeln!(out, "fix_step = {}", toml_str(fix_step));
+                    }
                 }
             }
         }
@@ -1374,6 +1409,7 @@ impl WorkflowDefinition {
                     title,
                     skill,
                     prompt,
+                    instructions,
                     sandbox,
                     fresh_context,
                     captures_plan,
@@ -1399,6 +1435,7 @@ impl WorkflowDefinition {
                         title: title.clone(),
                         skill,
                         prompt,
+                        instructions,
                         sandbox,
                         fresh_context,
                         captures_plan,
@@ -1431,6 +1468,80 @@ impl WorkflowDefinition {
         }
         self.steps = expanded;
         self
+    }
+
+    /// Older editor versions offered lowercase severity labels. Translate only
+    /// filters on a declared findings file. User-defined JSON stays case sensitive.
+    pub(crate) fn normalize_finding_filters(&mut self) {
+        fn normalize(value: &mut String) {
+            let label = match value.trim().to_ascii_lowercase().as_str() {
+                "critical" => "CRITICAL",
+                "major" | "high" => "MAJOR",
+                "minor" | "medium" => "MINOR",
+                "nit" | "low" => "NIT",
+                _ => return,
+            };
+            *value = label.into();
+        }
+
+        let mut findings = HashMap::new();
+        for step in &mut self.steps {
+            match step {
+                WorkflowStepDef::Skill {
+                    id,
+                    output: Some(spec),
+                    ..
+                }
+                | WorkflowStepDef::Script {
+                    id,
+                    output: Some(spec),
+                    ..
+                } if spec.schema == OutputSchema::Findings => {
+                    findings.insert(id.as_str(), spec.file.as_str());
+                }
+                WorkflowStepDef::Count {
+                    source_step,
+                    file,
+                    items_field,
+                    filter: Some(filter),
+                    ..
+                } if findings.get(source_step.as_str()) == Some(&file.as_str())
+                    && items_field == "items"
+                    && filter.field == "severity" =>
+                {
+                    for value in filter.in_values.iter_mut().flatten() {
+                        normalize(value);
+                    }
+                    if let Some(Value::String(value)) = &mut filter.equals {
+                        normalize(value);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn uses_skills(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|s| matches!(s, WorkflowStepDef::Skill { .. }))
+    }
+
+    // A skip_when source is optional. Its absence leaves the gate open for review.
+    pub(crate) fn trigger_input_step(&self) -> Option<&str> {
+        self.steps.iter().find_map(|s| match s {
+            WorkflowStepDef::Skill { id, inputs, .. }
+                if inputs.iter().any(|v| v.trim() == "trigger.json") =>
+            {
+                Some(id.as_str())
+            }
+            WorkflowStepDef::Gate {
+                id,
+                items_from: Some(path),
+                ..
+            } if path.trim() == "trigger.json" => Some(id.as_str()),
+            _ => None,
+        })
     }
 
     pub fn to_summary(&self, source: impl Into<String>) -> WorkflowSummary {
@@ -1469,6 +1580,7 @@ impl WorkflowDefinition {
             step_count: self.steps.len(),
             gate_count,
             has_auto_check,
+            trigger_input_step: self.trigger_input_step().map(str::to_owned),
             steps: self
                 .steps
                 .iter()
@@ -1642,13 +1754,21 @@ impl WorkflowDefinition {
                 WorkflowStepDef::Check {
                     id,
                     fix_step,
+                    max_auto_fix_attempts,
                     timeout_secs,
                     ..
                 } => {
                     if *timeout_secs == 0 {
                         return Err(format!("Check '{id}' timeout_secs must be at least 1"));
                     }
-                    validate_workspace_write_fix_step("Check", id, idx, fix_step, &step_positions)?;
+                    validate_workspace_write_fix_step(
+                        "Check",
+                        id,
+                        idx,
+                        fix_step,
+                        *max_auto_fix_attempts,
+                        &step_positions,
+                    )?;
                 }
                 WorkflowStepDef::Script {
                     id,
@@ -1713,6 +1833,7 @@ impl WorkflowDefinition {
                     file,
                     items_field,
                     fix_step,
+                    max_auto_fix_attempts,
                     ..
                 } => {
                     let Some(&(src_idx, src_step)) = step_positions.get(source_step.as_str())
@@ -1738,7 +1859,14 @@ impl WorkflowDefinition {
                     if items_field.trim().is_empty() {
                         return Err(format!("Count '{id}' items_field must not be empty"));
                     }
-                    validate_workspace_write_fix_step("Count", id, idx, fix_step, &step_positions)?;
+                    validate_workspace_write_fix_step(
+                        "Count",
+                        id,
+                        idx,
+                        fix_step,
+                        *max_auto_fix_attempts,
+                        &step_positions,
+                    )?;
                 }
             }
         }
@@ -1752,11 +1880,15 @@ fn validate_workspace_write_fix_step(
     id: &str,
     idx: usize,
     fix_step: &str,
+    max_auto_fix_attempts: u32,
     step_positions: &HashMap<&str, (usize, &WorkflowStepDef)>,
 ) -> Result<(), String> {
     if fix_step.trim().is_empty() {
+        if max_auto_fix_attempts == 0 {
+            return Ok(());
+        }
         return Err(format!(
-            "{kind_label} '{id}' needs a fix target. Add an earlier skill with write access, then select it as the fix target."
+            "{kind_label} '{id}' needs a fix target. Choose an earlier write skill or set max_auto_fix_attempts to 0 for human review."
         ));
     }
     let Some(&(target_idx, target_step)) = step_positions.get(fix_step) else {
@@ -1940,6 +2072,13 @@ impl StandaloneTriggerDef {
     }
 }
 
+// Locate the owner of an ID even if its body contains invalid or unsupported settings.
+// A broken workspace override must never fall through to a global workflow.
+#[derive(Deserialize)]
+struct DefinitionId {
+    id: String,
+}
+
 /// Finds the `.toml` file defining `workflow_id` inside `dir`, matching by parsed `id`
 /// first and falling back to `<workflow_id>.toml` if present.
 pub fn find_workflow_file(dir: &Path, workflow_id: &str) -> Option<PathBuf> {
@@ -1950,9 +2089,10 @@ pub fn find_workflow_file(dir: &Path, workflow_id: &str) -> Option<PathBuf> {
             .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("toml"))
             .collect();
         paths.sort();
-        for path in paths {
+        // Match load_workflows, where the last sorted file for an ID wins.
+        for path in paths.into_iter().rev() {
             if let Ok(raw) = std::fs::read_to_string(&path) {
-                if let Ok(def) = WorkflowDefinition::parse_toml_unexpanded(&raw) {
+                if let Ok(def) = toml::from_str::<DefinitionId>(&raw) {
                     if def.id == workflow_id {
                         return Some(path);
                     }
@@ -1976,7 +2116,7 @@ pub fn find_standalone_trigger_file(workflows_dir: &Path, trigger_id: &str) -> O
         paths.sort();
         for path in paths {
             if let Ok(raw) = std::fs::read_to_string(&path) {
-                if let Ok(def) = toml::from_str::<StandaloneTriggerDef>(&raw) {
+                if let Ok(def) = toml::from_str::<DefinitionId>(&raw) {
                     if def.id.trim() == trigger_id {
                         return Some(path);
                     }

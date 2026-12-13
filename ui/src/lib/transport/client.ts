@@ -191,6 +191,7 @@ export interface BootstrapPayload {
 }
 
 export type RustWorkflowEvent =
+  | { type: 'session_created'; session: RustSessionRecord }
   | {
       type: 'step_turn_started';
       run: WorkflowRun;
@@ -1001,6 +1002,10 @@ export class CockpitTransport {
     });
   }
 
+  async listWorkflowRuns(): Promise<WorkflowRun[]> {
+    return this.requestJson<WorkflowRun[]>('GET', '/api/runs', undefined, AbortSignal.timeout(30000));
+  }
+
   async startWorkflowRun(params: {
     sessionId: string;
     workspaceId: string;
@@ -1010,6 +1015,7 @@ export class CockpitTransport {
     providerId: string;
     modelId: string;
     userGoal: string;
+    payload?: unknown;
     reasoningEffort?: ReasoningEffort | null;
     checkCommands?: Record<string, string>;
     skipChecks?: string[];
@@ -1023,6 +1029,7 @@ export class CockpitTransport {
       provider_id: params.providerId,
       model_id: params.modelId,
       user_goal: params.userGoal,
+      payload: params.payload,
       reasoning_effort: params.reasoningEffort ?? null,
       check_commands: params.checkCommands ?? {},
       skip_checks: params.skipChecks ?? []
@@ -1056,6 +1063,41 @@ export class CockpitTransport {
       `/api/runs/${encodeURIComponent(runId)}/gates/${encodeURIComponent(gateId)}`,
       body
     );
+  }
+
+  async readStepArtifact(step: WorkflowStepRun, file: string, signal: AbortSignal): Promise<string> {
+    const parts = ['steps', step.step_id, `attempt-${step.attempt}`, ...file.replaceAll('\\', '/').split('/')];
+    if (parts.some((p) => !p || p === '.' || p === '..')) throw new Error('Invalid artifact path.');
+    const conn = await this.getConnection();
+    if (!conn) throw new Error('Cockpit daemon connection is not available.');
+    const path = parts.map(encodeURIComponent).join('/');
+    const resp = await fetch(`${conn.base_url}/api/runs/${encodeURIComponent(step.run_id)}/artifacts/${path}`, {
+      headers: { Authorization: `Bearer ${conn.token}` },
+      redirect: 'error',
+      signal
+    });
+    if (!resp.ok) throw new Error('This output file is unavailable for this attempt.');
+    const type = resp.headers.get('content-type') ?? '';
+    if (!/^(text\/|application\/json)/i.test(type)) {
+      await resp.body?.cancel();
+      throw new Error('Preview is available for text, Markdown, logs and JSON.');
+    }
+    const limit = 256 * 1024;
+    const reader = resp.body?.getReader();
+    if (!reader) return '';
+    const decoder = new TextDecoder();
+    let text = '';
+    let remaining = limit;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return text + decoder.decode();
+      if (value.length > remaining) {
+        await reader.cancel();
+        return text + decoder.decode(value.subarray(0, remaining)) + '\n… Preview limited to 256 KiB';
+      }
+      text += decoder.decode(value, { stream: true });
+      remaining -= value.length;
+    }
   }
 
   async fetchArtifactBlobUrl(apiPath: string): Promise<string | null> {

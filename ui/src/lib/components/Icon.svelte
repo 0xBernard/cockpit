@@ -7,6 +7,7 @@
     | 'message'
     | 'folder'
     | 'git-branch'
+    | 'activity'
     | 'bar-chart'
     | 'cpu'
     | 'settings'
@@ -72,6 +73,8 @@
     <path d="M22 19H2V4h7l2 2.5h11z" />
   {:else if name === 'git-branch'}
     <line x1="6" x2="6" y1="3" y2="15" /><circle cx="18" cy="6" r="2.75" /><circle cx="6" cy="18" r="2.75" /><path d="M18 9a9 9 0 0 1-9 9" />
+  {:else if name === 'activity'}
+    <path d="M2 12h5l3-9 4 18 3-9h5" />
   {:else if name === 'bar-chart'}
     <path d="M3 3v18h18" /><path d="M18 17V9" /><path d="M13 17V5" /><path d="M8 17v-4" />
   {:else if name === 'cpu'}

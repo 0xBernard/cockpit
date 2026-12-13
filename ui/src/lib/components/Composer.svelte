@@ -440,10 +440,8 @@
             <button
               type="button"
               class="flex min-w-[78px] items-center justify-center gap-1.5 rounded-[var(--radius-ctrl)] bg-[var(--btn-danger-bg)] px-3 py-1.5 text-[12px] font-semibold text-[var(--btn-danger-text)] transition-opacity duration-100 ease-out hover:opacity-90"
-              onclick={() =>
-                blockingWorkflow
-                  ? cockpit.abortWorkflow(blockingWorkflow.id)
-                  : cockpit.cancelTurn()}
+              disabled={!!blockingWorkflow && cockpit.pendingRunActions.has(blockingWorkflow.id)}
+              onclick={() => cockpit.stopActiveTurn()}
               title="Stop (Esc)"
             >
               <Icon name="square" size={10} />

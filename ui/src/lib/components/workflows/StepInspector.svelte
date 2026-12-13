@@ -15,6 +15,7 @@
     WorktreeCleanupPolicy
   } from '$lib/types/cockpit';
   import {
+    BLOCKING_SEVERITIES,
     createDefaultTriggerDef,
     GATE_FORMS,
     getUpstreamArtifacts,
@@ -151,8 +152,10 @@
   function appendPromptSnippet(snippet: string) {
     updateStep((s) => {
       if (s.kind !== 'skill') return;
-      const sep = s.prompt && !s.prompt.endsWith(' ') && !s.prompt.endsWith('\n') ? ' ' : '';
-      s.prompt = `${s.prompt}${sep}\`${snippet}\``;
+      const key = s.skill ? 'instructions' : 'prompt';
+      const text = s[key] ?? '';
+      const sep = text && !/\s$/.test(text) ? ' ' : '';
+      s[key] = text + sep + '`' + snippet + '`';
     });
   }
 
@@ -807,16 +810,42 @@
           {/if}
         </div>
 
+        {#if skillStep.skill || skillStep.instructions}
+          <div>
+            <label for="skill-instructions" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
+              EXTRA INSTRUCTIONS
+            </label>
+            <textarea
+              id="skill-instructions"
+              rows="3"
+              value={skillStep.instructions ?? ''}
+              oninput={(e) => {
+                const text = e.currentTarget.value;
+                updateStep((s) => {
+                  if (s.kind === 'skill') s.instructions = text;
+                });
+              }}
+              placeholder="Sent with the skill or its fallback prompt"
+              class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+            ></textarea>
+          </div>
+        {/if}
+
         <!-- Prompt + quick artifact insert chips -->
         <div>
           <div class="mb-1 flex items-center justify-between gap-2">
             <label for="skill-prompt" class="mc-label text-[10px] text-[var(--text-muted)]">
-              PROMPT
+              {skillStep.skill ? 'FALLBACK PROMPT' : 'PROMPT'}
             </label>
             <span class="mc-mono text-[9.5px] text-[var(--text-muted)]">
               {skillStep.prompt.length} CHARS
             </span>
           </div>
+          {#if skillStep.skill}
+            <p class="mb-1.5 text-[11px] leading-snug text-[var(--text-muted)]">
+              Cockpit uses this prompt only if it can’t load the attached skill.
+            </p>
+          {/if}
           <textarea
             id="skill-prompt"
             rows="6"
@@ -832,12 +861,12 @@
           ></textarea>
           {#if upstreamArtifacts.length > 0}
             <div class="mt-1.5 flex flex-wrap items-center gap-1">
-              <span class="mc-mono text-[9.5px] uppercase text-[var(--text-muted)]">Insert ref:</span>
+              <span class="mc-mono text-[9.5px] uppercase text-[var(--text-muted)]">{skillStep.skill ? 'Add to extra instructions' : 'Add to prompt'}</span>
               {#each upstreamArtifacts.slice(0, 6) as art (art.ref)}
                 <button
                   type="button"
                   class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-surface)] px-1.5 py-0 text-[9.5px] text-[var(--text-secondary)] hover:border-[var(--border-focus)] hover:text-[var(--text-primary)]"
-                  title="Insert {art.ref} into prompt"
+                  title="Insert the filename. Select it under Injected inputs to include its contents."
                   onclick={() => appendPromptSnippet(art.ref)}
                 >
                   +{art.ref}
@@ -1009,8 +1038,8 @@
                 const val = (e.currentTarget as HTMLSelectElement).value;
                 updateStep((s) => {
                   if (s.kind !== 'skill') return;
+                  if (s.provider !== val) s.model = null;
                   s.provider = val || null;
-                  if (!val) s.model = null;
                 });
               }}
               class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1.5 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
@@ -1081,6 +1110,12 @@
             <option value="heavy">Heavy</option>
           </select>
         </div>
+
+        {#if skillStep.tier && skillStep.model}
+          <p class="text-[11px] leading-snug text-[var(--text-muted)]">
+            The model override takes priority over the tier unless you lock the provider at launch.
+          </p>
+        {/if}
 
         <!-- Collapsible Advanced flags -->
         <div class="border-t border-[var(--line)] pt-2.5">
@@ -1383,6 +1418,7 @@
                 const checked = (e.currentTarget as HTMLInputElement).checked;
                 updateStep((s) => {
                   if (s.kind !== 'gate') return;
+                  skipEqualsText = 'true';
                   s.skip_when = checked
                     ? {
                         source: upstreamArtifacts[2]?.ref ?? 'trigger.json',
@@ -1395,6 +1431,17 @@
             />
           </label>
           {#if gateStep.skip_when}
+            <p class="mt-1 text-[11px] text-[var(--text-muted)]">
+              {#if gateStep.form === 'pick_one'}
+                On a match, Cockpit accepts the default or first option.
+              {:else if gateStep.form === 'triage_list'}
+                On a match, Cockpit accepts each item’s default or the first choice.
+              {:else if gateStep.form === 'edit_text'}
+                On a match, Cockpit approves the unchanged drafts.
+              {:else}
+                On a match, Cockpit automatically approves this step.
+              {/if}
+            </p>
             <div class="mt-2 space-y-2 rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-surface)] p-2.5">
               <select
                 aria-label="Skip condition source"
@@ -1428,9 +1475,10 @@
                 <input
                   type="text"
                   aria-label="Skip equals"
-                  bind:value={skipEqualsText}
+                  value={skipEqualsText}
                   placeholder="true / 0 / &quot;ok&quot;"
-                  oninput={() => {
+                  oninput={(e) => {
+                    skipEqualsText = e.currentTarget.value;
                     const parsed = parseJsonLiteral(skipEqualsText);
                     updateStep((s) => {
                       if (s.kind === 'gate' && s.skip_when) s.skip_when.equals = parsed;
@@ -1539,12 +1587,15 @@
             onchange={(e) => {
               const val = (e.currentTarget as HTMLSelectElement).value;
               updateStep((s) => {
-                if (s.kind === 'check') s.fix_step = val;
+                if (s.kind === 'check') {
+                  s.fix_step = val;
+                  if (!val) s.max_auto_fix_attempts = 0;
+                }
               });
             }}
             class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
           >
-            <option value="">— Select workspace_write skill —</option>
+            <option value="">— Human review only —</option>
             {#each earlierWritableSkills as st (st.id)}
               <option value={st.id}>{st.id} · {st.title}</option>
             {/each}
@@ -1561,6 +1612,7 @@
             </label>
             <input
               id="check-retries"
+              disabled={!checkStep.fix_step && checkStep.max_auto_fix_attempts === 0}
               type="number"
               min="0"
               value={checkStep.max_auto_fix_attempts}
@@ -1855,6 +1907,7 @@
             </label>
             <input
               id="count-retries"
+              disabled={!countStep.fix_step && countStep.max_auto_fix_attempts === 0}
               type="number"
               min="0"
               value={countStep.max_auto_fix_attempts}
@@ -1879,12 +1932,15 @@
             onchange={(e) => {
               const val = (e.currentTarget as HTMLSelectElement).value;
               updateStep((s) => {
-                if (s.kind === 'count') s.fix_step = val;
+                if (s.kind === 'count') {
+                  s.fix_step = val;
+                  if (!val) s.max_auto_fix_attempts = 0;
+                }
               });
             }}
             class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)]"
           >
-            <option value="">— Select workspace_write skill —</option>
+            <option value="">— Human review only —</option>
             {#each earlierWritableSkills as st (st.id)}
               <option value={st.id}>{st.id} · {st.title}</option>
             {/each}
@@ -1900,10 +1956,10 @@
               checked={Boolean(countStep.filter)}
               onchange={(e) => {
                 const checked = (e.currentTarget as HTMLInputElement).checked;
-                filterInText = checked ? 'critical, high' : '';
+                filterInText = checked ? BLOCKING_SEVERITIES.join(', ') : '';
                 updateStep((s) => {
                   if (s.kind !== 'count') return;
-                  s.filter = checked ? { field: 'severity', in: ['critical', 'high'] } : null;
+                  s.filter = checked ? { field: 'severity', in: [...BLOCKING_SEVERITIES] } : null;
                 });
               }}
             />
@@ -1934,9 +1990,10 @@
                 <input
                   id="flt-in"
                   type="text"
-                  bind:value={filterInText}
-                  placeholder="critical, high"
-                  oninput={() => {
+                  value={filterInText}
+                  placeholder={BLOCKING_SEVERITIES.join(', ')}
+                  oninput={(e) => {
+                    filterInText = e.currentTarget.value;
                     const vals = filterInText
                       .split(',')
                       .map((v) => v.trim())
