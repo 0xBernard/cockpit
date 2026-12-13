@@ -141,7 +141,7 @@ function mapRustSession(s: RustSessionRecord): Session {
     approval_policy: 'manual',
     title: s.title,
     active_provider: s.active_provider ?? 'codex',
-    active_model: s.active_model ?? 'gpt-6.2-astra',
+    active_model: s.active_model ?? 'gpt-6.3-astra',
     reasoning_effort: 'high',
     status: s.status,
     created_at: s.created_at,
@@ -499,7 +499,7 @@ class CockpitStore {
       root_path: w.root_path,
       branch: '',
       default_provider: w.default_provider ?? 'codex',
-      default_model: w.default_model ?? 'gpt-6.2-astra',
+      default_model: w.default_model ?? 'gpt-6.3-astra',
       project_md: '',
       memory_md: '',
       memory_sha256: '00000000',
@@ -565,7 +565,7 @@ class CockpitStore {
         mode: 'chat',
         title: 'New chat',
         active_provider: fallbackProv.id,
-        active_model: fallbackProv.models[0]?.model_id ?? 'gpt-6.2-astra'
+        active_model: fallbackProv.models[0]?.model_id ?? 'gpt-6.3-astra'
       });
       if (created) {
         const mapped = mapRustSession(created);

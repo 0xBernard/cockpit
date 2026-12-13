@@ -112,6 +112,15 @@ export const INITIAL_PROVIDERS: ProviderProfile[] = [
     models: [
       {
         provider_id: 'codex',
+        model_id: 'gpt-6.3-astra',
+        display_name: 'GPT-6.3 Astra',
+        context_window: 1_000_000,
+        supports_reasoning: true,
+        supports_attachments: true,
+        effort_levels: ['low', 'medium', 'high', 'xhigh']
+      },
+      {
+        provider_id: 'codex',
         model_id: 'gpt-6.2-astra',
         display_name: 'GPT-6.2 Astra',
         context_window: 1_000_000,
@@ -325,7 +334,7 @@ export const INITIAL_WORKSPACES: Workspace[] = [
     root_path: 'C:\\Users\\natha\\Documents\\Codex\\2026-11-25\\i\\cockpit',
     branch: 'main',
     default_provider: 'codex',
-    default_model: 'gpt-6.2-astra',
+    default_model: 'gpt-6.3-astra',
     project_md: '',
     memory_md: '',
     memory_sha256: '00000000',
@@ -353,7 +362,7 @@ export const INITIAL_SESSIONS: Session[] = [
     approval_policy: 'manual',
     title: 'New chat',
     active_provider: 'codex',
-    active_model: 'gpt-6.2-astra',
+    active_model: 'gpt-6.3-astra',
     reasoning_effort: 'high',
     status: 'idle',
     created_at: nowIso,

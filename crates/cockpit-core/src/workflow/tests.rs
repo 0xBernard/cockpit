@@ -4468,15 +4468,15 @@ async fn lock_provider_overrides_multi_provider_steps_with_configured_tiers_and_
     std::fs::create_dir_all(&triggers_dir).unwrap();
     std::fs::create_dir_all(&data_dir).unwrap();
 
-    // Default codex tiers are heavy=gpt-6.2-astra, medium=gpt-6.2-astra, light=gpt-6.2-sol.
+    // Default codex tiers are heavy=gpt-6.3-astra, medium=gpt-6.3-astra, light=gpt-6.2-sol.
     let cfg_defaults = Config::default_providers();
     assert_eq!(
         cfg_defaults.providers["codex"].tiers.resolve("heavy"),
-        Some("gpt-6.2-astra")
+        Some("gpt-6.3-astra")
     );
     assert_eq!(
         cfg_defaults.providers["codex"].tiers.resolve("medium"),
-        Some("gpt-6.2-astra")
+        Some("gpt-6.3-astra")
     );
     assert_eq!(
         cfg_defaults.providers["codex"].tiers.resolve("light"),
@@ -4545,7 +4545,7 @@ command = {cmd}
 every_minutes = 15
 workspace_path = {ws}
 provider = "codex"
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 lock_provider = true
 allowed_workflows = ["tiered-build"]
 max_concurrent_runs = 1
@@ -4607,7 +4607,7 @@ enabled = true
             "dedupe_key": "luopan:burn-1",
             "watermark": "run-burn-1",
             "provider_id": "codex",
-            "model_id": "gpt-6.2-astra",
+            "model_id": "gpt-6.3-astra",
             "lock_provider": true,
             "user_goal": "Burn Codex quota before reset"
         })
@@ -4625,8 +4625,8 @@ enabled = true
     assert_eq!(
         recorded,
         vec![
-            "gpt-6.2-astra".to_string(),
-            "gpt-6.2-astra".to_string(),
+            "gpt-6.3-astra".to_string(),
+            "gpt-6.3-astra".to_string(),
             "gpt-6.2-sol".to_string(),
         ]
     );
@@ -4636,7 +4636,7 @@ enabled = true
     for (step, expected_model) in persisted_def
         .steps
         .iter()
-        .zip(["gpt-6.2-astra", "gpt-6.2-astra", "gpt-6.2-sol"])
+        .zip(["gpt-6.3-astra", "gpt-6.3-astra", "gpt-6.2-sol"])
     {
         match step {
             WorkflowStepDef::Skill {
