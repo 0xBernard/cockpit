@@ -11,7 +11,31 @@
   min-width: 0;
   padding: 5px 9px;
 }
-.runs-console .run-select { background: var(--bg-input); padding-inline: 6px; text-overflow: ellipsis; }
+.runs-console .run-dropdown {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+}
+.runs-console .run-select {
+  appearance: none;
+  width: 100%;
+  padding-inline: 8px 26px;
+  background: var(--bg-input);
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.runs-console .run-dropdown > svg {
+  position: absolute;
+  inset-inline-end: 6px;
+  color: var(--text-secondary);
+  pointer-events: none;
+}
+@media (forced-colors: active) {
+  .runs-console .run-select { appearance: auto; padding-inline-end: 8px; }
+  .runs-console .run-dropdown > svg { display: none; }
+}
 .runs-console .run-control {
   display: inline-flex;
   align-items: center;

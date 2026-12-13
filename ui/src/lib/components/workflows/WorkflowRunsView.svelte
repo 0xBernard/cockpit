@@ -104,19 +104,26 @@
               class="min-w-0 flex-1 bg-transparent py-1.5 text-xs outline-none" />
           </div>
           <div class="grid grid-cols-2 gap-1.5">
-            <select class="run-select" aria-label="Filter runs by project" bind:value={project}>
-              <option value="">All projects</option>
-              {#each projects as id}
-                <option value={id}>{workspaces.get(id) ?? id}</option>
-              {/each}
-            </select>
-            <select class="run-select" aria-label="Filter runs by status" bind:value={filter}>
-              <option value="">All statuses</option>
-              <option value="attention">Needs attention</option>
-              {#each Object.entries(runLabels) as [key, label]}
-                <option value={key}>{label}</option>
-              {/each}
-            </select>
+            <div class="run-dropdown">
+              <select class="run-select" aria-label="Filter runs by project" bind:value={project}
+                title={project ? workspaces.get(project) ?? project : undefined}>
+                <option value="">All projects</option>
+                {#each projects as id}
+                  <option value={id}>{workspaces.get(id) ?? id}</option>
+                {/each}
+              </select>
+              <Icon name="chevron-down" />
+            </div>
+            <div class="run-dropdown">
+              <select class="run-select" aria-label="Filter runs by status" bind:value={filter}>
+                <option value="">All statuses</option>
+                <option value="attention">Needs attention</option>
+                {#each Object.entries(runLabels) as [key, label]}
+                  <option value={key}>{label}</option>
+                {/each}
+              </select>
+              <Icon name="chevron-down" />
+            </div>
           </div>
         </div>
         <div class="min-h-0 overflow-y-auto">
@@ -177,7 +184,7 @@
   }
   .run-nav:hover, .history-row:hover { background: var(--bg-hover); color: var(--text-primary); }
   .history-toggle { display: none; }
-  .history { width: clamp(234px, 25%, 308px); }
+  .history { width: clamp(272px, 25%, 308px); }
   .history-row {
     width: 100%; padding: 12px 13px; text-align: left;
     border-bottom: 1px solid var(--line); border-left: 2px solid transparent;

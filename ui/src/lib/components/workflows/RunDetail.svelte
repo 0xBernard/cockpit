@@ -205,20 +205,23 @@
             <div class="run-rule">
               <h3 class="run-caption">Step {String(selected.index + 1).padStart(2, '0')} · {selected.kind}</h3>
               {#if selected.attempts.length > 1}
-                <select class="run-select max-w-full" aria-label="Step attempt" value={attempt?.id}
-                  onchange={(e) => {
-                    const id = e.currentTarget.value;
-                    if (selected?.index === focusIndex && selected?.latest?.id === id) {
-                      void inspect(null);
-                    } else {
-                      pinned = selected?.index ?? null;
-                      attemptId = id;
-                    }
-                  }}>
-                  {#each selected.attempts as record (record.id)}
-                    <option value={record.id}>{record.is_escalation ? 'Review' : 'Attempt'} {record.attempt} · {record.status.replaceAll('_', ' ')}</option>
-                  {/each}
-                </select>
+                <div class="run-dropdown">
+                  <select class="run-select" aria-label="Step attempt" value={attempt?.id}
+                    onchange={(e) => {
+                      const id = e.currentTarget.value;
+                      if (selected?.index === focusIndex && selected?.latest?.id === id) {
+                        void inspect(null);
+                      } else {
+                        pinned = selected?.index ?? null;
+                        attemptId = id;
+                      }
+                    }}>
+                    {#each selected.attempts as record (record.id)}
+                      <option value={record.id}>{record.is_escalation ? 'Review' : 'Attempt'} {record.attempt} · {record.status.replaceAll('_', ' ')}</option>
+                    {/each}
+                  </select>
+                  <Icon name="chevron-down" />
+                </div>
               {:else if attempt}
                 <span class="run-caption">Attempt {attempt.attempt}</span>
               {/if}
