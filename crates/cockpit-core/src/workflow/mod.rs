@@ -5,6 +5,7 @@
 //! stdout-validated output schemas, `script` & `count` primitives, four typed human
 //! decision gates, opt-in `[trigger]` polling, and honest crash recovery in SQLite.
 
+mod approval;
 pub mod artifacts;
 mod checks;
 pub mod gates;
@@ -16,6 +17,7 @@ mod skills;
 mod tests;
 pub mod triggers;
 
+pub use approval::PlanApproval;
 pub use artifacts::{
     extract_and_validate_output, resolve_run_artifact_path, run_dir_for, step_attempt_dir,
     step_latest_dir, validate_json_schema, validate_safe_rel_path, verify_required_artifacts,
@@ -113,6 +115,8 @@ pub struct StartWorkflowRequest {
     pub workflow_id: String,
     /// If set by the editor, fail when a local override appears or disappears before launch.
     pub expected_scope: Option<String>,
+    /// SHA-256 advertised for a definition with a mandatory, read-only planning phase.
+    pub expected_definition_sha256: Option<String>,
     pub provider_id: String,
     pub model_id: String,
     /// When true, every skill step in the workflow is locked to `provider_id` and resolves

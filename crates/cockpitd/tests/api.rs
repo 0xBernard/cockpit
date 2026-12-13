@@ -1698,13 +1698,22 @@ impl Backend for RecordingStubBackend {
         })
     }
     fn send_turn(&self, req: TurnRequest) -> BackendFuture<'_, TurnHandle> {
+        let text = if req
+            .context_delta
+            .as_deref()
+            .is_some_and(|delta| delta.contains("schema=\"edit_drafts\""))
+        {
+            r#"{"drafts":[{"id":"plan","text":"Original instruction"}]}"#
+        } else {
+            "recorded"
+        };
         self.seen.lock().unwrap().push(req);
         Box::pin(async move {
             let (handle, tx, _cancel) = TurnHandle::channel(8);
             tokio::spawn(async move {
                 let _ = tx
                     .send(TurnEvent::TextDelta {
-                        text: "recorded".into(),
+                        text: text.into(),
                     })
                     .await;
                 let _ = tx
@@ -3108,3 +3117,6 @@ async fn long_cross_provider_preview_keeps_recent_complete_turns() {
     assert_eq!(response["history"][1]["content"], "follow up");
     daemon.shutdown().await.unwrap();
 }
+
+#[path = "api/approval.rs"]
+mod approval;

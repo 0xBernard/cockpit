@@ -465,6 +465,9 @@ pub struct WorkflowSummary {
     pub workspace_id: Option<String>,
     pub step_count: usize,
     pub gate_count: usize,
+    /// Present only when the runner can enforce this definition's approval boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_approval: Option<super::PlanApproval>,
     pub has_auto_check: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_input_step: Option<String>,
@@ -1579,6 +1582,7 @@ impl WorkflowDefinition {
             workspace_id,
             step_count: self.steps.len(),
             gate_count,
+            plan_approval: None,
             has_auto_check,
             trigger_input_step: self.trigger_input_step().map(str::to_owned),
             steps: self

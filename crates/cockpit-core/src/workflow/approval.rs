@@ -1,0 +1,157 @@
+//! A catalog pin covers the parsed workflow, before provider / worktree resolution.
+//! Only an unconditional editable gate immediately following a contained planner
+//! can prove that the first repository-writing step needs a human decision.
+use super::{
+    artifacts::DEFAULT_INPUT_MAX_BYTES, gates::decision_json, GateAnswer, GateForm, OutputSchema,
+    StartWorkflowRequest, WorkflowDefinition, WorkflowStepDef,
+};
+use crate::{
+    store::{sha256_hex, WorkflowRunRecord},
+    SandboxPolicy,
+};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+pub(super) const PLAN_GATE: &str = "approve_plan";
+pub(super) const DECISION: &str = "approve_plan/decision.json";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PlanApproval {
+    pub definition_sha256: String,
+    pub before_first_write: bool,
+    pub enforces_definition_pin: bool,
+}
+
+impl WorkflowDefinition {
+    pub(super) fn has_plan_gate(&self) -> bool {
+        // Scripts and checks are arbitrary commands even when side_effecting is false.
+        // No pre-gate hooks, optional gates, reusable sessions or external skills.
+        let [WorkflowStepDef::Skill {
+            id,
+            sandbox: SandboxPolicy::ReadOnly,
+            fresh_context: true,
+            skill: None,
+            provider: Some(provider),
+            model: Some(model),
+            side_effecting: false,
+            network: false,
+            include_diff: false,
+            captures_plan: false,
+            verify: None,
+            required_artifacts,
+            output: Some(output),
+            ..
+        }, WorkflowStepDef::Gate {
+            id: gate,
+            form: GateForm::EditText,
+            items_from: Some(source),
+            skip_when: None,
+            ..
+        }, rest @ ..] = self.steps.as_slice()
+        else {
+            return false;
+        };
+        self.trigger.is_none()
+            && self.on_failure.is_none()
+            && !rest.is_empty()
+            && id == "draft_plan"
+            && gate == PLAN_GATE
+            && provider == "codex"
+            && model == model.trim()
+            && !model.is_empty()
+            && model != "default"
+            && required_artifacts.is_empty()
+            && output.schema == OutputSchema::EditDrafts
+            && source == &format!("{id}/{}", output.file)
+            && rest.iter().all(|step| match step {
+                WorkflowStepDef::Skill {
+                    id,
+                    inputs,
+                    sandbox,
+                    captures_plan,
+                    ..
+                } => {
+                    !captures_plan
+                        && !inputs
+                            .iter()
+                            .any(|p| p.trim().replace('\\', "/").starts_with("draft_plan/"))
+                        && ((*sandbox == SandboxPolicy::ReadOnly && id != "review")
+                            || inputs.iter().any(|p| p == DECISION))
+                }
+                _ => true,
+            })
+    }
+
+    pub(super) fn plan_approval(&self) -> Option<PlanApproval> {
+        if !self.has_plan_gate() {
+            return None;
+        }
+        Some(PlanApproval {
+            definition_sha256: sha256_hex(&serde_json::to_vec(self).ok()?),
+            before_first_write: true,
+            enforces_definition_pin: true,
+        })
+    }
+}
+
+pub(super) fn validate_approval(answer: &GateAnswer) -> Result<String, String> {
+    let drafts = answer.drafts.as_deref().unwrap_or_default();
+    if !answer.action.trim().eq_ignore_ascii_case("approve")
+        || answer.choice.is_some()
+        || answer.items.is_some()
+        || !drafts.iter().any(|d| d.id == "plan")
+        || drafts.iter().any(|d| d.text.trim().is_empty())
+    {
+        return Err("Include the full, nonempty edited plan in the approval.".into());
+    }
+    let json = decision_json(PLAN_GATE, GateForm::EditText, answer, false)?;
+    if json.len() > DEFAULT_INPUT_MAX_BYTES {
+        return Err("Shorten the approval to fit the 64 KiB step input limit.".into());
+    }
+    Ok(json)
+}
+
+// The winning checked answer is authoritative, including after interruption.
+// Never advance on an escalation, a stale artifact from a revision or a missing decision.
+pub(super) fn approved_decision(run: &WorkflowRunRecord) -> Result<String, String> {
+    let answer = run
+        .steps
+        .iter()
+        .rev()
+        .find(|s| s.step_idx == 1)
+        .filter(|s| {
+            !s.is_escalation
+                && s.step_id == PLAN_GATE
+                && s.gate_form.as_deref() == Some("edit_text")
+                && s.status == "completed"
+                && s.decision.as_deref() == Some("approved")
+        })
+        .and_then(|s| s.gate_answer_json.as_deref())
+        .and_then(|raw| serde_json::from_str::<GateAnswer>(raw).ok())
+        .ok_or("No approved plan for this run.")?;
+    validate_approval(&answer)
+}
+
+// The run record hashes the resolved snapshot. Keep the original catalog pin
+// separately in run.json so the same key cannot replay a different definition.
+pub(super) fn matches_pin(run: &WorkflowRunRecord, req: &StartWorkflowRequest) -> bool {
+    let meta = run
+        .run_dir
+        .as_ref()
+        .and_then(|dir| std::fs::read(Path::new(dir).join("run.json")).ok())
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    match req.expected_definition_sha256.as_deref() {
+        Some(pin) => meta.is_some_and(|m| {
+            m["expected_definition_sha256"] == pin
+                && m["provider_id"] == req.provider_id
+                && m["model_id"] == req.model_id
+                && run.reasoning_effort.as_deref()
+                    == req
+                        .reasoning_effort
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+        }),
+        None => meta.is_none_or(|m| m["expected_definition_sha256"].is_null()),
+    }
+}

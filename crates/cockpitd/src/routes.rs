@@ -265,6 +265,8 @@ struct StartRunBody {
     #[serde(default)]
     expected_scope: Option<String>,
     #[serde(default)]
+    expected_definition_sha256: Option<String>,
+    #[serde(default)]
     session_id: Option<String>,
     #[serde(default)]
     workspace_id: Option<String>,
@@ -1152,13 +1154,21 @@ async fn start_run(
         .filter(|s| !s.is_empty())
         .map(String::from);
 
-    let idempotency_key = body
+    let body_idem = body
         .idempotency_key
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or(header_idem);
+        .filter(|s| !s.is_empty());
+    if let (Some(header), Some(key)) = (header_idem.as_deref(), body_idem) {
+        if header != key {
+            return error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_request",
+                "Idempotency-Key and idempotency_key disagree.",
+            );
+        }
+    }
+    let idempotency_key = body_idem.map(String::from).or(header_idem);
 
     let trigger_payload_json = body
         .payload
@@ -1170,6 +1180,7 @@ async fn start_run(
         workspace_id: body.workspace_id,
         workflow_id: body.workflow_id,
         expected_scope: body.expected_scope,
+        expected_definition_sha256: body.expected_definition_sha256,
         provider_id: body.provider_id,
         model_id: body.model_id,
         lock_provider: body.lock_provider,
