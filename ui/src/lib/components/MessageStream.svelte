@@ -82,6 +82,7 @@
   <CornerTicks inset={10} size={11} />
 
   {#if activeRun}
+    {@const pending = cockpit.pendingRunActions.has(activeRun.id)}
     <div
       class="relative z-10 shrink-0 border-b border-[var(--border-strong)] bg-[var(--bg-surface)] px-5 py-1.5 sm:px-8 nasa-manual-pad"
       role="region"
@@ -169,6 +170,7 @@
             <button
               type="button"
               class="mc-label flex items-center gap-1 rounded-[var(--radius-ctrl)] border border-[var(--accent-amber-border)] bg-[var(--accent-amber-soft)] px-2.5 py-1 text-[10px] text-[var(--accent-amber-badge)] transition-colors duration-100 ease-out hover:border-[var(--accent-amber)]"
+              disabled={pending}
               onclick={() => cockpit.resumeWorkflow(activeRun.id, true)}
             >
               <Icon name="refresh" size={11} />
@@ -177,6 +179,7 @@
             <button
               type="button"
               class="mc-label rounded-[var(--radius-ctrl)] border border-[var(--accent-red-border)] bg-[var(--bg-elevated)] px-2 py-1 text-[10px] text-[var(--accent-red)] transition-colors duration-100 ease-out hover:bg-[var(--accent-red-soft)]"
+              disabled={pending}
               onclick={() => cockpit.abortWorkflow(activeRun.id)}
             >
               ABORT
@@ -185,6 +188,7 @@
             <button
               type="button"
               class="mc-label flex items-center gap-1 rounded-[var(--radius-ctrl)] bg-[var(--btn-primary-bg)] px-2.5 py-1 text-[10px] text-[var(--btn-primary-text)] transition-colors duration-100 ease-out hover:bg-[var(--btn-primary-hover)]"
+              disabled={pending}
               onclick={() => cockpit.resumeWorkflow(activeRun.id)}
             >
               <Icon name="refresh" size={11} />
@@ -193,6 +197,7 @@
             <button
               type="button"
               class="mc-label rounded-[var(--radius-ctrl)] border border-[var(--accent-red-border)] bg-[var(--bg-elevated)] px-2 py-1 text-[10px] text-[var(--accent-red)] transition-colors duration-100 ease-out hover:bg-[var(--accent-red-soft)]"
+              disabled={pending}
               onclick={() => cockpit.abortWorkflow(activeRun.id)}
             >
               ABORT
@@ -201,6 +206,7 @@
             <button
               type="button"
               class="mc-label rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-elevated)] px-2 py-1 text-[10px] text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:border-[var(--accent-red-border)] hover:text-[var(--accent-red)]"
+              disabled={pending}
               onclick={() => cockpit.abortWorkflow(activeRun.id)}
             >
               ABORT

@@ -72,7 +72,7 @@
         } else if (cockpit.activeView !== 'chat') {
           cockpit.activeView = 'chat';
         } else if (cockpit.activeSession.status === 'streaming') {
-          cockpit.cancelTurn();
+          void cockpit.stopActiveTurn();
         }
       }
     };

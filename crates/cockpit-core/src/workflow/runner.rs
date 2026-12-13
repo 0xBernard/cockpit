@@ -1298,6 +1298,10 @@ impl PipelineRunner {
             .get_workflow_run(&run.id)
             .map_err(|e| WorkflowError::Storage(e.to_string()))?
             .unwrap();
+        if updated.status != "running" {
+            // An abort won the race with resume.
+            return Ok(updated);
+        }
 
         self.sink.on_workflow_event(WorkflowEvent::RunUpdated {
             run: updated.clone(),
@@ -1346,6 +1350,12 @@ impl PipelineRunner {
             .map_err(|e| WorkflowError::Storage(e.to_string()))?
             .ok_or_else(|| WorkflowError::NotFound(format!("Workflow run '{run_id}' not found")))?;
 
+        if matches!(run.status.as_str(), "completed" | "aborted") {
+            return Ok(run);
+        }
+
+        // An interrupted run can share a session with a newer chat or workflow.
+        // Only its own driver knows which live turn (if any) it can cancel.
         if let Ok(map) = self.active_runs.lock() {
             if let Some(active) = map.get(&run.session_id) {
                 if active.run_id == run.id {
@@ -1353,13 +1363,15 @@ impl PipelineRunner {
                 }
             }
         }
-        self.turns.cancel_session(&run.session_id);
-
         let mut aborted = self
             .db
             .abort_workflow_run_in_db(run_id, note)
             .map_err(|e| WorkflowError::Storage(e.to_string()))?
             .ok_or_else(|| WorkflowError::NotFound(format!("Workflow run '{run_id}' not found")))?;
+        if aborted.status != "aborted" {
+            // Completion beat the abort. Never run failure hooks for a successful run.
+            return Ok(aborted);
+        }
 
         if let (Ok(def), Ok(Some(ws))) = (
             serde_json::from_str::<WorkflowDefinition>(&aborted.definition_json),
@@ -2145,7 +2157,7 @@ impl PipelineRunner {
                         let wait = tokio::select! {
                             res = &mut started.completion => SkillWait::Done(res.ok()),
                             _ = tokio::time::sleep(Duration::from_secs(*timeout_secs)) => {
-                                turns.cancel_session(&session_id);
+                                turns.cancel_turn(&session_id, &started.assistant_message.id);
                                 let _ = tokio::time::timeout(
                                     Duration::from_secs(2),
                                     &mut started.completion,
@@ -2154,7 +2166,7 @@ impl PipelineRunner {
                                 SkillWait::TimedOut
                             }
                             _ = wait_cancelled(&mut cancel_rx) => {
-                                turns.cancel_session(&session_id);
+                                turns.cancel_turn(&session_id, &started.assistant_message.id);
                                 let _ = started.completion.await;
                                 SkillWait::Cancelled
                             }

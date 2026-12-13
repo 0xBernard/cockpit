@@ -21,6 +21,7 @@ beforeEach(() => {
   cockpit.pushToast = () => {};
   cockpit.workflowRuns = [run];
   cockpit.sessions = [];
+  cockpit.activeSessionId = 'unrelated-chat';
   cockpit.openWorkflowRuns(run.id);
 });
 
@@ -103,11 +104,67 @@ test('history refresh preserves new events and deletions, even with the same tim
   assert.equal(cockpit.workflowRuns.length, 3);
 });
 
+test('aborting history does not mark a new chat idle, but the matching workflow can settle its turn', () => {
+  const messages = ['old', 'chat'].map((id) => ({ id, role: 'assistant', tool_invocations: [], warnings: [] }));
+  cockpit.sessions = [{ id: run.session_id, status: 'streaming', messages, bindings: [] }];
+  const session = cockpit.sessions[0];
+  const old = { ...run, status: 'aborted', steps: [{ assistant_message_id: 'old' }] };
+  cockpit.applyWorkflowEvent({ type: 'run_updated', run: old });
+  assert.equal(session.status, 'streaming');
+  cockpit.applyTurnEvent(session, session.messages[0], {}, {}, {
+    type: 'turn_complete', stop_reason: 'cancelled'
+  }, Date.now());
+  assert.equal(session.messages[0].stop_reason, 'cancelled');
+  assert.equal(session.status, 'streaming');
+  const active = { ...old, id: 'another', steps: [{ assistant_message_id: 'chat' }] };
+  cockpit.applyWorkflowEvent({ type: 'run_updated', run: active });
+  assert.equal(session.status, 'idle');
+});
+
+test('Stop and Escape target only the active workflow, and still stop an ordinary chat', async (t) => {
+  cockpit.activeSessionId = run.session_id;
+  cockpit.sessions = [{ id: run.session_id, status: 'streaming' }];
+  const previous = { ...run, id: 'old', status: 'interrupted' };
+  cockpit.workflowRuns = [previous, { ...run, status: 'running' }];
+  const cancelChat = t.mock.method(transport, 'cancelDesktopTurn', async () => {});
+  const abort = t.mock.method(transport, 'abortWorkflowRun', async () => ({ ...run, status: 'aborted' }));
+  await Promise.all([cockpit.stopActiveTurn(), cockpit.stopActiveTurn()]);
+  assert.equal(abort.mock.callCount(), 1);
+  assert.equal(abort.mock.calls[0].arguments[0], run.id);
+  assert.equal(cancelChat.mock.callCount(), 0);
+  assert.equal(cockpit.workflowRuns[0].status, 'interrupted');
+  await cockpit.stopActiveTurn();
+  assert.equal(cancelChat.mock.calls[0].arguments[0], run.session_id);
+});
+
+test('an approval in one run cannot swallow an abort in another or submit twice', async () => {
+  const other = { ...run, id: 'other', session_id: 'elsewhere' };
+  cockpit.workflowRuns = [run, other];
+  const calls = [];
+  let finish;
+  transport.decideGate = (id, _gate, _revision, decision) => {
+    calls.push([id, decision.action]);
+    if (id === run.id) return new Promise((resolve) => { finish = resolve; });
+    return Promise.resolve({ ...other, status: 'aborted' });
+  };
+  const approve = () => cockpit.decideWorkflowGate(run.id, gate.id, 1, { action: 'approve' });
+  const pending = approve();
+  await approve();
+  await cockpit.decideWorkflowGate(other.id, 'other-gate', 1, { action: 'abort' });
+  assert.deepEqual(calls, [[run.id, 'approve'], [other.id, 'abort']]);
+  assert.equal(cockpit.workflowRuns[1].status, 'aborted');
+  assert.equal(cockpit.pendingRunActions.has(run.id), true);
+  assert.equal(cockpit.pendingRunActions.has(other.id), false);
+  finish({ ...run, status: 'completed' });
+  await pending;
+  assert.equal(cockpit.pendingRunActions.size, 0);
+});
+
 test('a gate conflict refreshes the decision, and a late resume cannot roll back a completed step', async () => {
   transport.decideGate = async () => { throw new GateConflictError('updated', { ...run, status: 'unknown' }); };
   await cockpit.decideWorkflowGate(run.id, gate.id, 1, { action: 'approve' });
   assert.equal(cockpit.workflowRuns[0].status, 'unknown');
-  assert.equal(cockpit.submittingGateRunId, null);
+  assert.equal(cockpit.pendingRunActions.size, 0);
   let confirmation;
   transport.resumeWorkflowRun = async (id, confirm) => {
     confirmation = confirm;
@@ -117,6 +174,61 @@ test('a gate conflict refreshes the decision, and a late resume cannot roll back
   await cockpit.resumeWorkflow(run.id, true);
   assert.equal(confirmation, true);
   assert.equal(cockpit.workflowRuns[0].status, 'completed');
+});
+
+test('a delayed conflict or event cannot reopen a finished run', async () => {
+  transport.decideGate = async () => {
+    cockpit.applyWorkflowEvent({ type: 'run_updated', run: { ...run, status: 'completed' } });
+    throw new GateConflictError('Moved on', { ...run, status: 'running' });
+  };
+  await cockpit.decideWorkflowGate(run.id, gate.id, 1, { action: 'abort' });
+  assert.equal(cockpit.workflowRuns[0].status, 'completed');
+  cockpit.applyWorkflowEvent({ type: 'gate_awaiting_decision', run, gate });
+  assert.equal(cockpit.workflowRuns[0].status, 'completed');
+  transport.listWorkflowRuns = async () => [run];
+  await cockpit.refreshWorkflowRuns();
+  assert.equal(cockpit.workflowRuns[0].status, 'completed');
+});
+
+test('reconnecting while an abort arrives keeps the final result over the old snapshot', async (t) => {
+  cockpit.bootstrapped = true;
+  t.mock.method(transport, 'getConnection', async () => ({ mode: 'local_attached', label: 'fixture' }));
+  t.mock.method(transport, 'bootstrap', async () => {
+    cockpit.applyWorkflowEvent({ type: 'run_updated', run: { ...run, status: 'aborted' } });
+    return {
+      workflow_runs: [run], workspaces: [], providers: [], usage_events: [], quotas: [],
+      sessions: [{ id: run.session_id, status: 'idle', messages: [], bindings: [] }]
+    };
+  });
+  await cockpit.resyncFromDaemon();
+  assert.equal(cockpit.syncProblem, '');
+  assert.equal(cockpit.workflowRuns[0].status, 'aborted');
+});
+
+test('an unchanged refresh does not swallow a successful decision when its event was missed', async () => {
+  transport.listWorkflowRuns = async () => [structuredClone(run)];
+  transport.decideGate = async () => {
+    await cockpit.refreshWorkflowRuns();
+    return { ...run, status: 'running' };
+  };
+  await cockpit.decideWorkflowGate(run.id, gate.id, 1, { action: 'approve' });
+  assert.equal(cockpit.workflowRuns[0].status, 'running');
+});
+
+test('abort handles a completed run honestly and does not bring back deleted history', async () => {
+  const notices = [];
+  cockpit.pushToast = (message) => notices.push(message);
+  transport.abortWorkflowRun = async () => ({ ...run, status: 'completed' });
+  await cockpit.abortWorkflow(run.id);
+  assert.equal(cockpit.workflowRuns[0].status, 'completed');
+  assert.match(notices[0], /completed/i);
+  cockpit.workflowRuns = [run];
+  transport.abortWorkflowRun = async () => {
+    cockpit.workflowRuns = [];
+    return { ...run, status: 'aborted' };
+  };
+  await cockpit.abortWorkflow(run.id);
+  assert.equal(cockpit.workflowRuns.length, 0);
 });
 
 test('artifact preview selects the exact attempt, rejects invalid paths and caps large files', async (t) => {

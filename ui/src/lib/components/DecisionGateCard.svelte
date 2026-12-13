@@ -31,7 +31,7 @@
   let openTriageNoteIds = $state<Record<string, boolean>>({});
   let imageBlobUrls = $state<Record<string, string>>({});
 
-  let busy = $derived(cockpit.submittingGateRunId === run.id);
+  let busy = $derived(cockpit.pendingRunActions.has(run.id));
 
   let gateForm = $derived<GateForm>(
     gate.gate_form === 'pick_one' ||

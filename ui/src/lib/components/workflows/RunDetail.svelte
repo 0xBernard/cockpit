@@ -15,7 +15,7 @@
   let inspector: HTMLElement;
   let confirmation: HTMLDialogElement;
   let action = $state<'abort' | 'resume'>('abort');
-  let busy = $state(false);
+  let busy = $derived(cockpit.pendingRunActions.has(run.id));
 
   let rows = $derived(timeline(run));
   let gate = $derived(activeGate(run));
@@ -54,16 +54,11 @@
   async function submitAction() {
     if (busy) return;
     confirmation.close();
-    busy = true;
-    try {
-      if (action === 'resume' && resumable) {
-        await cockpit.resumeWorkflow(run.id, run.status === 'unknown');
-        await inspect(null);
-      } else if (action === 'abort' && (resumable || run.status === 'running')) {
-        await cockpit.abortWorkflow(run.id);
-      }
-    } finally {
-      busy = false;
+    if (action === 'resume' && resumable) {
+      await cockpit.resumeWorkflow(run.id, run.status === 'unknown');
+      await inspect(null);
+    } else if (action === 'abort' && (resumable || run.status === 'running')) {
+      await cockpit.abortWorkflow(run.id);
     }
   }
 </script>

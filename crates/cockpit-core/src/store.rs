@@ -1800,6 +1800,7 @@ impl CockpitDb {
     ) -> SqlResult<()> {
         let conn = self.conn.lock().unwrap();
         let now = now_iso();
+        // Driver callbacks can still be unwinding after an abort.
         conn.execute(
             "UPDATE workflow_runs
              SET status = ?1,
@@ -1807,7 +1808,7 @@ impl CockpitDb {
                  approved_plan_md = COALESCE(?3, approved_plan_md),
                  updated_at = ?4,
                  completed_at = COALESCE(?5, completed_at)
-             WHERE id = ?6",
+             WHERE id = ?6 AND status NOT IN ('aborted', 'completed')",
             params![
                 status,
                 current_step_idx as i64,
@@ -1882,7 +1883,7 @@ impl CockpitDb {
         let conn = self.conn.lock().unwrap();
         let id = new_id();
         let now = now_iso();
-        conn.execute(
+        let inserted = conn.execute(
             "INSERT INTO workflow_step_runs (
                 id, run_id, session_id, step_idx, step_id, step_title, step_kind,
                 attempt, is_escalation, revise_to_step_id, status,
@@ -1890,13 +1891,15 @@ impl CockpitDb {
                 decision, decision_note, check_command, check_exit_code, check_output,
                 started_at, ended_at,
                 gate_form, gate_payload_json, gate_answer_json, artifact_dir, side_effecting
-             ) VALUES (
+             ) SELECT
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11,
                 NULL, NULL, NULL,
                 NULL, NULL, ?12, ?13, ?14,
                 ?15, NULL,
                 ?16, ?17, NULL, ?18, ?19
+             WHERE EXISTS (
+                 SELECT 1 FROM workflow_runs WHERE id = ?2 AND status NOT IN ('aborted', 'completed')
              )",
             params![
                 &id,
@@ -1920,6 +1923,9 @@ impl CockpitDb {
                 if side_effecting { 1 } else { 0 },
             ],
         )?;
+        if inserted == 0 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
         conn.execute(
             "UPDATE workflow_runs SET updated_at = ?1 WHERE id = ?2",
             params![&now, run_id],
@@ -2020,7 +2026,7 @@ impl CockpitDb {
         conn.execute(
             "UPDATE workflow_step_runs
              SET status = ?1, provider_session_id = ?2, ended_at = ?3
-             WHERE id = ?4",
+             WHERE id = ?4 AND status != 'aborted'",
             params![status, provider_session_id, &now, step_run_id],
         )?;
         Ok(())
@@ -2038,7 +2044,7 @@ impl CockpitDb {
         conn.execute(
             "UPDATE workflow_step_runs
              SET status = ?1, check_exit_code = ?2, check_output = ?3, ended_at = ?4
-             WHERE id = ?5",
+             WHERE id = ?5 AND status != 'aborted'",
             params![status, exit_code, output, &now, step_run_id],
         )?;
         Ok(())
@@ -2184,7 +2190,10 @@ impl CockpitDb {
                      decision = CASE WHEN step_kind = 'gate' THEN 'aborted' ELSE decision END,
                      decision_note = COALESCE(?1, decision_note),
                      ended_at = ?2
-                 WHERE run_id = ?3 AND status IN ('running', 'awaiting_decision', 'unknown')",
+                 WHERE run_id = ?3 AND status IN ('running', 'awaiting_decision', 'unknown')
+                   AND EXISTS (
+                       SELECT 1 FROM workflow_runs WHERE id = ?3 AND status NOT IN ('aborted', 'completed')
+                   )",
                 params![note, &now, run_id],
             )?;
             tx.execute(
@@ -2986,6 +2995,19 @@ mod tests {
         assert_eq!(aborted.status, "aborted");
         assert_eq!(aborted.steps[0].status, "aborted");
         assert!(!db.has_blocking_workflow_run(&s1.id).unwrap());
+
+        // A late step result or driver callback must not revive the aborted run.
+        db.finish_workflow_step_check(&aborted.steps[0].id, "completed", Some(0), "late")
+            .unwrap();
+        db.set_workflow_run_state(&run.id, "running", 1, None, None)
+            .unwrap();
+        assert!(db
+            .create_workflow_step_run(
+                &run.id, &s1.id, 1, "next", "Next", "skill", 1, false, None, "running", None, None,
+                None,
+            )
+            .is_err());
+        assert_eq!(db.get_workflow_run(&run.id).unwrap().unwrap(), aborted);
     }
 }
 
