@@ -2533,6 +2533,37 @@ async fn workflow_and_trigger_editor_crud_and_validate_api() {
         .unwrap();
     assert_eq!(bad_put.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
+    // A syntactically valid but unsupported condition cannot be erased or executed.
+    let unknown = format!("{source}\nwhen = false\n");
+    let validation: Value = client
+        .post(format!("{}/api/workflows/validate", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&json!({ "raw_toml": unknown }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(validation["valid"], false);
+    assert!(validation["issues"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("when"));
+    assert!(validation.get("formatted_toml").is_none());
+    let refused = client
+        .put(format!("{}/api/workflows/demo-plan", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&json!({ "scope": "global", "raw_toml": unknown }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        fs::read_to_string(workflows_dir.join("demo-plan.toml")).unwrap(),
+        source
+    );
+
     // 5. Save & delete workspace-scoped workflow.
     let ws_put = client
         .put(format!("{}/api/workflows/local-wf", daemon.base_url))
@@ -2571,6 +2602,27 @@ async fn workflow_and_trigger_editor_crud_and_validate_api() {
             .unwrap();
         assert_eq!(start.status(), StatusCode::CONFLICT);
     }
+
+    // No backend is registered and this workflow has no skill steps.
+    let script = client
+        .post(format!("{}/api/runs", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&json!({
+            "workspace_id": ws_id, "workflow_id": "local-wf", "user_goal": "Run script"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(script.status(), StatusCode::CREATED);
+    let run: Value = script.json().await.unwrap();
+    wait_for_run_status(
+        &client,
+        &daemon.base_url,
+        &daemon.token,
+        run["id"].as_str().unwrap(),
+        "completed",
+    )
+    .await;
 
     let ws_del = client
         .delete(format!(
@@ -2637,6 +2689,19 @@ async fn workflow_and_trigger_editor_crud_and_validate_api() {
     assert_eq!(trig_get["title"], json!("Watch PRs"));
     assert_eq!(trig_get["trigger_id"], json!("watch-pr"));
     assert_eq!(trig_get["is_inline"], json!(false));
+
+    let paused: Value = client
+        .post(format!("{}/api/triggers/watch-pr/tick", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(paused["fired_run_ids"], json!([]));
+    assert_eq!(paused["skipped_reasons"], json!(["disabled"]));
+    assert!(paused["error"].is_null());
 
     let trig_del = client
         .delete(format!("{}/api/triggers/watch-pr", daemon.base_url))

@@ -1015,6 +1015,7 @@ export class CockpitTransport {
     providerId: string;
     modelId: string;
     userGoal: string;
+    payload?: unknown;
     reasoningEffort?: ReasoningEffort | null;
     checkCommands?: Record<string, string>;
     skipChecks?: string[];
@@ -1028,6 +1029,7 @@ export class CockpitTransport {
       provider_id: params.providerId,
       model_id: params.modelId,
       user_goal: params.userGoal,
+      payload: params.payload,
       reasoning_effort: params.reasoningEffort ?? null,
       check_commands: params.checkCommands ?? {},
       skip_checks: params.skipChecks ?? []

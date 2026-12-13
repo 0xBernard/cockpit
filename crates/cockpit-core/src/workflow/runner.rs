@@ -9,11 +9,13 @@ use super::{
     },
     gates::{
         build_auto_skip_answer, build_count_escalation_payload, build_gate_payload,
-        should_skip_gate, validate_gate_answer, write_decision_json, GateAnswer, GatePayload,
+        selected_count_fixes, should_skip_gate, validate_gate_answer, write_decision_json,
+        GateAnswer, GatePayload,
     },
     prompt::build_skill_turn_input,
     schema::{
-        load_triggers, load_workflows, load_workspace_workflows, GateForm, ResolvedTriggerDef,
+        find_workflow_file, load_triggers, load_workflows, load_workspace_workflows,
+        validate_workflow_id, workspace_workflows_dir, GateForm, ResolvedTriggerDef,
         WorkflowDefinition, WorkflowStepDef, WorkflowSummary,
     },
     skills::{discover_skills, resolve_skill_markdown, SkillSummary},
@@ -178,10 +180,7 @@ impl PipelineRunner {
     }
 
     pub fn find_definition(&self, workflow_id: &str) -> Option<WorkflowDefinition> {
-        load_workflows(self.workflows_dir.as_deref())
-            .into_iter()
-            .find(|(def, _)| def.id == workflow_id)
-            .map(|(def, _)| def)
+        self.find_definition_for_workspace(workflow_id, None)
     }
 
     /// Resolves a workflow ID for a target workspace, preferring workspace-local
@@ -192,6 +191,8 @@ impl PipelineRunner {
         workspace_root: Option<&Path>,
     ) -> Option<WorkflowDefinition> {
         self.scoped_definition(workflow_id, workspace_root)
+            .ok()
+            .flatten()
             .map(|(def, _)| def)
     }
 
@@ -199,16 +200,28 @@ impl PipelineRunner {
         &self,
         workflow_id: &str,
         workspace_root: Option<&Path>,
-    ) -> Option<(WorkflowDefinition, &'static str)> {
-        if let Some(root) = workspace_root {
-            if let Some((def, _)) = load_workspace_workflows(root)
-                .into_iter()
-                .find(|(def, _)| def.id == workflow_id)
-            {
-                return Some((def, "workspace"));
+    ) -> Result<Option<(WorkflowDefinition, &'static str)>, WorkflowError> {
+        let id = validate_workflow_id(workflow_id).map_err(WorkflowError::InvalidDefinition)?;
+        let local = workspace_root.map(workspace_workflows_dir);
+        for (dir, scope) in [
+            (local.as_deref(), "workspace"),
+            (self.workflows_dir.as_deref(), "global"),
+        ] {
+            let Some(path) = dir.and_then(|d| find_workflow_file(d, &id)) else {
+                continue;
+            };
+            let raw = std::fs::read_to_string(&path)
+                .map_err(|e| WorkflowError::Storage(format!("{}: {e}", path.display())))?;
+            let invalid =
+                |e: String| WorkflowError::InvalidDefinition(format!("{}: {e}", path.display()));
+            let def = WorkflowDefinition::parse_toml(&raw).map_err(invalid)?;
+            if def.id != id {
+                continue;
             }
+            def.validate(None).map_err(invalid)?;
+            return Ok(Some((def, scope)));
         }
-        self.find_definition(workflow_id).map(|def| (def, "global"))
+        Ok(None)
     }
 
     fn lookup_request_workspace_root(&self, req: &StartWorkflowRequest) -> Option<PathBuf> {
@@ -270,7 +283,7 @@ impl PipelineRunner {
     ) -> Result<StartRunResult, WorkflowError> {
         let ws_root = self.lookup_request_workspace_root(&req);
         let (mut def, scope) = self
-            .scoped_definition(&req.workflow_id, ws_root.as_deref())
+            .scoped_definition(&req.workflow_id, ws_root.as_deref())?
             .ok_or_else(|| {
                 WorkflowError::NotFound(format!("Workflow '{}' not found", req.workflow_id))
             })?;
@@ -350,46 +363,27 @@ impl PipelineRunner {
             .filter(|s| !s.is_empty())
             .map(String::from);
 
-        // Resolve per-step provider/model tiers before validation and snapshot persistence.
-        // When `req.lock_provider` is set, every skill step is forced onto `req.provider_id`
-        // and maps its `tier` (`heavy`/`medium`/`light`) via `[providers.<id>.tiers]`.
-        {
-            let cfg = self.config.read().unwrap();
-            let provider_tiers = cfg.providers.get(&req.provider_id).map(|p| p.tiers.clone());
-            for step in &mut def.steps {
-                if let WorkflowStepDef::Skill {
-                    provider,
-                    model,
-                    tier,
-                    ..
-                } = step
-                {
-                    if req.lock_provider {
-                        *provider = Some(req.provider_id.clone());
-                        let tiered = tier
-                            .and_then(|t| provider_tiers.as_ref().and_then(|m| m.resolve(t.as_str())))
-                            .map(String::from);
-                        *model = Some(tiered.unwrap_or_else(|| req.model_id.clone()));
-                    } else if provider.as_deref().is_none_or(|s| s.trim().is_empty())
-                        && model.as_deref().is_none_or(|s| s.trim().is_empty())
-                    {
-                        if let Some(t) = tier {
-                            if let Some(resolved) =
-                                provider_tiers.as_ref().and_then(|m| m.resolve(t.as_str()))
-                            {
-                                *model = Some(resolved.to_string());
-                            }
-                        }
-                    }
-                }
+        if clean_trigger_payload.is_none() {
+            if let Some(step) = def.trigger_input_step() {
+                return Err(WorkflowError::InvalidDefinition(format!(
+                    "Step '{step}' requires trigger.json. Supply a JSON payload before starting this workflow."
+                )));
             }
         }
 
+        def.normalize_finding_filters();
+        let uses_skills = def.uses_skills();
+        if uses_skills {
+            if req.provider_id.trim().is_empty() || req.model_id.trim().is_empty() {
+                return Err(WorkflowError::InvalidDefinition(
+                    "Workflows with AI steps require a provider and model.".into(),
+                ));
+            }
+            self.resolve_provider(&req.provider_id)?;
+            self.resolve_step_models(def, &req.provider_id, &req.model_id, req.lock_provider)?;
+        }
         def.validate(Some(&req.provider_id))
             .map_err(WorkflowError::InvalidDefinition)?;
-
-        // Ensure target base provider is enabled and registered.
-        self.resolve_provider(&req.provider_id)?;
 
         // Resolve workspace & session (auto-create Work session when session_id is empty).
         let (session_id, workspace_id, workspace, existing_session_meta, new_session) =
@@ -482,8 +476,8 @@ impl PipelineRunner {
                         Some(&ws_id),
                         Mode::Work,
                         &auto_title,
-                        Some(&req.provider_id),
-                        Some(&req.model_id),
+                        uses_skills.then_some(req.provider_id.as_str()),
+                        uses_skills.then_some(req.model_id.as_str()),
                     )
                     .map_err(|e| WorkflowError::Storage(e.to_string()))?;
                 (created.id.clone(), ws_id, ws, None, Some(created))
@@ -690,12 +684,14 @@ impl PipelineRunner {
             }
         }
 
-        if let Err(e) = self
-            .db
-            .update_session_model(&session_id, &req.provider_id, &req.model_id)
-        {
-            rollback_wt(&provisioned_run_wt);
-            return Err(WorkflowError::Storage(e.to_string()));
+        if uses_skills {
+            if let Err(e) =
+                self.db
+                    .update_session_model(&session_id, &req.provider_id, &req.model_id)
+            {
+                rollback_wt(&provisioned_run_wt);
+                return Err(WorkflowError::Storage(e.to_string()));
+            }
         }
 
         let def_json = match serde_json::to_string(&def) {
@@ -851,7 +847,7 @@ impl PipelineRunner {
         run_id: &str,
         expected_gate_id: Option<&str>,
         expected_revision: Option<i64>,
-        answer: GateAnswer,
+        mut answer: GateAnswer,
     ) -> Result<WorkflowRunRecord, WorkflowError> {
         let run = self
             .db
@@ -956,6 +952,29 @@ impl PipelineRunner {
                 .get(&base_provider)
                 .and_then(|p| p.default_effort.clone())
         });
+
+        // Only count escalations route a "fix" selection back to the writer.
+        // Ordinary triage choices are data for the next step, even if named "fix".
+        let mut revision_context = gate_step.check_output;
+        if gate_step.is_escalation
+            && gate_form == GateForm::TriageList
+            && matches!(
+                def.steps.get(gate_step.step_idx),
+                Some(WorkflowStepDef::Count { .. })
+            )
+            && answer.action.trim().eq_ignore_ascii_case("approve")
+        {
+            if let Some(fixes) = selected_count_fixes(&gate_payload, &answer) {
+                answer.action = "revise".into();
+                let note = answer.note.as_deref().unwrap_or("").trim();
+                answer.note = Some(
+                    format!("Fix only the selected findings. {note}")
+                        .trim()
+                        .to_owned(),
+                );
+                revision_context = Some(fixes);
+            }
+        }
 
         let answer_json = serde_json::to_string(&answer).ok();
         let run_dir = run
@@ -1118,7 +1137,7 @@ impl PipelineRunner {
                     effort,
                     StepFeedback::HumanRevision {
                         note: clean_note,
-                        prior_check_output: gate_step.check_output,
+                        prior_check_output: revision_context,
                     },
                 )?;
                 Ok(updated)
@@ -1520,6 +1539,60 @@ impl PipelineRunner {
         Ok((backend, transport_kind, pcfg))
     }
 
+    /// Freeze the effective model on each skill before checking provider transitions
+    /// and saving the run, so a later decision does not change the model selection.
+    fn resolve_step_models(
+        &self,
+        def: &mut WorkflowDefinition,
+        run_provider: &str,
+        run_model: &str,
+        lock_provider: bool,
+    ) -> Result<(), WorkflowError> {
+        let cfg = self.config.read().unwrap();
+        for step in &mut def.steps {
+            let WorkflowStepDef::Skill {
+                id,
+                provider,
+                model,
+                tier,
+                ..
+            } = step
+            else {
+                continue;
+            };
+            let selected = if lock_provider {
+                run_provider
+            } else {
+                provider
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(run_provider)
+            };
+            let pinned = model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !lock_provider && !s.is_empty());
+            let tiers = cfg.providers.get(selected).map(|p| &p.tiers);
+            let tiered = tier.and_then(|t| tiers?.resolve(t.as_str()));
+            let resolved = pinned.or(tiered).or_else(|| {
+                if selected == run_provider {
+                    Some(run_model)
+                } else {
+                    // Never forward the launch provider's model to a different provider.
+                    tiers?.resolve("medium")
+                }
+            }).filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+                WorkflowError::InvalidDefinition(format!(
+                    "Step '{id}' needs a model for provider '{selected}'. Select a model or configure its tiers."
+                ))
+            })?;
+            *model = Some(resolved.to_owned());
+            *provider = Some(selected.to_owned());
+        }
+        Ok(())
+    }
+
     /// Pre-validates that a trigger's base provider and every installed non-exhausted
     /// candidate workflow (plus any explicit step providers) are valid and enabled before
     /// the trigger script runs — returning `(ready_workflows, missing_workflows)` so
@@ -1529,9 +1602,6 @@ impl PipelineRunner {
         def: &super::schema::ResolvedTriggerDef,
         available_workflows: &[&str],
     ) -> Result<(Vec<String>, Vec<String>), String> {
-        self.resolve_provider(&def.trigger.provider)
-            .map_err(|e| format!("Trigger '{}' preflight failed: {e}", def.trigger_id))?;
-
         let trigger_ws_root = def
             .trigger
             .workspace_path
@@ -1552,12 +1622,23 @@ impl PipelineRunner {
         let mut ready_workflows = Vec::new();
         let mut missing_workflows = Vec::new();
         for wf_id in available_workflows {
-            let Some(wf_def) =
+            let Some(mut wf_def) =
                 self.find_definition_for_workspace(wf_id, trigger_ws_root.as_deref())
             else {
                 missing_workflows.push((*wf_id).to_string());
                 continue;
             };
+            if wf_def.uses_skills() {
+                self.resolve_provider(&def.trigger.provider)
+                    .map_err(|e| format!("Trigger '{}' preflight failed: {e}", def.trigger_id))?;
+                self.resolve_step_models(
+                    &mut wf_def,
+                    &def.trigger.provider,
+                    &def.trigger.model,
+                    def.trigger.lock_provider,
+                )
+                .map_err(|e| e.to_string())?;
+            }
             wf_def.validate(Some(&def.trigger.provider)).map_err(|e| {
                 format!(
                     "Trigger '{}' workflow '{}' failed validation for provider '{}': {e}",
@@ -1665,7 +1746,7 @@ impl PipelineRunner {
     fn spawn_driver(
         &self,
         initial_run: WorkflowRunRecord,
-        def: WorkflowDefinition,
+        mut def: WorkflowDefinition,
         workspace: WorkspaceRecord,
         session_meta: Option<SessionMeta>,
         workspace_root: PathBuf,
@@ -1674,6 +1755,8 @@ impl PipelineRunner {
         default_effort: Option<String>,
         initial_feedback: StepFeedback,
     ) -> Result<(), WorkflowError> {
+        // A paused run can still carry the old editor's severity values in its snapshot.
+        def.normalize_finding_filters();
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let done = Arc::new(Notify::new());
 
@@ -1903,6 +1986,7 @@ impl PipelineRunner {
                         title,
                         skill,
                         prompt,
+                        instructions,
                         sandbox,
                         fresh_context,
                         captures_plan,
@@ -2019,6 +2103,7 @@ impl PipelineRunner {
                             title,
                             skill.as_deref(),
                             prompt,
+                            instructions,
                             *sandbox,
                             *fresh_context,
                             *captures_plan,
@@ -2492,6 +2577,7 @@ impl PipelineRunner {
                         fix_step,
                         skipped,
                     } => {
+                        let fix_target = (!fix_step.trim().is_empty()).then_some(fix_step.as_str());
                         let attempt = db.count_step_attempts(&run_id, id).unwrap_or(0) + 1;
                         let attempt_dir = step_attempt_dir(&run_dir, id, attempt);
                         let _ = std::fs::create_dir_all(&attempt_dir);
@@ -2507,7 +2593,7 @@ impl PipelineRunner {
                                 "check",
                                 attempt,
                                 false,
-                                Some(fix_step.as_str()),
+                                fix_target,
                                 "skipped",
                                 Some(command.as_str()),
                                 None,
@@ -2549,7 +2635,7 @@ impl PipelineRunner {
                             "check",
                             attempt,
                             false,
-                            Some(fix_step.as_str()),
+                            fix_target,
                             "running",
                             Some(command.as_str()),
                             None,
@@ -2687,7 +2773,7 @@ impl PipelineRunner {
                                     &format!("{id}_escalation"),
                                     &format!("Escalation: {title} failed"),
                                     attempt,
-                                    Some(fix_step.as_str()),
+                                    fix_target,
                                     GateForm::Approve,
                                     None,
                                     Some(command.as_str()),
@@ -2897,6 +2983,7 @@ impl PipelineRunner {
                         max_auto_fix_attempts,
                         fix_step,
                     } => {
+                        let fix_target = (!fix_step.trim().is_empty()).then_some(fix_step.as_str());
                         let attempt = db.count_step_attempts(&run_id, id).unwrap_or(0) + 1;
                         let Ok(count_rec) = db.create_workflow_step_run_full(
                             &run_id,
@@ -2907,7 +2994,7 @@ impl PipelineRunner {
                             "count",
                             attempt,
                             false,
-                            Some(fix_step.as_str()),
+                            fix_target,
                             "running",
                             Some(&format!("{source_step}/{file}#{items_field}")),
                             None,
@@ -2943,7 +3030,7 @@ impl PipelineRunner {
                                     &format!("{id}_escalation"),
                                     &format!("Escalation: {title} evaluation failed"),
                                     attempt,
-                                    Some(fix_step.as_str()),
+                                    fix_target,
                                     GateForm::Approve,
                                     None,
                                     Some(&format!("{source_step}/{file}")),
@@ -3010,7 +3097,15 @@ impl PipelineRunner {
                                     "count",
                                     id,
                                 );
-                                if failed_since_gate <= *max_auto_fix_attempts {
+                                // After a human chooses a subset, never use a fresh automatic
+                                // budget to silently send ignored items back to the writer.
+                                let reviewed = run_after_fail.steps.iter().any(|s| {
+                                    s.step_idx == step_idx
+                                        && s.is_escalation
+                                        && s.gate_form.as_deref() == Some("triage_list")
+                                        && s.decision.as_deref() == Some("revise")
+                                });
+                                if !reviewed && failed_since_gate <= *max_auto_fix_attempts {
                                     let Some(fix_idx) =
                                         def.steps.iter().position(|s| s.id() == fix_step)
                                     else {
@@ -3024,13 +3119,19 @@ impl PipelineRunner {
                                     };
                                     step_idx = fix_idx;
                                 } else {
-                                    let triage_payload = build_count_escalation_payload(
-                                        title,
-                                        eval.matched_count,
-                                        *max_count,
-                                        &eval.matched_items,
-                                    );
-                                    let payload_json = serde_json::to_string(&triage_payload).ok();
+                                    // Without a writer, ask for an override or abort.
+                                    // Never offer a "fix" action that has nowhere to go.
+                                    let (form, payload_json) = if fix_target.is_some() {
+                                        let triage = build_count_escalation_payload(
+                                            title,
+                                            eval.matched_count,
+                                            *max_count,
+                                            &eval.matched_items,
+                                        );
+                                        (GateForm::TriageList, serde_json::to_string(&triage).ok())
+                                    } else {
+                                        (GateForm::Approve, None)
+                                    };
                                     park_escalation_gate(
                                         &db,
                                         &sink,
@@ -3043,8 +3144,8 @@ impl PipelineRunner {
                                             eval.matched_count
                                         ),
                                         attempt,
-                                        Some(fix_step.as_str()),
-                                        GateForm::TriageList,
+                                        fix_target,
+                                        form,
                                         payload_json.as_deref(),
                                         Some(&format!("{source_step}/{file}")),
                                         Some(eval.matched_count as i32),

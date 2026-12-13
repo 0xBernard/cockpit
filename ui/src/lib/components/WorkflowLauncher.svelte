@@ -17,6 +17,7 @@
   let selectedScope = $state(cockpit.launchTarget?.scope ?? cockpit.workflows[0]?.scope ?? 'global');
   let lockProvider = $state(false);
   let goalText = $state('');
+  let payloadText = $state('');
   let skillSearch = $state('');
   let starting = $state(false);
 
@@ -33,6 +34,16 @@
       : null
   );
 
+  let needsProvider = $derived(selectedWorkflow?.steps?.some((s) => s.kind === 'skill') ?? true);
+  let payload = $derived.by(() => {
+    if (!selectedWorkflow?.trigger_input_step) return undefined;
+    try {
+      return JSON.parse(payloadText) as unknown;
+    } catch {
+      return null;
+    }
+  });
+
   let filteredSkills = $derived.by(() => {
     const q = skillSearch.trim().toLowerCase();
     if (!q) return cockpit.skills;
@@ -46,11 +57,11 @@
 
   async function handleStart(e: SubmitEvent) {
     e.preventDefault();
-    if (starting || !workspaceId || !selectedWorkflow || !goalText.trim()) return;
+    if (starting || !workspaceId || !selectedWorkflow || !goalText.trim() || payload === null) return;
     starting = true;
     try {
       const ok = await cockpit.startWorkflow(selectedWorkflow.id, goalText, {
-        scope: selectedScope, workspaceId, lockProvider
+        scope: selectedScope, workspaceId, lockProvider: needsProvider && lockProvider, payload
       });
       if (ok) {
         onStarted?.();
@@ -62,7 +73,7 @@
 </script>
 
 <div
-  class="absolute bottom-full left-0 z-30 mb-2 w-[430px] max-w-[92vw] overflow-hidden rounded-[var(--radius-dialog)] border border-[var(--border-strong)] bg-[var(--bg-elevated)]"
+  class="absolute bottom-full left-0 z-30 mb-2 max-h-[75vh] w-[430px] max-w-[92vw] overflow-y-auto rounded-[var(--radius-dialog)] border border-[var(--border-strong)] bg-[var(--bg-elevated)]"
   style="box-shadow: var(--shadow-popover);"
   role="dialog"
   aria-label="Workflows and Skills"
@@ -159,6 +170,7 @@
                   type="button"
                   class="min-w-0 flex-1 px-3 py-2 text-left"
                   onclick={() => {
+                    if (selectedId !== wf.id) payloadText = '';
                     selectedId = wf.id;
                     selectedScope = wf.scope ?? 'global';
                   }}
@@ -211,10 +223,32 @@
             ></textarea>
           </div>
 
-          <label class="flex items-center gap-2 text-[12px] text-[var(--text-secondary)]">
-            <input type="checkbox" bind:checked={lockProvider} />
-            Use {cockpit.activeProvider.name} for all skills
-          </label>
+          {#if selectedWorkflow?.trigger_input_step}
+            <div>
+              <label for="workflow-payload" class="mc-label mb-1 block text-[var(--text-secondary)]">
+                TRIGGER.JSON · REQUIRED BY {selectedWorkflow.trigger_input_step}
+              </label>
+              <textarea
+                id="workflow-payload"
+                bind:value={payloadText}
+                rows="3"
+                required
+                aria-invalid={Boolean(payloadText.trim() && payload === null)}
+                placeholder="Paste the JSON data for this run"
+                class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-3 py-2 text-xs"
+              ></textarea>
+              {#if payloadText.trim() && payload === null}
+                <p class="text-xs text-[var(--accent-red)]" role="alert">Enter valid JSON other than null.</p>
+              {/if}
+            </div>
+          {/if}
+
+          {#if needsProvider}
+            <label class="flex items-center gap-2 text-[12px] text-[var(--text-secondary)]">
+              <input type="checkbox" bind:checked={lockProvider} />
+              Use {cockpit.activeProvider?.name ?? 'the current provider'} for all skills
+            </label>
+          {/if}
           <div class="flex items-center justify-between gap-2 border-t border-[var(--line)] pt-2.5">
             <button
               type="button"
@@ -231,7 +265,7 @@
             </button>
             <button
               type="submit"
-              disabled={starting || !selectedWorkflow || !goalText.trim()}
+              disabled={starting || !selectedWorkflow || !goalText.trim() || payload === null}
               class="mc-label flex shrink-0 items-center gap-1.5 rounded-[var(--radius-ctrl)] bg-[var(--btn-primary-bg)] px-3 py-1.5 text-[10px] text-[var(--btn-primary-text)] transition-colors duration-100 ease-out hover:bg-[var(--btn-primary-hover)] disabled:opacity-45"
             >
               <Icon name="zap" size={11} />

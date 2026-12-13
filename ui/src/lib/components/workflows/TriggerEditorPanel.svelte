@@ -154,7 +154,7 @@
   }
 
   async function handleTickNow() {
-    if (!detail || isNew || ticking) return;
+    if (!detail?.trigger.enabled || changed || isNew || ticking) return;
     ticking = true;
     lastTick = null;
     try {
@@ -162,6 +162,8 @@
       await cockpit.refreshTriggers();
       if (lastTick.error) {
         cockpit.pushToast(`Trigger tick error: ${lastTick.error}`, 'error');
+      } else if (lastTick.skipped_reasons.includes('disabled')) {
+        cockpit.pushToast('Trigger is paused. No command ran.', 'info');
       } else if (lastTick.fired_run_ids.length > 0) {
         cockpit.pushToast(
           `Trigger fired ${lastTick.fired_run_ids.length} run(s).`,
@@ -201,13 +203,15 @@
               {#if !isNew}
                 <button
                   type="button"
-                  disabled={ticking || changed}
-                  title={changed ? 'Save changes before polling' : 'Poll the saved trigger'}
+                  disabled={ticking || changed || !detail.trigger.enabled}
+                  title={changed ? 'Save changes before running' : !detail.trigger.enabled
+                    ? 'Enable and save the trigger first'
+                    : 'Execute the saved command. This can start real workflows.'}
                   class="mc-mono flex items-center gap-1 rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[10px] uppercase text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                   onclick={handleTickNow}
                 >
                   <Icon name="zap" size={11} />
-                  <span>{ticking ? 'POLLING…' : 'TICK NOW'}</span>
+                  <span>{ticking ? 'RUNNING…' : 'RUN TRIGGER NOW'}</span>
                 </button>
               {/if}
               {#if detail.is_inline && detail.workflow_id}
@@ -222,6 +226,14 @@
             </div>
           {/snippet}
         </FigurePlate>
+
+        {#if !isNew}
+          <p class="text-xs text-[var(--text-secondary)]">
+            {detail.trigger.enabled
+              ? 'Run trigger now executes the saved command and can start live workflows.'
+              : 'This trigger is paused. Enable and save it to run the command.'}
+          </p>
+        {/if}
 
         <!-- Runtime telemetry bar -->
         {#if summary}
@@ -312,7 +324,7 @@
 
           <label class="flex cursor-pointer items-center justify-between rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-elevated)] px-3 py-2">
             <span class="mc-label text-[10.5px] text-[var(--text-primary)]">
-              BACKGROUND POLLING ENABLED
+              TRIGGER ENABLED
             </span>
             <input type="checkbox" bind:checked={draftTrigger.enabled} />
           </label>

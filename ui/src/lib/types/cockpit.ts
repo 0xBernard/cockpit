@@ -394,6 +394,7 @@ export interface WorkflowSummary {
   step_count: number;
   gate_count: number;
   has_auto_check: boolean;
+  trigger_input_step?: string | null;
   steps: WorkflowStepSummary[];
 }
 
@@ -545,6 +546,7 @@ export interface SkillStepDef {
   title: string;
   skill?: string | null;
   prompt: string;
+  instructions?: string;
   sandbox: SandboxPolicy;
   fresh_context: boolean;
   captures_plan: boolean;

@@ -385,6 +385,12 @@ pub async fn evaluate_trigger_tick(
         error: None,
     };
 
+    // Pause both scheduled and manual polls before any workspace or script side effects.
+    if !def.trigger.enabled {
+        outcome.skipped_reasons.push("disabled".into());
+        return outcome;
+    }
+
     let (workspace, workspace_root) = match resolve_trigger_workspace(db, def) {
         Ok(pair) => pair,
         Err(err) => {

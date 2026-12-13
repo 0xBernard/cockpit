@@ -72,6 +72,9 @@ export const STEP_KIND_META: Record<WorkflowStepKind, StepKindMeta> = {
 
 export const STEP_KIND_ORDER: WorkflowStepKind[] = ['skill', 'gate', 'check', 'script', 'count'];
 
+// Keep the editor default and the review template on the same findings vocabulary.
+export const BLOCKING_SEVERITIES = ['CRITICAL', 'MAJOR'] as const;
+
 export const OUTPUT_SCHEMAS: Array<{ value: OutputSchema; label: string; note: string }> = [
   { value: 'json_object', label: 'json_object', note: 'Arbitrary JSON object' },
   { value: 'triage_items', label: 'triage_items', note: 'Feeds triage_list gates' },
@@ -135,7 +138,7 @@ export function getUpstreamArtifacts(steps: WorkflowStepDef[], stepIdx: number):
       sourceStepId: null,
       file: 'trigger.json',
       schema: 'runtime_meta',
-      label: 'trigger.json · trigger / API payload'
+      label: 'trigger.json · launch or trigger data'
     }
   ];
 
@@ -253,7 +256,7 @@ export function getBackwardLoops(steps: WorkflowStepDef[]): BackwardLoop[] {
           fromId: step.id,
           toId: target,
           kind: 'fix',
-          label: `FIX ×${step.max_auto_fix_attempts}`
+          label: step.max_auto_fix_attempts ? `FIX ×${step.max_auto_fix_attempts}` : 'MANUAL FIX'
         });
       }
     }
@@ -366,7 +369,7 @@ export function createDefaultStep(
         title: 'Verify Workspace',
         command: 'auto',
         timeout_secs: 300,
-        max_auto_fix_attempts: 1,
+        max_auto_fix_attempts: lastWritableSkill ? 1 : 0,
         fix_step: lastWritableSkill?.id ?? '',
         skipped: false
       };
@@ -396,10 +399,23 @@ export function createDefaultStep(
         items_field: 'items',
         filter: null,
         max_count: 0,
-        max_auto_fix_attempts: 1,
+        max_auto_fix_attempts: lastWritableSkill ? 1 : 0,
         fix_step: lastWritableSkill?.id ?? ''
       };
   }
+}
+
+// These literal sample commands run under cmd.exe on Windows and sh elsewhere.
+// Only use the fixed JSON strings below, never interpolate workflow inputs here.
+function sampleCommand(data: 'items' | 'result' | 'trigger') {
+  const sample = {
+    items: '{"items":[{"id":"sample","title":"Check the README for test instructions"}]}',
+    result: '{"ok":true}',
+    trigger: '{"fire":false}'
+  }[data];
+  return typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent)
+    ? `echo ${sample}`
+    : `echo '${sample}'`;
 }
 
 export interface WorkflowTemplate {
@@ -487,7 +503,7 @@ export const WORKFLOW_TEMPLATES: WorkflowTemplate[] = [
       id,
       title: 'Triage & Ship Pipeline',
       description:
-        'Fetch external items via script, validate in read-only mode, triage via gate, apply fixes, review drafts, and publish.',
+        'Try triage, fixes and reply review. Replace the sample fetch and publish commands to connect a real service.',
       trigger: null,
       worktree: null,
       on_failure: null,
@@ -495,11 +511,11 @@ export const WORKFLOW_TEMPLATES: WorkflowTemplate[] = [
         {
           kind: 'script',
           id: 'fetch',
-          title: 'Fetch Items (example)',
-          command: 'echo "{\\"items\\":[]}"',
+          title: 'Fetch Sample Items',
+          command: sampleCommand('items'),
           timeout_secs: 60,
           side_effecting: false,
-          capture_stdout_as: null,
+          capture_stdout_as: 'items.json',
           output: { file: 'items.json', schema: 'json_object' },
           required_artifacts: [],
           revise_to: null
@@ -590,11 +606,11 @@ export const WORKFLOW_TEMPLATES: WorkflowTemplate[] = [
         {
           kind: 'script',
           id: 'publish',
-          title: 'Publish Changes (example)',
-          command: 'echo "{\\"ok\\":true}"',
+          title: 'Simulate Publishing',
+          command: sampleCommand('result'),
           timeout_secs: 120,
           side_effecting: true,
-          capture_stdout_as: null,
+          capture_stdout_as: 'result.json',
           output: { file: 'result.json', schema: 'json_object' },
           required_artifacts: [],
           revise_to: null
@@ -605,12 +621,12 @@ export const WORKFLOW_TEMPLATES: WorkflowTemplate[] = [
   {
     key: 'review-count-loop',
     label: 'Build · Review · Count Loop',
-    tagline: 'Implement, audit for critical findings, and auto-loop until zero high-severity issues',
+    tagline: 'Implement, review, and retry until critical and major findings are resolved',
     build: (id) => ({
       id,
       title: 'Build & Review Loop',
       description:
-        'Implement changes, run an isolated review pass emitting findings JSON, and loop until critical findings reach zero.',
+        'Implement changes, run an isolated review pass emitting findings JSON, and loop until critical and major findings reach zero.',
       trigger: null,
       worktree: null,
       on_failure: null,
@@ -651,7 +667,7 @@ export const WORKFLOW_TEMPLATES: WorkflowTemplate[] = [
           title: 'Code Review Audit',
           skill: null,
           prompt:
-            'Review the workspace git diff and emit structured findings JSON with severity (critical/high/medium/low).',
+            'Review the workspace git diff and emit structured findings JSON with severity (CRITICAL, MAJOR, MINOR or NIT).',
           sandbox: 'read_only',
           fresh_context: true,
           captures_plan: false,
@@ -669,11 +685,11 @@ export const WORKFLOW_TEMPLATES: WorkflowTemplate[] = [
         {
           kind: 'count',
           id: 'critical_gate',
-          title: 'Zero Critical Findings',
+          title: 'Zero Critical or Major Findings',
           source_step: 'audit',
           file: 'findings.json',
           items_field: 'items',
-          filter: { field: 'severity', in: ['critical', 'high'] },
+          filter: { field: 'severity', in: [...BLOCKING_SEVERITIES] },
           max_count: 0,
           max_auto_fix_attempts: 2,
           fix_step: 'implement'
@@ -726,7 +742,7 @@ export function createDefaultTriggerDef(opts: {
 }): TriggerDef {
   return {
     kind: 'script',
-    command: 'echo "{\\"fire\\":false}"',
+    command: sampleCommand('trigger'),
     every_minutes: 5,
     timeout_secs: 30,
     workspace_id: null,

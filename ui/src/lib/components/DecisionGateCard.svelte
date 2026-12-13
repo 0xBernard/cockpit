@@ -174,6 +174,7 @@
       case 'edit_text':
         return 'APPROVE DRAFTS';
       case 'triage_list':
+        if (gate.is_escalation) return triageChoiceCounts.fix ? 'FIX SELECTED' : 'IGNORE AND CONTINUE';
         return 'SUBMIT TRIAGE';
       default:
         return 'APPROVE';
@@ -407,6 +408,12 @@
     <p class="mc-mono whitespace-pre-wrap text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
       {gateSummary}
     </p>
+
+    {#if gate.is_escalation && gateForm === 'triage_list' && triageChoiceCounts.fix}
+      <p class="text-xs text-[var(--text-secondary)]">
+        Fix selected restarts at <code>{gate.revise_to_step_id}</code> and runs the review again.
+      </p>
+    {/if}
 
     <!-- External links (approve, triage_list, etc.) -->
     {#if gateLinks.length > 0}

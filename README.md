@@ -328,6 +328,24 @@ Copy [`config.example.toml`](config.example.toml) to `~/.config/cockpit/config.t
 - **Skills:** Discovered from `<dir>/<skill-name>/SKILL.md` across configured `skill_dirs` and `~/.agents/skills/` (the latter overrides identically named skills).
 - **Workflows:** Defined locally as TOML files in `~/.config/cockpit/workflows/*.toml` (no personal presets are bundled in the repo) and launched from Work mode in the desktop app.
 
+### Configuring workflow steps
+
+With an attached skill, `prompt` is the fallback if Cockpit cannot load the skill.
+Use `instructions` for directions that should accompany either one on every attempt.
+A pinned model takes priority over the step’s tier. Locking the provider at launch
+uses that provider’s tier mapping and falls back to the launch model.
+
+For human review after a failed check or count, set `max_auto_fix_attempts = 0`
+and omit `fix_step`. A workflow with no AI steps can run without an AI provider.
+If a count has a fix target, **Fix selected** sends the chosen findings and notes
+back to that step and reruns the review. Ordinary triage records choices for
+later steps.
+
+The launcher asks for JSON when a step requires `trigger.json`. **Run trigger now**
+executes the saved command and can start real workflows. Pausing a trigger blocks
+manual and scheduled runs. Cockpit rejects unknown configuration fields, so
+correct any flagged names in the TOML file before saving or running it.
+
 ### Following a workflow
 
 Open **Workflow runs** in the sidebar or command palette. **View run** in a

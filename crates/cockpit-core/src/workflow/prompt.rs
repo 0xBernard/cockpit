@@ -30,6 +30,7 @@ pub(crate) async fn build_skill_turn_input(
     step_title: &str,
     skill_name: Option<&str>,
     fallback_prompt: &str,
+    instructions: &str,
     sandbox: SandboxPolicy,
     fresh_context: bool,
     captures_plan: bool,
@@ -50,22 +51,11 @@ pub(crate) async fn build_skill_turn_input(
         skill_dirs,
         skill_name,
         fallback_prompt,
-    )
-    .unwrap_or_else(|_| fallback_prompt.trim().to_string());
-    let repo_doc = read_repo_instructions_fallback(workspace_root);
-
-    let mut seed_sections = Vec::new();
-    seed_sections.push(format!(
+    )?;
+    let skill_section = format!(
         "<cockpit_skill step=\"{step_id}\" sandbox=\"{sandbox:?}\">\n{}\n</cockpit_skill>",
         skill_body.trim()
-    ));
-    if let Some(doc) = repo_doc {
-        seed_sections.push(format!(
-            "<repository_context>\n{}\n</repository_context>",
-            doc.trim()
-        ));
-    }
-    let full_seed = seed_sections.join("\n\n");
+    );
 
     let diff_block = if include_diff {
         collect_workspace_diff_summary(workspace_root).await
@@ -109,23 +99,34 @@ pub(crate) async fn build_skill_turn_input(
         }
     };
 
+    // A shared conversation may belong to another step or even another run.
+    // Only the repository context is reusable. Always deliver this step's instructions.
+    let mut delta_parts = Vec::new();
     let seed_prefix = if has_existing_remote {
+        delta_parts.push(skill_section);
         None
     } else {
-        Some(full_seed)
+        let mut seed = skill_section;
+        if let Some(doc) = read_repo_instructions_fallback(workspace_root) {
+            seed.push_str(&format!(
+                "\n\n<repository_context>\n{}\n</repository_context>",
+                doc.trim()
+            ));
+        }
+        Some(seed)
     };
-
-    let mut delta_parts: Vec<String> = Vec::new();
-
-    // Include approved plan on first write step, fresh-context steps, or whenever not yet in thread.
+    if !instructions.trim().is_empty() {
+        delta_parts.push(format!(
+            "<step_instructions>\n{}\n</step_instructions>",
+            instructions.trim()
+        ));
+    }
     if !captures_plan {
         if let Some(ref plan_md) = run.approved_plan_md {
-            if !has_existing_remote || fresh_context {
-                delta_parts.push(format!(
-                    "<approved_plan>\n{}\n</approved_plan>",
-                    plan_md.trim()
-                ));
-            }
+            delta_parts.push(format!(
+                "<approved_plan>\n{}\n</approved_plan>",
+                plan_md.trim()
+            ));
         }
     }
 

@@ -2181,6 +2181,7 @@ class CockpitStore {
       scope: string;
       workspaceId: string;
       lockProvider: boolean;
+      payload?: unknown;
       checkCommands?: Record<string, string>;
       skipChecks?: string[];
     }
@@ -2200,10 +2201,16 @@ class CockpitStore {
       this.pushToast('Enter a task goal to start the workflow.', 'warning');
       return false;
     }
+    const workflow = this.workflows.find((wf) => wf.id === workflowId);
+    const needsProvider = workflow?.steps?.some((s) => s.kind === 'skill') ?? true;
+    if (workflow?.trigger_input_step && target.payload == null) {
+      this.pushToast(`Step ${workflow.trigger_input_step} requires trigger.json.`, 'warning');
+      return false;
+    }
     const provider = this.activeProvider;
-    const model = this.activeModel;
-    if (!provider.enabled) {
-      this.pushToast(`${provider.name} is disabled.`, 'warning');
+    const model = provider && this.activeModel;
+    if (needsProvider && !provider?.enabled) {
+      this.pushToast(provider ? `${provider.name} is disabled.` : 'Select a provider.', 'warning');
       return false;
     }
     if (!this.isDesktop) {
@@ -2226,9 +2233,10 @@ class CockpitStore {
         expectedScope: target.scope,
         lockProvider: target.lockProvider,
         workflowId,
-        providerId: provider.id,
-        modelId: model.model_id,
+        providerId: provider?.id ?? '',
+        modelId: model?.model_id ?? '',
         userGoal: cleanGoal,
+        payload: target.payload,
         reasoningEffort: session.reasoning_effort,
         checkCommands: cleanedCommands,
         skipChecks: target.skipChecks ?? []

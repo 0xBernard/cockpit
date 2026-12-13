@@ -14,6 +14,8 @@ use std::{
 };
 use tokio::sync::Notify;
 
+mod correctness;
+
 type TurnScript =
     Box<dyn Fn(usize, TurnRequest) -> BackendFuture<'static, TurnHandle> + Send + Sync>;
 
@@ -896,7 +898,11 @@ async fn restart_at_gate_recovers_and_cancel_mid_run_aborts_cleanly() {
     assert_eq!(after_boot.status, "awaiting_decision");
 
     let turns2 = Arc::new(TurnExecutor::new(db.clone()));
-    let cfg2 = Arc::new(RwLock::new(Config::default_providers()));
+    // Restart with the same skill directory as the original runner.
+    let mut cfg2 = Config::default_providers();
+    cfg2.skill_dirs
+        .push(tmp_ws.parent().unwrap().join("external-skills"));
+    let cfg2 = Arc::new(RwLock::new(cfg2));
     let mut reg = BackendRegistry::new();
     reg.register(backend);
     let sink2 = RecordingSink::new();
@@ -2521,6 +2527,7 @@ async fn slice4_concurrent_worktree_runs_isolate_edits_and_propagate_workspace_e
                 title: "Plan".into(),
                 skill: None,
                 prompt: "Inspect repo".into(),
+                instructions: String::new(),
                 sandbox: SandboxPolicy::ReadOnly,
                 fresh_context: false,
                 captures_plan: false,
@@ -2719,6 +2726,7 @@ async fn slice4_session_worktree_inheritance_and_missing_worktree_fail_fast() {
             title: "S1".into(),
             skill: None,
             prompt: "Hello".into(),
+            instructions: String::new(),
             sandbox: SandboxPolicy::ReadOnly,
             fresh_context: false,
             captures_plan: false,
@@ -3966,6 +3974,7 @@ async fn manual_run_writes_run_json_and_exports_run_meta_and_user_goal() {
                 title: "Inspect Run Meta".into(),
                 skill: None,
                 prompt: "Read run.json.".into(),
+                instructions: String::new(),
                 sandbox: SandboxPolicy::ReadOnly,
                 fresh_context: false,
                 captures_plan: false,
@@ -4075,6 +4084,7 @@ fn workflow_pretty_toml_roundtrip_and_validate_all() {
                 title: "Fix".into(),
                 skill: Some("code-fix".into()),
                 prompt: "Line 1 with C:\\Users\\demo\\path\nLine 2 with \"quotes\"\n".into(),
+                instructions: String::new(),
                 sandbox: SandboxPolicy::WorkspaceWrite,
                 fresh_context: true,
                 captures_plan: false,
@@ -4148,6 +4158,7 @@ fn workflow_pretty_toml_roundtrip_and_validate_all() {
                 title: "Step 1".into(),
                 skill: None,
                 prompt: "Hello".into(),
+                instructions: String::new(),
                 sandbox: SandboxPolicy::ReadOnly,
                 fresh_context: false,
                 captures_plan: false,
@@ -4171,6 +4182,7 @@ fn workflow_pretty_toml_roundtrip_and_validate_all() {
                 title: "Step 2".into(),
                 skill: None,
                 prompt: "Switch provider".into(),
+                instructions: String::new(),
                 sandbox: SandboxPolicy::ReadOnly,
                 fresh_context: false,
                 captures_plan: false,

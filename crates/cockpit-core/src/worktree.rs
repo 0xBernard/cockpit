@@ -45,6 +45,7 @@ pub struct SessionWorktreeRequest {
 
 /// Optional `[worktree]` block in a workflow TOML definition.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorktreeSpec {
     #[serde(default)]
     pub enabled: bool,

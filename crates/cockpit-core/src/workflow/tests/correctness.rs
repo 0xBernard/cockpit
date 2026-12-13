@@ -1,0 +1,467 @@
+use super::*;
+
+fn recording_backend(
+    replies: &'static [&'static str],
+) -> (Arc<ScriptedBackend>, Arc<Mutex<Vec<TurnRequest>>>) {
+    ScriptedBackend::new("codex", move |idx, _| {
+        let text = replies.get(idx).copied().unwrap_or("Done");
+        Box::pin(async move {
+            let (handle, tx, _cancel) = TurnHandle::channel(4);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(TurnEvent::SessionBound {
+                        provider_session_id: format!("thread-{idx}"),
+                    })
+                    .await;
+                let _ = tx.send(TurnEvent::TextDelta { text: text.into() }).await;
+                let _ = tx
+                    .send(TurnEvent::TurnComplete {
+                        stop_reason: Some("end_turn".into()),
+                    })
+                    .await;
+            });
+            Ok(handle)
+        })
+    })
+}
+
+fn request(session_id: &str, workflow_id: &str) -> StartWorkflowRequest {
+    StartWorkflowRequest {
+        session_id: session_id.into(),
+        workflow_id: workflow_id.into(),
+        provider_id: "codex".into(),
+        model_id: "run-model".into(),
+        user_goal: "Prepare an update".into(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn shared_write_session_delivers_each_steps_instructions_and_current_plan() {
+    let (backend, seen) = recording_backend(&[]);
+    let (db, _turns, runner, sink, ws, sid) = setup_harness(backend);
+    let raw = r#"
+id = "digest"
+title = "Digest"
+[[steps]]
+kind = "skill"
+id = "sort"
+title = "Sort"
+sandbox = "workspace_write"
+prompt = "Sort records by date."
+[[steps]]
+kind = "skill"
+id = "summarize"
+title = "Summarize"
+sandbox = "workspace_write"
+prompt = "Include only the last seven days."
+[[steps]]
+kind = "skill"
+id = "attach"
+title = "Use skill"
+sandbox = "workspace_write"
+skill = "implement"
+instructions = "Keep all dates in UTC."
+prompt = "Fallback only."
+"#;
+    let def = WorkflowDefinition::parse_toml(raw).unwrap();
+    assert_eq!(
+        WorkflowDefinition::parse_toml(&def.to_pretty_toml().unwrap()).unwrap(),
+        def
+    );
+    let first = runner
+        .start_custom_definition(def, request(&sid, "digest"))
+        .unwrap();
+    wait_for_run_status(&db, &sink, &first.id, "completed").await;
+
+    let mut req = request(&sid, "monthly");
+    req.approved_plan_md = Some("Approved monthly plan".into());
+    let next = WorkflowDefinition::parse_toml(
+        &raw.replace("digest", "monthly")
+            .replace("Sort records by date.", "Select the current month.")
+            .replace("\"implement\"", "\"absent\""),
+    )
+    .unwrap();
+    let second = runner.start_custom_definition(next, req).unwrap();
+    wait_for_run_status(&db, &sink, &second.id, "completed").await;
+
+    let calls = seen.lock().unwrap();
+    assert_eq!(calls.len(), 6);
+    assert_eq!(calls[1].provider_session_id.as_deref(), Some("thread-0"));
+    let delta = |i: usize| calls[i].context_delta.as_deref().unwrap();
+    assert!(delta(1).contains("Include only the last seven days."));
+    assert!(delta(2).contains("Implement the approved plan."));
+    assert!(delta(2).contains("Keep all dates in UTC."));
+    assert!(!delta(2).contains("Fallback only."));
+    assert_eq!(calls[3].provider_session_id.as_deref(), Some("thread-2"));
+    assert!(delta(3).contains("Select the current month."));
+    assert!(delta(3).contains("Approved monthly plan"));
+    assert!(delta(5).contains("Fallback only.") && delta(5).contains("Keep all dates in UTC."));
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
+
+#[tokio::test]
+async fn tier_uses_effective_provider_and_respects_explicit_model() {
+    let (backend, seen) = recording_backend(&[]);
+    let (db, _turns, runner, sink, ws, sid) = setup_harness(backend);
+    let def = WorkflowDefinition::parse_toml(
+        r#"
+id="choices"
+title="Model choices"
+[[steps]]
+kind="skill"
+id="a"
+title="Inherited"
+sandbox="read_only"
+tier="light"
+prompt="Sort"
+[[steps]]
+kind="skill"
+id="b"
+title="Explicit"
+provider="codex"
+tier="light"
+sandbox="read_only"
+prompt="Summarize"
+[[steps]]
+kind="skill"
+id="c"
+title="Pinned"
+provider="codex"
+model="pinned"
+tier="light"
+sandbox="read_only"
+prompt="Review"
+[[steps]]
+kind="gate"
+id="pause"
+title="Pause"
+[[steps]]
+kind="skill"
+id="d"
+title="Another provider"
+provider="gemini"
+tier="light"
+fresh_context=true
+sandbox="read_only"
+prompt="Rewrite"
+"#,
+    )
+    .unwrap();
+    let run = runner
+        .start_custom_definition(def, request(&sid, "choices"))
+        .unwrap();
+    let gated = wait_for_run_status(&db, &sink, &run.id, "awaiting_decision").await;
+    let cfg = Config::default_providers();
+    let light = cfg.providers["codex"].tiers.resolve("light").unwrap();
+    let snapshot: serde_json::Value = serde_json::from_str(&gated.definition_json).unwrap();
+    assert_eq!(
+        snapshot["steps"][4]["model"],
+        cfg.providers["gemini"].tiers.resolve("light").unwrap()
+    );
+    let calls = seen.lock().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|r| r.model_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![light, light, "pinned"]
+    );
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
+
+#[test]
+fn findings_accept_only_severities_that_count_filters_can_match_exactly() {
+    use serde_json::json;
+    let finding =
+        |severity: &str| json!({"items":[{"id":"1","title":"Review","severity":severity}]});
+    assert!(validate_json_schema(&json!({"items":[]}), OutputSchema::Findings).is_ok());
+    for severity in ["CRITICAL", "MAJOR", "MINOR", "NIT"] {
+        validate_json_schema(&finding(severity), OutputSchema::Findings).unwrap();
+    }
+    for severity in ["critical", "HIGH", " CRITICAL ", "MAJOR\n"] {
+        assert!(validate_json_schema(&finding(severity), OutputSchema::Findings).is_err());
+        assert!(validate_json_schema(&finding(severity), OutputSchema::JsonObject).is_ok());
+    }
+}
+
+#[tokio::test]
+async fn count_review_retries_selected_findings_and_rechecks_the_result() {
+    let (backend, seen) = recording_backend(&[
+        "Initial",
+        r#"{"items":[{"id":"initial","title":"Try first","severity":"CRITICAL"}]}"#,
+        "Drafted",
+        r#"{"items":[{"id":"a","title":"Critical typo","severity":"CRITICAL"},{"id":"b","title":"Major typo","severity":"MAJOR"},{"id":"c","title":"Minor typo","severity":"MINOR"}]}"#,
+        "Corrected",
+        r#"{"items":[{"id":"b","title":"Major typo","severity":"MAJOR"}]}"#,
+    ]);
+    let (db, _turns, runner, sink, ws, sid) = setup_harness(backend);
+    let def = WorkflowDefinition::parse_toml(
+        r#"
+id="review"
+title="Review"
+[[steps]]
+kind="skill"
+id="draft"
+title="Draft"
+sandbox="workspace_write"
+prompt="Write a draft"
+[[steps]]
+kind="skill"
+id="inspect"
+title="Inspect"
+sandbox="read_only"
+prompt="Inspect"
+output={file="review.json",schema="findings"}
+[[steps]]
+kind="count"
+id="quality"
+title="Quality"
+source_step="inspect"
+file="review.json"
+filter={field="severity",in=["critical","high"]}
+max_auto_fix_attempts=1
+fix_step="draft"
+"#,
+    )
+    .unwrap();
+    // Only the findings contract has severity aliases. A custom JSON field
+    // with the same name must retain the exact filter the author supplied.
+    let mut custom = def.clone();
+    let WorkflowStepDef::Skill {
+        output: Some(output),
+        ..
+    } = &mut custom.steps[1]
+    else {
+        unreachable!()
+    };
+    output.schema = OutputSchema::JsonObject;
+    let saved = custom.clone();
+    custom.normalize_finding_filters();
+    assert_eq!(custom, saved);
+    let run = runner
+        .start_custom_definition(def, request(&sid, "review"))
+        .unwrap();
+    let gated = wait_for_run_status(&db, &sink, &run.id, "awaiting_decision").await;
+    let gate = gated.steps.last().unwrap();
+    let payload: GatePayload =
+        serde_json::from_str(gate.gate_payload_json.as_ref().unwrap()).unwrap();
+    assert_eq!(payload.items.len(), 2);
+    let revised = runner
+        .decide_gate_with_answer(
+            &run.id,
+            &gate.id,
+            gate.gate_revision,
+            GateAnswer {
+                action: "approve".into(),
+                note: None,
+                choice: None,
+                drafts: None,
+                items: Some(vec![
+                    GateTriageAnswer {
+                        id: "a".into(),
+                        choice: "fix".into(),
+                        note: Some("Use UK spelling.".into()),
+                    },
+                    GateTriageAnswer {
+                        id: "b".into(),
+                        choice: "ignore".into(),
+                        note: None,
+                    },
+                ]),
+            },
+        )
+        .unwrap();
+    assert_eq!(revised.current_step_idx, 0);
+    assert_eq!(
+        revised.steps.last().unwrap().decision.as_deref(),
+        Some("revise")
+    );
+    // Rechecking must not give the automatic fixer a new budget for ignored items.
+    let rechecked = wait_for_run_status(&db, &sink, &run.id, "awaiting_decision").await;
+    let again = rechecked.steps.last().unwrap();
+    assert_ne!(gate.id, again.id);
+    assert_eq!(again.gate_form.as_deref(), Some("triage_list"));
+    let record = std::fs::read_to_string(
+        PathBuf::from(rechecked.run_dir.unwrap())
+            .join("steps/quality_escalation/latest/decision.json"),
+    )
+    .unwrap();
+    assert!(record.contains("ignore") && record.contains("Use UK spelling."));
+    let done = runner
+        .decide_gate_with_answer(
+            &run.id,
+            &again.id,
+            again.gate_revision,
+            GateAnswer {
+                action: "approve".into(),
+                choice: None,
+                note: None,
+                drafts: None,
+                items: Some(vec![GateTriageAnswer {
+                    id: "b".into(),
+                    choice: "ignore".into(),
+                    note: None,
+                }]),
+            },
+        )
+        .unwrap();
+    assert_eq!(done.status, "completed");
+    let calls = seen.lock().unwrap();
+    assert_eq!(calls.len(), 6);
+    let feedback = calls[4].context_delta.as_ref().unwrap();
+    assert!(feedback.contains("Critical typo") && feedback.contains("Use UK spelling."));
+    assert!(!feedback.contains("Major typo"));
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
+
+#[tokio::test]
+async fn unknown_fields_fail_before_a_local_override_can_run_or_fall_back_to_global() {
+    let (backend, seen) = recording_backend(&[]);
+    let (db, _turns, runner, _sink, ws, sid) = setup_harness(backend);
+    let script = r#"
+id = "test"
+title = "Report"
+[[steps]]
+id = "collect"
+kind = "script"
+title = "Collect"
+command = "echo data"
+"#;
+    for setting in [
+        "when = false",
+        "timeout_sec = 15",
+        "output = { file = 'report', schema = 'markdown', unexpected = true }",
+    ] {
+        let invalid = format!("{script}\n{setting}");
+        assert!(WorkflowDefinition::parse_toml_unexpanded(&invalid)
+            .unwrap_err()
+            .contains("unknown field"));
+    }
+    assert!(WorkflowDefinition::parse_toml(&format!(
+        "parameters = ['name']\n{TEST_QUICK_CHANGE_TOML}"
+    ))
+    .is_err());
+    let dir = workspace_workflows_dir(&ws);
+    std::fs::create_dir_all(&dir).unwrap();
+    let raw = TEST_QUICK_CHANGE_TOML.replace("skill = \"plan\"", "skill = \"plan\"\nwhen = false");
+    std::fs::write(dir.join("override.toml"), raw).unwrap();
+    let err = runner.start_run(request(&sid, "quick-change")).unwrap_err();
+    assert!(
+        matches!(err, WorkflowError::InvalidDefinition(ref message) if message.contains("when"))
+    );
+    assert!(db.list_workflow_runs().unwrap().is_empty());
+    assert!(seen.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
+
+#[tokio::test]
+async fn missing_trigger_input_blocks_launch_before_any_step_executes() {
+    let (backend, seen) = recording_backend(&[]);
+    let (db, _turns, runner, sink, ws, sid) = setup_harness(backend);
+    let def = WorkflowDefinition::parse_toml(
+        r#"
+id="report"
+title="Report"
+[[steps]]
+kind="skill"
+id="draft"
+title="Draft"
+sandbox="read_only"
+prompt="Write"
+[[steps]]
+kind="skill"
+id="format"
+title="Format"
+sandbox="read_only"
+prompt="Format"
+inputs=["trigger.json"]
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        def.to_summary("test").trigger_input_step.as_deref(),
+        Some("format")
+    );
+    let mut req = request(&sid, "report");
+    let err = runner
+        .start_custom_definition(def.clone(), req.clone())
+        .unwrap_err();
+    assert!(err.to_string().contains("trigger.json"));
+    assert!(db.list_workflow_runs().unwrap().is_empty());
+    req.trigger_payload_json = Some(r#"{"audience":"volunteers"}"#.into());
+    let run = runner.start_custom_definition(def, req).unwrap();
+    wait_for_run_status(&db, &sink, &run.id, "completed").await;
+    let calls = seen.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1]
+        .context_delta
+        .as_ref()
+        .unwrap()
+        .contains("volunteers"));
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
+
+#[tokio::test]
+async fn script_only_checks_need_neither_a_provider_nor_a_writer_when_auto_fix_is_off() {
+    let (backend, seen) = recording_backend(&[]);
+    let (db, _turns, runner, sink, ws, sid) = setup_harness(backend);
+    let command = write_test_script(
+        &ws,
+        "list",
+        r#"echo {"items":[1]}"#,
+        r#"echo '{"items":[1]}'"#,
+    );
+    let raw = format!(
+        r#"
+id="report"
+title="Report"
+[[steps]]
+kind="script"
+id="fetch"
+title="Get data"
+command={command}
+capture_stdout_as="items.json"
+output={{file="items.json",schema="json_object"}}
+[[steps]]
+kind="check"
+id="verify"
+title="Verify"
+command="echo OK"
+max_auto_fix_attempts=0
+[[steps]]
+kind="count"
+id="count"
+title="Review remaining items"
+source_step="fetch"
+file="items.json"
+max_auto_fix_attempts=0
+"#,
+        command = serde_json::to_string(&command).unwrap()
+    );
+    let def = WorkflowDefinition::parse_toml(&raw).unwrap();
+    assert!(def.validate_all(None).is_empty());
+    let bad = WorkflowDefinition::parse_toml(&raw.replace("attempts=0", "attempts=1")).unwrap();
+    assert!(bad.validate(None).is_err());
+    let req = StartWorkflowRequest {
+        session_id: sid.clone(),
+        workflow_id: def.id.clone(),
+        user_goal: "Report".into(),
+        ..Default::default()
+    };
+    let run = runner.start_custom_definition(def, req).unwrap();
+    let pending = wait_for_run_status(&db, &sink, &run.id, "awaiting_decision").await;
+    let gate = pending.steps.last().unwrap();
+    assert_eq!(gate.gate_form.as_deref(), Some("approve"));
+    assert_eq!(gate.revise_to_step_id, None);
+    assert_eq!(
+        db.get_session_meta(&sid)
+            .unwrap()
+            .unwrap()
+            .active_provider
+            .as_deref(),
+        Some("codex")
+    );
+    assert!(seen.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}

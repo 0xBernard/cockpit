@@ -381,7 +381,11 @@ pub fn validate_json_schema(val: &Value, schema: OutputSchema) -> Result<(), Str
                 if !ids.insert(id.to_string()) {
                     return Err(format!("Duplicate finding id '{id}' in findings."));
                 }
-                let sev = require_non_empty_str(item_obj, "severity", &format!("items[{idx}]"))?;
+                // Count filters match the stored value exactly, including whitespace.
+                let sev = item_obj
+                    .get("severity")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 if !matches!(sev, "CRITICAL" | "MAJOR" | "MINOR" | "NIT") {
                     return Err(format!(
                         "items[{idx}].severity '{sev}' must be one of CRITICAL, MAJOR, MINOR, NIT."
