@@ -552,8 +552,8 @@ impl Config {
                 binary: Some(PathBuf::from("codex")),
                 default_effort: Some("high".into()),
                 tiers: ModelTiersConfig {
-                    heavy: Some("gpt-6.2-astra".into()),
-                    medium: Some("gpt-6.2-astra".into()),
+                    heavy: Some("gpt-6.3-astra".into()),
+                    medium: Some("gpt-6.3-astra".into()),
                     light: Some("gpt-6.2-sol".into()),
                 },
                 billing_mode: Some("subscription".into()),

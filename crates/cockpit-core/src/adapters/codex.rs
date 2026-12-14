@@ -200,6 +200,7 @@ impl Backend for CodexCliAdapter {
                 });
             }
             for (id, name, ctx) in [
+                ("gpt-6.3-astra", "GPT-6.3 Astra", 1_000_000),
                 ("gpt-6.2-astra", "GPT-6.2 Astra", 1_000_000),
                 ("gpt-6.2-sol", "GPT-6.2 Sol", 400_000),
                 ("gpt-6.1-sol", "GPT-6.1 Sol", 400_000),

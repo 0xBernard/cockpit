@@ -2,6 +2,11 @@ import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
 import { cockpit, server, transport } from './workflow-test-env.mjs';
 
+const { render } = await server.ssrLoadModule('svelte/server');
+const { filterWorkflows, findWorkflow } = await server.ssrLoadModule('/src/lib/utils/workflows.ts');
+const { default: WorkflowPreview } =
+  await server.ssrLoadModule('/src/lib/components/workflows/WorkflowPreview.svelte');
+
 const { WORKFLOW_TEMPLATES, createDefaultStep } =
   await server.ssrLoadModule('/src/lib/components/workflows/workflowTemplates.ts');
 
@@ -9,6 +14,7 @@ const target = { id: 'report', scope: 'workspace', workspaceId: 'atlas' };
 const local = { id: 'report', scope: 'workspace', workspace_id: 'atlas' };
 const other = { id: 'unrelated', scope: 'global' };
 const chat = { id: 'chat', mode: 'chat', workspace_id: null, status: 'idle', messages: [], bindings: [] };
+const startWorkflowRun = transport.startWorkflowRun;
 
 beforeEach(() => {
   cockpit.isDesktop = true;
@@ -19,6 +25,7 @@ beforeEach(() => {
   }];
   cockpit.workspaces = [{ id: 'beacon', name: 'Beacon' }, { id: 'atlas', name: 'Atlas' }];
   cockpit.sessions = [{ ...chat }];
+  cockpit.composerDrafts.clear();
   cockpit.activeSessionId = chat.id;
   cockpit.workflowRuns = [];
   cockpit.workflows = [other];
@@ -27,7 +34,42 @@ beforeEach(() => {
   transport.listWorkflows = async (id) => id === 'atlas' ? [other, local] : [other];
   transport.listSkills = async () => [];
   transport.listTriggers = async () => [];
+  transport.startWorkflowRun = startWorkflowRun;
   transport.createSession = async (attrs) => ({ ...chat, ...attrs, id: 'created' });
+});
+
+test('workflow search matches steps and skills without substituting a hidden selection', () => {
+  const workflows = [
+    { ...local, title: 'Weekly brief', description: 'Collect feedback', steps: [
+      { id: 'audit', title: 'Inspect changes', skill: 'review-diff' }
+    ] },
+    { ...other, title: 'Another workflow', steps: [] }
+  ];
+  assert.equal(filterWorkflows(workflows, '  '), workflows);
+  for (const query of ['report', ' BRIEF  Feedback ', 'inspect', 'audit', 'REVIEW-diff']) {
+    const matches = filterWorkflows(workflows, query);
+    assert.deepEqual(matches, [workflows[0]]);
+    assert.equal(findWorkflow(matches, other.id, 'global', 'atlas'), undefined);
+  }
+  assert.deepEqual(filterWorkflows(workflows, 'no match'), []);
+});
+
+test('step preview distinguishes checks, scripts and configured skill access', () => {
+  const steps = [
+    { id: 'plan', kind: 'skill', title: 'Plan', skill: 'review-diff', sandbox: 'read_only' },
+    { id: 'edit', kind: 'skill', title: 'Edit', sandbox: 'workspace_write', network: true },
+    { id: 'test', kind: 'check', title: 'Test', default_command: 'auto' },
+    { id: 'lint', kind: 'check', title: 'Lint', default_command: 'unused command', skipped: true },
+    { id: 'log', kind: 'script', title: 'Log', default_command: 'git log --oneline' }
+  ];
+  const { body } = render(WorkflowPreview, { props: { steps } });
+  assert.match(body, /review-diff · Read only/);
+  assert.match(body, /Workspace write · Network/);
+  assert.match(body, /2 commands/);
+  assert.match(body, /Detect the project/);
+  assert.match(body, /git log --oneline/);
+  assert.match(body, /Skipped/);
+  assert.doesNotMatch(body, /unused command/);
 });
 
 test('Run from chat uses the selected local workflow and project through Start', async () => {
@@ -49,6 +91,32 @@ test('Run from chat uses the selected local workflow and project through Start',
   assert.equal(request.lockProvider, true);
 });
 
+test('the launcher sends the advertised plan hash without overriding the planner', async (t) => {
+  const plan_approval = {
+    definition_sha256: 'ab'.repeat(32), before_first_write: true, enforces_definition_pin: true
+  };
+  const workflow = { ...local, steps: [{ kind: 'skill' }] };
+  transport.listWorkflows = async () => [{ ...workflow, plan_approval }];
+  await cockpit.openWorkflowLauncher(target);
+  t.mock.method(transport, 'getConnection', async () => ({ base_url: 'http://localhost', token: 'fixture' }));
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    requests.push(JSON.parse(options.body));
+    return Response.json({ id: String(requests.length), session_id: 'created', status: 'completed' });
+  });
+  const start = (lockProvider) => cockpit.startWorkflow(target.id, 'Test', { ...target, lockProvider });
+  assert.equal(await start(true), false);
+  assert.equal(requests.length, 0);
+  assert.equal(await start(false), true);
+  assert.equal(requests[0].expected_definition_sha256, plan_approval.definition_sha256);
+  assert.equal(requests[0].expected_scope, 'workspace');
+  assert.equal(requests[0].lock_provider, false);
+  cockpit.workflows = [workflow];
+  assert.equal(await start(true), true);
+  assert.equal('expected_definition_sha256' in requests[1], false);
+  assert.equal(requests[1].lock_provider, true);
+});
+
 test('a missing, shadowed or wrong-project workflow never falls back to the first result', async () => {
   for (const entries of [[other], [other, { ...local, scope: 'global' }], [{ ...local, workspace_id: 'beacon' }]]) {
     transport.listWorkflows = async () => entries;
@@ -57,6 +125,33 @@ test('a missing, shadowed or wrong-project workflow never falls back to the firs
     assert.equal(cockpit.activeView, 'workflows');
     assert.equal(cockpit.sessions.length, 1);
   }
+});
+
+test('launching in another project keeps drafts separate and only consumes the submitted text', async (t) => {
+  const attachment = { id: 'doc', name: 'README.md', path: 'README.md', kind: 'workspace_file' };
+  cockpit.updateComposerDraft(chat.id, { text: 'Original chat' });
+  await cockpit.openWorkflowLauncher(target);
+  const id = cockpit.activeSession.id;
+  assert.notEqual(id, chat.id);
+  assert.equal(cockpit.composerDrafts.has(id), false);
+  cockpit.updateComposerDraft(id, { text: 'New goal', attachments: [attachment] });
+  const start = () => cockpit.startWorkflow(target.id, 'New goal', { ...target, lockProvider: false });
+  const send = t.mock.method(transport, 'startWorkflowRun', async () => { throw new Error('offline'); });
+  assert.equal(await start(), false);
+  assert.equal(cockpit.composerDrafts.get(id).text, 'New goal');
+  send.mock.mockImplementation(async () => {
+    cockpit.updateComposerDraft(id, { text: 'Next message' });
+    return { id: 'first', session_id: id, status: 'completed' };
+  });
+  assert.equal(await start(), true);
+  assert.equal(cockpit.composerDrafts.get(id).text, 'Next message');
+  send.mock.mockImplementation(async () => ({ id: 'second', session_id: id, status: 'running' }));
+  cockpit.updateComposerDraft(id, { text: ' New goal ' });
+  assert.equal(await start(), true);
+  assert.deepEqual(cockpit.composerDrafts.get(id), { text: '', attachments: [attachment] });
+  cockpit.updateComposerDraft(id, { attachments: [] });
+  assert.equal(cockpit.composerDrafts.has(id), false);
+  assert.equal(cockpit.composerDrafts.get(chat.id).text, 'Original chat');
 });
 
 test('a slower inventory request cannot overwrite the new project', async () => {
@@ -77,6 +172,16 @@ test('switching projects after opening the launcher stops Start', async () => {
   cockpit.activeSession.workspace_id = 'beacon';
   assert.equal(await cockpit.startWorkflow(target.id, 'Test', { ...target, lockProvider: false }), false);
   assert.equal(started, false);
+});
+
+test('Start rechecks workflow scope and project after a reload', async (t) => {
+  await cockpit.openWorkflowLauncher(target);
+  const start = t.mock.method(transport, 'startWorkflowRun', async () => ({ id: 'unexpected' }));
+  for (const workflows of [[], [{ ...local, scope: 'global' }], [{ ...local, workspace_id: 'beacon' }]]) {
+    cockpit.workflows = workflows;
+    assert.equal(await cockpit.startWorkflow(target.id, 'Test', { ...target, lockProvider: false }), false);
+  }
+  assert.equal(start.mock.callCount(), 0);
 });
 
 test('a fast workflow can finish over the event stream before Start returns', async () => {

@@ -1648,12 +1648,14 @@ side_effecting = true
 struct RecordingStubBackend {
     id: String,
     seen: Arc<Mutex<Vec<TurnRequest>>>,
+    next_draft: Mutex<Option<&'static str>>,
 }
 
 impl RecordingStubBackend {
     fn new(id: &str) -> Self {
         Self {
             id: id.into(),
+            next_draft: Mutex::new(None),
             seen: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -1698,15 +1700,24 @@ impl Backend for RecordingStubBackend {
         })
     }
     fn send_turn(&self, req: TurnRequest) -> BackendFuture<'_, TurnHandle> {
+        let text = if req
+            .context_delta
+            .as_deref()
+            .is_some_and(|delta| delta.contains("schema=\"edit_drafts\""))
+        {
+            self.next_draft
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or(r#"{"drafts":[{"id":"plan","text":"Original instruction"}]}"#)
+        } else {
+            "recorded"
+        };
         self.seen.lock().unwrap().push(req);
         Box::pin(async move {
             let (handle, tx, _cancel) = TurnHandle::channel(8);
             tokio::spawn(async move {
-                let _ = tx
-                    .send(TurnEvent::TextDelta {
-                        text: "recorded".into(),
-                    })
-                    .await;
+                let _ = tx.send(TurnEvent::TextDelta { text: text.into() }).await;
                 let _ = tx
                     .send(TurnEvent::TurnComplete {
                         stop_reason: Some("end_turn".into()),
@@ -3108,3 +3119,6 @@ async fn long_cross_provider_preview_keeps_recent_complete_turns() {
     assert_eq!(response["history"][1]["content"], "follow up");
     daemon.shutdown().await.unwrap();
 }
+
+#[path = "api/approval.rs"]
+mod approval;
