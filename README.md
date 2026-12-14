@@ -328,6 +328,20 @@ Copy [`config.example.toml`](config.example.toml) to `~/.config/cockpit/config.t
 - **Skills:** Discovered from `<dir>/<skill-name>/SKILL.md` across configured `skill_dirs` and `~/.agents/skills/` (the latter overrides identically named skills).
 - **Workflows:** Defined locally as TOML files in `~/.config/cockpit/workflows/*.toml` (no personal presets are bundled in the repo) and launched from Work mode in the desktop app.
 
+### Finding and starting a workflow
+
+Open **Chain** in a Work session or **Workflows** in the sidebar. Search by
+workflow name, ID, description, step or attached skill. In the launcher, select
+a result and expand **Review steps** to see gates, check and script commands,
+and the file and network access requested by skills. Auto checks resolve their
+commands at launch. Actual sandbox support depends on the provider.
+
+The goal starts with the current chat draft. You can clear or replace it.
+Starting a chain clears the draft text only if it matches the submitted goal.
+Each chat keeps its own unsent text and attachments in memory until you close
+Cockpit or delete the chat. The workflow receives the goal text without chat
+attachments.
+
 ### Configuring workflow steps
 
 With an attached skill, `prompt` is the fallback if Cockpit cannot load the skill.

@@ -478,6 +478,52 @@ pub struct WorkflowStepSummary {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxPolicy>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skipped: bool,
+}
+
+impl From<&WorkflowStepDef> for WorkflowStepSummary {
+    fn from(step: &WorkflowStepDef) -> Self {
+        let mut summary = Self {
+            id: step.id().to_owned(),
+            title: step.title().to_owned(),
+            kind: step.kind_str().to_owned(),
+            default_command: None,
+            skill: None,
+            sandbox: None,
+            network: false,
+            skipped: false,
+        };
+        match step {
+            WorkflowStepDef::Skill {
+                skill,
+                sandbox,
+                network,
+                ..
+            } => {
+                summary.skill = skill.clone();
+                summary.sandbox = Some(*sandbox);
+                summary.network = *network && *sandbox == SandboxPolicy::WorkspaceWrite;
+            }
+            WorkflowStepDef::Check {
+                command, skipped, ..
+            } => {
+                summary.default_command = Some(command.clone());
+                summary.skipped = *skipped;
+            }
+            WorkflowStepDef::Script { command, .. } => {
+                summary.default_command = Some(command.clone());
+            }
+            WorkflowStepDef::Gate { .. } | WorkflowStepDef::Count { .. } => {}
+        }
+        summary
+    }
 }
 
 /// Structured validation diagnostic surfaced to workflow editors and API callers.
@@ -1581,20 +1627,7 @@ impl WorkflowDefinition {
             gate_count,
             has_auto_check,
             trigger_input_step: self.trigger_input_step().map(str::to_owned),
-            steps: self
-                .steps
-                .iter()
-                .map(|s| WorkflowStepSummary {
-                    id: s.id().to_string(),
-                    title: s.title().to_string(),
-                    kind: s.kind_str().to_string(),
-                    default_command: match s {
-                        WorkflowStepDef::Check { command, .. }
-                        | WorkflowStepDef::Script { command, .. } => Some(command.clone()),
-                        _ => None,
-                    },
-                })
-                .collect(),
+            steps: self.steps.iter().map(WorkflowStepSummary::from).collect(),
         }
     }
 

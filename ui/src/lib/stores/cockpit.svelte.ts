@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { SvelteSet } from 'svelte/reactivity';
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import {
   INITIAL_PROVIDERS,
   INITIAL_QUOTAS,
@@ -51,8 +51,11 @@ import type {
   WorkspaceSnapshot
 } from '$lib/types/cockpit';
 import { computeCacheHitRate, quickHashHex } from '$lib/utils/format';
+import { findWorkflow } from '$lib/utils/workflows';
 
 const STORAGE_THEME_KEY = 'cockpit.theme.v1';
+
+type ComposerDraft = { text: string; attachments: AttachmentItem[] };
 
 function isFinalRun(run: WorkflowRun) {
   return run.status === 'completed' || run.status === 'aborted';
@@ -184,6 +187,10 @@ class CockpitStore {
     this.view = next;
   }
   activeSessionId = $state<string>(INITIAL_SESSIONS[0].id);
+  // Keep drafts in memory across view changes and daemon refreshes. Launching a
+  // workflow in another session must never carry over this session's text or files.
+  readonly composerDrafts = new SvelteMap<string, ComposerDraft>();
+
   workspaceFilter = $state<string>('all');
   sidebarSearch = $state('');
   sidebarCollapsed = $state(false);
@@ -544,6 +551,9 @@ class CockpitStore {
     }
 
     // Hydrate persisted SQLite sessions (or create one fresh persisted chat)
+    for (const id of this.composerDrafts.keys()) {
+      if (!data.sessions.some((s) => s.id === id)) this.composerDrafts.delete(id);
+    }
     const fallbackProv =
       this.providers.find((p) => p.enabled && p.health.reachable) ??
       this.providers.find((p) => p.enabled) ??
@@ -886,6 +896,7 @@ class CockpitStore {
 
   deleteSession(sessionId: string) {
     this.cancelTurn(sessionId);
+    this.composerDrafts.delete(sessionId);
     this.workflowRuns = this.workflowRuns.filter((r) => r.session_id !== sessionId);
     void transport.deleteSession(sessionId);
     const remaining = this.sessions.filter((s) => s.id !== sessionId);
@@ -1016,6 +1027,12 @@ class CockpitStore {
     }
     if (failure || !reply) throw new Error(failure || 'No answer returned');
     return { text: reply.content_md, decision, actual, sessionId: session.id };
+  }
+
+  updateComposerDraft(sessionId: string, change: Partial<ComposerDraft>) {
+    const draft = { text: '', attachments: [], ...this.composerDrafts.get(sessionId), ...change };
+    if (draft.text || draft.attachments.length) this.composerDrafts.set(sessionId, draft);
+    else this.composerDrafts.delete(sessionId);
   }
 
   async sendUserMessage(text: string, attachments: AttachmentItem[] = []) {
@@ -2081,11 +2098,7 @@ class CockpitStore {
     const sessionId = this.activeSessionId;
     if (!(await this.refreshWorkflowsAndSkills(workspaceId))) return;
     if (this.activeView !== view || this.activeSessionId !== sessionId) return;
-    const requested = target && this.workflows.find((w) =>
-      w.id === target.id && (w.scope ?? 'global') === target.scope &&
-      (target.scope !== 'workspace' || w.workspace_id === workspaceId)
-    );
-    if (target && !requested) {
+    if (target && !findWorkflow(this.workflows, target.id, target.scope, workspaceId)) {
       this.pushToast(`Workflow "${target.id}" is unavailable in this project. Refresh and select it again.`, 'warning');
       return;
     }
@@ -2201,9 +2214,13 @@ class CockpitStore {
       this.pushToast('Enter a task goal to start the workflow.', 'warning');
       return false;
     }
-    const workflow = this.workflows.find((wf) => wf.id === workflowId);
-    const needsProvider = workflow?.steps?.some((s) => s.kind === 'skill') ?? true;
-    if (workflow?.trigger_input_step && target.payload == null) {
+    const workflow = findWorkflow(this.workflows, workflowId, target.scope, target.workspaceId);
+    if (!workflow) {
+      this.pushToast('This workflow is no longer available in this project. Refresh and select it again.', 'warning');
+      return false;
+    }
+    const needsProvider = workflow.steps?.some((s) => s.kind === 'skill') ?? true;
+    if (workflow.trigger_input_step && target.payload == null) {
       this.pushToast(`Step ${workflow.trigger_input_step} requires trigger.json.`, 'warning');
       return false;
     }
@@ -2226,6 +2243,7 @@ class CockpitStore {
       }
     }
 
+    const launchTarget = this.launchTarget;
     try {
       const run = await transport.startWorkflowRun({
         sessionId: session.id,
@@ -2243,7 +2261,12 @@ class CockpitStore {
       });
       // A short script can finish over SSE before the start request returns.
       if (!this.workflowRuns.some((r) => r.id === run.id)) this.upsertWorkflowRun(run);
-      this.workflowPickerOpen = false;
+      if (this.composerDrafts.get(session.id)?.text.trim() === cleanGoal) {
+        this.updateComposerDraft(session.id, { text: '' });
+      }
+      if (this.activeSessionId === session.id && this.launchTarget === launchTarget) {
+        this.workflowPickerOpen = false;
+      }
       return true;
     } catch (error: unknown) {
       this.pushToast(String(error), 'error');

@@ -1,36 +1,30 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { cockpit } from '$lib/stores/cockpit.svelte';
+  import { filterWorkflows, findWorkflow } from '$lib/utils/workflows';
   import FigurePlate from './FigurePlate.svelte';
   import Icon from './Icon.svelte';
+  import WorkflowPreview from './workflows/WorkflowPreview.svelte';
+  import WorkflowSearch from './workflows/WorkflowSearch.svelte';
 
-  let {
-    initialGoal = '',
-    onStarted
-  }: {
-    initialGoal?: string;
-    onStarted?: () => void;
-  } = $props();
+  let { initialGoal = '' }: { initialGoal?: string } = $props();
 
   let activeTab = $state<'workflows' | 'skills'>('workflows');
   const workspaceId = cockpit.launchTarget?.workspaceId ?? cockpit.activeWorkspace?.id;
   let selectedId = $state(cockpit.launchTarget?.id ?? cockpit.workflows[0]?.id);
   let selectedScope = $state(cockpit.launchTarget?.scope ?? cockpit.workflows[0]?.scope ?? 'global');
   let lockProvider = $state(false);
-  let goalText = $state('');
+  let goalText = $state(untrack(() => initialGoal));
   let payloadText = $state('');
+  let workflowQuery = $state('');
   let skillSearch = $state('');
   let starting = $state(false);
 
-  $effect(() => {
-    if (initialGoal.trim() && !goalText.trim()) {
-      goalText = initialGoal;
-    }
-  });
-
+  let filteredWorkflows = $derived(filterWorkflows(cockpit.workflows, workflowQuery));
+  // Filtering never selects a different workflow or starts one hidden by the search.
   let selectedWorkflow = $derived(
     workspaceId && cockpit.activeWorkspace?.id === workspaceId
-      ? cockpit.workflows.find((w) => w.id === selectedId && (w.scope ?? 'global') === selectedScope &&
-          (selectedScope !== 'workspace' || w.workspace_id === workspaceId))
+      ? findWorkflow(filteredWorkflows, selectedId, selectedScope, workspaceId)
       : null
   );
 
@@ -60,12 +54,9 @@
     if (starting || !workspaceId || !selectedWorkflow || !goalText.trim() || payload === null) return;
     starting = true;
     try {
-      const ok = await cockpit.startWorkflow(selectedWorkflow.id, goalText, {
+      await cockpit.startWorkflow(selectedWorkflow.id, goalText, {
         scope: selectedScope, workspaceId, lockProvider: needsProvider && lockProvider, payload
       });
-      if (ok) {
-        onStarted?.();
-      }
     } finally {
       starting = false;
     }
@@ -73,13 +64,13 @@
 </script>
 
 <div
-  class="absolute bottom-full left-0 z-30 mb-2 max-h-[75vh] w-[430px] max-w-[92vw] overflow-y-auto rounded-[var(--radius-dialog)] border border-[var(--border-strong)] bg-[var(--bg-elevated)]"
+  class="absolute bottom-full right-0 z-30 mb-2 max-h-[min(80vh,calc(100vh-135px))] w-[430px] max-w-full scroll-py-14 overflow-y-auto rounded-[var(--radius-dialog)] border border-[var(--border-strong)] bg-[var(--bg-elevated)]"
   style="box-shadow: var(--shadow-popover);"
   role="dialog"
   aria-label="Workflows and Skills"
 >
   <!-- Top metadata bar with tabs -->
-  <div class="flex items-stretch justify-between border-b border-[var(--border-strong)] bg-[var(--bg-surface)]">
+  <div class="sticky top-0 z-10 flex items-stretch justify-between border-b border-[var(--border-strong)] bg-[var(--bg-surface)]">
     <div class="flex items-stretch divide-x divide-[var(--line)]" role="tablist">
       <button
         type="button"
@@ -150,16 +141,10 @@
           </button>
         </div>
       {:else}
-        <form onsubmit={handleStart} class="space-y-3">
-          <p class="text-xs text-[var(--text-secondary)]" role="status">
-            {#if selectedWorkflow}
-              <strong>{cockpit.activeWorkspace?.name}</strong> · {selectedWorkflow.title} ({selectedScope})
-            {:else}
-              Workflow unavailable for this project
-            {/if}
-          </p>
-          <div class="max-h-[190px] divide-y divide-[var(--line-muted)] overflow-y-auto rounded-[var(--radius-panel)] border border-[var(--border-strong)]">
-            {#each cockpit.workflows as wf (wf.id)}
+        <WorkflowSearch bind:query={workflowQuery} />
+        <form onsubmit={handleStart} class="mt-2 space-y-3">
+          <div class="max-h-[164px] divide-y divide-[var(--line-muted)] overflow-y-auto rounded-[var(--radius-panel)] border border-[var(--border-strong)]">
+            {#each filteredWorkflows as wf (wf.id)}
               {@const active = wf === selectedWorkflow}
               <div
                 class="group flex items-stretch border-l-2 transition-colors duration-100 ease-out {active
@@ -168,17 +153,18 @@
               >
                 <button
                   type="button"
+                  aria-pressed={active}
                   class="min-w-0 flex-1 px-3 py-2 text-left"
                   onclick={() => {
-                    if (selectedId !== wf.id) payloadText = '';
+                    if (selectedId !== wf.id || selectedScope !== (wf.scope ?? 'global')) payloadText = '';
                     selectedId = wf.id;
                     selectedScope = wf.scope ?? 'global';
                   }}
                 >
                   <div class="flex items-center justify-between gap-2">
                     <span class="nasa-title truncate text-[13px] text-[var(--text-primary)]">{wf.title}</span>
-                    <span class="mc-mono shrink-0 text-[10px] uppercase text-[var(--text-muted)]">
-                      {wf.step_count}S · {wf.gate_count}G
+                    <span class="mc-mono shrink-0 text-[10.5px] text-[var(--text-muted)]">
+                      {wf.step_count} {wf.step_count === 1 ? 'step' : 'steps'} · {wf.gate_count} {wf.gate_count === 1 ? 'gate' : 'gates'}
                     </span>
                   </div>
                   {#if wf.description}
@@ -202,7 +188,25 @@
                   <Icon name="edit" size={12} />
                 </button>
               </div>
+            {:else}
+              <p class="p-3 text-xs text-[var(--text-secondary)]">No matching workflows.</p>
             {/each}
+          </div>
+
+          <div class="space-y-1.5">
+            <p class="text-[12px] text-[var(--text-secondary)] [overflow-wrap:anywhere]" role="status">
+              <strong>{cockpit.activeWorkspace?.name}</strong> ·
+              {#if selectedWorkflow}
+                {selectedWorkflow.title} ({selectedScope})
+              {:else if workflowQuery.trim()}
+                Choose a workflow or clear the search.
+              {:else}
+                Workflow unavailable for this project
+              {/if}
+            </p>
+            {#if selectedWorkflow?.steps?.length}
+              <WorkflowPreview steps={selectedWorkflow.steps} />
+            {/if}
           </div>
 
           <div>
@@ -243,13 +247,13 @@
             </div>
           {/if}
 
-          {#if needsProvider}
+          {#if selectedWorkflow && needsProvider}
             <label class="flex items-center gap-2 text-[12px] text-[var(--text-secondary)]">
               <input type="checkbox" bind:checked={lockProvider} />
               Use {cockpit.activeProvider?.name ?? 'the current provider'} for all skills
             </label>
           {/if}
-          <div class="flex items-center justify-between gap-2 border-t border-[var(--line)] pt-2.5">
+          <div class="sticky bottom-0 -mx-3.5 -mb-3.5 flex items-center justify-between gap-2 border-t border-[var(--line)] bg-[var(--bg-elevated)] px-3.5 py-2.5">
             <button
               type="button"
               class="mc-mono flex shrink-0 items-center gap-1 rounded-[var(--radius-ctrl)] border border-[var(--line)] px-2 py-1 text-[10px] uppercase text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"

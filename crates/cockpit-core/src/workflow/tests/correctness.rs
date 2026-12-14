@@ -355,6 +355,51 @@ command = "echo data"
     let _ = std::fs::remove_dir_all(ws.parent().unwrap());
 }
 
+#[test]
+fn launcher_lists_expanded_steps_and_requested_access_without_prompt_text() {
+    let def = WorkflowDefinition::parse_toml(
+        r#"
+id = "demo"
+title = "Demo"
+[[steps]]
+kind = "skill"
+id = "plan"
+title = "Plan"
+prompt = "Private prompt"
+sandbox = "read_only"
+network = true
+[[steps]]
+kind = "skill"
+id = "edit"
+title = "Edit"
+skill = "implement"
+instructions = "Private instructions"
+sandbox = "workspace_write"
+network = true
+verify = "auto"
+[[steps]]
+kind = "check"
+id = "lint"
+title = "Lint"
+command = "npm run lint"
+skipped = true
+fix_step = "edit"
+"#,
+    )
+    .unwrap();
+    let summary = serde_json::to_value(def.to_workspace_summary("demo.toml", "project")).unwrap();
+    let steps = &summary["steps"];
+    assert_eq!(steps[0]["sandbox"], "read_only");
+    assert!(steps[0].get("network").is_none());
+    assert_eq!(steps[1]["skill"], "implement");
+    assert_eq!(steps[1]["sandbox"], "workspace_write");
+    assert_eq!(steps[1]["network"], true);
+    assert_eq!(steps[2]["id"], "edit_verify");
+    assert_eq!(steps[2]["default_command"], "auto");
+    assert_eq!(steps[3]["skipped"], true);
+    assert!(!summary.to_string().contains("Private"));
+}
+
 #[tokio::test]
 async fn missing_trigger_input_blocks_launch_before_any_step_executes() {
     let (backend, seen) = recording_backend(&[]);

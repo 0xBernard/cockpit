@@ -11,14 +11,15 @@
   import WorkflowLauncher from './WorkflowLauncher.svelte';
 
   let {
-    draft = $bindable('')
+    draft = $bindable(''),
+    attachments = $bindable<AttachmentItem[]>([])
   }: {
     draft?: string;
+    attachments?: AttachmentItem[];
   } = $props();
 
   let textareaEl = $state<HTMLTextAreaElement | null>(null);
   let fileInputEl = $state<HTMLInputElement | null>(null);
-  let attachments = $state<AttachmentItem[]>([]);
   let isDragging = $state(false);
   let mentionIndex = $state(0);
 
@@ -145,9 +146,8 @@
     draft = '';
     attachments = [];
     void cockpit.sendUserMessage(text, attached).then(sent => {
-      if (!sent && !draft && !attachments.length && cockpit.activeSession.id === id) {
-        draft = text;
-        attachments = attached;
+      if (!sent && !cockpit.composerDrafts.has(id) && cockpit.sessions.some((s) => s.id === id)) {
+        cockpit.updateComposerDraft(id, { text, attachments: attached });
       }
     });
   }
@@ -305,7 +305,7 @@
 
       <!-- Well action strip -->
       <div
-        class="flex items-center justify-between gap-2 border-t border-[var(--line)] bg-[var(--bg-surface)] px-2.5 py-1.5"
+        class="relative flex items-center justify-between gap-2 border-t border-[var(--line)] bg-[var(--bg-surface)] px-2.5 py-1.5"
       >
         <div class="flex items-center gap-1.5">
           <!-- Model selector trigger -->
@@ -385,10 +385,12 @@
               @
             </button>
 
-            <div class="relative">
+            <div>
               <button
                 type="button"
                 disabled={Boolean(blockingWorkflow)}
+                aria-expanded={cockpit.workflowPickerOpen}
+                aria-haspopup="dialog"
                 class="flex items-center gap-1 whitespace-nowrap rounded-[var(--radius-ctrl)] border px-2.5 py-1 text-[12px] font-medium transition-colors duration-100 ease-out {cockpit.workflowPickerOpen
                   ? 'border-[var(--accent-paper-border)] bg-[var(--accent-paper-soft)] text-[var(--accent-paper)]'
                   : 'border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'} disabled:opacity-45"
@@ -404,12 +406,9 @@
               </button>
 
               {#if cockpit.workflowPickerOpen}
-                <WorkflowLauncher
-                  initialGoal={draft}
-                  onStarted={() => {
-                    draft = '';
-                  }}
-                />
+                {#key cockpit.launchTarget}
+                  <WorkflowLauncher initialGoal={draft} />
+                {/key}
               {/if}
             </div>
           {/if}

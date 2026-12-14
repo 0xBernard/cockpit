@@ -11,7 +11,7 @@ test('CLI setup installs missing local tools once and refreshes health', async t
     plugins: [svelte()],
     resolve: { alias: { $lib: fileURLToPath(new URL('../src/lib', import.meta.url)) } },
     server: { middlewareMode: true, hmr: false, watch: null, ws: false },
-    optimizeDeps: { noDiscovery: true }
+    optimizeDeps: { noDiscovery: true, exclude: ['svelte'] }
   });
   t.after(() => server.close());
   const { cockpit } = await server.ssrLoadModule('/src/lib/stores/cockpit.svelte.ts');

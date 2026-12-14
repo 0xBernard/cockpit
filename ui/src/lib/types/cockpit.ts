@@ -382,6 +382,10 @@ export interface WorkflowStepSummary {
   title: string;
   kind: WorkflowStepKind | string;
   default_command?: string | null;
+  skill?: string | null;
+  sandbox?: SandboxPolicy;
+  network?: boolean;
+  skipped?: boolean;
 }
 
 export interface WorkflowSummary {

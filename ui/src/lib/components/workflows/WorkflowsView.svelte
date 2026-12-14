@@ -5,6 +5,7 @@
   import WormWordmark from '$lib/components/WormWordmark.svelte';
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import { transport } from '$lib/transport/client';
+  import { filterWorkflows } from '$lib/utils/workflows';
   import type {
     TriggerDetail,
     WorkflowDefinition,
@@ -15,6 +16,7 @@
   import FlightPlanCanvas from './FlightPlanCanvas.svelte';
   import StepInspector from './StepInspector.svelte';
   import TriggerEditorPanel from './TriggerEditorPanel.svelte';
+  import WorkflowSearch from './WorkflowSearch.svelte';
   import {
     createDefaultStep,
     createDefaultTriggerDef,
@@ -92,8 +94,10 @@
   let errorIssues = $derived(issues.filter((i) => i.severity === 'error'));
   let warningIssues = $derived(issues.filter((i) => i.severity !== 'error'));
 
-  let globalWorkflows = $derived(cockpit.workflows.filter((w) => w.scope !== 'workspace'));
-  let workspaceWorkflows = $derived(cockpit.workflows.filter((w) => w.scope === 'workspace'));
+  let workflowQuery = $state('');
+  let filteredWorkflows = $derived(filterWorkflows(cockpit.workflows, workflowQuery));
+  let globalWorkflows = $derived(filteredWorkflows.filter((w) => w.scope !== 'workspace'));
+  let workspaceWorkflows = $derived(filteredWorkflows.filter((w) => w.scope === 'workspace'));
 
   let activeWorkspaceName = $derived(
     activeWorkspaceId
@@ -171,6 +175,7 @@
     try {
       if (!(await cockpit.refreshWorkflowsAndSkills(next || null))) return;
       filterWorkspaceId = next;
+      workflowQuery = '';
       if (closingLocalPlan) {
         cancelValidation();
         savedWorkflowId = null;
@@ -985,6 +990,10 @@
             </select>
           {/if}
 
+          {#if cockpit.workflows.length && !creatingWorkflow}
+            <WorkflowSearch bind:query={workflowQuery} />
+          {/if}
+
           {#if creatingWorkflow}
             <div class="space-y-2 rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2.5">
               <div class="flex items-center justify-between">
@@ -1076,7 +1085,9 @@
             </span>
           </div>
           {#if globalWorkflows.length === 0}
-            <div class="px-3 py-3 text-[11.5px] text-[var(--text-muted)]">No global workflows yet.</div>
+            <div class="px-3 py-3 text-[11.5px] text-[var(--text-muted)]">
+              {workflowQuery.trim() ? 'No matching global workflows.' : 'No global workflows yet.'}
+            </div>
           {:else}
             <div class="divide-y divide-[var(--line-muted)]">
               {#each globalWorkflows as wf (wfKey(wf))}
