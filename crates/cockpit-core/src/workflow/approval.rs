@@ -14,6 +14,7 @@ use std::path::Path;
 
 pub(super) const PLAN_GATE: &str = "approve_plan";
 pub(super) const DECISION: &str = "approve_plan/decision.json";
+const PLAN_DRAFT_ID: &str = "plan";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PlanApproval {
@@ -94,12 +95,30 @@ impl WorkflowDefinition {
     }
 }
 
+pub(super) fn plan_draft_instruction() -> String {
+    format!(r#"Include the full editable plan in the text of a draft with id "{PLAN_DRAFT_ID}"."#)
+}
+
+// The editor can only return IDs present in the proposed drafts. Catch a missing
+// plan while the planner can still retry its output.
+pub(super) fn validate_plan_draft(raw: &str) -> Result<(), String> {
+    let output: serde_json::Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    if output["drafts"]
+        .as_array()
+        .is_some_and(|drafts| drafts.iter().any(|draft| draft["id"] == PLAN_DRAFT_ID))
+    {
+        Ok(())
+    } else {
+        Err(plan_draft_instruction())
+    }
+}
+
 pub(super) fn validate_approval(answer: &GateAnswer) -> Result<String, String> {
     let drafts = answer.drafts.as_deref().unwrap_or_default();
     if !answer.action.trim().eq_ignore_ascii_case("approve")
         || answer.choice.is_some()
         || answer.items.is_some()
-        || !drafts.iter().any(|d| d.id == "plan")
+        || !drafts.iter().any(|d| d.id == PLAN_DRAFT_ID)
         || drafts.iter().any(|d| d.text.trim().is_empty())
     {
         return Err("Include the full, nonempty edited plan in the approval.".into());

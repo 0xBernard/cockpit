@@ -342,6 +342,11 @@ Each chat keeps its own unsent text and attachments in memory until you close
 Cockpit or delete the chat. The workflow receives the goal text without chat
 attachments.
 
+For workflows that advertise `plan_approval`, the launcher sends the listed
+definition hash with Start. If the workflow changed on disk, refresh and
+review it again. These workflows keep their configured read-only Codex planner.
+Edit the proposed plan at the approval gate before allowing work to continue.
+
 ### Configuring workflow steps
 
 With an attached skill, `prompt` is the fallback if Cockpit cannot load the skill.

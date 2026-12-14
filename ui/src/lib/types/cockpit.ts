@@ -397,6 +397,11 @@ export interface WorkflowSummary {
   workspace_id?: string | null;
   step_count: number;
   gate_count: number;
+  plan_approval?: {
+    definition_sha256: string;
+    before_first_write: boolean;
+    enforces_definition_pin: boolean;
+  } | null;
   has_auto_check: boolean;
   trigger_input_step?: string | null;
   steps: WorkflowStepSummary[];

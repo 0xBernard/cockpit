@@ -2456,7 +2456,15 @@ impl PipelineRunner {
 
                                 // 1. Validate stdout output schema and write `$COCKPIT_OUT/<file>` if declared.
                                 if let Some(spec) = output {
-                                    match extract_and_validate_output(&assistant_text, spec) {
+                                    let validated =
+                                        extract_and_validate_output(&assistant_text, spec)
+                                            .and_then(|canonical| {
+                                                if step_idx == 0 && def.has_plan_gate() {
+                                                    approval::validate_plan_draft(&canonical)?;
+                                                }
+                                                Ok(canonical)
+                                            });
+                                    match validated {
                                         Ok(canonical) => {
                                             let target = match validate_safe_rel_path(&spec.file) {
                                                 Ok(rel) => attempt_dir.join(rel),

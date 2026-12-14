@@ -2219,6 +2219,10 @@ class CockpitStore {
       this.pushToast('This workflow is no longer available in this project. Refresh and select it again.', 'warning');
       return false;
     }
+    if (workflow.plan_approval && target.lockProvider) {
+      this.pushToast('This workflow requires its configured read-only planner.', 'warning');
+      return false;
+    }
     const needsProvider = workflow.steps?.some((s) => s.kind === 'skill') ?? true;
     if (workflow.trigger_input_step && target.payload == null) {
       this.pushToast(`Step ${workflow.trigger_input_step} requires trigger.json.`, 'warning');
@@ -2249,6 +2253,7 @@ class CockpitStore {
         sessionId: session.id,
         workspaceId: session.workspace_id,
         expectedScope: target.scope,
+        expectedDefinitionSha256: workflow.plan_approval?.definition_sha256,
         lockProvider: target.lockProvider,
         workflowId,
         providerId: provider?.id ?? '',

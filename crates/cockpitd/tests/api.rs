@@ -1648,12 +1648,14 @@ side_effecting = true
 struct RecordingStubBackend {
     id: String,
     seen: Arc<Mutex<Vec<TurnRequest>>>,
+    next_draft: Mutex<Option<&'static str>>,
 }
 
 impl RecordingStubBackend {
     fn new(id: &str) -> Self {
         Self {
             id: id.into(),
+            next_draft: Mutex::new(None),
             seen: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -1703,7 +1705,11 @@ impl Backend for RecordingStubBackend {
             .as_deref()
             .is_some_and(|delta| delta.contains("schema=\"edit_drafts\""))
         {
-            r#"{"drafts":[{"id":"plan","text":"Original instruction"}]}"#
+            self.next_draft
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or(r#"{"drafts":[{"id":"plan","text":"Original instruction"}]}"#)
         } else {
             "recorded"
         };
@@ -1711,11 +1717,7 @@ impl Backend for RecordingStubBackend {
         Box::pin(async move {
             let (handle, tx, _cancel) = TurnHandle::channel(8);
             tokio::spawn(async move {
-                let _ = tx
-                    .send(TurnEvent::TextDelta {
-                        text: text.into(),
-                    })
-                    .await;
+                let _ = tx.send(TurnEvent::TextDelta { text: text.into() }).await;
                 let _ = tx
                     .send(TurnEvent::TurnComplete {
                         stop_reason: Some("end_turn".into()),

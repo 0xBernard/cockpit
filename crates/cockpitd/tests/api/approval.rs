@@ -27,7 +27,7 @@ kind = "skill"
 title = "Implement"
 prompt = "Implement the edited plan"
 sandbox = "workspace_write"
-inputs = ["approve_plan/decision.json"]
+inputs = ["approve_plan/decision.json", "run.json"]
 [[steps]]
 id = "review"
 kind = "skill"
@@ -218,6 +218,26 @@ async fn only_mandatory_sandboxed_planning_has_a_pin_and_bad_starts_leave_nothin
 }
 
 #[tokio::test]
+async fn planner_retries_before_offering_a_draft_that_cannot_be_approved() {
+    let f = Fixture::new().await;
+    *f.backend.next_draft.lock().unwrap() =
+        Some(r#"{"drafts":[{"id":"proposal","text":"Unusable draft"}]}"#);
+    let run = f.post("runs", &f.start, StatusCode::CREATED).await;
+    let pending = f.wait(&run, "awaiting_decision").await;
+    assert_eq!(pending["open_gate"]["drafts"][0]["id"], "plan");
+    {
+        let seen = f.backend.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0]
+            .context_delta
+            .as_deref()
+            .unwrap()
+            .contains(r#"id "plan""#));
+    }
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn retries_and_approval_use_the_same_run_and_only_the_edited_plan() {
     let f = Fixture::new().await;
     let run = f.post("runs", &f.start, StatusCode::CREATED).await;
@@ -261,6 +281,9 @@ async fn retries_and_approval_use_the_same_run_and_only_the_edited_plan() {
             seen[0].sandbox_policy,
             Some(cockpit_core::SandboxPolicy::ReadOnly)
         );
+        let writer = seen[1].context_delta.as_deref().unwrap();
+        assert!(writer.contains(r#""user_goal""#));
+        assert!(!writer.contains("approved_plan_md"));
         for req in &seen[1..] {
             let delta = req.context_delta.as_deref().unwrap();
             assert!(delta.contains("Opposite instruction"));

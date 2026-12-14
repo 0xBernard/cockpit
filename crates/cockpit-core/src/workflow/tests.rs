@@ -4633,10 +4633,11 @@ enabled = true
 
     // Persisted definition_json must already hold the locked provider & tiered models for crash/gate resume.
     let persisted_def: WorkflowDefinition = serde_json::from_str(&done.definition_json).unwrap();
-    for (step, expected_model) in persisted_def
-        .steps
-        .iter()
-        .zip(["gpt-6.3-astra", "gpt-6.3-astra", "gpt-6.2-sol"])
+    for (step, expected_model) in
+        persisted_def
+            .steps
+            .iter()
+            .zip(["gpt-6.3-astra", "gpt-6.3-astra", "gpt-6.2-sol"])
     {
         match step {
             WorkflowStepDef::Skill {

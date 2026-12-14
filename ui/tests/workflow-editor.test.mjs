@@ -14,6 +14,7 @@ const target = { id: 'report', scope: 'workspace', workspaceId: 'atlas' };
 const local = { id: 'report', scope: 'workspace', workspace_id: 'atlas' };
 const other = { id: 'unrelated', scope: 'global' };
 const chat = { id: 'chat', mode: 'chat', workspace_id: null, status: 'idle', messages: [], bindings: [] };
+const startWorkflowRun = transport.startWorkflowRun;
 
 beforeEach(() => {
   cockpit.isDesktop = true;
@@ -33,6 +34,7 @@ beforeEach(() => {
   transport.listWorkflows = async (id) => id === 'atlas' ? [other, local] : [other];
   transport.listSkills = async () => [];
   transport.listTriggers = async () => [];
+  transport.startWorkflowRun = startWorkflowRun;
   transport.createSession = async (attrs) => ({ ...chat, ...attrs, id: 'created' });
 });
 
@@ -87,6 +89,32 @@ test('Run from chat uses the selected local workflow and project through Start',
   assert.equal(request.workspaceId, 'atlas');
   assert.equal(request.sessionId, 'created');
   assert.equal(request.lockProvider, true);
+});
+
+test('the launcher sends the advertised plan hash without overriding the planner', async (t) => {
+  const plan_approval = {
+    definition_sha256: 'ab'.repeat(32), before_first_write: true, enforces_definition_pin: true
+  };
+  const workflow = { ...local, steps: [{ kind: 'skill' }] };
+  transport.listWorkflows = async () => [{ ...workflow, plan_approval }];
+  await cockpit.openWorkflowLauncher(target);
+  t.mock.method(transport, 'getConnection', async () => ({ base_url: 'http://localhost', token: 'fixture' }));
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    requests.push(JSON.parse(options.body));
+    return Response.json({ id: String(requests.length), session_id: 'created', status: 'completed' });
+  });
+  const start = (lockProvider) => cockpit.startWorkflow(target.id, 'Test', { ...target, lockProvider });
+  assert.equal(await start(true), false);
+  assert.equal(requests.length, 0);
+  assert.equal(await start(false), true);
+  assert.equal(requests[0].expected_definition_sha256, plan_approval.definition_sha256);
+  assert.equal(requests[0].expected_scope, 'workspace');
+  assert.equal(requests[0].lock_provider, false);
+  cockpit.workflows = [workflow];
+  assert.equal(await start(true), true);
+  assert.equal('expected_definition_sha256' in requests[1], false);
+  assert.equal(requests[1].lock_provider, true);
 });
 
 test('a missing, shadowed or wrong-project workflow never falls back to the first result', async () => {
