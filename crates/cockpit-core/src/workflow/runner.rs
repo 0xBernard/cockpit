@@ -1,4 +1,5 @@
 use super::{
+    approval,
     artifacts::{
         evaluate_count_step, extract_and_validate_output, promote_attempt_to_latest, run_dir_for,
         step_attempt_dir, step_latest_dir, validate_artifact_file, validate_safe_rel_path,
@@ -149,10 +150,31 @@ impl PipelineRunner {
         )
     }
 
+    fn plan_approval(&self, def: &WorkflowDefinition) -> Option<super::PlanApproval> {
+        let proof = def.plan_approval()?;
+        let (backend, transport, _) = self.resolve_provider("codex").ok()?;
+        (transport == "codex_cli" && backend.capabilities().supports_readonly_sandbox)
+            .then_some(proof)
+    }
+
+    fn summary(
+        &self,
+        def: &WorkflowDefinition,
+        source: String,
+        workspace_id: Option<&str>,
+    ) -> WorkflowSummary {
+        let mut summary = match workspace_id {
+            Some(id) => def.to_workspace_summary(source, id),
+            None => def.to_summary(source),
+        };
+        summary.plan_approval = self.plan_approval(def);
+        summary
+    }
+
     pub fn list_available(&self) -> Vec<WorkflowSummary> {
         load_workflows(self.workflows_dir.as_deref())
             .into_iter()
-            .map(|(def, source)| def.to_summary(source))
+            .map(|(def, source)| self.summary(&def, source, None))
             .collect()
     }
 
@@ -166,10 +188,13 @@ impl PipelineRunner {
     ) -> Vec<WorkflowSummary> {
         let mut map: BTreeMap<String, WorkflowSummary> = BTreeMap::new();
         for (def, source) in load_workflows(self.workflows_dir.as_deref()) {
-            map.insert(def.id.clone(), def.to_summary(source));
+            map.insert(def.id.clone(), self.summary(&def, source, None));
         }
         for (def, source) in load_workspace_workflows(workspace_root) {
-            map.insert(def.id.clone(), def.to_workspace_summary(source, workspace_id));
+            map.insert(
+                def.id.clone(),
+                self.summary(&def, source, Some(workspace_id)),
+            );
         }
         map.into_values().collect()
     }
@@ -292,12 +317,15 @@ impl PipelineRunner {
             .as_deref()
             .is_some_and(|expected| expected != scope)
         {
-            return Err(WorkflowError::InvalidState(
-                "The workflow scope changed. Refresh the list and select the workflow again."
-                    .into(),
-            ));
+            let msg = "The workflow scope changed. Refresh the list and select the workflow again."
+                .into();
+            return Err(if req.expected_definition_sha256.is_some() {
+                WorkflowError::InvalidDefinition(msg)
+            } else {
+                WorkflowError::InvalidState(msg)
+            });
         }
-        self.start_with_definition(def.clone(), &mut def, req)
+        self.start_with_definition(&mut def, req)
     }
 
     pub fn start_custom_definition(
@@ -305,9 +333,7 @@ impl PipelineRunner {
         mut def: WorkflowDefinition,
         req: StartWorkflowRequest,
     ) -> Result<WorkflowRunRecord, WorkflowError> {
-        let base = def.clone();
-        self.start_with_definition(base, &mut def, req)
-            .map(|r| r.run)
+        self.start_with_definition(&mut def, req).map(|r| r.run)
     }
 
     pub fn start_custom_definition_idempotent(
@@ -315,16 +341,37 @@ impl PipelineRunner {
         mut def: WorkflowDefinition,
         req: StartWorkflowRequest,
     ) -> Result<StartRunResult, WorkflowError> {
-        let base = def.clone();
-        self.start_with_definition(base, &mut def, req)
+        self.start_with_definition(&mut def, req)
     }
 
     fn start_with_definition(
         &self,
-        _original: WorkflowDefinition,
         def: &mut WorkflowDefinition,
         req: StartWorkflowRequest,
     ) -> Result<StartRunResult, WorkflowError> {
+        // Check the exact parsed definition we will execute before any session,
+        // worktree, run or provider turn can be created. Never reload it by ID.
+        let proof = self.plan_approval(def);
+        if let Some(pin) = &req.expected_definition_sha256 {
+            if proof.as_ref().is_none_or(|p| p.definition_sha256 != *pin) {
+                return Err(WorkflowError::InvalidDefinition(
+                    "Workflow approval changed or unavailable. Refresh before starting.".into(),
+                ));
+            }
+            if !req.skip_checks.is_empty()
+                || !req.check_commands.is_empty()
+                || req.worktree.is_some()
+            {
+                return Err(WorkflowError::InvalidDefinition(
+                    "A pinned workflow cannot override its checks or worktree.".into(),
+                ));
+            }
+        }
+        if def.has_plan_gate() && (req.lock_provider || proof.is_none()) {
+            return Err(WorkflowError::InvalidDefinition(
+                "The plan gate requires the configured read-only planner.".into(),
+            ));
+        }
         let goal = req.user_goal.trim().to_string();
         if goal.is_empty() {
             return Err(WorkflowError::InvalidState(
@@ -456,6 +503,7 @@ impl PipelineRunner {
                             && existing.user_goal == goal
                             && existing.approved_plan_md == clean_plan
                             && existing.trigger_payload_json == clean_trigger_payload
+                            && approval::matches_pin(&existing, &req)
                         {
                             return Ok(StartRunResult {
                                 run: existing,
@@ -495,6 +543,7 @@ impl PipelineRunner {
                     && existing.user_goal == goal
                     && existing.approved_plan_md == clean_plan
                     && existing.trigger_payload_json == clean_trigger_payload
+                    && approval::matches_pin(&existing, &req)
                 {
                     return Ok(StartRunResult {
                         run: existing,
@@ -720,6 +769,7 @@ impl PipelineRunner {
             "user_goal": goal,
             "approved_plan_md": clean_plan,
             "trigger_dedupe_key": clean_dedupe,
+            "expected_definition_sha256": req.expected_definition_sha256,
         });
         if let Ok(meta_bytes) = serde_json::to_vec_pretty(&run_meta_json) {
             if let Err(e) = write_file_atomic(&run_dir.join("run.json"), &meta_bytes) {
@@ -922,6 +972,19 @@ impl PipelineRunner {
             &answer,
         )
         .map_err(WorkflowError::InvalidGateAnswer)?;
+
+        let editing_plan = def.has_plan_gate() && gate_step.step_idx <= 1;
+        if editing_plan && answer.action.trim().eq_ignore_ascii_case("approve") {
+            if gate_step.is_escalation
+                || gate_step.step_id != approval::PLAN_GATE
+                || gate_form != GateForm::EditText
+            {
+                return Err(WorkflowError::InvalidGateAnswer(
+                    "Revise or abort the failed planning step before approving.".into(),
+                ));
+            }
+            approval::validate_approval(&answer).map_err(WorkflowError::InvalidGateAnswer)?;
+        }
 
         let session_meta = self
             .db
@@ -1182,8 +1245,16 @@ impl PipelineRunner {
                         current_run: Box::new(latest),
                     });
                 }
-                let _ =
-                    write_decision_json(&run_dir, &gate_step.step_id, gate_form, &answer, false);
+                // The plan decision is materialized from the committed row by spawn_driver.
+                if !editing_plan {
+                    let _ = write_decision_json(
+                        &run_dir,
+                        &gate_step.step_id,
+                        gate_form,
+                        &answer,
+                        false,
+                    );
+                }
 
                 let mut updated = self
                     .db
@@ -1755,6 +1826,30 @@ impl PipelineRunner {
         default_effort: Option<String>,
         initial_feedback: StepFeedback,
     ) -> Result<(), WorkflowError> {
+        // Rebuild the approved artifact on every continuation, including after
+        // process death between committing the answer and writing the file.
+        if def.has_plan_gate() && initial_run.current_step_idx >= 2 {
+            let dir = run_dir_for(&self.data_dir, &initial_run.id);
+            let path = step_latest_dir(&dir, approval::PLAN_GATE).join("decision.json");
+            if let Err(e) = approval::approved_decision(&initial_run)
+                .and_then(|json| write_file_atomic(&path, json.as_bytes()))
+            {
+                self.db
+                    .set_workflow_run_state(
+                        &initial_run.id,
+                        "interrupted",
+                        initial_run.current_step_idx,
+                        None,
+                        None,
+                    )
+                    .map_err(|err| WorkflowError::Storage(err.to_string()))?;
+                if let Ok(Some(run)) = self.db.get_workflow_run(&initial_run.id) {
+                    self.sink
+                        .on_workflow_event(WorkflowEvent::RunUpdated { run });
+                }
+                return Err(WorkflowError::Storage(e));
+            }
+        }
         // A paused run can still carry the old editor's severity values in its snapshot.
         def.normalize_finding_filters();
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
@@ -2037,6 +2132,14 @@ impl PipelineRunner {
                             }
                         };
 
+                        // A resumed planner must still be sandboxed after provider changes.
+                        let backend_and_transport =
+                            backend_and_transport.filter(|(backend, transport, _)| {
+                                step_idx != 0
+                                    || !def.has_plan_gate()
+                                    || (transport == "codex_cli"
+                                        && backend.capabilities().supports_readonly_sandbox)
+                            });
                         let Some((backend, transport_kind, effort)) = backend_and_transport else {
                             let _ = db.set_workflow_run_state(
                                 &run_id,
