@@ -2116,7 +2116,7 @@ enabled = true
     let runner = PipelineRunner::new(
         db.clone(),
         turns,
-        cfg,
+        cfg.clone(),
         Arc::new(RwLock::new(reg)),
         root.clone(),
         Some(wf_dir),
@@ -2135,6 +2135,16 @@ enabled = true
     assert!(t0.error.is_none());
     assert!(db.list_workflow_runs().unwrap().is_empty());
 
+    let current_count = || {
+        runner
+            .list_trigger_summaries()
+            .into_iter()
+            .find(|t| t.trigger_id == "pr-watch")
+            .unwrap()
+            .window_counts["pr-watch"]
+    };
+    assert_eq!(current_count(), Some(0));
+
     // 2. {"fire": true, "dedupe_key": "pr:1"} launches 1 run and writes trigger.json.
     std::fs::write(
         &out_file,
@@ -2146,7 +2156,7 @@ enabled = true
     let run1_id = t1.fired_run_ids[0].clone();
     let at_gate = wait_for_run_status(&db, &sink, &run1_id, "awaiting_decision").await;
     let trigger_json_path = PathBuf::from(at_gate.run_dir.unwrap()).join("trigger.json");
-    assert!(std::fs::read_to_string(trigger_json_path)
+    assert!(std::fs::read_to_string(&trigger_json_path)
         .unwrap()
         .contains("\"pr\": 1"));
 
@@ -2170,11 +2180,52 @@ enabled = true
         .unwrap();
     assert!(st_before.watermark_json.as_deref().unwrap().contains("10"));
 
+    // A refused resume must leave the same gate available, even when the policy
+    // was added after the run started. No new step or revision may be consumed.
+    cfg.write().unwrap().trigger_resume_checks.insert(
+        "pr-watch".into(),
+        "echo private-test-output && exit 9".into(),
+    );
+    for decision in [
+        GateDecision::Approve { note: None },
+        GateDecision::Revise {
+            note: "Fix all".into(),
+        },
+    ] {
+        let err = runner.decide_gate(&run1_id, decision).unwrap_err();
+        assert!(matches!(err, WorkflowError::InvalidState(_)));
+        assert!(!err.to_string().contains("private-test-output"));
+        assert_eq!(
+            db.get_workflow_run(&run1_id).unwrap().unwrap().steps,
+            at_gate.steps
+        );
+    }
+    let allow = write_test_script(
+        &tmp_ws,
+        "check_lease",
+        r#"if not exist "%COCKPIT_TRIGGER_JSON%" exit /b 3"#,
+        r#"test -s "$COCKPIT_TRIGGER_JSON" && test -n "$COCKPIT_RUN_ID""#,
+    );
+    cfg.write()
+        .unwrap()
+        .trigger_resume_checks
+        .insert("pr-watch".into(), allow);
+    std::fs::write(&trigger_json_path, "{}").unwrap();
+    assert!(runner
+        .decide_gate(&run1_id, GateDecision::Approve { note: None })
+        .is_err());
+    std::fs::write(
+        &trigger_json_path,
+        at_gate.trigger_payload_json.as_deref().unwrap(),
+    )
+    .unwrap();
+
     // 4. Complete run1 -> tick with new watermark launches run2!
     runner
         .decide_gate(&run1_id, GateDecision::Approve { note: None })
         .unwrap();
     wait_for_run_status(&db, &sink, &run1_id, "completed").await;
+    cfg.write().unwrap().trigger_resume_checks.clear();
 
     let t3 = runner.tick_trigger("pr-watch").await.unwrap();
     assert_eq!(t3.fired_run_ids.len(), 1);
@@ -2194,6 +2245,7 @@ enabled = true
     let t4 = runner.tick_trigger("pr-watch").await.unwrap();
     assert!(t4.fired_run_ids.is_empty());
     assert!(t4.skipped_reasons.iter().any(|s| s.contains("cap_window")));
+    assert_eq!(current_count(), Some(2));
     let st_after_cap = db
         .list_trigger_states(Some("pr-watch"))
         .unwrap()

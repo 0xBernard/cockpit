@@ -271,27 +271,27 @@ fn spawn_trigger_scheduler(
                                 Ok(outcome) => {
                                     if let Some(ref err) = outcome.error {
                                         eprintln!(
-                                            "cockpitd trigger '{}' error: {err}",
-                                            trig.trigger_id
+                                            "{} cockpitd trigger '{}' error: {err}",
+                                            outcome.checked_at, trig.trigger_id
                                         );
                                     }
                                     if !outcome.fired_run_ids.is_empty() {
                                         eprintln!(
-                                            "cockpitd trigger '{}' fired runs: {:?}",
-                                            trig.trigger_id, outcome.fired_run_ids
+                                            "{} cockpitd trigger '{}' fired runs: {:?}",
+                                            outcome.checked_at, trig.trigger_id, outcome.fired_run_ids
                                         );
                                     }
                                     if !outcome.skipped_reasons.is_empty() {
                                         eprintln!(
-                                            "cockpitd trigger '{}' skipped: {:?}",
-                                            trig.trigger_id, outcome.skipped_reasons
+                                            "{} cockpitd trigger '{}' skipped: {:?}",
+                                            outcome.checked_at, trig.trigger_id, outcome.skipped_reasons
                                         );
                                     }
                                 }
                                 Err(err) => {
                                     eprintln!(
-                                        "cockpitd trigger '{}' tick failed: {err}",
-                                        trig.trigger_id
+                                        "{} cockpitd trigger '{}' tick failed: {err}",
+                                        now_iso_utc(), trig.trigger_id
                                     );
                                 }
                             }

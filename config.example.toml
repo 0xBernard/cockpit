@@ -89,3 +89,12 @@ base_url = "http://localhost:11434/v1"
 # Optional per-workspace environment overrides (keyed by workspace id, name, or root_path).
 # [workspaces.cockpit.env]
 # RUST_LOG = "info"
+
+# Optional commands keyed by workflow ID, loaded from trusted operator config.
+# Before accepting approve/revise or resuming an interrupted triggered run,
+# confirm the original claim with the owner. This also covers saved runs.
+# The command runs from the run directory with the workspace environment.
+# A missing or changed trigger.json, nonzero exit, or 30s timeout blocks
+# the resume. Abort remains available. Direct launches skip these checks.
+# [trigger_resume_checks]
+# build = '/opt/queue/bin/check-claim "$COCKPIT_TRIGGER_JSON"'

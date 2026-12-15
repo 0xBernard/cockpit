@@ -892,6 +892,72 @@ impl PipelineRunner {
         self.decide_gate_inner(run_id, Some(gate_id), Some(expected_revision), answer)
     }
 
+    /// Revalidate external ownership before consuming a decision or starting another turn.
+    /// Read the host policy even for runs whose workflow snapshot predates the check.
+    fn check_trigger_resume(
+        &self,
+        run: &WorkflowRunRecord,
+        workspace: &WorkspaceRecord,
+        root: &Path,
+        run_dir: &Path,
+    ) -> Result<(), WorkflowError> {
+        if run.trigger_dedupe_key.is_none() {
+            return Ok(());
+        }
+        let (command, mut env) = {
+            let cfg = self.config.read().unwrap();
+            let Some(command) = cfg.trigger_resume_checks.get(&run.workflow_id) else {
+                return Ok(());
+            };
+            (
+                command.clone(),
+                resolve_workspace_env(&cfg, workspace, &self.home_dir, &self.data_dir, root),
+            )
+        };
+        let trigger = run_dir.join("trigger.json");
+        let closed = || {
+            WorkflowError::InvalidState(
+                "Trigger ownership could not be confirmed. The run is still paused. Check the original claim before retrying or aborting.".into(),
+            )
+        };
+        if command.trim().is_empty()
+            || run.trigger_payload_json.is_none()
+            || std::fs::read_to_string(&trigger).ok() != run.trigger_payload_json
+        {
+            return Err(closed());
+        }
+        env.insert("COCKPIT_TRIGGER_JSON".into(), trigger.display().to_string());
+        env.insert("COCKPIT_RUN_ID".into(), run.id.clone());
+        env.insert("COCKPIT_WORKFLOW_ID".into(), run.workflow_id.clone());
+        env.insert("COCKPIT_RUN_DIR".into(), run_dir.display().to_string());
+        // The decision API is synchronous and can be called from a Tokio runtime.
+        // Never expose command output (which may contain credentials) to clients.
+        let cwd = run_dir.to_owned();
+        let ok = std::thread::Builder::new()
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return false;
+                };
+                rt.block_on(async {
+                    let (_tx, mut rx) = watch::channel(false);
+                    let check =
+                        run_shell_check(&cwd, &command, Duration::from_secs(30), &env, &mut rx)
+                            .await;
+                    !check.timed_out && !check.cancelled && check.exit_code == Some(0)
+                })
+            })
+            .map_err(|_| closed())?
+            .join()
+            .map_err(|_| closed())?;
+        if !ok {
+            return Err(closed());
+        }
+        Ok(())
+    }
+
     fn decide_gate_inner(
         &self,
         run_id: &str,
@@ -1047,6 +1113,9 @@ impl PipelineRunner {
             .unwrap_or_else(|| run_dir_for(&self.data_dir, &run.id));
 
         let action = answer.action.trim().to_ascii_lowercase();
+        if matches!(action.as_str(), "approve" | "revise") {
+            self.check_trigger_resume(&run, &workspace, &workspace_root, &run_dir)?;
+        }
         match action.as_str() {
             "abort" => {
                 let applied = self
@@ -1377,6 +1446,7 @@ impl PipelineRunner {
             .as_deref()
             .map(PathBuf::from)
             .unwrap_or_else(|| run_dir_for(&self.data_dir, &run.id));
+        self.check_trigger_resume(&run, &workspace, &workspace_root, &resume_run_dir)?;
         let _ = std::fs::remove_file(resume_run_dir.join("on_failure.ran"));
 
         self.db
