@@ -44,7 +44,7 @@ pub enum WikiEdit {
         revision: i64,
     },
 }
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Role {
     pub name: String,
@@ -67,6 +67,7 @@ impl Role {
 }
 #[derive(Serialize)]
 pub struct Artifact {
+    pub version: u32,
     pub card_id: String,
     pub title: String,
     pub agent: Option<String>,
@@ -76,6 +77,7 @@ pub struct Artifact {
 }
 #[derive(Serialize)]
 pub struct Board {
+    pub tasks: Vec<super::plan::Task>,
     pub artifacts: Vec<Artifact>,
     pub acp_roles: bool,
     pub roles: Vec<Role>,
@@ -291,7 +293,7 @@ impl CockpitDb {
             .map_err(db_error)?
             .collect::<rusqlite::Result<_>>()
             .map_err(db_error)?;
-        let mut artifacts = conn.prepare_cached("SELECT card_id,title,agent,provider,model,saved_at FROM board_artifacts WHERE driver_id=?1 ORDER BY saved_at DESC,card_id DESC").map_err(db_error)?;
+        let mut artifacts = conn.prepare_cached("SELECT card_id,title,agent,provider,model,saved_at,version FROM board_artifacts WHERE driver_id=?1 ORDER BY saved_at DESC,card_id DESC").map_err(db_error)?;
         let artifacts = artifacts
             .query_map([id], |r| {
                 Ok(Artifact {
@@ -301,12 +303,14 @@ impl CockpitDb {
                     provider: r.get(3)?,
                     model: r.get(4)?,
                     saved_at: r.get(5)?,
+                    version: r.get(6)?,
                 })
             })
             .map_err(db_error)?
             .collect::<rusqlite::Result<_>>()
             .map_err(db_error)?;
         Ok(Board {
+            tasks: super::plan::tasks(&conn, id)?,
             artifacts,
             acp_roles,
             roles,
@@ -319,7 +323,7 @@ impl CockpitDb {
             let conn = self.conn.lock().unwrap();
             match edit {
                 BoardEdit::AcpRoles { enabled } => conn.execute(if enabled {"INSERT OR IGNORE INTO board_acp VALUES (?1)"} else {"DELETE FROM board_acp WHERE driver_id=?1"},[id]),
-                BoardEdit::RemoveArtifact {id:card} => conn.execute("DELETE FROM board_artifacts WHERE driver_id=?1 AND card_id=?2",params![id,card]),
+                BoardEdit::RemoveArtifact {id:card} => Ok(super::plan::remove_artifact(&conn,id,&card)?),
                 BoardEdit::SaveArtifact {id:card,title} => {
                     // Copy content from the scoped source, never from an untrusted client.
                     let n=conn.execute("INSERT INTO board_artifacts(driver_id,card_id,title,body,agent,provider,model,saved_at)

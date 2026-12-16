@@ -14,6 +14,7 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (8, include_str!("../migrations/008_knowledge.sql")),
     (9, include_str!("../migrations/009_collaboration.sql")),
     (10, include_str!("../migrations/010_board_artifacts.sql")),
+    (11, include_str!("../migrations/011_board_plans.sql")),
 ];
 
 /// Applies each version atomically. Application storage location is owned by Tauri / cockpitd.
@@ -58,6 +59,20 @@ pub fn migrate(connection: &mut Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrade_archives_existing_artifacts_with_their_author() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE sessions(id TEXT PRIMARY KEY); INSERT INTO sessions VALUES ('driver');",
+        )
+        .unwrap();
+        db.execute_batch(MIGRATIONS[9].1).unwrap();
+        db.execute_batch("INSERT INTO board_artifacts VALUES ('driver','a','Notes','original','writer',NULL,NULL,'today'); PRAGMA user_version=10;").unwrap();
+        migrate(&mut db).unwrap();
+        let original: (String,String) = db.query_row("SELECT body, agent FROM board_versions WHERE driver_id='driver' AND card_id='a' AND version=1", [], |r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(original, ("original".into(), "writer".into()));
+    }
     #[test]
     fn migration_is_idempotent_and_preserves_null_usage() {
         let mut db = Connection::open_in_memory().unwrap();
@@ -66,7 +81,7 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
                 .unwrap(),
-            10
+            11
         );
         assert_eq!(
             db.pragma_query_value(None, "foreign_keys", |r| r.get::<_, i32>(0))
@@ -125,7 +140,7 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
                 .unwrap(),
-            10
+            11
         );
         let rev: i64 = db
             .query_row(
@@ -174,7 +189,7 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
                 .unwrap(),
-            10
+            11
         );
 
         let (idem, effort): (Option<String>, Option<String>) = db
@@ -232,7 +247,7 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
                 .unwrap(),
-            10
+            11
         );
 
         let env_json: String = db

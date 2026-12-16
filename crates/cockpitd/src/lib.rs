@@ -149,6 +149,7 @@ impl RunningDaemon {
                 .map_err(|e| format!("Failed to open '{}': {e}", db_path.display()))?,
         );
         let _ = db.recover_interrupted_sessions();
+        db.recover_plan_tasks()?;
         db.recover_assignments().map_err(|e| e.to_string())?;
         let _ = db.recover_interrupted_workflow_runs();
 

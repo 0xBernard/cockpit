@@ -263,6 +263,7 @@ async fn execute(state: Arc<DaemonState>, id: String, action: Action) -> Outcome
                     },
                     s.role.as_ref(),
                     Some(s.worker),
+                    None,
                 );
                 let response = tokio::select! {r=future=>r,_=stopped(&guard)=>return};
                 let ok = response.status().is_success();

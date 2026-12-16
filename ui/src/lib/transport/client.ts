@@ -211,8 +211,15 @@ export type BoardRole = { name: string; provider: string; model: string; instruc
 export type BoardCard = { id: string; prompt: string; agent: string | null; session_id: string | null;
   provider: string | null; model: string | null; status: string; answer: string | null;
   created_at: string; cache_read: number | null; first_text_ms: number | null };
-export type BoardArtifact = {card_id:string; title:string; agent:string|null; provider:string|null; model:string|null; saved_at:string};
-export type Board = { artifacts?:BoardArtifact[]; acp_roles?:boolean; roles: BoardRole[]; cards: BoardCard[]; status: string };
+export type BoardPin = {id:string; version:number};
+export type PlanTask = {
+  id:string; revision:number; title:string; brief:string; role:string;
+  depends:string[]; input:BoardPin|null; status:'draft'|'running'|'review'|'failed'|'done';
+  approved:number|null; error:string|null;
+};
+export type BoardSnapshot = {body:string; agent:string|null; model:string|null; provider:string|null; saved_at:string};
+export type BoardArtifact = {version?:number; card_id:string; title:string; agent:string|null; provider:string|null; model:string|null; saved_at:string};
+export type Board = { tasks?:PlanTask[]; artifacts?:BoardArtifact[]; acp_roles?:boolean; roles: BoardRole[]; cards: BoardCard[]; status: string };
 export interface ConsultRequest {
   driver_id: string;
   provider_id: string;
@@ -747,6 +754,14 @@ export class CockpitTransport {
 
   collaborate<T>(id: string, body: object) {
     return this.requestJson<T>('POST', '/api/sessions/' + encodeURIComponent(id) + '/collaboration', body);
+  }
+
+  changePlan(id: string, edit: object) {
+    return this.requestJson<Board>('POST', '/api/sessions/' + encodeURIComponent(id) + '/board/plan', edit);
+  }
+
+  boardVersion(id: string, pin: BoardPin) {
+    return this.requestJson<BoardSnapshot>('GET', '/api/sessions/' + encodeURIComponent(id) + '/board/artifacts/' + encodeURIComponent(pin.id) + '/' + pin.version);
   }
 
   boardArtifact(id: string, card: string) {

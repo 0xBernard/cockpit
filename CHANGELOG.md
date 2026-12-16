@@ -1,5 +1,12 @@
 # Cockpit changelog
 
+## Board plans and handoffs · 2026-12-15
+
+- Turn notes into editable tasks, assign roles and link prerequisites. Approving an output unlocks downstream work. Each new consultation requires a user action.
+- Review Markdown drafts, request revisions, save edits and hand off specific versions. The Board records authorship and keeps earlier versions available for export.
+- Reject dependency cycles, duplicate dispatches and stale approvals. Preserve the previous draft if a revision is interrupted.
+- Database version 11 imports existing artifacts as version 1. Update the desktop and daemon together. Older builds cannot open the upgraded database.
+
 ## Whiteboard roles and artifacts · 2026-12-15
 
 - Assign models to roles on the Board. The first instruction line describes when the driver should ask each adviser. Direct drivers use the short roster and the selected adviser gets full instructions.

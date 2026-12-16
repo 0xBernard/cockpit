@@ -142,6 +142,56 @@ test('MCP to cockpitd to parallel OpenAI-compatible models', { timeout: 60000 },
   const saved = await api(path+'/board',{action:'save_artifact',id:resultCard.id,title:'Review'});
   assert.equal(saved.artifacts[0].agent,'reviewer');
   assert.equal(await api(path+'/board/artifacts/'+resultCard.id),resultCard.answer);
+  // A pinned reference stays at v1 while a different role iterates on a deliverable.
+  const author = {name:'author',provider:'mock',model:'first',instructions:'Write a proposal'};
+  await api(path + '/board',{action:'role',role:author});
+  const plan=(body,status)=>api(path+'/board/plan',body,status);
+  const snapshot=(id,v)=>api(path+'/board/artifacts/'+id+'/'+v);
+  const pending={op:'save',revision:0,role:'author',title:'Draft',brief:'Write it',depends:[]};
+  const upstream=(await plan(pending)).tasks[0];
+  const downstream=(await plan({...pending,role:'reviewer',title:'Review',brief:'Verify',depends:[upstream.id],
+    input:{id:resultCard.id,version:1}})).tasks.find(t=>t.role==='reviewer');
+  const ref=t=>({id:t.id,revision:t.revision});
+  const sendJob=(t,expected,version=0,feedback=null)=>({op:'send',...ref(t),expected,version,feedback});
+  const waitTask=async id=>{
+    for(let i=0;i<125;i++){
+      const task=(await api(path+'/board')).tasks.find(t=>t.id===id);
+      if(task.status!=='running'){assert.equal(task.status,'review',task.error);return task}
+      await delay(40);
+    }
+    assert.fail('Plan task did not finish');
+  };
+  const count=requests.length;
+  await plan({...pending,...ref(upstream),depends:[downstream.id]},409);
+  await plan(sendJob(downstream,role),409);
+  await plan({op:'delete',...ref(upstream)},409);
+  assert.equal(requests.length,count);
+  await plan({op:'revise',id:resultCard.id,version:1,body:'Do not hand off v2'});
+  await plan(sendJob(upstream,author));
+  await plan(sendJob(upstream,author),409);
+  const first=await waitTask(upstream.id);
+  assert.equal(requests.length,count+1);
+  await plan(sendJob(downstream,role),409);
+  await plan(sendJob(first,author,1,'Add evidence'));
+  const second=await waitTask(upstream.id);
+  assert.match(requests.at(-1).messages.at(-1).content,/Add evidence/);
+  assert.equal((await snapshot(upstream.id,2)).agent,'author');
+  const approvedText='Approved proposal with sources';
+  await plan({op:'revise',id:upstream.id,version:2,body:approvedText});
+  await plan({op:'revise',id:upstream.id,version:2,body:'Lost edit'},409);
+  await plan({op:'approve',...ref(second),version:2},409);
+  await plan({op:'approve',...ref(second),version:3});
+  await plan({op:'revise',id:upstream.id,version:3,body:'Locked'},409);
+  assert.equal(requests.length,count+2);
+  await plan(sendJob(downstream,role));
+  await waitTask(downstream.id);
+  const received=requests.at(-1).messages.at(-1).content;
+  assert.ok(received.includes(approvedText));
+  assert.ok(received.includes(resultCard.answer));
+  assert.ok(!received.includes('Do not hand off v2'));
+  assert.equal(requests.at(-1).model,'second');
+  assert.equal((await snapshot(upstream.id,3)).agent,'You');
+  assert.equal((await snapshot(upstream.id,1)).model,'first');
   if (process.platform === 'win32') return;
   const chat=await api('sessions',{mode:'chat',title:'ACP driver'},201);
   const root='sessions/'+chat.id;

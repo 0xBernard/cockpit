@@ -176,6 +176,18 @@ ask it to call `consult_role` with the assigned name and check for a separate re
 on the Board. Use **Ask** directly if the client cannot call the tool. This feature
 does not configure AGY's own built-in subagents.
 
+### Plan work on the Board
+
+1. Assign roles in the driver chat, then choose **Board → Plan → Add task** or **Plan task** on a note. Enter a title, brief and role. You can edit a task before it runs.
+2. Check prerequisites to include their approved Markdown outputs. You can add up to eight and pin one extra version from **Artifacts → Attach to task**. A task stays blocked until each prerequisite is approved.
+3. Choose **Send** and confirm the destination. Each send or revision request starts a fresh adviser consultation with the listed inputs. Adviser memory settings and provider charges apply. These tasks produce Markdown. Use swarm workers for code changes in worktrees.
+4. Choose **Review** to inspect the answer. Edit Markdown yourself or request a revision from the assigned role. Each saved change creates a version with its author. **Approve** locks the latest version and unblocks dependents. You still choose when to send each one.
+5. For a follow-up, open an approved task or standalone artifact, pick a version and choose **Hand off**. Later edits to the original leave this input unchanged.
+
+Plans belong to one chat. Closing the Board leaves active work with the daemon.
+A daemon restart interrupts active tasks and preserves the previous draft for review.
+Cockpit never retries a paid consultation automatically from the plan.
+
 ### Board artifacts
 
 The Board shows the latest 100 notes, pending consultations and results. While visible,
@@ -284,8 +296,8 @@ The bridge reads local loopback discovery and token files in the daemon data
 directory. Set `COCKPIT_DATA_DIR` for custom paths or `COCKPIT_DAEMON_TOKEN` for
 custom authentication. The desktop app loads externally created chats on refresh.
 The bridge hides the tool in child processes that inherit `COCKPIT_CONSULT=1`.
-Use the updated desktop and daemon together. Migrations 006–010 add an index,
-adviser links, cache history, wiki pages, boards, collaboration settings and saved artifacts. Older builds reject the newer schema.
+Use the updated desktop and daemon together. Migrations 006–011 add an index,
+adviser links, cache history, wiki pages, boards, collaboration settings, versioned artifacts and plans. Existing artifacts become version 1. Older builds reject the newer schema.
 
 Run `cargo build -p cockpitd` and `node --test scripts/consult.test.mjs` from the
 repository root to exercise the bridge with two local mock models.

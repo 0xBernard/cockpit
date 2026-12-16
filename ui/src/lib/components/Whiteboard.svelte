@@ -1,9 +1,11 @@
 <script lang="ts">
+  import { tick } from 'svelte';
+  import BoardPlan from './BoardPlan.svelte';
   import RunDesk from './RunDesk.svelte';
   import SwarmStatus from './SwarmStatus.svelte';
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import { transport, type Board, type BoardCard, type BoardRole } from '$lib/transport/client';
-  import { formatRelativeTime, triggerDownload } from '$lib/utils/format';
+  import { formatRelativeTime } from '$lib/utils/format';
 
   let {session}: {session:string} = $props();
   let panel: HTMLDialogElement;
@@ -12,27 +14,13 @@
   let problem = $state('');
   let artifactName = $state('');
   let savingCard = $state('');
-  let previewId = $state('');
-  let previewText = $state('');
-  let removing = $state('');
+  let planner = $state<BoardPlan>();
   let artifacts = $derived(board?.artifacts ?? []);
-  let preview = $derived(artifacts.find(a => a.card_id === previewId));
-  async function showArtifact(id:string) {
-    previewId = id;
-    previewText = '';
-    problem = '';
-    try {
-      const text = await transport.boardArtifact(session,id);
-      if (previewId === id) previewText = text;
-    } catch (e) {
-      if (previewId === id) { problem = String(e); previewId = ''; }
-    }
-  }
   async function saveArtifact() {
     const id = savingCard;
     if (await refresh({action:'save_artifact',id,title:artifactName.trim()})) {
       savingCard = '';
-      await showArtifact(id);
+      await planner?.showArtifact(id);
     }
   }
   let disconnected = $state(false);
@@ -60,27 +48,33 @@
     }
   });
   let sequence = 0;
-  async function refresh(edit?:object) {
+  async function refresh(edit?:object,plan=false) {
     const token = ++sequence;
     if (edit) { saving = true; problem = ''; }
     try {
-      const next = await transport.board(session, edit);
+      const next = plan && edit ? await transport.changePlan(session,edit) : await transport.board(session, edit);
       if (sequence === token) { board = next; disconnected = false; }
       if (edit) cockpit.boardRevision++;
       return true;
     } catch(error) {
-      if (edit) problem = String(error);
+      if (edit) {
+        problem = String(error);
+        await tick();
+        panel.querySelector('[data-board-error]')?.scrollIntoView({block:'nearest'});
+      }
       else disconnected = true;
       return false;
     } finally { if (edit) saving = false; }
   }
+  const interval = $derived(board?.tasks?.some(t => t.status === 'running') || board?.cards.some(c => c.status === 'running') || running.length ? 2000 : 10000);
   $effect(() => {
     if (!open || !cockpit.isDesktop) return;
+    const delay = interval;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     async function poll() {
       if (!saving && document.visibilityState === 'visible') await refresh();
-      if (!stopped) timer = setTimeout(poll, board?.cards.some(c => c.status === 'running') || running.length ? 2000 : 10000);
+      if (!stopped) timer = setTimeout(poll, delay);
     }
     void Promise.resolve().then(() => { if (!stopped) return poll(); });
     return () => { stopped = true; clearTimeout(timer); };
@@ -187,34 +181,10 @@
     </div>
     <SwarmStatus expanded />
     {#if board?.artifacts}
-      <section class="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3" aria-label="Saved artifacts">
-        <h3 class="font-semibold">Artifacts · {artifacts.length}</h3>
-        {#if !artifacts.length}<p class="muted">Save a note or completed answer here to keep it with this chat. Saved text stays out of wiki recall.</p>{/if}
-        <div class="flex max-h-28 flex-wrap gap-2 overflow-y-auto">
-          {#each artifacts as art (art.card_id)}
-            <button class="max-w-full truncate" class:active={previewId === art.card_id} onclick={() => showArtifact(art.card_id)}>{art.title}</button>
-          {/each}
-        </div>
-        {#if preview}
-          <p class="muted">{preview.agent ?? 'Note'} {preview.model ?? ''} · Saved {formatRelativeTime(preview.saved_at)}</p>
-          <pre class="max-h-64 overflow-auto whitespace-pre-wrap break-words">{previewText || 'Loading…'}</pre>
-          <div class="flex flex-wrap gap-2">
-            <button disabled={!previewText} onclick={() => preview && triggerDownload('cockpit-' + preview.card_id + '.md', previewText, 'text/markdown')}>Export Markdown</button>
-            <button onclick={() => previewId = ''}>Close preview</button>
-            {#if removing === previewId}
-              <button disabled={saving} onclick={async () => {
-                if (await refresh({action:'remove_artifact',id:previewId})) { previewId=''; removing=''; }
-              }}>Delete saved copy</button>
-              <button onclick={() => removing = ''}>Cancel</button>
-            {:else}
-              <button onclick={() => removing = previewId}>Remove…</button>
-            {/if}
-          </div>
-        {/if}
-      </section>
+      <BoardPlan bind:this={planner} {session} {board} {assigned} {saving} {refresh} />
     {/if}
     {#if selected?.instructions}<p class="muted">{selected.instructions}</p>{/if}
-    {#if problem}<p role="alert" class="text-[var(--accent-red)]">{problem}</p>{/if}
+    {#if problem}<p data-board-error role="alert" class="text-[var(--accent-red)]">{problem}</p>{/if}
     <div class="grid gap-3 md:grid-cols-3">
       {#each lanes as lane}
         <section class="min-h-36 min-w-0 rounded-xl bg-[var(--bg-sidebar)] p-3 md:min-h-72">
@@ -229,6 +199,7 @@
               {#if card.status === 'note'}
                 <div class="flex flex-wrap gap-1">
                   <button disabled={!selected || running.includes(assigned)} onclick={() => send(card.prompt,card.id)}>Ask {assigned || 'role'}</button>
+                  {#if board?.tasks}<button onclick={() => planner?.draft(card.prompt)}>Plan task</button>{/if}
                   <button onclick={() => remember(card)}>To wiki</button>
                   <button disabled={saving} onclick={() => refresh({action:'remove_note',id:card.id})}>Remove</button>
                 </div>
@@ -243,7 +214,7 @@
               {/if}
               {#if board?.artifacts && (card.status === 'note' || (card.status === 'done' && card.answer))}
                 {#if artifacts.some(a => a.card_id === card.id)}
-                  <button onclick={() => showArtifact(card.id)}>View artifact</button>
+                  <button onclick={() => planner?.showArtifact(card.id)}>View artifact</button>
                 {:else if savingCard === card.id}
                   <form class="flex flex-wrap gap-1" onsubmit={(e) => { e.preventDefault(); void saveArtifact(); }}>
                     <input aria-label="Artifact title" maxlength="120" bind:value={artifactName} required />
