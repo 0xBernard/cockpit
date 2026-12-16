@@ -26,6 +26,11 @@ test('MCP to cockpitd to parallel OpenAI-compatible models', { timeout: 60000 },
   await once(server, 'listening');
   const config = join(dir, 'config.toml');
   await writeFile(config, '[providers.mock]\nenabled=true\ntransport="openai_compat"\nbase_url="http://127.0.0.1:' + server.address().port + '/v1"\n');
+  if (process.platform !== 'win32') {
+    const fake = join(dir,'agy.mjs');
+    await writeFile(fake,await readFile('scripts/fixture-agy.mjs'),{mode:0o700});
+    await writeFile(config,'\n[providers.testagy]\nenabled=true\ntransport="agy_acp"\nbinary='+JSON.stringify(fake)+'\n',{flag:'a'});
+  }
   const env = { ...process.env, COCKPIT_DATA_DIR: dir, COCKPIT_DAEMON_TOKEN: '', COCKPIT_DRIVER_SESSION_ID: '' };
   const daemon = spawn('target/debug/cockpitd', ['--bind', '127.0.0.1:0', '--config', config],
     { env, stdio: ['ignore', 'ignore', 'inherit'] });
@@ -134,4 +139,29 @@ test('MCP to cockpitd to parallel OpenAI-compatible models', { timeout: 60000 },
   assert.match(last,/Use metric units/);
   assert.match(last,/Check the assumptions/);
   assert.equal(requests.at(-1).model,'first');
+  const saved = await api(path+'/board',{action:'save_artifact',id:resultCard.id,title:'Review'});
+  assert.equal(saved.artifacts[0].agent,'reviewer');
+  assert.equal(await api(path+'/board/artifacts/'+resultCard.id),resultCard.answer);
+  if (process.platform === 'win32') return;
+  const chat=await api('sessions',{mode:'chat',title:'ACP driver'},201);
+  const root='sessions/'+chat.id;
+  await api(root+'/board',{action:'role',role:{...role,instructions:role.instructions+'\nPrivate reviewer instructions'}});
+  const send=async user_text=>{
+    await api(root+'/turns',{mode:'chat',provider_id:'testagy',model_id:'fixture',user_text});
+    for(let i=0;i<250;i++){
+      const b=await api(root+'/board');
+      if(b.status!=='streaming'){assert.equal(b.status,'idle');return b;}
+      await delay(40);
+    }
+    assert.fail('ACP test timed out');
+  };
+  assert.equal((await send('no roles')).cards.length,0);
+  await api(root+'/board',{action:'acp_roles',enabled:true});
+  const after=await send('use roles');
+  assert.equal(after.cards.length,1);
+  assert.equal(after.cards[0].status,'done');
+  assert.equal(after.cards[0].agent,role.name);
+  assert.match(requests.at(-1).messages.at(-1).content,/Private reviewer instructions/);
+  await api(root+'/board',{action:'acp_roles',enabled:false});
+  assert.equal((await send('disabled')).cards.length,1);
 });

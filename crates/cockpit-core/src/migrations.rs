@@ -13,6 +13,7 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (7, include_str!("../migrations/007_consultations.sql")),
     (8, include_str!("../migrations/008_knowledge.sql")),
     (9, include_str!("../migrations/009_collaboration.sql")),
+    (10, include_str!("../migrations/010_board_artifacts.sql")),
 ];
 
 /// Applies each version atomically. Application storage location is owned by Tauri / cockpitd.
@@ -65,7 +66,7 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
                 .unwrap(),
-            9
+            10
         );
         assert_eq!(
             db.pragma_query_value(None, "foreign_keys", |r| r.get::<_, i32>(0))
@@ -124,7 +125,7 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
                 .unwrap(),
-            9
+            10
         );
         let rev: i64 = db
             .query_row(
@@ -173,7 +174,7 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
                 .unwrap(),
-            9
+            10
         );
 
         let (idem, effort): (Option<String>, Option<String>) = db
@@ -231,7 +232,7 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
                 .unwrap(),
-            9
+            10
         );
 
         let env_json: String = db

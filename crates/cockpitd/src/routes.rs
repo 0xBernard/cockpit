@@ -557,6 +557,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/bootstrap", get(get_bootstrap))
         .route("/api/consult", post(consult))
         .route("/api/sessions/{id}/wiki", get(read_wiki).post(edit_wiki))
+        .route("/api/sessions/{id}/board/artifacts/{card}", get(read_board_artifact))
         .route("/api/sessions/{id}/board", get(read_board).post(edit_board))
         .route("/api/sessions", post(create_session))
         .route(
@@ -2419,6 +2420,13 @@ async fn edit_wiki(
 ) -> Response {
     local_response(state.db.edit_wiki(&id, edit))
 }
+async fn read_board_artifact(
+    State(state): State<Arc<DaemonState>>,
+    Path((id,card)): Path<(String,String)>,
+) -> Response {
+    local_response(state.db.board_artifact(&id, &card))
+}
+
 async fn read_board(State(state): State<Arc<DaemonState>>, Path(id): Path<String>) -> Response {
     local_response(state.db.board(&id))
 }
@@ -2466,6 +2474,7 @@ impl Drop for ThreadGuard {
 
 mod collaboration;
 struct DriverTeam {
+    acp: bool,
     state: Arc<DaemonState>,
     driver: String,
     roles: Vec<cockpit_core::store::knowledge::Role>,
@@ -2484,6 +2493,9 @@ impl cockpit_core::team::Adviser for DriverTeam {
     }
     fn ask(&self, job: cockpit_core::team::Job) -> cockpit_core::BackendFuture<'_, String> {
         Box::pin(async move {
+            if self.acp && !self.state.db.acp_roles(&self.driver)? {
+                return Err("Board delegation was disabled.".into());
+            }
             let role = if job.worker.is_some() && job.role == "@driver" {
                 None
             } else {
@@ -3038,7 +3050,9 @@ async fn send_turn(
             text.to_owned()
         }
     });
-    if swarm.is_some()
+    let acp = swarm.is_none() && input.transport_kind == "agy_acp"
+        && state.db.acp_roles(&session_id).unwrap_or(false);
+    if acp || swarm.is_some()
         || matches!(
             input.transport_kind.as_str(),
             "openai_compat" | "chatgpt_plan"
@@ -3062,6 +3076,7 @@ async fn send_turn(
         }
         if swarm.is_some() || !roles.is_empty() {
             let driver = Arc::new(DriverTeam {
+                acp,
                 primary: (input.provider_id.clone(), input.model_id.clone()),
                 state: state.clone(),
                 driver: session_id.clone(),

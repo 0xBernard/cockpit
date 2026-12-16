@@ -297,13 +297,22 @@ impl TurnExecutor {
                 .db
                 .roles(&session.id)
                 .map_err(TurnStartError::Storage)?;
-            if !roles.is_empty() {
+            if !roles.is_empty() && (input.transport_kind != "agy_acp" || input.team.is_some()) {
                 references.push_str(if input.team.is_some() {
                     "Available adviser roles. When useful, use consult_role with an exact role name and a task. Only share the context needed.\n"
                 } else {
                     "Available adviser roles. If consultation is warranted use the matching configured target and pass its role name as agent.\n"
                 });
-                references.push_str(&serde_json::to_string(&roles).unwrap());
+                if input.team.is_some() {
+                    references.push_str(
+                        &serde_json::to_string(
+                            &roles.iter().map(|r| r.summary()).collect::<Vec<_>>(),
+                        )
+                        .unwrap(),
+                    );
+                } else {
+                    references.push_str(&serde_json::to_string(&roles).unwrap());
+                }
                 references.push_str("\n\n");
             }
         }

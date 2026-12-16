@@ -145,18 +145,51 @@ turns and consultations linked to this driver. Unscoped bridge calls receive no
 wiki excerpts. Never save secrets. Disabling recall or deleting a page cannot
 erase context already sent to a provider. Start a fresh conversation when needed.
 
-Open **Board → Assign role**, choose a model and write its responsibilities.
-The board belongs to the current driver chat. Click a role and ask it a question
-directly or add a note first. The driver also sees the roster and can call
-`consult_models` with a matching target and role. Register matching aliases in
-the bridge first for CLI calls outside swarms. Role mismatches fail without calling a substitute. Changing the
-role instructions or adviser memory access starts a separate adviser context.
+### Assign roles
 
-The board refreshes every two seconds while open and shows the latest 100 cards,
-including consultations from the composer and linked MCP calls. Select
-**Review for wiki** to edit a result with its attribution before saving. This
-task-to-answer flow takes inspiration from [Hermes Whiteboard](https://github.com/Adolanium/hermes-whiteboard).
-No background model chooses advisers or dispatches notes.
+Open **Board → Assign role** in the driver chat. Choose a provider and model.
+Write the routing description on the first line, for example "Review SQL changes for migration risks".
+Put detailed instructions on subsequent lines. Select a role to ask it directly, dispatch
+a note or change its assignment. Unassigned notes wait for you.
+
+OpenAI-compatible and direct ChatGPT drivers can call `consult_role`. The driver picks
+a name and task from the roster. It sees the first 160 characters of the first line.
+The daemon resolves the assignment and sends full instructions to the adviser.
+This also limits the roster shown to swarm planners. The other CLI bridge below
+uses manually configured aliases and can receive the full roster. Role mismatches
+fail before dispatch. Each ordinary turn can ask up to three distinct roles once each.
+Sharing may incur charges and wiki sharing settings apply. See the
+[Hermes delegation plugin](https://hermesagent.com/marketplace/advanced-delegation)
+for the named routing pattern.
+
+**AGY via ACP (experimental)** is off by default. Assign at least one role, then
+enable **Allow AGY to consult assigned roles** on the Board. Starting with the next
+ordinary turn, Cockpit offers a stdio MCP tool to the official `agy acp` process.
+The daemon executable runs a one-turn relay over a local named pipe. No global
+MCP configuration changes or provider keys are needed by the relay. Model discovery,
+adviser calls and swarm workers receive no Board tool. Turning this off blocks
+new consultations and leaves work already submitted to the provider in progress.
+
+AGY must support the supplied MCP server for that session and its permissions
+must allow the call. Cockpit warns if AGY never lists tools. To verify a provider,
+ask it to call `consult_role` with the assigned name and check for a separate result
+on the Board. Use **Ask** directly if the client cannot call the tool. This feature
+does not configure AGY's own built-in subagents.
+
+### Board artifacts
+
+The Board shows the latest 100 notes, pending consultations and results. While visible,
+it checks local state every two seconds during work and every ten seconds otherwise.
+Choose **Save artifact** on a note or completed answer to name a Markdown snapshot.
+The Artifacts section lists saved copies independently of the recent cards. Open
+one to preview or export Markdown. Deleting the source note or adviser thread
+does not remove the saved copy. Removing a copy leaves the source intact.
+Deleting the driver chat removes its artifacts. They are stored in the daemon's
+SQLite database and stay out of recall. Use **Review for wiki** to curate memory separately.
+
+Workflow files retain their run, step and attempt under `runs/<run>/steps/<step>/attempt-<n>`
+in the daemon data directory. Inspect them from the workflow run. They are separate
+from Board snapshots. The Board draws on [Hermes Whiteboard](https://github.com/Adolanium/hermes-whiteboard).
 
 ## Consult multiple models
 
@@ -251,8 +284,8 @@ The bridge reads local loopback discovery and token files in the daemon data
 directory. Set `COCKPIT_DATA_DIR` for custom paths or `COCKPIT_DAEMON_TOKEN` for
 custom authentication. The desktop app loads externally created chats on refresh.
 The bridge hides the tool in child processes that inherit `COCKPIT_CONSULT=1`.
-Use the updated desktop and daemon together. Migrations 006–008 add an index,
-adviser links, cache history, wiki pages and boards. Older builds reject the newer schema.
+Use the updated desktop and daemon together. Migrations 006–010 add an index,
+adviser links, cache history, wiki pages, boards, collaboration settings and saved artifacts. Older builds reject the newer schema.
 
 Run `cargo build -p cockpitd` and `node --test scripts/consult.test.mjs` from the
 repository root to exercise the bridge with two local mock models.

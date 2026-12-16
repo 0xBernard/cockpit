@@ -8,6 +8,7 @@ pub mod migrations;
 pub mod parsers;
 pub mod quota;
 pub mod store;
+pub mod role_bridge;
 pub mod team;
 pub mod tools;
 pub mod turn;

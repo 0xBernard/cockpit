@@ -52,8 +52,32 @@ pub struct Role {
     pub model: String,
     pub instructions: String,
 }
+impl Role {
+    pub fn summary(&self) -> serde_json::Value {
+        let description: String = self
+            .instructions
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(160)
+            .collect();
+        serde_json::json!({"name": self.name,"description":description})
+    }
+}
+#[derive(Serialize)]
+pub struct Artifact {
+    pub card_id: String,
+    pub title: String,
+    pub agent: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub saved_at: String,
+}
 #[derive(Serialize)]
 pub struct Board {
+    pub artifacts: Vec<Artifact>,
+    pub acp_roles: bool,
     pub roles: Vec<Role>,
     pub cards: Vec<Card>,
     pub status: String,
@@ -75,6 +99,9 @@ pub struct Card {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BoardEdit {
+    AcpRoles { enabled: bool },
+    SaveArtifact { id: String, title: String },
+    RemoveArtifact { id: String },
     Role { role: Role },
     RemoveRole { name: String },
     Note { prompt: String },
@@ -201,6 +228,32 @@ impl CockpitDb {
             .map_err(db_error)?;
         rows.collect::<rusqlite::Result<_>>().map_err(db_error)
     }
+    pub fn acp_roles(&self, id: &str) -> Result<bool> {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM board_acp WHERE driver_id=?1)",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(db_error)
+    }
+
+    pub fn board_artifact(&self, id: &str, card: &str) -> Result<String> {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT body FROM board_artifacts WHERE driver_id=?1 AND card_id=?2",
+                params![id, card],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?
+            .ok_or_else(|| "Artifact unavailable".into())
+    }
+
     pub fn board(&self, id: &str) -> Result<Board> {
         let status = self
             .get_session_meta(id)
@@ -208,6 +261,7 @@ impl CockpitDb {
             .ok_or("Session missing")?
             .status;
         let roles = self.roles(id)?;
+        let acp_roles = self.acp_roles(id)?;
         let conn = self.conn.lock().unwrap();
         let mut stmt=conn.prepare_cached("SELECT b.id,b.prompt,b.agent,b.session_id,m.provider_id,m.model_id,
         CASE WHEN b.message_id IS NULL THEN 'note'
@@ -237,7 +291,24 @@ impl CockpitDb {
             .map_err(db_error)?
             .collect::<rusqlite::Result<_>>()
             .map_err(db_error)?;
+        let mut artifacts = conn.prepare_cached("SELECT card_id,title,agent,provider,model,saved_at FROM board_artifacts WHERE driver_id=?1 ORDER BY saved_at DESC,card_id DESC").map_err(db_error)?;
+        let artifacts = artifacts
+            .query_map([id], |r| {
+                Ok(Artifact {
+                    card_id: r.get(0)?,
+                    title: r.get(1)?,
+                    agent: r.get(2)?,
+                    provider: r.get(3)?,
+                    model: r.get(4)?,
+                    saved_at: r.get(5)?,
+                })
+            })
+            .map_err(db_error)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(db_error)?;
         Ok(Board {
+            artifacts,
+            acp_roles,
             roles,
             cards,
             status,
@@ -247,6 +318,20 @@ impl CockpitDb {
         {
             let conn = self.conn.lock().unwrap();
             match edit {
+                BoardEdit::AcpRoles { enabled } => conn.execute(if enabled {"INSERT OR IGNORE INTO board_acp VALUES (?1)"} else {"DELETE FROM board_acp WHERE driver_id=?1"},[id]),
+                BoardEdit::RemoveArtifact {id:card} => conn.execute("DELETE FROM board_artifacts WHERE driver_id=?1 AND card_id=?2",params![id,card]),
+                BoardEdit::SaveArtifact {id:card,title} => {
+                    // Copy content from the scoped source, never from an untrusted client.
+                    let n=conn.execute("INSERT INTO board_artifacts(driver_id,card_id,title,body,agent,provider,model,saved_at)
+                    SELECT b.driver_id,b.id,?3,COALESCE(m.content_md,b.prompt),b.agent,m.provider_id,m.model_id,?4
+                    FROM board_cards b LEFT JOIN messages m ON m.id=b.message_id LEFT JOIN sessions s ON s.id=b.session_id
+                    WHERE b.driver_id=?1 AND b.id=?2 AND (b.message_id IS NULL OR
+                    (length(trim(m.content_md))>0 AND coalesce(m.stop_reason,'') NOT IN ('error','cancelled','interrupted')
+                    AND NOT (s.status='streaming' AND m.seq=(SELECT max(seq) FROM messages WHERE session_id=b.session_id))))
+                    ON CONFLICT(driver_id,card_id) DO NOTHING",params![id,card,required(&title,160)?,now_iso()]).map_err(db_error)?;
+                    if n==0 {return Err("Choose an unsaved note or a completed result.".into())}
+                    Ok(n)
+                }
                 BoardEdit::Note { prompt } => conn.execute(
                     "INSERT INTO board_cards(id,driver_id,prompt,created_at) VALUES (?1,?2,?3,?4)",
                     params![new_id(), id, required(&prompt, 12000)?, now_iso()],
@@ -256,7 +341,7 @@ impl CockpitDb {
                     params![id, card],
                 ),
                 BoardEdit::Role { role: r } => {
-                    if r.name.chars().any(char::is_control) {
+                    if r.name.trim()=="@driver" || r.name.chars().any(char::is_control) {
                         return Err("Invalid name".into());
                     }
                     conn.execute(

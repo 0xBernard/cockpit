@@ -211,7 +211,8 @@ export type BoardRole = { name: string; provider: string; model: string; instruc
 export type BoardCard = { id: string; prompt: string; agent: string | null; session_id: string | null;
   provider: string | null; model: string | null; status: string; answer: string | null;
   created_at: string; cache_read: number | null; first_text_ms: number | null };
-export type Board = { roles: BoardRole[]; cards: BoardCard[]; status: string };
+export type BoardArtifact = {card_id:string; title:string; agent:string|null; provider:string|null; model:string|null; saved_at:string};
+export type Board = { artifacts?:BoardArtifact[]; acp_roles?:boolean; roles: BoardRole[]; cards: BoardCard[]; status: string };
 export interface ConsultRequest {
   driver_id: string;
   provider_id: string;
@@ -746,6 +747,10 @@ export class CockpitTransport {
 
   collaborate<T>(id: string, body: object) {
     return this.requestJson<T>('POST', '/api/sessions/' + encodeURIComponent(id) + '/collaboration', body);
+  }
+
+  boardArtifact(id: string, card: string) {
+    return this.requestJson<string>('GET', '/api/sessions/' + encodeURIComponent(id) + '/board/artifacts/' + encodeURIComponent(card));
   }
 
   board(id: string, edit?: object) {

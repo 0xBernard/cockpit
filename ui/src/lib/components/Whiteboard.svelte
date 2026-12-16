@@ -3,13 +3,38 @@
   import SwarmStatus from './SwarmStatus.svelte';
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import { transport, type Board, type BoardCard, type BoardRole } from '$lib/transport/client';
-  import { formatRelativeTime } from '$lib/utils/format';
+  import { formatRelativeTime, triggerDownload } from '$lib/utils/format';
 
   let {session}: {session:string} = $props();
   let panel: HTMLDialogElement;
   let open = $state(false);
   let board = $state<Board>();
   let problem = $state('');
+  let artifactName = $state('');
+  let savingCard = $state('');
+  let previewId = $state('');
+  let previewText = $state('');
+  let removing = $state('');
+  let artifacts = $derived(board?.artifacts ?? []);
+  let preview = $derived(artifacts.find(a => a.card_id === previewId));
+  async function showArtifact(id:string) {
+    previewId = id;
+    previewText = '';
+    problem = '';
+    try {
+      const text = await transport.boardArtifact(session,id);
+      if (previewId === id) previewText = text;
+    } catch (e) {
+      if (previewId === id) { problem = String(e); previewId = ''; }
+    }
+  }
+  async function saveArtifact() {
+    const id = savingCard;
+    if (await refresh({action:'save_artifact',id,title:artifactName.trim()})) {
+      savingCard = '';
+      await showArtifact(id);
+    }
+  }
   let disconnected = $state(false);
   let task = $state('');
   let assigned = $state('');
@@ -54,10 +79,10 @@
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     async function poll() {
-      if (!saving) await refresh();
-      if (!stopped) timer = setTimeout(poll, 2000);
+      if (!saving && document.visibilityState === 'visible') await refresh();
+      if (!stopped) timer = setTimeout(poll, board?.cards.some(c => c.status === 'running') || running.length ? 2000 : 10000);
     }
-    void poll();
+    void Promise.resolve().then(() => { if (!stopped) return poll(); });
     return () => { stopped = true; clearTimeout(timer); };
   });
   function editRole(r?:BoardRole) {
@@ -121,6 +146,19 @@
       <button disabled={!cockpit.isDesktop} onclick={() => editRole()}>+ Assign role</button>
       {#if selected}<button onclick={() => editRole(selected)}>Edit role</button>{/if}
     </div>
+    {#if board && board.acp_roles !== undefined}
+      <label class="flex items-center gap-2">
+        <input type="checkbox" disabled={saving || (!board.acp_roles && !board.roles.length)} checked={board.acp_roles}
+          onchange={async (e) => {
+            const box = e.currentTarget;
+            const enabled = box.checked;
+            box.checked = !enabled;
+            await refresh({action:'acp_roles',enabled});
+          }} />
+        Allow AGY to consult assigned roles in this chat (experimental)
+      </label>
+      <p class="muted">Each turn can ask up to three different roles. The selected providers receive the task and may charge for usage. Swarm runs are separate.</p>
+    {/if}
     {#if editor}
       {@const existing = board?.roles.find(r=>r.name===name.trim())}
       <div class="grid gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 sm:grid-cols-2">
@@ -129,7 +167,7 @@
           <option value="">Choose a model</option>
           {#each modelOptions as m}<option value={m.id}>{m.label}</option>{/each}
         </select>
-        <textarea class="sm:col-span-2" rows="2" placeholder="Role instructions" aria-label="Role instructions" bind:value={instructions}></textarea>
+        <textarea class="sm:col-span-2" rows="2" maxlength="1200" placeholder="First line — when to call this role. Add detailed instructions on following lines." aria-label="Role instructions" bind:value={instructions}></textarea>
         <div class="flex flex-wrap gap-2 sm:col-span-2">
           <button class="active" disabled={saving || !name.trim() || !instructions.trim() || !target} onclick={saveRole}>{existing ? 'Update role' : 'Save role'}</button>
           <button onclick={() => editor=false}>Cancel</button>
@@ -148,6 +186,33 @@
       <button class="active" disabled={!selected || running.includes(assigned) || !task.trim()} onclick={() => send(task)}>Ask {assigned || 'selected role'}</button>
     </div>
     <SwarmStatus expanded />
+    {#if board?.artifacts}
+      <section class="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3" aria-label="Saved artifacts">
+        <h3 class="font-semibold">Artifacts · {artifacts.length}</h3>
+        {#if !artifacts.length}<p class="muted">Save a note or completed answer here to keep it with this chat. Saved text stays out of wiki recall.</p>{/if}
+        <div class="flex max-h-28 flex-wrap gap-2 overflow-y-auto">
+          {#each artifacts as art (art.card_id)}
+            <button class="max-w-full truncate" class:active={previewId === art.card_id} onclick={() => showArtifact(art.card_id)}>{art.title}</button>
+          {/each}
+        </div>
+        {#if preview}
+          <p class="muted">{preview.agent ?? 'Note'} {preview.model ?? ''} · Saved {formatRelativeTime(preview.saved_at)}</p>
+          <pre class="max-h-64 overflow-auto whitespace-pre-wrap break-words">{previewText || 'Loading…'}</pre>
+          <div class="flex flex-wrap gap-2">
+            <button disabled={!previewText} onclick={() => preview && triggerDownload('cockpit-' + preview.card_id + '.md', previewText, 'text/markdown')}>Export Markdown</button>
+            <button onclick={() => previewId = ''}>Close preview</button>
+            {#if removing === previewId}
+              <button disabled={saving} onclick={async () => {
+                if (await refresh({action:'remove_artifact',id:previewId})) { previewId=''; removing=''; }
+              }}>Delete saved copy</button>
+              <button onclick={() => removing = ''}>Cancel</button>
+            {:else}
+              <button onclick={() => removing = previewId}>Remove…</button>
+            {/if}
+          </div>
+        {/if}
+      </section>
+    {/if}
     {#if selected?.instructions}<p class="muted">{selected.instructions}</p>{/if}
     {#if problem}<p role="alert" class="text-[var(--accent-red)]">{problem}</p>{/if}
     <div class="grid gap-3 md:grid-cols-3">
@@ -174,6 +239,19 @@
                 {#if card.answer}
                   <div class="max-h-60 overflow-auto border-t border-[var(--border-subtle)] pt-2 leading-relaxed whitespace-pre-wrap break-words">{card.answer}</div>
                   <button onclick={() => remember(card)}>Review for wiki</button>
+                {/if}
+              {/if}
+              {#if board?.artifacts && (card.status === 'note' || (card.status === 'done' && card.answer))}
+                {#if artifacts.some(a => a.card_id === card.id)}
+                  <button onclick={() => showArtifact(card.id)}>View artifact</button>
+                {:else if savingCard === card.id}
+                  <form class="flex flex-wrap gap-1" onsubmit={(e) => { e.preventDefault(); void saveArtifact(); }}>
+                    <input aria-label="Artifact title" maxlength="120" bind:value={artifactName} required />
+                    <button disabled={saving || !artifactName.trim()}>Save</button>
+                    <button type="button" onclick={() => savingCard = ''}>Cancel</button>
+                  </form>
+                {:else}
+                  <button onclick={() => { savingCard=card.id; artifactName=card.prompt.trim().split('\n')[0].slice(0,60); }}>Save artifact</button>
                 {/if}
               {/if}
             </article>

@@ -232,6 +232,7 @@ async fn execute(state: Arc<DaemonState>, id: String, action: Action) -> Outcome
             s.job.task = instruction.clone();
             s.job.worker = Some(s.worker.clone());
             let team = DriverTeam {
+                acp: false,
                 state: state.clone(),
                 driver: id.clone(),
                 roles: vec![],

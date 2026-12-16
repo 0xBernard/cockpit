@@ -1,5 +1,13 @@
 # Cockpit changelog
 
+## Whiteboard roles and artifacts · 2026-12-15
+
+- Assign models to roles on the Board. The first instruction line describes when the driver should ask each adviser. Direct drivers use the short roster and the selected adviser gets full instructions.
+- Opt in to experimental AGY delegation per chat. A turn-scoped MCP relay offers only `consult_role` over a local pipe. The driver can ask up to three assigned roles. It cannot select an arbitrary model through this tool.
+- Save Board notes or completed replies as named Markdown snapshots with attribution. Preview or export them even after the source card leaves the recent list. Saving does not publish to the wiki.
+- The Board pauses polling when hidden and checks less frequently when idle.
+- Database version 10 requires an updated daemon. Older builds refuse to open the upgraded database.
+
 ## Provider setup and usage · 2026-12-15
 
 - Set up Ollama Cloud and OpenCode Go in Providers. Local Windows users can save keys in Credential Manager or verify and move an existing key file. The migration removes the matching plaintext file only after confirming the connection.

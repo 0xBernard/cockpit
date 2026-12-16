@@ -85,7 +85,8 @@ impl Team {
         Self {
             swarm,
             worker_limit: 16,
-            roster: serde_json::to_string(roles).unwrap(),
+            roster: serde_json::to_string(&roles.iter().map(|r| r.summary()).collect::<Vec<_>>())
+                .unwrap(),
             recent: String::new(),
             isolation: None,
             checkouts: Default::default(),
