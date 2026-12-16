@@ -1,0 +1,90 @@
+# Stack plans with an existing workflow
+
+Use a stack when the next change needs the previous change’s code. For example, add a data model, build a form for that model, then add validation to the form. One workflow handles each plan from beginning to end.
+
+1. Open **Workflow runs → Stack plans**. Choose a Git project and a workflow that normally starts with a goal.
+2. Paste plans, import text files or copy tasks from the current Board. Use the arrows to put them in dependency order. Each document is one plan by default, regardless of its headings or checklists.
+3. Select **Preview stack**. Check the branch order, the provider and model for each AI step, the commands, any decision gates and the deadline. Preview starts no workflow or model call.
+4. Select **Run now** or use **Schedule once**. Leave the daemon running.
+5. Open **Stacks** for progress, local branch names and summaries. Open a plan’s workflow to inspect its steps, artifacts or pending decisions. A gate waits for the same answer it would require in a standalone run.
+
+For three successful plans, Git history looks like this.
+
+```text
+starting commit
+  └── local/01-data-model-69ca482d
+        └── local/02-form-69ca482d
+              └── local/03-validation-69ca482d
+```
+
+If the form workflow stops, the data model branch stays available and validation never starts. To try again after resolving the problem, select the saved branch as your starting checkout and preview a new stack with the remaining plans.
+
+## What the workflow controls
+
+Choose a trusted project or global workflow. A project workflow wins if they share an ID. The stack sends the plan text as the ordinary workflow goal. Grouped sections are separated by blank lines. A plan title labels the branch and commit. Supplying a goal never approves a planning gate.
+
+The existing workflow runner handles skills, model tiers, provider changes, commands, retries, verification and decisions. An explicit model wins over its tier. The base provider and model in **Advanced** supply defaults. Switching providers follows the normal workflow rules, including fresh context. A reasoning effort override applies across the run. Preview resolves the actual AI stages. A script-only workflow needs no model.
+
+For example, an implementation step can use a coding model, a check can run tests, and a fresh review step can use another provider. Every plan follows that same workflow. If you need the final code tested, put a check after the last editing step. A saved branch records successful workflow completion. A workflow with no checks supplies no test evidence.
+
+Use a workflow that accepts a goal directly. Trigger workflows, required trigger data, failure hooks and steps declared side-effecting are ineligible. The stack controller only creates local branches. **Use trusted workflows and repositories.** Commands run on the daemon host under normal workflow permissions. A Git worktree keeps checkouts separate but cannot contain arbitrary commands. Review commands, tools and skills for network access, publishing or other external actions before scheduling. Providers may process project content.
+
+## What the stack controls
+
+- **Stacked branches** start at the previewed commit, then at the preceding saved tip. Cockpit checks the project, selected workflow, provider settings and prerequisite branches again. A changed prerequisite, unresolved check, missing result or empty change prevents the handoff.
+- **Independent branches** start from the same previewed commit. They run in order. A failed plan can leave the others free to proceed. An uncertain workflow stops the stack.
+- **Read-only** requires a workflow with read-only AI steps on capable providers and no scripts or shell checks. It creates no output branches. A non-Git project is read in place.
+- **Advanced** includes a branch prefix, optional path limits, custom document splitting, model defaults, a time limit and personal presets. A preset excludes the project, workflow, plan text and schedule. Keep a whole document together or split it by headings, unchecked boxes or a literal separator. Preview the result before launching.
+- **Schedule once** uses a start, a last permitted plan start and a hard stop. A missed window never rolls forward. The default immediate time limit is four hours. Workflow retries and models determine actual usage. A time limit is not a spending cap.
+- **Capacity** defaults to two active stacks in different projects. Set `[daemon].local_run_capacity` from 0 to 32. Zero suspends new starts. Stacks sharing a Git repository run one at a time, including linked worktrees. Other schedulers and ordinary workflow launches have their own limits.
+
+## Git and recovery
+
+Cockpit asks the workflow runner for a detached worktree at the exact starting commit, with fetching disabled. A new worktree excludes uncommitted source changes and local dependencies such as ignored build directories. Provide any setup your workflow needs. On success the stack collects the final edits, including new non-ignored files and workflow commits, into one local commit per plan. It never overwrites an existing branch. The controller leaves the original checkout and staging area alone.
+
+The whole project is eligible by default. Optional literal path restrictions apply when saving the branch. They do not limit what the workflow can read or execute. Out-of-scope edits block the entire checkpoint. Binary changes, links, submodule changes, common credential paths, sparse checkouts and custom Git filters require separate handling. Keep secrets out of source and prompts. Limits include 32 plans, 100 sections and a 256 KiB request. Changed files are limited to 8 MiB each and 64 MiB combined across old and new versions.
+
+Once the branch is saved, Cockpit removes the temporary worktree when its files match the saved result and Git can remove it normally. The workflow can leave its changes uncommitted. Failed runs, locked worktrees, separate staged edits, later changes and extra files (including ignored build output) are kept for inspection in the worktree manager. Cleanup never force-removes a worktree.
+
+**Pause after plan** takes effect at the next boundary. **Stop** cancels the current workflow and leaves saved branches intact. A restart can reconnect an existing decision gate. A workflow interrupted with an unknown outcome is marked uncertain. Inspect its original run and worktree before trying again. Cockpit never silently repeats that workflow.
+
+If a model call fails, open **Stacks** and select the workflow to see **Diagnostics** on the failed step. When available, the stack shows the step, attempt number, and a short explanation such as a provider rate limit, process exit code, or Unix signal. Cockpit uses fixed descriptions for model errors so raw provider messages and standard error stay out of these notices. Earlier runs may have no recorded cause. An interrupted workflow from a stack cannot resume separately.
+
+If a completed stack record is unreadable, Cockpit starts normally and shows a warning in **Stacks**. It leaves the stored record unchanged and never repeats the work. In the list API these warnings have status `unavailable`. Only the ID, status and reason are meaningful for those entries. An unreadable record for active or queued work still blocks recovery, so the daemon cannot accidentally repeat a run.
+
+For a first trial, use a disposable Git project and separate daemon data directory. This branch introduces migration 12. To roll back to a build predating that migration, restore a complete backup taken while the daemon was stopped. Old experimental local runs without a workflow selection remain visible, with pending work blocked until you create a fresh stack.
+
+## API
+
+Use the normal daemon bearer token. The capability is `workflow_stacks_v1`. The [transport types](../ui/src/lib/types/localRuns.ts) define the request and response fields. Supply `allowed: ["."]` for the whole project, literal paths to restrict saved changes or an empty list in read-only mode.
+
+| Operation | Request |
+| --- | --- |
+| Preview | `POST /api/local-runs/preview` with the settings |
+| Submit | `POST /api/local-runs` with the preview’s `request`, `digest` and a unique `key` |
+| Inspect | `GET /api/local-runs` or `GET /api/local-runs/{id}` |
+| Control | Empty `POST /api/local-runs/{id}/pause`, `/resume` or `/stop` |
+
+After a lost acknowledgement, repeat the exact submission with the same key. Each item’s `workflow_run_id` links to its normal workflow record.
+
+## What the results show
+
+Stacks shows the final assistant message as a short summary. Plain text and Markdown work as before. If your workflow returns a JSON object, it can include either or both of these optional fields.
+
+```json
+{
+  "summary": "The editor keeps earlier versions when you revise a plan.",
+  "manual_checks": ["Edit a saved plan and open the previous version."]
+}
+```
+
+A summary works on its own. Only nonempty strings in `manual_checks` appear under **What to test**. If the response contains only machine-readable data, the card points you to **Open workflow** for details. Missing instructions say nothing about whether testing is necessary. Display formatting does not change the original workflow output, checks or decisions.
+
+## Example walkthrough
+
+These screenshots show a disposable Notes project using scripted model replies. Cockpit ran the checks and saved the branches locally.
+
+- [Arrange three plans](images/workflow-stacks/01-stack-plans.png) and [preview their branches, models and test command](images/workflow-stacks/02-preview-stack.png).
+- [See the saved branches and the manual test](images/workflow-stacks/03-completed-stacks.png) after all three plans finish.
+- In a separate run, the reviewer stopped on plan two. [See which work was saved](images/workflow-stacks/05-stack-interrupted.png) and [inspect the failed attempt](images/workflow-stacks/06-review-diagnostics.png).
+- [See the warning for an unreadable history entry](images/workflow-stacks/04-recovery-warning.png) alongside a completed stack.

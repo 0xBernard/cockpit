@@ -8,6 +8,7 @@ use super::{
     checks::{
         detect_workspace_check_command, run_shell_check, truncate_utf8_prefix, wait_cancelled,
     },
+    diagnostics,
     gates::{
         build_auto_skip_answer, build_count_escalation_payload, build_gate_payload,
         selected_count_fixes, should_skip_gate, validate_gate_answer, write_decision_json,
@@ -43,6 +44,9 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{watch, Notify};
+
+mod local;
+pub(crate) use local::LocalWorkflow;
 
 struct ActiveRunEntry {
     run_id: String,
@@ -921,6 +925,12 @@ impl PipelineRunner {
             )));
         }
 
+        if !answer.action.trim().eq_ignore_ascii_case("abort") {
+            self.db
+                .check_stack_gate_owner(&run)
+                .map_err(WorkflowError::InvalidState)?;
+        }
+
         let def: WorkflowDefinition = serde_json::from_str(&run.definition_json)
             .map_err(|e| WorkflowError::InvalidDefinition(e.to_string()))?;
 
@@ -1325,6 +1335,15 @@ impl PipelineRunner {
             .map_err(|e| WorkflowError::Storage(e.to_string()))?
             .ok_or_else(|| WorkflowError::NotFound(format!("Workflow run '{run_id}' not found")))?;
 
+        if run
+            .idempotency_key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("local-stack:"))
+        {
+            return Err(WorkflowError::InvalidState(
+                "Inspect the interrupted plan in Stacks. Its workflow cannot restart separately.".into(),
+            ));
+        }
         match run.status.as_str() {
             "interrupted" => {}
             "unknown" => {
@@ -1893,6 +1912,10 @@ impl PipelineRunner {
             let _guard = guard;
             let run_id = initial_run.id.clone();
             let session_id = initial_run.session_id.clone();
+            let local_read_only = initial_run
+                .idempotency_key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("local-stack:read_only:"));
             let base_repo_root = PathBuf::from(&workspace.root_path);
             let base_env = {
                 let cfg = config.read().unwrap();
@@ -2132,39 +2155,21 @@ impl PipelineRunner {
                             }
                         };
 
-                        // A resumed planner must still be sandboxed after provider changes.
+                        // A replacement backend must still enforce read-only decisions
+                        // after a gate or restart, even if preview used a different one.
                         let backend_and_transport =
                             backend_and_transport.filter(|(backend, transport, _)| {
+                                if local_read_only
+                                    && (*sandbox != SandboxPolicy::ReadOnly
+                                        || !backend.capabilities().supports_readonly_sandbox)
+                                {
+                                    return false;
+                                }
                                 step_idx != 0
                                     || !def.has_plan_gate()
                                     || (transport == "codex_cli"
                                         && backend.capabilities().supports_readonly_sandbox)
                             });
-                        let Some((backend, transport_kind, effort)) = backend_and_transport else {
-                            let _ = db.set_workflow_run_state(
-                                &run_id,
-                                "interrupted",
-                                step_idx,
-                                None,
-                                None,
-                            );
-                            run_failure_hook_async(
-                                &def,
-                                &base_env,
-                                &run_id,
-                                &run_dir,
-                                &workspace_root,
-                                "interrupted",
-                                "backend_unavailable",
-                                Some(id.as_str()),
-                            )
-                            .await;
-                            if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
-                                sink.on_workflow_event(WorkflowEvent::RunUpdated { run: r });
-                            }
-                            return;
-                        };
-
                         let Ok(Some(current_run)) = db.get_workflow_run(&run_id) else {
                             return;
                         };
@@ -2188,6 +2193,36 @@ impl PipelineRunner {
                             Some(&attempt_dir_str),
                             *side_effecting,
                         ) else {
+                            return;
+                        };
+
+                        let Some((backend, transport_kind, effort)) = backend_and_transport else {
+                            let _ = db.fail_workflow_skill(
+                                &step_rec.id,
+                                None,
+                                &diagnostics::describe("backend_unavailable"),
+                            );
+                            let _ = db.set_workflow_run_state(
+                                &run_id,
+                                "interrupted",
+                                step_idx,
+                                None,
+                                None,
+                            );
+                            run_failure_hook_async(
+                                &def,
+                                &base_env,
+                                &run_id,
+                                &run_dir,
+                                &workspace_root,
+                                "interrupted",
+                                "backend_unavailable",
+                                Some(id.as_str()),
+                            )
+                            .await;
+                            if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
+                                sink.on_workflow_event(WorkflowEvent::RunUpdated { run: r });
+                            }
                             return;
                         };
 
@@ -2268,8 +2303,12 @@ impl PipelineRunner {
 
                         let mut started = match turns.start_turn(backend, turn_input) {
                             Ok(s) => s,
-                            Err(_) => {
-                                let _ = db.finish_workflow_step_skill(&step_rec.id, "failed", None);
+                            Err(err) => {
+                                let _ = db.fail_workflow_skill(
+                                    &step_rec.id,
+                                    None,
+                                    &diagnostics::start_error(&err),
+                                );
                                 let _ = db.set_workflow_run_state(
                                     &run_id,
                                     "interrupted",
@@ -2331,9 +2370,14 @@ impl PipelineRunner {
 
                         let sink_for_events = sink.clone();
                         let events_forwarder = tokio::spawn(async move {
-                            while let Some(env) = started.events.recv().await {
+                            let mut diagnostic = None;
+                            while let Some(mut env) = started.events.recv().await {
+                                if let Some(detail) = diagnostics::sanitize(&mut env.event) {
+                                    diagnostic = Some(detail);
+                                }
                                 sink_for_events.on_turn_event(env);
                             }
+                            diagnostic
                         });
 
                         enum SkillWait {
@@ -2359,7 +2403,7 @@ impl PipelineRunner {
                                 SkillWait::Cancelled
                             }
                         };
-                        let _ = events_forwarder.await;
+                        let diagnostic = events_forwarder.await.ok().flatten();
 
                         if matches!(wait, SkillWait::Cancelled) || *cancel_rx.borrow() {
                             if let Ok(Some(aborted)) = db.abort_workflow_run_in_db(&run_id, None) {
@@ -2369,8 +2413,7 @@ impl PipelineRunner {
                         }
 
                         if matches!(wait, SkillWait::TimedOut) {
-                            let timeout_msg =
-                                format!("Skill step '{id}' timed out after {timeout_secs}s.");
+                            let timeout_msg = diagnostics::timeout(*timeout_secs);
                             let _ = db.finish_workflow_step_check(
                                 &step_rec.id,
                                 "failed",
@@ -2421,7 +2464,11 @@ impl PipelineRunner {
                         }
 
                         let SkillWait::Done(Some(outcome)) = wait else {
-                            let _ = db.finish_workflow_step_skill(&step_rec.id, "failed", None);
+                            let _ = db.fail_workflow_skill(
+                                &step_rec.id,
+                                None,
+                                &diagnostics::describe("outcome_missing"),
+                            );
                             let _ = db.set_workflow_run_state(
                                 &run_id,
                                 "interrupted",
@@ -2648,10 +2695,12 @@ impl PipelineRunner {
                                 return;
                             }
                             TurnFinalStatus::Failed => {
-                                let _ = db.finish_workflow_step_skill(
+                                let _ = db.fail_workflow_skill(
                                     &step_rec.id,
-                                    "failed",
                                     outcome.provider_session_id.as_deref(),
+                                    &diagnostic.unwrap_or_else(|| {
+                                        diagnostics::describe("outcome_missing")
+                                    }),
                                 );
                                 let _ = db.set_workflow_run_state(
                                     &run_id,
@@ -3723,6 +3772,10 @@ pub(crate) fn count_failed_steps_since_last_gate(
     for s in run.steps.iter().rev() {
         if s.step_kind == "gate" && s.status == "completed" {
             break;
+        }
+        // No model output was produced to validate if the provider never started.
+        if s.step_kind == "skill" && s.assistant_message_id.is_none() {
+            continue;
         }
         if s.step_kind == step_kind && s.step_id == step_id && s.status == "failed" {
             count += 1;

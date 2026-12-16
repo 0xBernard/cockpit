@@ -120,8 +120,15 @@ pub struct WebhookConfig {
     pub timeout_secs: u64,
 }
 
+fn default_local_run_capacity() -> usize {
+    2
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DaemonConfig {
+    /// Parallel local run repositories. Zero suspends new admissions.
+    #[serde(default = "default_local_run_capacity")]
+    pub local_run_capacity: usize,
     #[serde(default = "default_daemon_bind")]
     pub bind: String,
     #[serde(default)]
@@ -143,6 +150,7 @@ pub struct DaemonConfig {
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
+            local_run_capacity: default_local_run_capacity(),
             bind: default_daemon_bind(),
             auth_token_env: None,
             auth_token_file: None,

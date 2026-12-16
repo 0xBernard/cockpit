@@ -2,6 +2,7 @@ use crate::{migrations, Mode};
 pub mod consultations;
 pub mod knowledge;
 pub mod plan;
+pub(crate) mod local_runs;
 use rusqlite::{params, Connection, OptionalExtension, Result as SqlResult};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -2029,6 +2030,22 @@ impl CockpitDb {
              SET status = ?1, provider_session_id = ?2, ended_at = ?3
              WHERE id = ?4 AND status != 'aborted'",
             params![status, provider_session_id, &now, step_run_id],
+        )?;
+        Ok(())
+    }
+
+    /// Record a failed model attempt and its safe diagnostic in the same write.
+    pub(crate) fn fail_workflow_skill(
+        &self,
+        step_run_id: &str,
+        provider_session_id: Option<&str>,
+        diagnostic: &str,
+    ) -> SqlResult<()> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE workflow_step_runs
+             SET status = 'failed', provider_session_id = ?1, check_output = ?2, ended_at = ?3
+             WHERE id = ?4 AND step_kind = 'skill' AND status = 'running'",
+            params![provider_session_id, diagnostic, now_iso(), step_run_id],
         )?;
         Ok(())
     }

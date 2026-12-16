@@ -3122,3 +3122,5 @@ async fn long_cross_provider_preview_keeps_recent_complete_turns() {
 
 #[path = "api/approval.rs"]
 mod approval;
+#[path = "api/local_runs.rs"]
+mod local_runs;

@@ -15,6 +15,7 @@ use std::{
 use tokio::sync::Notify;
 
 mod correctness;
+mod error_reporting;
 
 type TurnScript =
     Box<dyn Fn(usize, TurnRequest) -> BackendFuture<'static, TurnHandle> + Send + Sync>;

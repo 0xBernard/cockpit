@@ -1,3 +1,4 @@
+import type { LocalRun, LocalRunRequest, LocalRunPreview, RunAction } from '$lib/types/localRuns';
 import type { RefreshMode } from '$lib/stores/usageRefresh';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import type {
@@ -1013,6 +1014,22 @@ export class CockpitTransport {
       skill_dirs: skillDirs,
       workspace_id: workspaceId ?? null
     });
+  }
+
+  listLocalRuns() {
+    return this.requestJson<LocalRun[]>('GET', '/api/local-runs', undefined, AbortSignal.timeout(15000));
+  }
+
+  previewLocalRun(request: LocalRunRequest) {
+    return this.requestJson<LocalRunPreview>('POST', '/api/local-runs/preview', request, AbortSignal.timeout(30000));
+  }
+
+  startLocalRun({ request, digest }: LocalRunPreview, key: string) {
+    return this.requestJson<LocalRun>('POST', '/api/local-runs', { request, digest, key }, AbortSignal.timeout(30000));
+  }
+
+  controlLocalRun(id: string, action: RunAction) {
+    return this.requestJson<LocalRun>('POST', `/api/local-runs/${encodeURIComponent(id)}/${action}`, undefined, AbortSignal.timeout(15000));
   }
 
   async listWorkflowRuns(): Promise<WorkflowRun[]> {

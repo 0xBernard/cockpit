@@ -6,6 +6,7 @@ pub mod config;
 pub mod memory;
 pub mod migrations;
 pub mod parsers;
+pub mod plan_run;
 pub mod quota;
 pub mod store;
 pub mod role_bridge;

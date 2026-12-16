@@ -56,6 +56,8 @@ base_url = "http://localhost:11434/v1"
 
 # Headless daemon settings (cockpitd).
 # [daemon]
+# Number of projects allowed to run local presets simultaneously. 0 pauses new starts.
+# local_run_capacity = 2
 # bind = "127.0.0.1:7420"
 # persist_on_close = false
 # Optional explicit token source (defaults to auto-generated <data_dir>/daemon.token):

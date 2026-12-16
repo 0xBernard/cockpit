@@ -388,6 +388,19 @@ Copy [`config.example.toml`](config.example.toml) to `~/.config/cockpit/config.t
 - **Skills:** Discovered from `<dir>/<skill-name>/SKILL.md` across configured `skill_dirs` and `~/.agents/skills/` (the latter overrides identically named skills).
 - **Workflows:** Defined locally as TOML files in `~/.config/cockpit/workflows/*.toml` (no personal presets are bundled in the repo) and launched from Work mode in the desktop app.
 
+### Stack plans on local branches
+
+Open **Workflow runs → Stack plans**, choose an existing workflow and put
+your plans in order. Each plan runs that workflow once. Cockpit saves a local
+branch on success and starts the next plan from that commit. Preview the
+branch order and the model for each AI step before you run or schedule it.
+Open **Stacks** to follow progress or answer a normal workflow decision.
+
+The [stack guide](docs/local-runs.md) covers workflow selection, Git behavior
+and recovery. Only run workflows you trust on the daemon host. This branch
+adds database migration 12. Use a separate data directory for a trial or back
+up the stopped daemon’s data before upgrading.
+
 ### Finding and starting a workflow
 
 Open **Chain** in a Work session or **Workflows** in the sidebar. Search by
