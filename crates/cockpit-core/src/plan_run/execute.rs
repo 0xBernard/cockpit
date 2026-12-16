@@ -336,6 +336,7 @@ impl Controller {
         ) {
             let (status, at) = match git::cleanup(root, Path::new(path), base, branch, sha) {
                 Ok(()) => ("cleaned", Some(now_iso())),
+                Err(_) if !Path::new(path).is_dir() => ("cleanup_failed", None),
                 Err(_) => ("retained_dirty", None),
             };
             let _ = self

@@ -544,7 +544,7 @@ title = "Accept edits"
 
 #[tokio::test]
 async fn recovery_after_publishing_only_accepts_the_exact_saved_commit() {
-    for moved in [false, true] {
+    for (moved, already_removed) in [(false, false), (true, false), (false, true)] {
         let f = Fixture::new();
         let id = f.start(f.request("repo", &["draft"]));
         let finished = f.wait(&id, "completed").await;
@@ -557,11 +557,13 @@ async fn recovery_after_publishing_only_accepts_the_exact_saved_commit() {
         let child = f.child(&finished, 0).unwrap();
         let path = child.worktree_path.as_deref().unwrap();
         let base = finished.items[0].base.as_deref().unwrap();
-        git_output(&repo, &["worktree", "add", "--detach", path, base]);
-        git_output(
-            Path::new(path),
-            &["restore", "--source", saved, "--worktree", "--", "page"],
-        );
+        if !already_removed {
+            git_output(&repo, &["worktree", "add", "--detach", path, base]);
+            git_output(
+                Path::new(path),
+                &["restore", "--source", saved, "--worktree", "--", "page"],
+            );
+        }
         f.db.update_workflow_run_worktree_status(&child.id, "active", None)
             .unwrap();
         let mut job = f.db.local(&id).unwrap();

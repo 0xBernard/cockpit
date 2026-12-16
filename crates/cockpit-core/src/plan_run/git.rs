@@ -638,6 +638,31 @@ fn check_idle(worktree: &Path) -> Result<()> {
     Ok(())
 }
 
+// A crash can land after Git removed the checkout but before the database
+// recorded it. Missing files alone are not proof: a stale registration needs
+// attention. Compare names conservatively even across path aliases (e.g. /tmp).
+fn already_removed(repo: &Path, worktree: &Path) -> Result<bool> {
+    match worktree.symlink_metadata() {
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io(e)),
+    }
+    let name = worktree.file_name().ok_or("Missing checkout name")?;
+    let listed = text(git(
+        repo,
+        &["worktree", "list", "--porcelain", "-z"],
+        &[],
+        MIB,
+    )?)?;
+    let mut entries = listed
+        .split('\0')
+        .filter_map(|s| s.strip_prefix("worktree "));
+    if entries.any(|p| Path::new(p).file_name() == Some(name)) {
+        return Err("Missing checkout still has a Git registration".into());
+    }
+    Ok(true)
+}
+
 /// Retire only the detached checkout for this exact published checkpoint.
 /// Never overwrite a file or force removal. Git does its own final dirty check.
 pub fn cleanup(
@@ -648,17 +673,22 @@ pub fn cleanup(
     candidate: &str,
 ) -> Result<()> {
     oid(candidate)?;
-    let original = detached(repo, worktree, base)?;
     let published = || -> Result<bool> { Ok(tip(repo, branch)?.as_deref() == Some(candidate)) };
+    if !published()? {
+        return Err("The saved branch is missing or has moved".into());
+    }
+    if already_removed(repo, worktree)? {
+        return Ok(());
+    }
+    let original = detached(repo, worktree, base)?;
     check_idle(worktree)?;
     // Status can silently ignore assume-unchanged and skip-worktree paths.
     let tracked = git(worktree, &["ls-files", "-v", "-z"], &[], 16 * MIB)?;
-    if !published()?
-        || object(
-            repo,
-            &["rev-parse", "--verify", &format!("{candidate}^")],
-            &[],
-        )? != base
+    if object(
+        repo,
+        &["rev-parse", "--verify", &format!("{candidate}^")],
+        &[],
+    )? != base
         || tracked
             .split(|&b| b == 0)
             .any(|e| !e.is_empty() && !e.starts_with(b"H "))
@@ -1197,6 +1227,13 @@ mod tests {
         assert_eq!(contents(&f.repo, "one", "src/new file"), "new");
         assert_eq!(contents(&f.repo, "one", "src/staged"), "staged");
         assert!(git(&f.repo, &["cat-file", "-e", "one:src/file"], &[], 128).is_err());
+    }
+
+    #[test]
+    fn a_missing_checkout_with_a_stale_registration_is_not_cleaned() {
+        let f = Fixture::new();
+        fs::rename(&f.source, f.root.join("moved")).unwrap();
+        assert!(already_removed(&f.repo, &f.source).is_err());
     }
 
     #[test]
