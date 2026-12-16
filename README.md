@@ -149,7 +149,7 @@ Credential resolution order for `openai_compat`: **`api_key_file` → `api_key_e
 
 ### Usage, Live Quotas & Windows Updates
 - **Usage** combines local turn telemetry with shared daemon-cached account probes (`agy usage --json`, `codex app-server`, `opencode`, `ollama-cloud`, `opencode-go`, OpenRouter `/credits`) while honoring HTTP `Retry-After` headers and pausing when idle/hidden.
-- On Windows, update in-app via **Settings → Check for updates → Install and restart** (reads the public [latest release](https://github.com/0xBernard/cockpit/releases/latest) and verifies SHA-256 before staging).
+- On Windows, select **Update available** above Settings, then **Install and restart**. You can also use **Settings → Check for updates** (reads the public [latest release](https://github.com/0xBernard/cockpit/releases/latest) and verifies SHA-256 before staging).
 - Always run matching `cockpit-desktop` and `cockpitd` versions. Migration **012** adds local run history. Older binaries refuse newer schemas. To keep a rollback option, stop the daemon and back up its data directory before upgrading.
 
 ---

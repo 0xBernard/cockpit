@@ -2,14 +2,16 @@
   import { invoke } from '@tauri-apps/api/core';
   import { getVersion } from '@tauri-apps/api/app';
   import { onMount } from 'svelte';
+  import { updates } from '$lib/stores/updates.svelte';
   import { cockpit } from '$lib/stores/cockpit.svelte';
 
   let { hasDraft }: { hasDraft: boolean } = $props();
   let mounted = false;
   let installed = $state('');
-  let available = $state<string | null>(null);
-  let busy = $state(false);
+  const available = $derived(updates.available);
+  const busy = $derived(updates.checking || updates.installing);
   let message = $state('');
+  let checked = $state(false);
   const blocker = $derived(
     hasDraft || cockpit.workflowExitGuard ? 'Unsaved draft' :
     cockpit.installingProviderId ? 'CLI installation in progress' :
@@ -24,28 +26,33 @@
 
   async function update() {
     if (busy || (available && blocker)) return;
-    busy = true;
+    message = '';
+    checked = false;
     try {
       if (available) {
+        updates.installing = true;
         const version = available;
         message = `Preparing Cockpit ${version}…`;
         await invoke('prepare_update', { version });
         if (!mounted || !cockpit.settingsOpen || blocker) {
-          message = `Cockpit ${version} is available.`;
+          message = '';
           return;
         }
         message = 'Restarting…';
         await invoke('install_update', { version });
       } else {
-        message = 'Checking…';
-        available = await invoke<string | null>('check_update');
-        message = available ? `Cockpit ${available} is available.` : 'No newer release found.';
+        await updates.check();
+        checked = true;
       }
     } catch (e) {
       message = String(e);
-      available = null;
+      // The release may have changed while the dialog was open.
+      if (updates.installing) {
+        updates.installing = false;
+        void updates.check().catch(() => {});
+      }
     } finally {
-      busy = false;
+      updates.installing = false;
     }
   }
 </script>
@@ -54,7 +61,13 @@
   <div class="flex items-center justify-between gap-3">
     <h3 class="font-semibold">Cockpit {installed}</h3>
     <button class="border border-[var(--border-strong)] px-3 py-2 font-medium hover:bg-[var(--btn-primary-bg)] hover:text-[var(--btn-primary-text)] disabled:opacity-50"
-      disabled={busy || (!!available && !!blocker)} onclick={update}>{available ? 'Install and restart' : 'Check for updates'}</button>
+      disabled={busy || (!!available && !!blocker)} onclick={update}>{updates.checking ? 'Checking…' : available ? 'Install and restart' : 'Check for updates'}</button>
   </div>
-  <p role="status" class="mt-1 break-words">{available && blocker ? blocker : message}</p>
+  <p role="status" class="mt-1 break-words">
+    {#if available}
+      Cockpit {available} is available. {blocker || message}
+    {:else}
+      {message || (checked ? 'No newer release found.' : '')}
+    {/if}
+  </p>
 </section>

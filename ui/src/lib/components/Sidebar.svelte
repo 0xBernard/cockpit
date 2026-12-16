@@ -2,6 +2,7 @@
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import type { QuotaWindow, Session } from '$lib/types/cockpit';
   import { formatRelativeTime, formatTokens, formatUsd } from '$lib/utils/format';
+  import UpdateButton from './UpdateButton.svelte';
   import Icon from './Icon.svelte';
   import { needsAttention } from './workflows/runTimeline';
   import WormWordmark from './WormWordmark.svelte';
@@ -676,6 +677,8 @@
         <span>{cockpit.healthyProviderCount}/{cockpit.providers.length}</span>
       </span>
     </button>
+
+    <UpdateButton />
 
     <div class="flex items-stretch divide-x divide-[var(--line)]">
       <button
