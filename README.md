@@ -1,10 +1,14 @@
 # Cockpit
 
-[Development handoff and next steps](docs/tasks/cockpit-handoff.md) · December 11, 2026
+Cockpit lets you switch AI providers in one chat and work with them in the same project.
 
-A standalone desktop chat harness that sits in front of the AI CLIs/APIs Nathan already
-pays for, instead of keeping 3-4 terminal windows open. One UI, many backends, shared
-memory and a shared working tree.
+**[Start here — install Cockpit and send your first message](docs/START-HERE.md)**
+· [Download for Windows x64](https://github.com/miranorthstar/cockpit/releases/latest)
+
+You need one provider to get started. Both Windows builds include an offline
+copy of the guide named `START-HERE.txt`. No repository clone is required.
+
+[Development handoff and next steps](docs/tasks/cockpit-handoff.md) · December 11, 2026
 
 ## Remote development
 
@@ -21,22 +25,10 @@ the entire ZIP and run `cockpit-desktop.exe` alongside `cockpitd.exe` and
 any bundled DLLs. Portable builds still use the normal user data directory.
 Local builds are unsigned unless you configure code signing.
 
-On first launch, take the six-step tour or select **Skip tour** to go
-straight to provider setup. The tour covers model handoffs, memory,
-cross-provider delegation, swarms, projects and skill chains in Workflows.
-On local Windows connections, selecting a provider marked **Install CLI**
-starts its installer in PowerShell and rechecks the connection. Antigravity,
-Codex and Claude Code use their official Windows scripts. OpenCode uses npm.
-Remote daemons and custom binary paths require separate installation.
-
-Antigravity defaults to ACP. Run `agy` on the daemon host to sign in.
-For Codex, run
-`codex login` on the machine running the daemon, and select **Check again**.
-Restart the daemon if PATH changed. The login check uses only the exit
-status of `codex login status`. A successful check does not guarantee quota
-or access to every model. Select a model for the current chat or open
-**Configure providers**. Reopen onboarding from **Providers → Setup guide**
-and select **Replay tour** to revisit the walkthrough.
+Follow the [first chat guide](docs/START-HERE.md) for local provider setup.
+Open **Providers → Setup guide → Replay tour** to revisit the six-step tour.
+For a remote connection, install tools and configure credentials on the
+machine running the daemon. Custom binary paths require separate installation.
 The optional Node.js runtime for `consult.mjs` is installed separately.
 
 To rebuild on Windows x64 with Node.js 22+, npm, and a native Rust toolchain,
@@ -60,22 +52,20 @@ The installer runs from the app cache and reopens Cockpit on success.
 These builds are unsigned. Installing from a portable copy starts a per-user
 installation and leaves the portable folder unchanged.
 
-### Direct ChatGPT access
+### Cloud providers
 
-On Windows, open **Providers → ChatGPT → Continue with ChatGPT** to authorize
-a single registration through the system browser. This preview uses the
-[direct ChatGPT plan flow](https://developers.openai.com/siwc/token-sharing-open-source/sign-in).
-It needs eligible plan access. The app stores credentials protected with
-Windows DPAPI under `%LOCALAPPDATA%\Cockpit\identity`. Local Cockpit instances
-under the same Windows user share this registration. Signing out attempts
-revocation and retains the client, subject and host IDs for reauthorization.
-Signing in is available on local desktop connections only. Never share the
-daemon token or expose the daemon to untrusted clients.
+OpenCode Go uses the hosted API by default. Set `OPENCODE_API_KEY` on the daemon host
+or select an API key file during setup. Cockpit sends the conversation ID on
+each Go chat request and reads the five-hour, weekly and monthly limits from
+[Go usage](https://opencode.ai/docs/console/go/#usage). No local OpenCode process is required. The CLI transport remains optional.
 
-The direct adapter lists account models and streams text from the public
-Responses API with `store:false`. It supports Cockpit file and role tools,
-has no automatic fallback to API billing, and currently excludes attachments.
-The Codex CLI remains independently selectable.
+Ollama Cloud uses [Ollama’s hosted API](https://docs.ollama.com/api/openai-compatibility)
+with `OLLAMA_API_KEY` or a key file. Local Ollama remains a separate provider.
+Key files take precedence over environment variables. Enter the variable name
+or absolute file path in Cockpit. Keep the key itself out of the config file.
+
+Use Codex for ChatGPT account access. In setup, add models from as many providers
+as you need, choose a starting model, then select **Next**.
 
 ## Swarms and driver changes
 
@@ -115,7 +105,7 @@ Type `/swarm` then Tab, or use the composer button. For example, try
   coordinator chat is occupied until completion. Workers do not run a
   permanent message loop. This design draws on
   [Antigravity Swarm](https://antigravity.google/docs/swarm/).
-- Ordinary OpenAI-compatible and direct ChatGPT turns can call
+- OpenAI-compatible turns can call
   `consult_role` for up to three distinct assigned roles. Ordinary CLI
   turns can use the MCP bridge below. Consultation sessions resume separately.
 - **Context** previews driver history, recall and assignments before sending.
@@ -259,10 +249,7 @@ repository root to exercise the bridge with two local mock models.
 
 ## Why
 
-- The CLIs are the sanctioned surfaces (Codex CLI via ChatGPT OAuth, opencode Go with
-  GLM/DeepSeek/K3.1 Pro, Gemini via Antigravity/agy today and direct API access once
-  Google opens third-party harness access, ollama for local/keyed models). Fronting them
-  keeps us on the right side of provider terms instead of re-implementing harnesses.
+- Cockpit uses Codex CLI and Antigravity ACP alongside hosted APIs and local Ollama.
 - Switching models mid-project currently means re-explaining the project. Cockpit gives
   every backend the same assembled context, memory, and working tree.
 - Long-running driver sessions persist so provider-side prompt caching keeps paying off.
@@ -301,7 +288,8 @@ repository root to exercise the bridge with two local mock models.
 |---|---|---|
 | Gemini | `agy` CLI (Antigravity) now; direct API/harness access expected ~2026-12-02 | Adapter seam so the switch is config-level |
 | Codex | Codex CLI (`/opt/node-v22/bin/codex`, ChatGPT OAuth) | JSON/exec modes available for structured output |
-| opencode Go | opencode CLI (`~/.opencode/bin/opencode`, v2.2.6) + Go subscription API key | GLM, DeepSeek, K3.1 Pro |
+| OpenCode Go | Hosted API | Chat models and subscription limits |
+| Ollama Cloud | Hosted API | Cloud models |
 | ollama | HTTP API (OpenAI-compatible) | Local models; ollama keyed usage |
 
 ## Team split
@@ -317,7 +305,7 @@ Architecture ratified 2026-11-25: [design 001](docs/design/001-architecture.md).
 
 Currently implemented:
 - **Core & persistence (`cockpit-core`):** SQLite-backed workspaces, sessions, messages, usage tracking, and `TurnExecutor` with persistent provider session resume.
-- **Live adapters:** Codex CLI (`codex_cli`, default active backend), OpenCode CLI (`opencode_cli`), Antigravity (`agy_acp`, enabled by default), Ollama / OpenAI-compatible HTTP (`openai_compat`), and Claude Code CLI (`claude_cli`, disabled by default; opt in via `config.toml`).
+- **Live adapters:** Codex CLI (`codex_cli`, default active backend), OpenCode Go and Ollama Cloud (`openai_compat`), optional OpenCode CLI (`opencode_cli`), Antigravity (`agy_acp`, enabled by default), Ollama / OpenAI-compatible HTTP (`openai_compat`), and Claude Code CLI (`claude_cli`, disabled by default; opt in via `config.toml`).
 - **Desktop shell (`cockpit-desktop` + `ui/`):** Tauri v2 + SvelteKit 5 desktop app with workspace/session management, Chat vs Work mode, model switcher, usage/quota panels, and embedded production bundle (`custom-protocol`).
 - **Supervised Skill Chains (`workflow.rs`):** Multi-step `skill`, `check`, and human `gate` workflows persisted in SQLite (`002_workflows.sql`) with crash recovery, per-step sandbox policies (`read_only` / `workspace_write` + opt-in `network = true`), automated test/build checks (`auto` detection for Rust, Node, Python, Go, and .NET, or custom commands), and generic `SKILL.md` discovery.
 
@@ -327,6 +315,25 @@ Copy [`config.example.toml`](config.example.toml) to `~/.config/cockpit/config.t
 
 - **Skills:** Discovered from `<dir>/<skill-name>/SKILL.md` across configured `skill_dirs` and `~/.agents/skills/` (the latter overrides identically named skills).
 - **Workflows:** Defined locally as TOML files in `~/.config/cockpit/workflows/*.toml` (no personal presets are bundled in the repo) and launched from Work mode in the desktop app.
+
+### Finding and starting a workflow
+
+Open **Chain** in a Work session or **Workflows** in the sidebar. Search by
+workflow name, ID, description, step or attached skill. In the launcher, select
+a result and expand **Review steps** to see gates, check and script commands,
+and the file and network access requested by skills. Auto checks resolve their
+commands at launch. Actual sandbox support depends on the provider.
+
+The goal starts with the current chat draft. You can clear or replace it.
+Starting a chain clears the draft text only if it matches the submitted goal.
+Each chat keeps its own unsent text and attachments in memory until you close
+Cockpit or delete the chat. The workflow receives the goal text without chat
+attachments.
+
+For workflows that advertise `plan_approval`, the launcher sends the listed
+definition hash with Start. If the workflow changed on disk, refresh and
+review it again. These workflows keep their configured read-only Codex planner.
+Edit the proposed plan at the approval gate before allowing work to continue.
 
 ### Configuring workflow steps
 

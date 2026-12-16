@@ -1,5 +1,4 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
-import { INITIAL_QUOTAS } from '$lib/data/seed';
 import type {
   ApprovalPolicy,
   AttachmentItem,
@@ -799,8 +798,7 @@ export class CockpitTransport {
         // Fallback below
       }
     }
-    const checked_at = new Date().toISOString();
-    return INITIAL_QUOTAS.map((q) => ({ ...q, checked_at }));
+    return [];
   }
 
   async checkProviderHealth(provider: ProviderProfile): Promise<BackendHealth> {
@@ -839,7 +837,7 @@ export class CockpitTransport {
       display_name: r.display_name,
       context_window: r.context_window,
       supports_reasoning: Boolean(r.supports_reasoning),
-      supports_attachments: providerId !== 'chatgpt'
+      supports_attachments: true
     }));
   }
 
@@ -1010,6 +1008,7 @@ export class CockpitTransport {
     sessionId: string;
     workspaceId: string;
     expectedScope?: string;
+    expectedDefinitionSha256?: string;
     lockProvider?: boolean;
     workflowId: string;
     providerId: string;
@@ -1024,6 +1023,7 @@ export class CockpitTransport {
       session_id: params.sessionId,
       workspace_id: params.workspaceId,
       expected_scope: params.expectedScope,
+      expected_definition_sha256: params.expectedDefinitionSha256,
       lock_provider: params.lockProvider ?? false,
       workflow_id: params.workflowId,
       provider_id: params.providerId,

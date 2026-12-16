@@ -121,7 +121,10 @@ pub(crate) async fn build_skill_turn_input(
             instructions.trim()
         ));
     }
-    if !captures_plan {
+    // Once the owner edits a plan, never send the old source plan alongside it.
+    let has_plan_gate = def.has_plan_gate();
+    let after_plan_gate = has_plan_gate && step_id != def.steps[0].id();
+    if !captures_plan && !after_plan_gate {
         if let Some(ref plan_md) = run.approved_plan_md {
             delta_parts.push(format!(
                 "<approved_plan>\n{}\n</approved_plan>",
@@ -136,10 +139,23 @@ pub(crate) async fn build_skill_turn_input(
             format!("Step '{step_id}' declares inputs, but run has no artifact directory.")
         })?;
         for inp in inputs {
-            let path = resolve_input_ref(dir, inp)?;
-            let raw = std::fs::read_to_string(&path).map_err(|e| {
-                format!("Step '{step_id}' required input '{inp}' could not be read: {e}")
-            })?;
+            let mut raw =
+                if after_plan_gate && inp.trim().replace('\\', "/") == super::approval::DECISION {
+                    super::approval::approved_decision(run)?
+                } else {
+                    let path = resolve_input_ref(dir, inp)?;
+                    std::fs::read_to_string(&path).map_err(|e| {
+                        format!("Step '{step_id}' required input '{inp}' could not be read: {e}")
+                    })?
+                };
+            if after_plan_gate && inp.trim() == "run.json" {
+                // Keep the original run metadata for replay, but exclude the
+                // superseded source plan from the model's copy.
+                let mut meta: serde_json::Map<String, serde_json::Value> =
+                    serde_json::from_str(&raw).map_err(|e| format!("Invalid run.json: {e}"))?;
+                meta.remove("approved_plan_md");
+                raw = serde_json::Value::Object(meta).to_string();
+            }
             let capped = truncate_utf8_prefix(raw.trim(), DEFAULT_INPUT_MAX_BYTES);
             delta_parts.push(format!(
                 "<cockpit_step_input path=\"{inp}\">\n{capped}\n</cockpit_step_input>"
@@ -160,6 +176,9 @@ pub(crate) async fn build_skill_turn_input(
 
     if let Some(spec) = output {
         delta_parts.push(output_contract_prompt(spec));
+        if has_plan_gate && !after_plan_gate {
+            delta_parts.push(super::approval::plan_draft_instruction());
+        }
     }
 
     match feedback {

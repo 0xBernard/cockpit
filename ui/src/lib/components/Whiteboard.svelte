@@ -28,7 +28,7 @@
     {label:'Results', color:'var(--accent-green)', cards:board?.cards.filter(c => !['note','running'].includes(c.status)) ?? []}
   ]);
   $effect(() => {
-    if (cockpit.boardRequest === session) {
+    if (session && cockpit.boardRequest === session) {
       cockpit.boardRequest = '';
       open = true;
       panel.showModal();
@@ -124,12 +124,12 @@
     {#if editor}
       {@const existing = board?.roles.find(r=>r.name===name.trim())}
       <div class="grid gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 sm:grid-cols-2">
-        <input aria-label="Role name" placeholder="Role name" bind:value={name} maxlength="60"/>
+        <label class="grid gap-1 text-xs">Role name<input bind:value={name} maxlength="60"/></label>
         <select aria-label="Assigned model" bind:value={target}>
           <option value="">Choose a model</option>
           {#each modelOptions as m}<option value={m.id}>{m.label}</option>{/each}
         </select>
-        <textarea class="sm:col-span-2" rows="2" placeholder="Role instructions" aria-label="Role instructions" bind:value={instructions}></textarea>
+        <label class="grid gap-1 text-xs sm:col-span-2">Role instructions<textarea rows="2" bind:value={instructions}></textarea></label>
         <div class="flex flex-wrap gap-2 sm:col-span-2">
           <button class="active" disabled={saving || !name.trim() || !instructions.trim() || !target} onclick={saveRole}>{existing ? 'Update role' : 'Save role'}</button>
           <button onclick={() => editor=false}>Cancel</button>
@@ -140,7 +140,7 @@
       </div>
     {/if}
     <div class="flex flex-wrap items-center gap-2">
-      <textarea rows="2" class="min-w-48 flex-1" aria-label="Task" placeholder="Task" bind:value={task}></textarea>
+      <textarea rows="2" class="min-w-48 flex-1" aria-label="Task" bind:value={task}></textarea>
       <button disabled={saving || !task.trim() || !board} onclick={async () => {
         const prompt = task;
         if(await refresh({action:'note',prompt}) && task===prompt)task='';

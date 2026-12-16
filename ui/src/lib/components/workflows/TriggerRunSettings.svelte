@@ -13,7 +13,7 @@
   <div class="grid grid-cols-2 gap-3">
     <label>
       Max runs per window
-      <input type="number" min="1" placeholder="Unlimited" class={field}
+      <input type="number" min="1" class={field}
         value={trigger.max_runs_per_window ?? ''}
         oninput={(e) => update({ max_runs_per_window: e.currentTarget.value ? e.currentTarget.valueAsNumber : null })} />
     </label>

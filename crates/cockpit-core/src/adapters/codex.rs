@@ -89,15 +89,18 @@ pub fn build_codex_args_with_effort(
 
 /// Reads the non-secret top-level `model = "..."` preference from `$CODEX_HOME/config.toml`
 /// or `~/.codex/config.toml` so ChatGPT-account Codex setups surface their active model first.
-fn read_codex_configured_model() -> Option<String> {
-    let codex_home = std::env::var_os("CODEX_HOME")
+fn codex_home() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME")
                 .or_else(|| std::env::var_os("USERPROFILE"))
                 .map(|h| PathBuf::from(h).join(".codex"))
-        })?;
-    let raw = std::fs::read_to_string(codex_home.join("config.toml")).ok()?;
+        })
+}
+
+fn read_codex_configured_model() -> Option<String> {
+    let raw = std::fs::read_to_string(codex_home()?.join("config.toml")).ok()?;
     let parsed: toml::Value = toml::from_str(&raw).ok()?;
     parsed
         .get("model")
@@ -152,23 +155,7 @@ impl Backend for CodexCliAdapter {
         Box::pin(async move {
             let mut health = probe_cli_version(&self.binary, &["--version"]).await;
             if health.reachable {
-                if let Some(binary) = resolve_binary(&self.binary) {
-                    // Never capture the account name, key fragment or CLI diagnostics.
-                    use std::process::Stdio;
-                    let mut cmd = super::build_command(&binary, &["login".into(), "status".into()]);
-                    cmd.stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null());
-                    if let Ok(Ok(status)) =
-                        tokio::time::timeout(std::time::Duration::from_secs(4), cmd.status()).await
-                    {
-                        health.authenticated = match status.code() {
-                            Some(0) => Some(true),
-                            Some(1) => Some(false),
-                            _ => None,
-                        };
-                    }
-                }
+                health.authenticated = super::login_status(&self.binary, &["login", "status"]).await;
             }
             Ok(health)
         })
@@ -184,34 +171,48 @@ impl Backend for CodexCliAdapter {
                         provider_id: self.provider_id.clone(),
                         model_id: m.clone(),
                         display_name: m.clone(),
-                        context_window: Some(400_000),
+                        context_window: None,
                         supports_reasoning: Some(true),
                     })
                     .collect());
             }
-            let mut specs: Vec<ModelSpec> = Vec::new();
-            if let Some(configured) = read_codex_configured_model() {
-                specs.push(ModelSpec {
-                    provider_id: self.provider_id.clone(),
-                    model_id: configured.clone(),
-                    display_name: format!("{configured} (CLI default)"),
-                    context_window: Some(400_000),
-                    supports_reasoning: Some(true),
-                });
+            if resolve_binary(&self.binary).is_none() {
+                return Ok(Vec::new());
             }
-            for (id, name, ctx) in [
-                ("gpt-6.2-astra", "GPT-6.2 Astra", 1_000_000),
-                ("gpt-6.2-sol", "GPT-6.2 Sol", 400_000),
-                ("gpt-6.1-sol", "GPT-6.1 Sol", 400_000),
-                ("gpt-6-luna", "GPT-6 Luna", 256_000),
-            ] {
-                if !specs.iter().any(|m| m.model_id == id) {
+            let configured = read_codex_configured_model();
+            let mut specs = vec![ModelSpec {
+                provider_id: self.provider_id.clone(),
+                model_id: configured.clone().unwrap_or_else(|| "default".into()),
+                display_name: configured
+                    .map(|id| format!("{id} (CLI default)"))
+                    .unwrap_or_else(|| "CLI default".into()),
+                context_window: None,
+                supports_reasoning: Some(true),
+            }];
+            let cache = codex_home()
+                .and_then(|home| std::fs::read(home.join("models_cache.json")).ok())
+                .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok());
+            if let Some(models) = cache.as_ref().and_then(|v| v["models"].as_array()) {
+                for model in models {
+                    let Some(id) = model["slug"].as_str() else {
+                        continue;
+                    };
+                    if model["visibility"] != "list"
+                        || id.is_empty()
+                        || specs.iter().any(|m| m.model_id == id)
+                    {
+                        continue;
+                    }
                     specs.push(ModelSpec {
                         provider_id: self.provider_id.clone(),
                         model_id: id.into(),
-                        display_name: name.into(),
-                        context_window: Some(ctx),
-                        supports_reasoning: Some(true),
+                        display_name: model["display_name"].as_str().unwrap_or(id).into(),
+                        context_window: model["context_window"]
+                            .as_u64()
+                            .and_then(|n| n.try_into().ok()),
+                        supports_reasoning: model["supported_reasoning_levels"]
+                            .as_array()
+                            .map(|v| !v.is_empty()),
                     });
                 }
             }

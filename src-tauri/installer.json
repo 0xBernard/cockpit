@@ -8,6 +8,7 @@
       "../scripts/consult.mjs": "consult.mjs",
       "../scripts/Connect-Cockpit.ps1": "Connect-Cockpit.ps1",
       "../docs/deploy/dev-box.md": "dev-box.md",
+      "../docs/START-HERE.md": "START-HERE.txt",
       "../config.example.toml": "config.example.toml"
     },
     "windows": {

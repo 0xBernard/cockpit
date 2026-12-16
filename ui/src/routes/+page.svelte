@@ -14,8 +14,6 @@
   import CommandPalette from '$lib/components/CommandPalette.svelte';
   import Icon from '$lib/components/Icon.svelte';
 
-  let composerDraft = $state('');
-
   onMount(() => {
     cockpit.initTheme();
     const systemTheme = window.matchMedia('(prefers-color-scheme: light)');
@@ -137,7 +135,19 @@
       {#if cockpit.activeView === 'chat'}
         <ChatHeader />
         <MessageStream />
-        <Composer bind:draft={composerDraft} />
+        {#key cockpit.activeSessionId}
+          {@const id = cockpit.activeSessionId}
+          <Composer
+            bind:draft={
+              () => cockpit.composerDrafts.get(id)?.text ?? '',
+              (text) => cockpit.updateComposerDraft(id, { text })
+            }
+            bind:attachments={
+              () => cockpit.composerDrafts.get(id)?.attachments ?? [],
+              (attachments) => cockpit.updateComposerDraft(id, { attachments })
+            }
+          />
+        {/key}
       {:else if cockpit.activeView === 'usage'}
         <UsageDashboard />
       {:else if cockpit.activeView === 'providers'}
@@ -170,7 +180,9 @@
 {/if}
 
 {#if cockpit.settingsOpen}
-  <SettingsModal hasDraft={!!composerDraft.trim()} />
+  <SettingsModal hasDraft={[...cockpit.composerDrafts.values()].some((draft) =>
+    draft.text.trim() || draft.attachments.length
+  )} />
 {/if}
 
 {#if cockpit.commandPaletteOpen}

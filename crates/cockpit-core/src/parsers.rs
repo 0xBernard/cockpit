@@ -54,6 +54,22 @@ impl StreamParser {
 
     fn handle_agy(&mut self, value: &Value, events: &mut Vec<TurnEvent>) {
         let payload = value.get("result").unwrap_or(value);
+        let failed = matches!(payload["status"].as_str(), Some("ERROR" | "FAILED" | "FAILURE"));
+        if payload["status"] != "SUCCESS"
+            && (crate::adapters::antigravity::is_429(&payload["error"])
+                || crate::adapters::antigravity::is_429(&payload["code"])
+                || crate::adapters::antigravity::is_429(&payload["status"])
+                || ((failed || payload["type"] == "error")
+                    && (crate::adapters::antigravity::is_429(payload)
+                        || crate::adapters::antigravity::is_429(&payload["response"]))))
+        {
+            events.push(TurnEvent::TurnError {
+                code: "agy_http_429".into(),
+                message: "Antigravity returned HTTP 429 (Too Many Requests).".into(),
+                retryable: false,
+            });
+            return;
+        }
         let id = value
             .get("conversation_id")
             .or_else(|| payload.get("conversation_id"));

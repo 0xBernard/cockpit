@@ -36,4 +36,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $base = "Cockpit_${env:VERSION}_x64"
-          gh release create "v$env:VERSION" --target $env:GITHUB_SHA --title "Cockpit $env:VERSION" --generate-notes "target/release/bundle/nsis/$base-setup.exe" "target/release/bundle/$base-portable.zip" target/release/bundle/SHA256SUMS.txt
+          $guide = "[Start here — install Cockpit and send your first message]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/blob/$env:GITHUB_SHA/docs/START-HERE.md)"
+          gh release create "v$env:VERSION" --target $env:GITHUB_SHA --title "Cockpit $env:VERSION" --notes $guide --generate-notes "target/release/bundle/nsis/$base-setup.exe" "target/release/bundle/$base-portable.zip" target/release/bundle/START-HERE.txt target/release/bundle/SHA256SUMS.txt

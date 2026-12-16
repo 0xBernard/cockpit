@@ -1,3 +1,4 @@
+use super::antigravity;
 use crate::{
     adapters::{build_command, chat_scratch_dir, resolve_binary, select_cwd},
     store::sha256_hex,
@@ -46,7 +47,7 @@ impl AcpClient {
         resolved_binary: &PathBuf,
         env: &BTreeMap<String, String>,
     ) -> Result<Arc<Self>, String> {
-        let mut cmd = build_command(resolved_binary, &["acp".into(), "--stdio".into()]);
+        let mut cmd = build_command(resolved_binary, &["acp".into()]);
         cmd.envs(env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -99,6 +100,10 @@ impl AcpClient {
                             let sender = pending_bg.lock().await.remove(&id);
                             if let Some(tx) = sender {
                                 if let Some(err) = msg.get("error") {
+                                    if antigravity::is_429(err) {
+                                        let _ = tx.send(Err(antigravity::LIMIT.hit().into()));
+                                        continue;
+                                    }
                                     let err_msg = err
                                         .get("message")
                                         .and_then(Value::as_str)
@@ -212,6 +217,9 @@ impl AcpClient {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, String> {
+        if method != "session/close" {
+            antigravity::LIMIT.check()?;
+        }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
@@ -225,6 +233,10 @@ impl AcpClient {
 
         {
             let mut w = self.stdin.lock().await;
+            if method != "session/close" && antigravity::LIMIT.check().is_err() {
+                self.pending.lock().await.remove(&id);
+                return Err(antigravity::PAUSED.into());
+            }
             w.write_all(format!("{payload}\n").as_bytes())
                 .await
                 .map_err(|e| format!("ACP write error: {e}"))?;
@@ -689,6 +701,7 @@ impl AgyAcpAdapter {
     }
 
     async fn get_client(&self, env: &BTreeMap<String, String>) -> Result<Arc<AcpClient>, String> {
+        antigravity::LIMIT.check()?;
         let key = env_fingerprint(env);
         let mut guard = self.clients.lock().await;
         guard.retain(|(_, c)| c.is_alive());
@@ -698,12 +711,8 @@ impl AgyAcpAdapter {
             guard.push(entry);
             return Ok(client);
         }
-        let resolved = resolve_binary(&self.binary).ok_or_else(|| {
-            format!(
-                "agy binary not found at '{}'.",
-                self.binary.display()
-            )
-        })?;
+        let resolved = resolve_binary(&self.binary)
+            .ok_or_else(|| format!("agy binary not found at '{}'.", self.binary.display()))?;
         let spawned = AcpClient::spawn(&resolved, env).await?;
         if guard.len() >= MAX_ACP_CLIENT_POOL {
             guard.remove(0);
@@ -711,39 +720,17 @@ impl AgyAcpAdapter {
         guard.push((key, spawned.clone()));
         Ok(spawned)
     }
+}
 
-    fn fallback_models(&self) -> Vec<ModelSpec> {
-        vec![
-            ModelSpec {
-                provider_id: self.provider_id.clone(),
-                model_id: "gemini-4-neon".into(),
-                display_name: "Gemini 4 Neon".into(),
-                context_window: Some(1_000_000),
-                supports_reasoning: Some(true),
-            },
-            ModelSpec {
-                provider_id: self.provider_id.clone(),
-                model_id: "gemini-4-carbon".into(),
-                display_name: "Gemini 4 Carbon".into(),
-                context_window: Some(1_000_000),
-                supports_reasoning: Some(true),
-            },
-            ModelSpec {
-                provider_id: self.provider_id.clone(),
-                model_id: "gemini-4-argon".into(),
-                display_name: "Gemini 4 Argon".into(),
-                context_window: Some(1_000_000),
-                supports_reasoning: Some(true),
-            },
-            ModelSpec {
-                provider_id: self.provider_id.clone(),
-                model_id: "gemini-3.8-flash".into(),
-                display_name: "Gemini 3.8 Flash".into(),
-                context_window: Some(1_000_000),
-                supports_reasoning: Some(true),
-            },
-        ]
+// Only unsupported operations may fall through to another ACP method.
+async fn stop_on_limit(result: &Result<Value, String>, tx: &mpsc::Sender<TurnEvent>) -> bool {
+    if let Err(message) = result {
+        if antigravity::limited(message) {
+            let _ = tx.send(antigravity::error(message)).await;
+            return true;
+        }
     }
+    false
 }
 
 impl Backend for AgyAcpAdapter {
@@ -775,9 +762,10 @@ impl Backend for AgyAcpAdapter {
                     };
                     Ok(BackendHealth {
                         reachable: true,
-                        authenticated: Some(true),
+                        authenticated: super::login_status(&self.binary, &["login", "--status"])
+                            .await,
                         version,
-                        message: Some("agy acp --stdio (warm)".into()),
+                        message: Some("agy acp (warm)".into()),
                     })
                 }
                 Err(msg) => Ok(BackendHealth {
@@ -792,6 +780,7 @@ impl Backend for AgyAcpAdapter {
 
     fn list_models(&self) -> BackendFuture<'_, Vec<ModelSpec>> {
         Box::pin(async move {
+            antigravity::LIMIT.check()?;
             if let Some(cached) = self.cached_models.lock().await.clone() {
                 if !cached.is_empty() {
                     return Ok(cached);
@@ -823,7 +812,8 @@ impl Backend for AgyAcpAdapter {
                     }
                 }
             }
-            Ok(self.fallback_models())
+            antigravity::LIMIT.check()?;
+            Ok(Vec::new())
         })
     }
 
@@ -851,6 +841,9 @@ impl Backend for AgyAcpAdapter {
                             Duration::from_secs(15),
                         )
                         .await;
+                    if stop_on_limit(&resumed, &events_tx).await {
+                        return;
+                    }
                     if resumed.is_ok() {
                         active_sid = Some(existing_sid.to_string());
                     } else {
@@ -861,6 +854,9 @@ impl Backend for AgyAcpAdapter {
                                 Duration::from_secs(15),
                             )
                             .await;
+                        if stop_on_limit(&loaded, &events_tx).await {
+                            return;
+                        }
                         if loaded.is_ok() {
                             active_sid = Some(existing_sid.to_string());
                         } else {
@@ -910,8 +906,8 @@ impl Backend for AgyAcpAdapter {
                             let _ = events_tx
                                 .send(TurnEvent::TurnError {
                                     code: "acp_session_error".into(),
+                                    retryable: !antigravity::limited(&err),
                                     message: err,
-                                    retryable: true,
                                 })
                                 .await;
                             return;
@@ -934,23 +930,32 @@ impl Backend for AgyAcpAdapter {
                             Duration::from_secs(8),
                         )
                         .await;
+                    if stop_on_limit(&set_model, &events_tx).await {
+                        return;
+                    }
                     if set_model.is_err() {
-                        let _ = client
+                        let fallback = client
                             .request(
                                 "session/set_model",
                                 json!({ "sessionId": sid, "modelId": req.model_id }),
                                 Duration::from_secs(8),
                             )
                             .await;
+                        if stop_on_limit(&fallback, &events_tx).await {
+                            return;
+                        }
                     }
                     if let Some(lvl) = effort {
-                        let _ = client
+                        let set_effort = client
                             .request(
                                 "session/set_config_option",
                                 json!({ "sessionId": sid, "configId": "thought_level", "value": lvl }),
                                 Duration::from_secs(8),
                             )
                             .await;
+                        if stop_on_limit(&set_effort, &events_tx).await {
+                            return;
+                        }
                     }
                 }
 
@@ -1018,6 +1023,15 @@ impl Backend for AgyAcpAdapter {
                             .await;
                     }
                     Some(Ok(result)) => {
+                        if result.get("error").is_some_and(antigravity::is_429) {
+                            let _ = events_tx
+                                .send(antigravity::error(antigravity::LIMIT.hit()))
+                                .await;
+                            return;
+                        }
+                        if result["stopReason"] != "cancelled" {
+                            antigravity::LIMIT.success();
+                        }
                         if !saw_usage {
                             if let Some(usage_ev) = parse_acp_usage(&result) {
                                 let _ = events_tx.send(usage_ev).await;

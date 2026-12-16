@@ -1,3 +1,4 @@
+use super::antigravity;
 #[cfg(windows)]
 use crate::{adapters::MAX_WINDOWS_ARGV_PROMPT_BYTES, TurnEvent};
 use crate::{
@@ -22,39 +23,6 @@ impl AgyCliAdapter {
             default_effort,
         }
     }
-
-    fn fallback_models(&self) -> Vec<ModelSpec> {
-        vec![
-            ModelSpec {
-                provider_id: self.provider_id.clone(),
-                model_id: "gemini-4-neon-high".into(),
-                display_name: "Gemini 4 Neon".into(),
-                context_window: Some(1_000_000),
-                supports_reasoning: Some(true),
-            },
-            ModelSpec {
-                provider_id: self.provider_id.clone(),
-                model_id: "gemini-4-carbon-high".into(),
-                display_name: "Gemini 4 Carbon".into(),
-                context_window: Some(1_000_000),
-                supports_reasoning: Some(true),
-            },
-            ModelSpec {
-                provider_id: self.provider_id.clone(),
-                model_id: "gemini-4-argon-high".into(),
-                display_name: "Gemini 4 Argon".into(),
-                context_window: Some(1_000_000),
-                supports_reasoning: Some(true),
-            },
-            ModelSpec {
-                provider_id: self.provider_id.clone(),
-                model_id: "gemini-3.8-flash-high".into(),
-                display_name: "Gemini 3.8 Flash".into(),
-                context_window: Some(1_000_000),
-                supports_reasoning: Some(true),
-            },
-        ]
-    }
 }
 
 impl Backend for AgyCliAdapter {
@@ -76,17 +44,33 @@ impl Backend for AgyCliAdapter {
     }
 
     fn health_check(&self) -> BackendFuture<'_, BackendHealth> {
-        Box::pin(async move { Ok(probe_cli_version(&self.binary, &["--version"]).await) })
+        Box::pin(async move {
+            if antigravity::LIMIT.check().is_err() {
+                return Ok(antigravity::paused_health());
+            }
+            let mut health = probe_cli_version(&self.binary, &["--version"]).await;
+            if health.reachable {
+                health.authenticated =
+                    super::login_status(&self.binary, &["login", "--status"]).await;
+            }
+            Ok(health)
+        })
     }
 
     fn list_models(&self) -> BackendFuture<'_, Vec<ModelSpec>> {
         Box::pin(async move {
+            antigravity::LIMIT.check()?;
             let Some(resolved) = resolve_binary(&self.binary) else {
-                return Ok(self.fallback_models());
+                return Ok(Vec::new());
             };
             let mut cmd = build_command(&resolved, &["models".into()]);
-            cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
             if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(8), cmd.output()).await {
+                if !out.status.success()
+                    && antigravity::diagnostic(&String::from_utf8_lossy(&out.stderr))
+                {
+                    return Err(antigravity::LIMIT.hit().into());
+                }
                 if out.status.success() {
                     let stdout = String::from_utf8_lossy(&out.stdout);
                     let parsed: Vec<ModelSpec> = stdout
@@ -113,12 +97,13 @@ impl Backend for AgyCliAdapter {
                     }
                 }
             }
-            Ok(self.fallback_models())
+            Ok(Vec::new())
         })
     }
 
     fn send_turn(&self, req: TurnRequest) -> BackendFuture<'_, TurnHandle> {
         Box::pin(async move {
+            antigravity::LIMIT.check()?;
             let resolved = resolve_binary(&self.binary).ok_or_else(|| {
                 format!(
                     "agy CLI not found at '{}'. Configure the binary path in Providers or ~/.config/cockpit/config.toml.",

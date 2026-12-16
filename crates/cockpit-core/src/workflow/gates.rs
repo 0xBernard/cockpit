@@ -704,6 +704,18 @@ pub fn write_decision_json(
     answer: &GateAnswer,
     auto_skipped: bool,
 ) -> Result<String, String> {
+    let pretty = decision_json(gate_step_id, form, answer, auto_skipped)?;
+    let path = step_latest_dir(run_dir, gate_step_id).join("decision.json");
+    write_file_atomic(&path, pretty.as_bytes())?;
+    Ok(pretty)
+}
+
+pub(super) fn decision_json(
+    gate_step_id: &str,
+    form: GateForm,
+    answer: &GateAnswer,
+    auto_skipped: bool,
+) -> Result<String, String> {
     let mut doc = json!({
         "gate_id": gate_step_id,
         "form": form.as_str(),
@@ -726,9 +738,6 @@ pub fn write_decision_json(
             obj.insert("items".into(), json!(items));
         }
     }
-    let pretty = serde_json::to_string_pretty(&doc)
-        .map_err(|e| format!("Failed to serialize decision.json: {e}"))?;
-    let path = step_latest_dir(run_dir, gate_step_id).join("decision.json");
-    write_file_atomic(&path, pretty.as_bytes())?;
-    Ok(pretty)
+    serde_json::to_string_pretty(&doc)
+        .map_err(|e| format!("Failed to serialize decision.json: {e}"))
 }

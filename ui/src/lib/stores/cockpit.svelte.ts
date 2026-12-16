@@ -1,13 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { SvelteSet } from 'svelte/reactivity';
-import {
-  INITIAL_PROVIDERS,
-  INITIAL_QUOTAS,
-  INITIAL_SESSIONS,
-  INITIAL_USAGE_EVENTS,
-  INITIAL_WORKFLOWS,
-  INITIAL_WORKSPACES
-} from '$lib/data/seed';
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import {
   GateConflictError,
   transport,
@@ -51,8 +43,12 @@ import type {
   WorkspaceSnapshot
 } from '$lib/types/cockpit';
 import { computeCacheHitRate, quickHashHex } from '$lib/utils/format';
+import { findWorkflow } from '$lib/utils/workflows';
 
+const ANTIGRAVITY_PAUSED = "Antigravity is issuing 429's, please switch to a different provider or take a break.";
 const STORAGE_THEME_KEY = 'cockpit.theme.v1';
+
+type ComposerDraft = { text: string; attachments: AttachmentItem[] };
 
 function isFinalRun(run: WorkflowRun) {
   return run.status === 'completed' || run.status === 'aborted';
@@ -140,8 +136,8 @@ function mapRustSession(s: RustSessionRecord): Session {
     mode: s.mode,
     approval_policy: 'manual',
     title: s.title,
-    active_provider: s.active_provider ?? 'codex',
-    active_model: s.active_model ?? 'gpt-6.2-astra',
+    active_provider: s.active_provider ?? '',
+    active_model: s.active_model ?? '',
     reasoning_effort: 'high',
     status: s.status,
     created_at: s.created_at,
@@ -152,12 +148,40 @@ function mapRustSession(s: RustSessionRecord): Session {
 }
 
 class CockpitStore {
-  providers = $state<ProviderProfile[]>(structuredClone(INITIAL_PROVIDERS));
-  workspaces = $state<Workspace[]>(structuredClone(INITIAL_WORKSPACES));
-  sessions = $state<Session[]>(structuredClone(INITIAL_SESSIONS));
-  usageEvents = $state<UsageEvent[]>(structuredClone(INITIAL_USAGE_EVENTS));
-  quotas = $state<ProviderQuota[]>(structuredClone(INITIAL_QUOTAS));
-  workflows = $state<WorkflowSummary[]>(structuredClone(INITIAL_WORKFLOWS));
+  private readonly emptySession: Session = {
+    id: '', workspace_id: null, mode: 'chat', title: 'New chat', approval_policy: 'manual',
+    active_provider: '', active_model: '', reasoning_effort: 'high', status: 'idle',
+    created_at: '', updated_at: '', messages: [], bindings: []
+  };
+
+  private readonly noProvider: ProviderProfile = {
+    id: '', name: '', enabled: false, accent: 'codex', transport: '', billing_mode: 'subscription',
+    models: [],
+    health: { reachable: false, authenticated: null, checked_at: '', version: null, message: null },
+    capabilities: {
+      supports_resume: false, supports_streaming: false, supports_native_tools: false,
+      supports_mcp_injection: false, supports_attachments: false, supports_tool_disable: false,
+      supports_readonly_sandbox: false, usage_granularity: 'none'
+    }
+  };
+
+  private preferredProvider(workspace?: Workspace | null) {
+    const available = this.providers.filter(p =>
+      this.providerStatus(p) === 'READY'
+    );
+    return available.find(p => p.id === workspace?.default_provider)
+      ?? available.find(p => p.transport === 'agy_acp')
+      ?? available.find(p => p.id === 'codex')
+      ?? available[0];
+  }
+
+  readonly composerDrafts = new SvelteMap<string, ComposerDraft>();
+  providers = $state<ProviderProfile[]>([]);
+  workspaces = $state<Workspace[]>([]);
+  sessions = $state<Session[]>([]);
+  usageEvents = $state<UsageEvent[]>([]);
+  quotas = $state<ProviderQuota[]>([]);
+  workflows = $state<WorkflowSummary[]>([]);
   triggers = $state<TriggerSummary[]>([]);
   workflowRuns = $state<WorkflowRun[]>([]);
   selectedRunId = $state<string | null>(null);
@@ -183,14 +207,14 @@ class CockpitStore {
     }
     this.view = next;
   }
-  activeSessionId = $state<string>(INITIAL_SESSIONS[0].id);
+  activeSessionId = $state<string>('');
   workspaceFilter = $state<string>('all');
   sidebarSearch = $state('');
   sidebarCollapsed = $state(false);
   projectsSectionOpen = $state(true);
   chatsSectionOpen = $state(true);
   limitsSectionOpen = $state(true);
-  expandedProjects = $state<Record<string, boolean>>({ 'ws-cockpit': true });
+  expandedProjects = $state<Record<string, boolean>>({});
   rightDrawerOpen = $state(false);
   rightDrawerTab = $state<RightDrawerTab>('subagents');
   selectedSubagentId = $state<string | null>(null);
@@ -231,7 +255,7 @@ class CockpitStore {
   private resyncInFlight = false;
 
   get activeSession(): Session {
-    return this.sessions.find((s) => s.id === this.activeSessionId) ?? this.sessions[0];
+    return this.sessions.find((s) => s.id === this.activeSessionId) ?? this.sessions[0] ?? this.emptySession;
   }
 
   get activeWorkspace(): Workspace | null {
@@ -242,13 +266,13 @@ class CockpitStore {
 
   get activeProvider(): ProviderProfile {
     const s = this.activeSession;
-    return this.providers.find((p) => p.id === s?.active_provider) ?? this.providers[0];
+    return this.providers.find((p) => p.id === s?.active_provider) ?? this.noProvider;
   }
 
   get activeModel(): ModelSpec {
     const p = this.activeProvider;
     const s = this.activeSession;
-    return p.models.find((m) => m.model_id === s?.active_model) ?? p.models[0] ?? {
+    return p.models.find((m) => m.model_id === s?.active_model) ?? {
       provider_id: p.id, model_id: s?.active_model ?? '', display_name: s?.active_model || 'Select a model',
       context_window: null, supports_attachments: false, supports_reasoning: false
     };
@@ -380,8 +404,34 @@ class CockpitStore {
     };
   }
 
+  private pauseAntigravity() {
+    for (const p of this.providers) {
+      if (p.transport === 'agy_acp' || p.transport === 'agy_cli') {
+        p.health = { ...p.health, reachable: false, message: ANTIGRAVITY_PAUSED };
+      }
+    }
+    if (!this.toasts.some(t => t.message === ANTIGRAVITY_PAUSED)) {
+      this.pushToast(ANTIGRAVITY_PAUSED, 'warning');
+    }
+  }
+
+  providerStatus(p: ProviderProfile) {
+    if (!p.enabled) return 'DISABLED';
+    if (p.health.message === ANTIGRAVITY_PAUSED) return 'PAUSED';
+    if (this.daemonStatus !== 'connected' || this.syncProblem || !p.health.reachable) return 'OFFLINE';
+    if (p.health.authenticated === false) return 'SIGN IN';
+    if (p.health.authenticated !== true && p.transport !== 'openai_compat') return 'UNVERIFIED';
+    if (!p.models.length) return 'NO MODELS';
+    return 'READY';
+  }
+
+  get activeModelReady() {
+    return this.providerStatus(this.activeProvider) === 'READY'
+      && !!this.getModel(this.activeProvider.id, this.activeSession.active_model);
+  }
+
   get healthyProviderCount(): number {
-    return this.providers.filter((p) => p.health.reachable).length;
+    return this.providers.filter(p => this.providerStatus(p) === 'READY').length;
   }
 
   // Initialization & desktop bootstrap
@@ -395,7 +445,6 @@ class CockpitStore {
   }
 
   private async hydrateFromBootstrap(data: BootstrapPayload, preserveSelection: boolean) {
-    // Hydrate providers (merge live health, capabilities, models, binary/config, and register custom providers)
     const nowIso = new Date().toISOString();
     const accents: Array<ProviderProfile['accent']> = [
       'gemini',
@@ -404,8 +453,11 @@ class CockpitStore {
       'ollama',
       'claude'
     ];
-    this.liveProviderIds = data.providers.map(p => p.id);
-    for (const bp of data.providers) {
+    // Older remote daemons can still advertise the retired sign-in adapter.
+    const wasPaused = this.providers.some(p => this.providerStatus(p) === 'PAUSED');
+    const providers = data.providers.filter(p => p.transport !== 'chatgpt_plan');
+    this.liveProviderIds = providers.map(p => p.id);
+    this.providers = providers.map((bp, index): ProviderProfile => {
       const hydratedModels: ModelSpec[] = bp.models.map((m) => ({
         provider_id: m.provider_id,
         model_id: m.model_id,
@@ -414,97 +466,75 @@ class CockpitStore {
         supports_reasoning: Boolean(m.supports_reasoning),
         supports_attachments: bp.capabilities?.supports_attachments ?? true
       }));
-      const existing = this.providers.find((p) => p.id === bp.id);
-      if (existing) {
-        existing.name = bp.display_name || existing.name;
-        existing.enabled = bp.enabled;
-        existing.is_builtin = bp.is_builtin;
-        existing.transport = bp.transport;
-        existing.billing_mode = bp.billing_mode ?? existing.billing_mode;
-        if (bp.binary !== null) existing.binary = bp.binary;
-        if (bp.base_url !== null) existing.base_url = bp.base_url;
-        if (bp.api_key_env !== null) existing.api_key_env = bp.api_key_env;
-        existing.api_key_file = bp.api_key_file ?? undefined;
-        existing.model_catalog = bp.model_catalog ?? [];
-        existing.credits_balance_usd = bp.credits_balance_usd ?? null;
-        existing.input_price_per_mtok = bp.input_price_per_mtok ?? null;
-        existing.output_price_per_mtok = bp.output_price_per_mtok ?? null;
-        if (bp.default_effort) {
-          existing.default_effort = bp.default_effort as ReasoningEffort;
-        }
-        if (bp.capabilities) {
-          existing.capabilities = bp.capabilities;
-        }
-        existing.health = { ...bp.health, checked_at: nowIso };
-        if (hydratedModels.length > 0 || bp.transport === 'chatgpt_plan') {
-          existing.models = hydratedModels;
-        }
-      } else {
-        const isHttp = bp.transport === 'openai_compat';
-        const fallbackModels: ModelSpec[] =
-          hydratedModels.length > 0
-            ? hydratedModels
-            : (bp.model_catalog ?? []).map((mid) => ({
-                provider_id: bp.id,
-                model_id: mid,
-                display_name: mid,
-                context_window: null,
-                supports_reasoning: false,
-                supports_attachments: bp.capabilities?.supports_attachments ?? true
-              }));
-        const displayName =
-          bp.display_name ||
-          bp.id
-            .split(/[-_]+/)
-            .filter(Boolean)
-            .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-            .join(' ');
-        this.providers.push({
-          id: bp.id,
-          name: bp.transport === 'chatgpt_plan' ? 'ChatGPT' : displayName || bp.id,
-          enabled: bp.enabled,
-          is_builtin: bp.is_builtin,
-          accent: accents[this.providers.length % accents.length],
-          transport: bp.transport,
-          billing_mode: bp.billing_mode ?? (isHttp ? 'payg' : 'subscription'),
-          binary: bp.binary ?? undefined,
-          base_url: bp.base_url ?? undefined,
-          api_key_env: bp.api_key_env ?? undefined,
-          api_key_file: bp.api_key_file ?? undefined,
-          default_effort: (bp.default_effort as ReasoningEffort | null) ?? undefined,
-          model_catalog: bp.model_catalog ?? [],
-          credits_balance_usd: bp.credits_balance_usd ?? null,
-          input_price_per_mtok: bp.input_price_per_mtok ?? null,
-          output_price_per_mtok: bp.output_price_per_mtok ?? null,
-          capabilities: bp.capabilities ?? {
-            supports_resume: !isHttp,
-            supports_streaming: true,
-            supports_native_tools: !isHttp,
-            supports_mcp_injection: !isHttp,
-            supports_attachments: true,
-            supports_tool_disable: true,
-            supports_readonly_sandbox: !isHttp,
-            usage_granularity: 'exact_tokens'
-          },
-          health: { ...bp.health, checked_at: nowIso },
-          models: fallbackModels
-        });
-      }
-    }
+      const isHttp = bp.transport === 'openai_compat';
+      const fallbackModels: ModelSpec[] =
+        hydratedModels.length > 0 || !isHttp
+          ? hydratedModels
+          : (bp.model_catalog ?? []).map((mid) => ({
+              provider_id: bp.id,
+              model_id: mid,
+              display_name: mid,
+              context_window: null,
+              supports_reasoning: false,
+              supports_attachments: bp.capabilities?.supports_attachments ?? true
+            }));
+      const displayName =
+        bp.display_name ||
+        bp.id
+          .split(/[-_]+/)
+          .filter(Boolean)
+          .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+          .join(' ');
+      return {
+        id: bp.id,
+        name: displayName || bp.id,
+        enabled: bp.enabled,
+        is_builtin: bp.is_builtin,
+        accent: accents.find(a => a === bp.id || bp.id === a + '-cloud' || bp.id === a + '-go') ?? accents[index % accents.length],
+        available_transports: bp.id === 'gemini' ? [
+          { id: 'agy_acp', label: 'agy ACP', note: '' }
+        ] : undefined,
+        transport: bp.transport,
+        billing_mode: bp.billing_mode ?? (isHttp ? 'payg' : 'subscription'),
+        binary: bp.binary ?? undefined,
+        base_url: bp.base_url ?? undefined,
+        api_key_env: bp.api_key_env ?? undefined,
+        api_key_file: bp.api_key_file ?? undefined,
+        default_effort: (bp.default_effort as ReasoningEffort | null) ?? undefined,
+        model_catalog: bp.model_catalog ?? [],
+        credits_balance_usd: bp.credits_balance_usd ?? null,
+        input_price_per_mtok: bp.input_price_per_mtok ?? null,
+        output_price_per_mtok: bp.output_price_per_mtok ?? null,
+        capabilities: bp.capabilities ?? {
+          supports_resume: !isHttp,
+          supports_streaming: true,
+          supports_native_tools: !isHttp,
+          supports_mcp_injection: !isHttp,
+          supports_attachments: true,
+          supports_tool_disable: true,
+          supports_readonly_sandbox: !isHttp,
+          usage_granularity: 'exact_tokens'
+        },
+        health: { ...bp.health, checked_at: nowIso },
+        models: fallbackModels
+      };
+    });
 
-    // Always hydrate workspaces from SQLite in desktop mode (never retain fake seed workspaces).
+    if (!wasPaused && this.providers.some(p => this.providerStatus(p) === 'PAUSED')) {
+      this.pauseAntigravity();
+    }
     this.workspaces = data.workspaces.map((w) => ({
       id: w.id,
       name: w.name,
       root_path: w.root_path,
       branch: '',
-      default_provider: w.default_provider ?? 'codex',
-      default_model: w.default_model ?? 'gpt-6.2-astra',
+      default_provider: w.default_provider ?? '',
+      default_model: w.default_model ?? '',
       project_md: '',
       memory_md: '',
-      memory_sha256: '00000000',
+      memory_sha256: '',
       git_changes: [],
-      sample_files: [],
+      indexed_files: [],
       created_at: w.created_at,
       last_opened_at: w.last_opened_at ?? w.created_at
     }));
@@ -530,9 +560,7 @@ class CockpitStore {
       usage_source: u.usage_source,
       created_at: u.created_at
     }));
-    if (data.quotas.length > 0) {
-      this.quotas = data.quotas;
-    }
+    this.quotas = data.quotas.filter(q => q.provider_id !== 'chatgpt');
     if (data.workflows && this.activeView !== 'workflows' && !this.workflowPickerOpen) {
       this.workflows = data.workflows;
     }
@@ -544,10 +572,10 @@ class CockpitStore {
     }
 
     // Hydrate persisted SQLite sessions (or create one fresh persisted chat)
-    const fallbackProv =
-      this.providers.find((p) => p.enabled && p.health.reachable) ??
-      this.providers.find((p) => p.enabled) ??
-      this.providers[0];
+    const fallbackProv = this.preferredProvider();
+    for (const id of this.composerDrafts.keys()) {
+      if (!data.sessions.some(s => s.id === id)) this.composerDrafts.delete(id);
+    }
     if (data.sessions.length > 0) {
       this.sessions = data.sessions.map(mapRustSession);
       if (!preserveSelection && this.daemonMode === 'remote') {
@@ -560,12 +588,14 @@ class CockpitStore {
         this.activeSessionId = this.sessions[0].id;
       }
     } else {
+      this.sessions = [];
+      this.activeSessionId = '';
       const created = await transport.createSession({
         workspace_id: null,
         mode: 'chat',
         title: 'New chat',
-        active_provider: fallbackProv.id,
-        active_model: fallbackProv.models[0]?.model_id ?? 'gpt-6.2-astra'
+        active_provider: fallbackProv?.id ?? null,
+        active_model: fallbackProv?.models[0]?.model_id ?? null
       });
       if (created) {
         const mapped = mapRustSession(created);
@@ -672,6 +702,9 @@ class CockpitStore {
     });
 
     this.unlistenTurns = await transport.subscribeTurnEvents((env) => {
+      if (env.event.type === 'turn_error' && env.event.message.includes(ANTIGRAVITY_PAUSED)) {
+        this.pauseAntigravity();
+      }
       const terminal = env.event.type === 'turn_complete' || env.event.type === 'turn_error';
       if (terminal && (this.reattached.delete(env.session_id) || this.resyncInFlight)) {
         this.scheduleSync();
@@ -766,7 +799,7 @@ class CockpitStore {
     if (this.checkingQuotas) return;
     this.checkingQuotas = true;
     try {
-      this.quotas = await transport.checkProviderQuotas();
+      this.quotas = (await transport.checkProviderQuotas()).filter(q => q.provider_id !== 'chatgpt');
     } finally {
       this.checkingQuotas = false;
     }
@@ -807,24 +840,11 @@ class CockpitStore {
         ? this.getWorkspace(workspaceId ?? this.workspaces[0]?.id ?? null)
         : undefined;
 
-    const preferredProv =
-      (ws?.default_provider && this.getProvider(ws.default_provider)?.enabled
-        ? this.getProvider(ws.default_provider)
-        : undefined) ??
-      this.providers.find((p) => p.enabled && p.health.reachable) ??
-      this.providers.find((p) => p.enabled) ??
-      this.providers[0];
-    const providerId = preferredProv.id;
-    const cliDefaultModel = preferredProv.models.find((m) =>
-      m.display_name.includes('(CLI default)')
-    )?.model_id;
-    const wsModel =
-      ws?.default_provider === providerId &&
-      !(cliDefaultModel && ws.default_model === 'gpt-5.3-codex')
-        ? ws.default_model
-        : undefined;
-    const modelId =
-      wsModel ?? preferredProv.models[0]?.model_id ?? 'default';
+    const preferredProv = this.preferredProvider(ws);
+    const providerId = preferredProv?.id ?? '';
+    const modelId = (ws?.default_provider === providerId
+      ? preferredProv?.models.find(m => m.model_id === ws.default_model)
+      : undefined)?.model_id ?? preferredProv?.models[0]?.model_id ?? '';
     const title = mode === 'work' ? `New ${ws?.name ?? 'work'} session` : 'New chat';
 
     let newSession: Session;
@@ -833,13 +853,13 @@ class CockpitStore {
         workspace_id: ws?.id ?? null,
         mode,
         title,
-        active_provider: providerId,
-        active_model: modelId
+        active_provider: providerId || null,
+        active_model: modelId || null
       });
       if (created) {
         newSession = mapRustSession(created);
         newSession.approval_policy = this.defaultApprovalPolicy;
-        newSession.reasoning_effort = preferredProv.default_effort ?? 'high';
+        newSession.reasoning_effort = preferredProv?.default_effort ?? 'high';
       } else {
         return;
       }
@@ -853,7 +873,7 @@ class CockpitStore {
         title,
         active_provider: providerId,
         active_model: modelId,
-        reasoning_effort: preferredProv.default_effort ?? 'high',
+        reasoning_effort: preferredProv?.default_effort ?? 'high',
         status: 'idle',
         created_at: nowIso,
         updated_at: nowIso,
@@ -886,6 +906,7 @@ class CockpitStore {
 
   deleteSession(sessionId: string) {
     this.cancelTurn(sessionId);
+    this.composerDrafts.delete(sessionId);
     this.workflowRuns = this.workflowRuns.filter((r) => r.session_id !== sessionId);
     void transport.deleteSession(sessionId);
     const remaining = this.sessions.filter((s) => s.id !== sessionId);
@@ -933,12 +954,16 @@ class CockpitStore {
 
   async selectModel(providerId: string, modelId: string, effort?: ReasoningEffort) {
     const session = this.activeSession;
-    if (!session) return;
+    if (!session.id) return;
 
     const prevProvider = session.active_provider;
     const prevModel = session.active_model;
     const targetProvider = this.getProvider(providerId);
     if (!targetProvider) return;
+    if (this.providerStatus(targetProvider) === 'PAUSED') {
+      this.pauseAntigravity();
+      return false;
+    }
     if (!targetProvider.enabled) {
       this.pushToast(`${targetProvider.name} is disabled.`, 'warning');
       return;
@@ -1013,9 +1038,17 @@ class CockpitStore {
     const usage = reply?.usage;
     if (usage && !this.usageEvents.some((u) => u.id === usage.id)) {
       this.usageEvents.unshift(usage);
+      if (this.quotas.some(q => q.provider_id === usage.provider_id && q.source === 'OpenCode Go')) void this.refreshQuotas();
     }
+    if (failure?.includes(ANTIGRAVITY_PAUSED)) this.pauseAntigravity();
     if (failure || !reply) throw new Error(failure || 'No answer returned');
     return { text: reply.content_md, decision, actual, sessionId: session.id };
+  }
+
+  updateComposerDraft(sessionId: string, change: Partial<ComposerDraft>) {
+    const draft = { text: '', attachments: [], ...this.composerDrafts.get(sessionId), ...change };
+    if (draft.text || draft.attachments.length) this.composerDrafts.set(sessionId, draft);
+    else this.composerDrafts.delete(sessionId);
   }
 
   async sendUserMessage(text: string, attachments: AttachmentItem[] = []) {
@@ -1034,7 +1067,11 @@ class CockpitStore {
     const provider = this.activeProvider;
     const model = this.activeModel;
 
-    if (!model || provider.id !== session.active_provider || model.model_id !== session.active_model) {
+    if (this.providerStatus(provider) === 'PAUSED') {
+      this.pauseAntigravity();
+      return;
+    }
+    if (!this.getModel(provider.id, session.active_model) || provider.id !== session.active_provider || model.model_id !== session.active_model) {
       this.pushToast('The selected model is unavailable. Choose a model before sending.', 'warning');
       return;
     }
@@ -1256,6 +1293,9 @@ class CockpitStore {
       case 'turn_complete': {
         for (const inv of msg.tool_invocations) if (inv.status === 'running') inv.status = 'error';
         msg.stop_reason = event.stop_reason;
+        if (this.quotas.some(q => q.provider_id === provider.id && q.source === 'OpenCode Go')) {
+          void this.refreshQuotas();
+        }
         this.turnStartTimes.delete(msg.id);
         const isIsolated = this.isolatedTurnMessageIds.delete(msg.id);
         // A cancelled turn can finish after the next message was sent.
@@ -1289,7 +1329,7 @@ class CockpitStore {
         session.status = 'error';
         session.updated_at = nowIso;
         this.activeControllers.delete(session.id);
-        this.pushToast(event.message, 'error');
+        if (!event.message.includes(ANTIGRAVITY_PAUSED)) this.pushToast(event.message, 'error');
         break;
       }
     }
@@ -1322,7 +1362,7 @@ class CockpitStore {
   private applyWorkspaceSnapshot(ws: Workspace, snap: WorkspaceSnapshot) {
     ws.branch = snap.branch;
     ws.git_changes = snap.git_changes;
-    ws.sample_files = snap.files;
+    ws.indexed_files = snap.files;
     ws.wiki_pages = snap.wiki_pages;
     ws.instructions = snap.instructions;
     ws.memory_sha256 = snap.memory_sha256;
@@ -1485,12 +1525,9 @@ class CockpitStore {
     if (!cleanName || !cleanPath) return;
     const nowIso = new Date().toISOString();
 
-    const preferredProv =
-      this.providers.find((p) => p.enabled && p.health.reachable) ??
-      this.providers.find((p) => p.enabled) ??
-      this.providers[0];
-    const defaultProviderId = preferredProv?.id ?? 'codex';
-    const defaultModelId = preferredProv?.models[0]?.model_id ?? 'default';
+    const preferredProv = this.preferredProvider();
+    const defaultProviderId = preferredProv?.id ?? '';
+    const defaultModelId = preferredProv?.models[0]?.model_id ?? '';
 
     let id = `ws-${Date.now().toString(36)}`;
     if (this.isDesktop) {
@@ -1507,14 +1544,14 @@ class CockpitStore {
       id,
       name: cleanName,
       root_path: cleanPath,
-      branch: 'main',
+      branch: '',
       default_provider: defaultProviderId,
       default_model: defaultModelId,
       project_md: '',
       memory_md: '',
-      memory_sha256: quickHashHex(cleanPath),
+      memory_sha256: '',
       git_changes: [],
-      sample_files: [],
+      indexed_files: [],
       created_at: nowIso,
       last_opened_at: nowIso
     };
@@ -1524,22 +1561,39 @@ class CockpitStore {
     void this.refreshWorkspaceSnapshot(ws.id);
   }
 
-  canInstallCli(p: ProviderProfile) {
+  private localCli(p: ProviderProfile) {
+    if (!this.isDesktop || !this.daemonMode?.startsWith('local_') || !/Windows/i.test(navigator.userAgent)
+        || !this.liveProviderIds.includes(p.id) || !p.enabled) return;
+    if (p.id === 'ollama' && p.transport === 'openai_compat'
+        && /^http:\/\/(localhost|127\.0\.0\.1):11434\/v1\/?$/.test(p.base_url ?? '')) return 'ollama';
     const binaries: Record<string, string> = {
       agy_acp: 'agy', agy_cli: 'agy', codex_cli: 'codex', claude_cli: 'claude', opencode_cli: 'opencode'
     };
     const binary = binaries[p.transport];
-    return this.isDesktop && this.daemonMode?.startsWith('local_') && /Windows/i.test(navigator.userAgent)
-      && this.liveProviderIds.includes(p.id) && p.enabled && !p.health.reachable
-      && !!binary && (!p.binary || p.binary === binary)
-      && /^(agy )?binary not found/i.test(p.health.message ?? '');
+    if (binary && (!p.binary || p.binary === binary)) return p.transport;
+  }
+
+  canInstallCli(p: ProviderProfile) {
+    const cli = this.localCli(p);
+    return !!cli && !p.health.reachable && (cli === 'ollama' || /^(agy )?binary not found/i.test(p.health.message ?? ''));
+  }
+
+  canLoginCli(p: ProviderProfile) {
+    const cli = this.localCli(p);
+    return !!cli && cli !== 'ollama' && !this.canInstallCli(p);
+  }
+
+  async loginCli(p: ProviderProfile) {
+    if (!this.canLoginCli(p)) return;
+    await invoke('login_cli', { transport: p.transport });
+    await this.checkProviderHealth(p.id);
   }
 
   async installCli(p: ProviderProfile) {
     if (!this.canInstallCli(p) || this.installingProviderId) return;
     this.installingProviderId = p.id;
     try {
-      await invoke('install_cli', { transport: p.transport });
+      await invoke('install_cli', { transport: this.localCli(p) });
       await this.checkProviderHealth(p.id);
     } finally {
       this.installingProviderId = null;
@@ -1553,17 +1607,23 @@ class CockpitStore {
     try {
       const result = await transport.checkProviderHealth(provider);
       provider.health = result;
-      if (provider.transport === 'chatgpt_plan') provider.models = [];
+      provider.models = [];
       if (result.reachable) {
         const models = await transport.refreshProviderModels(providerId);
-        if (models && models.length > 0) {
+        if (models) {
           provider.models = models;
         }
       }
-      this.pushToast(
-        `${provider.name}: ${result.reachable ? result.version ?? 'Online' : result.message ?? 'Offline'}`,
-        result.reachable ? 'success' : 'warning'
-      );
+      const status = this.providerStatus(provider);
+      if (status === 'PAUSED') {
+        this.pauseAntigravity();
+        return;
+      }
+      this.pushToast(provider.name + ' · ' + status, status === 'READY' ? 'success' : 'warning');
+    } catch (error) {
+      provider.health = { ...provider.health, reachable: false, authenticated: null, message: String(error) };
+      provider.models = [];
+      throw error;
     } finally {
       this.checkingProviderId = null;
     }
@@ -1769,13 +1829,11 @@ class CockpitStore {
     }
     this.providers = this.providers.filter((p) => p.id !== providerId);
     this.quotas = this.quotas.filter((q) => q.provider_id !== providerId);
-    const fallback = this.providers.find((p) => p.enabled) ?? this.providers[0];
-    if (fallback) {
-      for (const s of this.sessions) {
-        if (s.active_provider === providerId) {
-          s.active_provider = fallback.id;
-          s.active_model = fallback.models[0]?.model_id ?? 'default';
-        }
+    const fallback = this.preferredProvider();
+    for (const s of this.sessions) {
+      if (s.active_provider === providerId) {
+        s.active_provider = fallback?.id ?? '';
+        s.active_model = fallback?.models[0]?.model_id ?? '';
       }
     }
     this.pushToast(`Removed provider ${provider.name}.`, 'info');
@@ -2081,11 +2139,7 @@ class CockpitStore {
     const sessionId = this.activeSessionId;
     if (!(await this.refreshWorkflowsAndSkills(workspaceId))) return;
     if (this.activeView !== view || this.activeSessionId !== sessionId) return;
-    const requested = target && this.workflows.find((w) =>
-      w.id === target.id && (w.scope ?? 'global') === target.scope &&
-      (target.scope !== 'workspace' || w.workspace_id === workspaceId)
-    );
-    if (target && !requested) {
+    if (target && !findWorkflow(this.workflows, target.id, target.scope, workspaceId)) {
       this.pushToast(`Workflow "${target.id}" is unavailable in this project. Refresh and select it again.`, 'warning');
       return;
     }
@@ -2201,9 +2255,17 @@ class CockpitStore {
       this.pushToast('Enter a task goal to start the workflow.', 'warning');
       return false;
     }
-    const workflow = this.workflows.find((wf) => wf.id === workflowId);
-    const needsProvider = workflow?.steps?.some((s) => s.kind === 'skill') ?? true;
-    if (workflow?.trigger_input_step && target.payload == null) {
+    const workflow = findWorkflow(this.workflows, workflowId, target.scope, target.workspaceId);
+    if (!workflow) {
+      this.pushToast('This workflow is no longer available in this project. Refresh and select it again.', 'warning');
+      return false;
+    }
+    if (workflow.plan_approval && target.lockProvider) {
+      this.pushToast('This workflow requires its configured read-only planner.', 'warning');
+      return false;
+    }
+    const needsProvider = workflow.steps?.some((s) => s.kind === 'skill') ?? true;
+    if (workflow.trigger_input_step && target.payload == null) {
       this.pushToast(`Step ${workflow.trigger_input_step} requires trigger.json.`, 'warning');
       return false;
     }
@@ -2226,11 +2288,13 @@ class CockpitStore {
       }
     }
 
+    const launchTarget = this.launchTarget;
     try {
       const run = await transport.startWorkflowRun({
         sessionId: session.id,
         workspaceId: session.workspace_id,
         expectedScope: target.scope,
+        expectedDefinitionSha256: workflow.plan_approval?.definition_sha256,
         lockProvider: target.lockProvider,
         workflowId,
         providerId: provider?.id ?? '',
@@ -2243,7 +2307,12 @@ class CockpitStore {
       });
       // A short script can finish over SSE before the start request returns.
       if (!this.workflowRuns.some((r) => r.id === run.id)) this.upsertWorkflowRun(run);
-      this.workflowPickerOpen = false;
+      if (this.composerDrafts.get(session.id)?.text.trim() === cleanGoal) {
+        this.updateComposerDraft(session.id, { text: '' });
+      }
+      if (this.activeSessionId === session.id && this.launchTarget === launchTarget) {
+        this.workflowPickerOpen = false;
+      }
       return true;
     } catch (error: unknown) {
       this.pushToast(String(error), 'error');

@@ -100,7 +100,7 @@
           </div>
           <div class="search flex items-center gap-2 px-2">
             <Icon name="search" size={13} class="text-[var(--text-muted)]" />
-            <input type="search" placeholder="Find a run or goal" aria-label="Search runs" bind:value={query}
+            <input type="search" aria-label="Search runs" bind:value={query}
               class="min-w-0 flex-1 bg-transparent py-1.5 text-xs outline-none" />
           </div>
           <div class="grid grid-cols-2 gap-1.5">

@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 test('offline start, network switch and server resync never replay a turn', {timeout: 15000}, async t => {
   const root = fileURLToPath(new URL('.', import.meta.url));
   const server = await createServer({
-    configFile: false, root, server: {middlewareMode:true, hmr:false, watch:null},
+    configFile: false, root, server: {middlewareMode:true, hmr:false, watch:null, ws:false},
     resolve: {alias: {'$lib': fileURLToPath(new URL('./src/lib',import.meta.url))}},
     optimizeDeps: {noDiscovery:true}
   });

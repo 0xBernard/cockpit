@@ -304,7 +304,6 @@
                 required
                 disabled={!isNew || detail.is_inline}
                 bind:value={draftId}
-                placeholder="pr-comments-watch"
                 class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)] disabled:opacity-60"
               />
             </div>
@@ -316,7 +315,6 @@
                 id="trig-title"
                 type="text"
                 bind:value={draftTitle}
-                placeholder="PR Comment Quiet-Window Poll"
                 class="w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
               />
             </div>
@@ -338,7 +336,6 @@
               type="text"
               required
               bind:value={draftTrigger.command}
-              placeholder="my-poller --json"
               class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
             />
           </div>
@@ -396,7 +393,6 @@
                 type="text"
                 value={workspace?.root_path ?? draftTrigger.workspace_path ?? ''}
                 oninput={(e) => setPath(e.currentTarget.value)}
-                placeholder="/path/to/repo"
                 class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)]"
               />
               {#if draftTrigger.workspace_id && !workspace}

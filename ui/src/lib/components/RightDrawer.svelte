@@ -373,7 +373,7 @@
                 {workspace.root_path}
               </p>
               <div class="mc-mono mt-2 flex items-center justify-between border-t border-[var(--line-muted)] pt-1.5 text-[10px] text-[var(--text-muted)]">
-                <span>{workspace.sample_files.length} indexed files (@)</span>
+                <span>{workspace.indexed_files.length} indexed files (@)</span>
                 <span>{workspace.git_changes.length} git changes</span>
               </div>
             </div>
@@ -407,7 +407,6 @@
                 <input
                   type="text"
                   bind:value={newPageName}
-                  placeholder="architecture, conventions…"
                   aria-label="New wiki page name"
                   class="mc-mono min-w-0 flex-1 rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
                 />
@@ -456,13 +455,8 @@
                 <textarea
                   bind:value={draftContent}
                   rows="8"
-                  placeholder={activePage.slug === 'index'
-                    ? '# Project Wiki Index\nOverview, architecture notes, and [[topic]] links shared across all models…'
-                    : activePage.slug === 'log'
-                      ? '# Decision & Session Log\nKey decisions, gotchas, and findings…'
-                      : `# ${activePage.title}\nNotes for this topic…`}
                   aria-label={activePage.rel_path}
-                  class="mc-mono block w-full resize-y bg-white p-2.5 text-[11.5px] leading-relaxed text-[#111111] outline-none placeholder:text-[#706B64]"
+                  class="mc-mono block w-full resize-y bg-white p-2.5 text-[11.5px] leading-relaxed text-[#111111] outline-none"
                 ></textarea>
                 <div
                   class="mc-mono flex items-center justify-between border-t border-[#111111] bg-[#FFFFFF] px-2.5 py-1.5 text-[10px] uppercase text-[#524E48]"
@@ -541,9 +535,8 @@
                 <textarea
                   bind:value={draftGlobalContent}
                   rows="5"
-                  placeholder="Global instructions"
                   aria-label="Global {editingGlobal}"
-                  class="mc-mono block w-full resize-y bg-white p-2.5 text-[11.5px] leading-relaxed text-[#111111] outline-none placeholder:text-[#706B64]"
+                  class="mc-mono block w-full resize-y bg-white p-2.5 text-[11.5px] leading-relaxed text-[#111111] outline-none"
                 ></textarea>
               </div>
             {/if}

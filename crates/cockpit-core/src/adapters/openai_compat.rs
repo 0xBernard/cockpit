@@ -88,6 +88,18 @@ struct ListedModels {
 #[derive(Deserialize)]
 struct ListedModel {
     id: String,
+    #[serde(default)]
+    recommended_api: Option<String>,
+}
+
+const GO_BASE: &str = "https://opencode.ai/inference/go/v1";
+const GO_CHAT: &str = "https://opencode.ai/inference/go/openai/v1";
+
+pub(crate) fn is_go(url: Option<&str>) -> bool {
+    matches!(
+        url.map(|v| v.trim_end_matches('/')),
+        Some(GO_BASE | GO_CHAT)
+    )
 }
 
 impl OpenAiCompatAdapter {
@@ -123,8 +135,21 @@ impl OpenAiCompatAdapter {
             .as_deref()
             .filter(|base_url| !base_url.is_empty())
             .ok_or("openai_compat requires base_url")?;
+        // Go separates account and discovery endpoints from OpenAI chat.
+        let base_url = if is_go(Some(base_url)) {
+            if path == "chat/completions" {
+                GO_CHAT
+            } else {
+                GO_BASE
+            }
+        } else {
+            base_url
+        };
         let client = self.client.as_ref().map_err(|message| *message)?;
         let mut request = client.request(method, format!("{base_url}/{path}"));
+        if is_go(Some(base_url)) {
+            request = request.header("User-Agent", concat!("Cockpit/", env!("CARGO_PKG_VERSION")));
+        }
         let credential = match &self.key_source {
             Some(source) => {
                 let credential = source.read().await?;
@@ -133,6 +158,34 @@ impl OpenAiCompatAdapter {
             }
             None => None,
         };
+        Ok((request, credential))
+    }
+
+    pub(crate) async fn go_usage(&self) -> Option<Value> {
+        if !is_go(self.base_url.as_deref()) || self.key_source.is_none() {
+            return None;
+        }
+        let (request, _) = self.request(Method::GET, "usage").await.ok()?;
+        request
+            .timeout(PROBE_TIMEOUT)
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .json()
+            .await
+            .ok()
+    }
+
+    async fn chat_request(
+        &self,
+        session: &str,
+    ) -> BackendResult<(RequestBuilder, Option<Credential>)> {
+        let (mut request, credential) = self.request(Method::POST, "chat/completions").await?;
+        if is_go(self.base_url.as_deref()) {
+            request = request.header("x-opencode-session", session);
+        }
         Ok((request, credential))
     }
 
@@ -151,7 +204,18 @@ impl OpenAiCompatAdapter {
             .json::<ListedModels>()
             .await
             .map_err(|_| "Could not read the model list response")?;
-        Ok(models.data.into_iter().map(|model| model.id).collect())
+        let go = is_go(self.base_url.as_deref());
+        Ok(models
+            .data
+            .into_iter()
+            .filter(|m| {
+                !go || !matches!(
+                    m.recommended_api.as_deref(),
+                    Some("embeddings" | "systemone" | "decisions")
+                )
+            })
+            .map(|model| model.id)
+            .collect())
     }
 }
 
@@ -181,7 +245,13 @@ impl Backend for OpenAiCompatAdapter {
                 version: None,
                 message: Some(message),
             };
-            let (request, credential) = match self.request(Method::GET, "models").await {
+            // Go's model listing is public. Only the usage endpoint verifies entitlement.
+            let go = is_go(self.base_url.as_deref());
+            if go && self.key_source.is_none() {
+                return Ok(unreachable("OpenCode Go API key required".into()));
+            }
+            let path = if go { "usage" } else { "models" };
+            let (request, credential) = match self.request(Method::GET, path).await {
                 Ok(prepared) => prepared,
                 Err(error) => return Ok(unreachable(error.to_string())),
             };
@@ -232,7 +302,7 @@ impl Backend for OpenAiCompatAdapter {
 
     fn send_turn(&self, req: TurnRequest) -> BackendFuture<'_, TurnHandle> {
         Box::pin(async move {
-            let (request, credential) = self.request(Method::POST, "chat/completions").await?;
+            let (request, credential) = self.chat_request(&req.session_id.0).await?;
             let (handle, events, mut cancel) = TurnHandle::channel(128);
             tokio::spawn(async move {
                 let round_cancel = cancel.clone();

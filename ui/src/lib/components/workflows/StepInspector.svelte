@@ -313,7 +313,6 @@
                 d.id = val;
               });
             }}
-            placeholder="my-workflow"
             class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)] disabled:opacity-60"
           />
           {#if sourcePath}
@@ -337,7 +336,6 @@
                 d.title = val;
               });
             }}
-            placeholder="Workflow title"
             class="w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
           />
         </div>
@@ -356,7 +354,6 @@
                 d.description = val;
               });
             }}
-            placeholder="Description"
             class="w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
           ></textarea>
         </div>
@@ -433,7 +430,6 @@
                         if (d.worktree) d.worktree.base_ref = val || null;
                       });
                     }}
-                    placeholder="HEAD"
                     class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
                   />
                 </div>
@@ -472,7 +468,6 @@
                       if (d.worktree) d.worktree.branch_prefix = val || null;
                     });
                   }}
-                  placeholder="cockpit/run"
                   class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
                 />
               </div>
@@ -547,7 +542,6 @@
                       if (d.on_failure) d.on_failure.command = val;
                     });
                   }}
-                  placeholder="notify-failure --run $COCKPIT_RUN_ID"
                   class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
                 />
               </div>
@@ -688,7 +682,6 @@
                         t.workspace_path = val || null;
                       });
                     }}
-                    placeholder="/path/to/repo"
                     class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
                   />
                 </div>
@@ -825,7 +818,6 @@
                   if (s.kind === 'skill') s.instructions = text;
                 });
               }}
-              placeholder="Sent with the skill or its fallback prompt"
               class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
             ></textarea>
           </div>
@@ -856,7 +848,6 @@
                 if (s.kind === 'skill') s.prompt = val;
               });
             }}
-            placeholder="Prompt"
             class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-2 text-[11.5px] leading-relaxed text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
           ></textarea>
           {#if upstreamArtifacts.length > 0}
@@ -912,7 +903,6 @@
             <input
               type="text"
               bind:value={customInputText}
-              placeholder="step_id/file.json"
               onkeydown={(e) => {
                 if (e.key === 'Enter') {
                   e.preventDefault();
@@ -963,7 +953,6 @@
                       if (s.kind === 'skill' && s.output) s.output.file = val;
                     });
                   }}
-                  placeholder="verdicts.json"
                   class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
                 />
               </div>
@@ -1019,7 +1008,6 @@
                   if (s.kind === 'skill') s.verify = val || null;
                 });
               }}
-              placeholder="auto or e.g. cargo test"
               class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
             />
           </div>
@@ -1082,7 +1070,6 @@
                     if (s.kind === 'skill') s.model = val || null;
                   });
                 }}
-                placeholder="(Default)"
                 class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1.5 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
               />
             {/if}
@@ -1244,7 +1231,6 @@
                   <input
                     type="text"
                     bind:value={customArtifactText}
-                    placeholder="report.md"
                     class="mc-mono min-w-0 flex-1 rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-input)] px-2 py-1 text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
                   />
                   <button
@@ -1303,7 +1289,6 @@
                 if (s.kind === 'gate') s.description = val || null;
               });
             }}
-            placeholder="Description"
             class="w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
           ></textarea>
         </div>
@@ -1364,7 +1349,6 @@
               <input
                 type="text"
                 bind:value={choiceInputText}
-                placeholder="Choice"
                 onkeydown={(e) => {
                   if (e.key === 'Enter') {
                     e.preventDefault();
@@ -1463,7 +1447,6 @@
                   type="text"
                   aria-label="Skip field"
                   value={gateStep.skip_when.field}
-                  placeholder="field"
                   oninput={(e) => {
                     const val = (e.currentTarget as HTMLInputElement).value;
                     updateStep((s) => {
@@ -1476,7 +1459,6 @@
                   type="text"
                   aria-label="Skip equals"
                   value={skipEqualsText}
-                  placeholder="true / 0 / &quot;ok&quot;"
                   oninput={(e) => {
                     skipEqualsText = e.currentTarget.value;
                     const parsed = parseJsonLiteral(skipEqualsText);
@@ -1504,30 +1486,17 @@
               </span>
             </div>
             <div class="mt-2 space-y-1.5 text-[11px] text-[var(--text-secondary)]">
-              {#if gateStep.form === 'triage_list'}
-                <div class="flex items-center justify-between rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-elevated)] px-2 py-1">
-                  <span class="truncate">Sample item #1</span>
-                  <div class="flex gap-1">
-                    {#each gateStep.choices.slice(0, 3) as ch (ch)}
-                      <span class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--line)] px-1 text-[9px] uppercase">
-                        {ch}
-                      </span>
-                    {/each}
-                  </div>
+              {#if gateStep.description}
+                <p class="text-[11px] text-[var(--text-muted)]">{gateStep.description}</p>
+              {/if}
+              {#if gateStep.form === 'triage_list' || gateStep.form === 'pick_one'}
+                <div class="flex flex-wrap gap-1">
+                  {#each gateStep.choices as choice (choice)}
+                    <span class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--line)] px-1 text-[9px] uppercase">
+                      {choice}
+                    </span>
+                  {/each}
                 </div>
-              {:else if gateStep.form === 'edit_text'}
-                <div class="rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-input)] px-2 py-1.5 font-mono text-[10px] text-[var(--text-muted)]">
-                  Editable draft text box…
-                </div>
-              {:else if gateStep.form === 'pick_one'}
-                <div class="space-y-1">
-                  <div class="flex items-center gap-1.5"><span class="mc-lamp bg-[var(--accent-paper)]"></span> Option A</div>
-                  <div class="flex items-center gap-1.5"><span class="mc-lamp bg-[var(--line)]"></span> Option B</div>
-                </div>
-              {:else}
-                <p class="text-[11px] text-[var(--text-muted)]">
-                  {gateStep.description || 'Approval'}
-                </p>
               {/if}
               <div class="flex gap-1.5 pt-1">
                 <span class="mc-mono rounded-[var(--radius-ctrl)] bg-[var(--btn-primary-bg)] px-2 py-0.5 text-[9.5px] font-semibold uppercase text-[var(--btn-primary-text)]">
@@ -1572,7 +1541,6 @@
                 if (s.kind === 'check') s.command = val;
               });
             }}
-            placeholder="auto or e.g. cargo test"
             class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
           />
         </div>
@@ -1676,7 +1644,6 @@
                 if (s.kind === 'script') s.command = val;
               });
             }}
-            placeholder="cli-tool --flag"
             class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
           ></textarea>
         </div>
@@ -1755,7 +1722,6 @@
                   if (s.kind === 'script') s.capture_stdout_as = val || null;
                 });
               }}
-              placeholder="stdout.txt"
               class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1.5 text-[11.5px] text-[var(--text-primary)]"
             />
           </div>
@@ -1859,7 +1825,6 @@
                   if (s.kind === 'count') s.file = val;
                 });
               }}
-              placeholder="findings.json"
               class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1.5 text-[11.5px] text-[var(--text-primary)]"
             />
           </div>
@@ -1991,7 +1956,6 @@
                   id="flt-in"
                   type="text"
                   value={filterInText}
-                  placeholder={BLOCKING_SEVERITIES.join(', ')}
                   oninput={(e) => {
                     filterInText = e.currentTarget.value;
                     const vals = filterInText

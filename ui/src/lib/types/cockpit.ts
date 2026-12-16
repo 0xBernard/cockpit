@@ -143,7 +143,7 @@ export interface Workspace {
   memory_md: string;
   memory_sha256: string;
   git_changes: GitChange[];
-  sample_files: string[];
+  indexed_files: string[];
   wiki_pages?: WikiPage[];
   instructions?: InstructionDoc[];
   created_at: string;
@@ -382,6 +382,10 @@ export interface WorkflowStepSummary {
   title: string;
   kind: WorkflowStepKind | string;
   default_command?: string | null;
+  skill?: string | null;
+  sandbox?: SandboxPolicy;
+  network?: boolean;
+  skipped?: boolean;
 }
 
 export interface WorkflowSummary {
@@ -393,6 +397,11 @@ export interface WorkflowSummary {
   workspace_id?: string | null;
   step_count: number;
   gate_count: number;
+  plan_approval?: {
+    definition_sha256: string;
+    before_first_write: boolean;
+    enforces_definition_pin: boolean;
+  } | null;
   has_auto_check: boolean;
   trigger_input_step?: string | null;
   steps: WorkflowStepSummary[];

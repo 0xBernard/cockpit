@@ -11,7 +11,7 @@ test('CLI setup installs missing local tools once and refreshes health', async t
     plugins: [svelte()],
     resolve: { alias: { $lib: fileURLToPath(new URL('../src/lib', import.meta.url)) } },
     server: { middlewareMode: true, hmr: false, watch: null, ws: false },
-    optimizeDeps: { noDiscovery: true }
+    optimizeDeps: { noDiscovery: true, exclude: ['svelte'] }
   });
   t.after(() => server.close());
   const { cockpit } = await server.ssrLoadModule('/src/lib/stores/cockpit.svelte.ts');
@@ -39,6 +39,20 @@ test('CLI setup installs missing local tools once and refreshes health', async t
   await Promise.all([cockpit.installCli(p), cockpit.installCli(p)]);
   assert.deepEqual(calls, [['install_cli', { transport: 'agy_acp' }], ['check', 'gemini']]);
   assert.equal(cockpit.installingProviderId, null);
+  const signedOut = { ...p, health: { reachable: true, authenticated: false } };
+  cockpit.daemonMode = 'remote';
+  await cockpit.loginCli(signedOut);
+  cockpit.daemonMode = 'local_attached';
+  await cockpit.loginCli({ ...signedOut, binary: 'custom.exe' });
+  assert.equal(calls.length, 2);
+  await cockpit.loginCli(signedOut);
+  assert.deepEqual(calls.slice(2), [['login_cli', { transport: 'agy_acp' }], ['check', 'gemini']]);
+  cockpit.liveProviderIds.push('ollama');
+  const ollama = { id: 'ollama', enabled: true, transport: 'openai_compat',
+    base_url: 'http://localhost:11434/v1', health: { reachable: false } };
+  assert.equal(cockpit.canInstallCli(ollama), true);
+  assert.equal(cockpit.canInstallCli({ ...ollama, base_url: 'https://remote/v1' }), false);
+  assert.equal(cockpit.canLoginCli(ollama), false);
   const codex = { ...p, id: 'codex', binary: 'codex', transport: 'codex_cli',
     health: { reachable: false, message: 'Binary not found: codex' } };
   globalThis.window.__TAURI_INTERNALS__.invoke = async () => { throw new Error('cancelled'); };

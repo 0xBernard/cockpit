@@ -1,7 +1,6 @@
+pub(crate) mod antigravity;
 pub mod agy;
 pub mod agy_acp;
-#[cfg(windows)]
-pub mod chatgpt;
 pub mod claude;
 pub mod codex;
 pub mod openai_compat;
@@ -72,8 +71,6 @@ pub fn build_backend_for_config(
     cfg: &ProviderConfig,
 ) -> Option<Arc<dyn Backend>> {
     match cfg.transport.as_str() {
-        #[cfg(windows)]
-        "chatgpt_plan" if provider_id == "chatgpt" => Some(Arc::new(chatgpt::ChatGpt)),
         "agy_acp" => Some(Arc::new(agy_acp::AgyAcpAdapter::new(
             provider_id.to_string(),
             cfg.binary.clone().unwrap_or_else(|| PathBuf::from("agy")),
@@ -152,6 +149,7 @@ pub fn resolve_binary(configured: &Path) -> Option<PathBuf> {
         }
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             let l = PathBuf::from(local);
+            dirs.push(l.join("Programs").join("Ollama"));
             dirs.push(l.join("agy").join("bin"));
             dirs.push(l.join("Programs").join("OpenAI").join("Codex").join("bin"));
             dirs.push(l.join("Programs").join("Antigravity").join("bin"));
@@ -251,6 +249,27 @@ pub fn select_cwd(mode: Mode, workspace_root: Option<&PathBuf>) -> PathBuf {
             .cloned()
             .unwrap_or_else(chat_scratch_dir),
         Mode::Chat => chat_scratch_dir(),
+    }
+}
+
+// Status exit codes only. Do not collect account details or credentials.
+async fn login_status(binary: &Path, args: &[&str]) -> Option<bool> {
+    let path = resolve_binary(binary)?;
+    let args: Vec<_> = args.iter().map(|s| s.to_string()).collect();
+    let mut cmd = build_command(&path, &args);
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    match tokio::time::timeout(Duration::from_secs(6), cmd.status())
+        .await
+        .ok()?
+        .ok()?
+        .code()?
+    {
+        0 => Some(true),
+        1 => Some(false),
+        _ => None,
     }
 }
 
@@ -368,6 +387,10 @@ pub fn spawn_streaming_cli(
                 Stdio::null()
             });
 
+        if cli == Cli::Agy && antigravity::LIMIT.check().is_err() {
+            let _ = events_tx.send(antigravity::error(antigravity::PAUSED)).await;
+            return;
+        }
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(err) => {
@@ -414,6 +437,7 @@ pub fn spawn_streaming_cli(
         let mut lines = BufReader::new(stdout).lines();
         let mut parser = StreamParser::new(cli);
         let mut saw_terminal = false;
+        let mut rate_diagnostic = false;
 
         loop {
             if *cancel_rx.borrow() {
@@ -445,7 +469,16 @@ pub fn spawn_streaming_cli(
                             }
                             match parser.feed_line(trimmed) {
                                 Ok(parsed) => {
-                                    for ev in parsed {
+                                    for mut ev in parsed {
+                                        if cli == Cli::Agy && !saw_terminal {
+                                            match &ev {
+                                                TurnEvent::TurnError { code, .. } if code == "agy_http_429" || rate_diagnostic => {
+                                                    ev = antigravity::error(antigravity::LIMIT.hit());
+                                                }
+                                                TurnEvent::TurnComplete { .. } => antigravity::LIMIT.success(),
+                                                _ => {}
+                                            }
+                                        }
                                         if matches!(ev, TurnEvent::TurnComplete { .. } | TurnEvent::TurnError { .. }) {
                                             saw_terminal = true;
                                         }
@@ -456,7 +489,9 @@ pub fn spawn_streaming_cli(
                                     }
                                 }
                                 Err(_) => {
-                                    // Non-JSON diagnostic line on stdout — ignore silently unless process fails.
+                                    if cli == Cli::Agy && antigravity::diagnostic(trimmed) {
+                                        rate_diagnostic = true;
+                                    }
                                 }
                             }
                         }
@@ -482,6 +517,17 @@ pub fn spawn_streaming_cli(
         };
 
         if !saw_terminal {
+            if cli == Cli::Agy {
+                if rate_diagnostic || antigravity::diagnostic(&stderr_text)
+                    || serde_json::from_str(&stderr_text).is_ok_and(|v| antigravity::is_429(&v))
+                {
+                    let _ = events_tx.send(antigravity::error(antigravity::LIMIT.hit())).await;
+                    return;
+                }
+                if status.as_ref().is_ok_and(|s| s.success()) {
+                    antigravity::LIMIT.success();
+                }
+            }
             match status {
                 Ok(s) if s.success() => {
                     let _ = events_tx

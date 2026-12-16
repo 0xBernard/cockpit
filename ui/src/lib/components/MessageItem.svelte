@@ -435,8 +435,6 @@
                 {message.usage.usage_source === 'estimated' ? '~EST' : 'N/A'}
               </span>
             {/if}
-          {:else if message.stop_reason === 'mock_complete'}
-            <span class="text-[var(--accent-green)]">IPC OK</span>
           {/if}
         </div>
 

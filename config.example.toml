@@ -22,13 +22,21 @@ default_effort = "high"
 transport = "codex_cli"
 binary = "codex"
 [providers.codex.tiers]
-heavy = "gpt-6.2-astra"
-medium = "gpt-6.2-astra"
+heavy = "gpt-6.3-astra"
+medium = "gpt-6.3-astra"
 light = "gpt-6.2-sol"
 
 [providers.opencode]
-transport = "opencode_cli"
-binary = "opencode"
+transport = "openai_compat"
+base_url = "https://opencode.ai/inference/go/v1"
+api_key_env = "OPENCODE_API_KEY"
+billing_mode = "subscription"
+
+[providers.ollama-cloud]
+transport = "openai_compat"
+base_url = "https://ollama.com/v1"
+api_key_env = "OLLAMA_API_KEY"
+billing_mode = "subscription"
 
 [providers.ollama]
 transport = "openai_compat"

@@ -127,9 +127,8 @@
       <input
         type="text"
         bind:value={cockpit.sidebarSearch}
-        placeholder="Filter…"
         aria-label="Search"
-        class="mc-well-input w-full bg-transparent text-[12.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+        class="mc-well-input w-full bg-transparent text-[12.5px] text-[var(--text-primary)] outline-none"
       />
       {#if cockpit.sidebarSearch}
         <button
@@ -180,19 +179,17 @@
             onsubmit={submitProject}
             class="border-b border-[var(--line)] bg-[var(--bg-surface)] p-2.5 space-y-1.5"
           >
-            <input
+            <label for="project-name" class="text-xs">Project name</label>
+            <input id="project-name"
               type="text"
               bind:value={newProjName}
-              placeholder="Project name"
-              aria-label="Folder name"
-              class="w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)] placeholder:text-[var(--text-muted)]"
+              class="w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
             />
-            <input
+            <label for="project-path" class="text-xs">{cockpit.daemonMode === 'remote' ? 'Remote path' : 'Path'}</label>
+            <input id="project-path"
               type="text"
               bind:value={newProjPath}
-              placeholder={cockpit.daemonMode === 'remote' ? 'Remote path' : '/path/to/repo'}
-              aria-label="Path"
-              class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)] placeholder:text-[var(--text-muted)]"
+              class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
             />
             <div class="flex justify-end gap-1.5 pt-0.5">
               <button

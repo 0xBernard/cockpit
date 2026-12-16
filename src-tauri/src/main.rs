@@ -43,28 +43,6 @@ fn get_daemon_connection(state: State<'_, DaemonRuntime>) -> DaemonConnection {
     state.connection.clone()
 }
 
-#[tauri::command]
-async fn chatgpt_account(state: State<'_, DaemonRuntime>, connect: bool) -> Result<(), String> {
-    if !state.connection.mode.starts_with("local_") {
-        return Err("Sign in on the local daemon host.".into());
-    }
-    #[cfg(windows)]
-    {
-        use cockpit_core::adapters::chatgpt::auth;
-        let result = if connect {
-            auth::login().await
-        } else {
-            auth::logout().await
-        };
-        result.map_err(|e| e.to_string())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = connect;
-        Err("ChatGPT plan sign-in currently requires Windows.".into())
-    }
-}
-
 fn read_local_token(data_dir: &Path, daemon_cfg: &DaemonConfig) -> Result<String, String> {
     if let Some(env_var) = daemon_cfg
         .auth_token_env
@@ -406,10 +384,10 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             updates::check_update,
             provider_install::install_cli,
+            provider_install::login_cli,
             updates::prepare_update,
             updates::install_update,
-            get_daemon_connection,
-            chatgpt_account
+            get_daemon_connection
         ])
         .build(tauri::generate_context!())
         .expect("failed to build Cockpit desktop shell");

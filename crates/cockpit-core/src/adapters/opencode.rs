@@ -20,32 +20,6 @@ impl OpenCodeCliAdapter {
             binary,
         }
     }
-
-    fn fallback_models(&self) -> Vec<ModelSpec> {
-        vec![
-            ModelSpec {
-                provider_id: self.provider_id.clone(),
-                model_id: "fireworks-ai/accounts/fireworks/models/glm-5p3".into(),
-                display_name: "GLM-5.3".into(),
-                context_window: Some(200_000),
-                supports_reasoning: Some(true),
-            },
-            ModelSpec {
-                provider_id: self.provider_id.clone(),
-                model_id: "fireworks-ai/accounts/fireworks/models/deepseek-v4p1-flash".into(),
-                display_name: "DeepSeek V4.1 Flash".into(),
-                context_window: Some(128_000),
-                supports_reasoning: Some(true),
-            },
-            ModelSpec {
-                provider_id: self.provider_id.clone(),
-                model_id: "fireworks-ai/accounts/fireworks/models/kimi-k3".into(),
-                display_name: "Kimi K3".into(),
-                context_window: Some(256_000),
-                supports_reasoning: Some(true),
-            },
-        ]
-    }
 }
 
 impl Backend for OpenCodeCliAdapter {
@@ -73,7 +47,7 @@ impl Backend for OpenCodeCliAdapter {
     fn list_models(&self) -> BackendFuture<'_, Vec<ModelSpec>> {
         Box::pin(async move {
             let Some(resolved) = resolve_binary(&self.binary) else {
-                return Ok(self.fallback_models());
+                return Ok(Vec::new());
             };
             let mut cmd = build_command(&resolved, &["models".into()]);
             cmd.stdout(Stdio::piped()).stderr(Stdio::null());
@@ -100,7 +74,7 @@ impl Backend for OpenCodeCliAdapter {
                     }
                 }
             }
-            Ok(self.fallback_models())
+            Ok(Vec::new())
         })
     }
 

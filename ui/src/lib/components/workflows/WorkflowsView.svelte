@@ -1,10 +1,10 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import Icon from '$lib/components/Icon.svelte';
-  import TitleBlockRail from '$lib/components/TitleBlockRail.svelte';
   import WormWordmark from '$lib/components/WormWordmark.svelte';
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import { transport } from '$lib/transport/client';
+  import { filterWorkflows } from '$lib/utils/workflows';
   import type {
     TriggerDetail,
     WorkflowDefinition,
@@ -15,6 +15,7 @@
   import FlightPlanCanvas from './FlightPlanCanvas.svelte';
   import StepInspector from './StepInspector.svelte';
   import TriggerEditorPanel from './TriggerEditorPanel.svelte';
+  import WorkflowSearch from './WorkflowSearch.svelte';
   import {
     createDefaultStep,
     createDefaultTriggerDef,
@@ -92,8 +93,10 @@
   let errorIssues = $derived(issues.filter((i) => i.severity === 'error'));
   let warningIssues = $derived(issues.filter((i) => i.severity !== 'error'));
 
-  let globalWorkflows = $derived(cockpit.workflows.filter((w) => w.scope !== 'workspace'));
-  let workspaceWorkflows = $derived(cockpit.workflows.filter((w) => w.scope === 'workspace'));
+  let workflowQuery = $state('');
+  let filteredWorkflows = $derived(filterWorkflows(cockpit.workflows, workflowQuery));
+  let globalWorkflows = $derived(filteredWorkflows.filter((w) => w.scope !== 'workspace'));
+  let workspaceWorkflows = $derived(filteredWorkflows.filter((w) => w.scope === 'workspace'));
 
   let activeWorkspaceName = $derived(
     activeWorkspaceId
@@ -171,6 +174,7 @@
     try {
       if (!(await cockpit.refreshWorkflowsAndSkills(next || null))) return;
       filterWorkspaceId = next;
+      workflowQuery = '';
       if (closingLocalPlan) {
         cancelValidation();
         savedWorkflowId = null;
@@ -985,6 +989,10 @@
             </select>
           {/if}
 
+          {#if cockpit.workflows.length && !creatingWorkflow}
+            <WorkflowSearch bind:query={workflowQuery} />
+          {/if}
+
           {#if creatingWorkflow}
             <div class="space-y-2 rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2.5">
               <div class="flex items-center justify-between">
@@ -1000,7 +1008,7 @@
               <input
                 type="text"
                 bind:value={newWfId}
-                placeholder="workflow-id (optional)"
+                aria-label="Workflow ID"
                 class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-input)] px-2 py-1 text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
               />
               <div class="grid grid-cols-2 gap-1">
@@ -1035,9 +1043,6 @@
                   >
                     <div class="mc-mono text-[10px] font-semibold text-[var(--text-primary)]">
                       {tpl.label}
-                    </div>
-                    <div class="mt-0.5 text-[10.5px] leading-snug text-[var(--text-muted)]">
-                      {tpl.tagline}
                     </div>
                   </button>
                 {/each}
@@ -1076,7 +1081,9 @@
             </span>
           </div>
           {#if globalWorkflows.length === 0}
-            <div class="px-3 py-3 text-[11.5px] text-[var(--text-muted)]">No global workflows yet.</div>
+            <div class="px-3 py-3 text-[11.5px] text-[var(--text-muted)]">
+              {workflowQuery.trim() ? 'No matching global workflows.' : 'No global workflows yet.'}
+            </div>
           {:else}
             <div class="divide-y divide-[var(--line-muted)]">
               {#each globalWorkflows as wf (wfKey(wf))}
@@ -1421,13 +1428,6 @@
       {/if}
     {/if}
 
-    <TitleBlockRail
-      dwgNo="CKPT-003"
-      rev="REV C"
-      sheet="SHEET 1 OF 1"
-      scale="FLIGHT PLAN"
-      serial={definition?.id ?? 'WKF'}
-    />
   </div>
 </div>
 

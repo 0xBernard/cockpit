@@ -687,3 +687,44 @@ async fn rate_limit_error_redacts_key_and_limits_body_snippet() {
     assert!(!message.contains("tail marker"));
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn go_chat_keeps_the_conversation_header_on_every_tool_round() {
+    for base in [super::GO_BASE, super::GO_CHAT] {
+        let backend = adapter(&ProviderConfig {
+            base_url: Some(format!("{base}/")),
+            ..Default::default()
+        });
+        for session in ["session-a", "session-a", "session-b"] {
+            let (req, _) = backend.chat_request(session).await.unwrap();
+            let request = req.try_clone().unwrap().build().unwrap();
+            assert_eq!(
+                request.url().as_str(),
+                format!("{}/chat/completions", super::GO_CHAT)
+            );
+            assert_eq!(request.headers()["x-opencode-session"], session);
+            assert!(request.headers()["user-agent"]
+                .to_str()
+                .unwrap()
+                .starts_with("Cockpit/"));
+        }
+        let (probe, _) = backend
+            .request(reqwest::Method::GET, "usage")
+            .await
+            .unwrap();
+        assert_eq!(
+            probe.build().unwrap().url().as_str(),
+            format!("{}/usage", super::GO_BASE)
+        );
+    }
+    let backend = adapter(&ProviderConfig {
+        base_url: Some("https://ollama.com/v1".into()),
+        ..Default::default()
+    });
+    let (req, _) = backend.chat_request("private").await.unwrap();
+    assert!(!req
+        .build()
+        .unwrap()
+        .headers()
+        .contains_key("x-opencode-session"));
+}

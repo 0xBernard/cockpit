@@ -490,7 +490,8 @@ impl ProviderConfig {
         match id {
             "gemini" => "Gemini".into(),
             "codex" => "Codex".into(),
-            "opencode" => "opencode Go".into(),
+            "opencode" | "opencode-go" => "OpenCode Go".into(),
+            "ollama-cloud" => "Ollama Cloud".into(),
             "ollama" => "Ollama".into(),
             "claude" => "Claude".into(),
             other => other
@@ -512,7 +513,7 @@ impl ProviderConfig {
 pub fn is_builtin_provider(id: &str) -> bool {
     matches!(
         id,
-        "gemini" | "codex" | "opencode" | "ollama" | "claude" | "chatgpt"
+        "gemini" | "codex" | "opencode" | "ollama" | "claude" | "ollama-cloud"
     )
 }
 
@@ -552,8 +553,8 @@ impl Config {
                 binary: Some(PathBuf::from("codex")),
                 default_effort: Some("high".into()),
                 tiers: ModelTiersConfig {
-                    heavy: Some("gpt-6.2-astra".into()),
-                    medium: Some("gpt-6.2-astra".into()),
+                    heavy: Some("gpt-6.3-astra".into()),
+                    medium: Some("gpt-6.3-astra".into()),
                     light: Some("gpt-6.2-sol".into()),
                 },
                 billing_mode: Some("subscription".into()),
@@ -564,10 +565,10 @@ impl Config {
             "opencode".into(),
             ProviderConfig {
                 enabled: true,
-                transport: "opencode_cli".into(),
-                display_name: Some("opencode Go".into()),
-                binary: Some(PathBuf::from("opencode")),
-                default_effort: Some("medium".into()),
+                transport: "openai_compat".into(),
+                display_name: Some("OpenCode Go".into()),
+                base_url: Some("https://opencode.ai/inference/go/v1".into()),
+                api_key_env: Some("OPENCODE_API_KEY".into()),
                 billing_mode: Some("subscription".into()),
                 ..Default::default()
             },
@@ -583,13 +584,14 @@ impl Config {
                 ..Default::default()
             },
         );
-        #[cfg(windows)]
         providers.insert(
-            "chatgpt".into(),
+            "ollama-cloud".into(),
             ProviderConfig {
                 enabled: true,
-                transport: "chatgpt_plan".into(),
-                display_name: Some("ChatGPT".into()),
+                transport: "openai_compat".into(),
+                display_name: Some("Ollama Cloud".into()),
+                base_url: Some("https://ollama.com/v1".into()),
+                api_key_env: Some("OLLAMA_API_KEY".into()),
                 billing_mode: Some("subscription".into()),
                 ..Default::default()
             },
@@ -631,7 +633,29 @@ impl Config {
     pub fn load_or_default(path: impl AsRef<Path>) -> Self {
         let mut base = Self::default_providers();
         if let Ok(loaded) = Self::load(path) {
+            // Keep the ID and credentials used by Register-CloudProviders.ps1.
+            let separate_go = loaded.providers.contains_key("opencode-go");
+            if separate_go {
+                base.providers.remove("opencode");
+            }
             for (k, mut v) in loaded.providers {
+                if v.transport == "chatgpt_plan" {
+                    continue;
+                }
+                // Migrate the old auto-saved CLI preset. Respect explicit CLI configurations.
+                if k == "opencode" && v.transport == "opencode_cli"
+                    && v.display_name.as_deref() == Some("opencode Go")
+                    && v.binary.as_deref() == Some(Path::new("opencode"))
+                    && v.base_url.is_none() && v.api_key_env.is_none() && v.api_key_file.is_none()
+                    && v.model_catalog.is_empty()
+                {
+                    if !separate_go {
+                        let go = base.providers.get_mut("opencode").unwrap();
+                        go.enabled = v.enabled;
+                        go.tiers = v.tiers;
+                    }
+                    continue;
+                }
                 if let Some(default_prov) = base.providers.get(&k) {
                     v.tiers.merge_defaults(&default_prov.tiers);
                 }
@@ -665,6 +689,35 @@ impl Config {
 mod tests {
     use super::*;
     #[test]
+    fn upgrade_preserves_cloud_profiles_and_custom_cli_settings() {
+        let path = std::env::temp_dir().join(format!("cockpit-{}.toml", crate::store::new_id()));
+        let old = r#"
+[providers.chatgpt]
+transport = "chatgpt_plan"
+[providers.opencode]
+transport = "opencode_cli"
+display_name = "opencode Go"
+binary = "opencode"
+"#;
+        std::fs::write(&path, old).unwrap();
+        let upgraded = Config::load_or_default(&path);
+        assert!(!upgraded.providers.contains_key("chatgpt"));
+        assert_eq!(upgraded.providers["opencode"].transport, "openai_compat");
+        std::fs::write(&path, format!(r#"{old}
+[providers.opencode-go]
+transport = "openai_compat"
+base_url = "https://opencode.ai/inference/go/v1"
+api_key_file = "/keys/existing"
+"#)).unwrap();
+        let separate = Config::load_or_default(&path);
+        assert!(!separate.providers.contains_key("opencode"));
+        assert_eq!(separate.providers["opencode-go"].api_key_file.as_deref(), Some("/keys/existing"));
+        std::fs::write(&path, old.replace("binary = \"opencode\"", "binary = \"custom\"")).unwrap();
+        assert_eq!(Config::load_or_default(&path).providers["opencode"].transport, "opencode_cli");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn parses_logical_provider_transport_without_secrets() {
         let config: Config = toml::from_str(
             "[providers.gemini]\ntransport = 'agy_cli'\nbinary = 'agy'\ndefault_effort = 'high'\n",
@@ -686,6 +739,10 @@ mod tests {
         assert!(defaults.providers["codex"].enabled);
         assert_eq!(defaults.providers["codex"].transport, "codex_cli");
         assert!(defaults.providers["opencode"].enabled);
+        assert_eq!(defaults.providers["opencode"].transport, "openai_compat");
+        assert_eq!(defaults.providers["opencode"].api_key_env.as_deref(), Some("OPENCODE_API_KEY"));
+        assert_eq!(defaults.providers["ollama-cloud"].api_key_env.as_deref(), Some("OLLAMA_API_KEY"));
+        assert!(!defaults.providers.contains_key("chatgpt"));
         assert!(defaults.providers["ollama"].enabled);
         assert!(!defaults.providers["claude"].enabled);
         assert_eq!(defaults.providers["claude"].transport, "claude_cli");

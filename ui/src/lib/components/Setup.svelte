@@ -42,31 +42,37 @@
   let heading = $state<HTMLHeadingElement>();
   let providerId = $state('');
   let modelId = $state('');
+  let choices = $state<Array<{ provider: string; model: string }>>([]);
+  let lead = $state('');
+  let keyEnv = $state('');
+  let keyFile = $state('');
   let checking = $state(false);
   let saving = $state(false);
   let checkFailed = $state(false);
   let error = $state('');
   const providers = $derived(cockpit.providers.filter(p =>
-    cockpit.liveProviderIds.includes(p.id) && p.enabled && p.transport !== 'chatgpt_plan'
+    cockpit.liveProviderIds.includes(p.id)
   ));
   const selected = $derived(providers.find(p => p.id === providerId));
   const host = $derived(cockpit.daemonMode?.startsWith('remote') ? 'the daemon host' : 'this computer');
-  const ready = $derived(!checkFailed && selected && selected.health.reachable && selected.health.authenticated !== false);
+  const ready = $derived(!checkFailed && selected && ['READY', 'UNVERIFIED'].includes(cockpit.providerStatus(selected)));
+  const connected = $derived(choices.flatMap(choice => {
+    const p = providers.find(p => p.id === choice.provider);
+    const model = p?.models.find(m => m.model_id === choice.model);
+    return p && model && ['READY', 'UNVERIFIED'].includes(status(p))
+      ? [{ ...choice, key: JSON.stringify([choice.provider, choice.model]), label: name(p) + ' · ' + (model.display_name || model.model_id) }] : [];
+  }));
   onMount(() => dialog.showModal());
 
   function name(p: ProviderProfile) {
-    if (p.transport === 'agy_acp') return 'Antigravity · ACP';
+    if (p.transport === 'agy_acp') return 'Gemini · Antigravity ACP';
     if (p.transport === 'agy_cli') return 'Antigravity · CLI';
     if (p.transport === 'codex_cli') return 'Codex · CLI';
     return p.name;
   }
 
   function status(p: ProviderProfile) {
-    if (!p.health.reachable) return 'Unavailable';
-    if (p.health.authenticated === false) return 'Login required';
-    if (p.transport === 'agy_acp') return 'ACP connected';
-    if (p.health.authenticated) return 'Signed in';
-    return p.transport.endsWith('_cli') ? 'CLI detected' : 'Reachable';
+    return cockpit.providerStatus(p);
   }
 
   function choose(p?: ProviderProfile) {
@@ -74,15 +80,24 @@
     providerId = p?.id ?? '';
     modelId = p?.models[0]?.model_id ?? '';
     error = '';
+    keyEnv = p?.api_key_env ?? '';
+    keyFile = p?.api_key_file ?? '';
     heading?.focus();
+    if (p && cockpit.canInstallCli(p)) void refresh(p, 'install');
   }
 
-  async function refresh(p: ProviderProfile, install = false) {
+  async function refresh(p: ProviderProfile, action: 'check' | 'install' | 'login' | 'enable' | 'acp' | 'key' = 'check') {
     checking = true;
     error = '';
     try {
-      if (install) await cockpit.installCli(p);
-      else await cockpit.checkProviderHealth(p.id);
+      if (action === 'install') await cockpit.installCli(p);
+      else if (action === 'login') await cockpit.loginCli(p);
+      else if (action === 'enable') await cockpit.updateProviderConfig(p.id, { enabled: true });
+      else if (action === 'acp') await cockpit.updateProviderConfig(p.id, { transport: 'agy_acp' });
+      else if (action === 'key') {
+        await cockpit.updateProviderConfig(p.id, { api_key_env: keyEnv.trim(), api_key_file: keyFile.trim() });
+        void cockpit.refreshQuotas();
+      } else await cockpit.checkProviderHealth(p.id);
       checkFailed = false;
       if (!p.models.some(m => m.model_id === modelId)) modelId = p.models[0]?.model_id ?? '';
     } catch (e) {
@@ -100,12 +115,25 @@
     localStorage.setItem('cockpit.setup.v1', 'done');
   }
 
+  function addModel() {
+    if (!selected || !ready || checking || !modelId) return;
+    if (!choices.some(c => c.provider === providerId && c.model === modelId)) {
+      choices.push({ provider: providerId, model: modelId });
+    }
+    if (!connected.some(c => c.key === lead)) lead = connected[0]?.key ?? '';
+    choose();
+  }
+
   async function start() {
-    if (!selected || !ready || saving || checking) return;
+    const choice = connected.find(c => c.key === lead) ?? connected[0];
+    if (!choice || saving || checking) return;
     saving = true;
-    if (await cockpit.selectModel(selected.id, modelId)) finish('chat');
-    else error = 'Could not save this model. Check the daemon connection and try again.';
-    saving = false;
+    try {
+      if (await cockpit.selectModel(choice.provider, choice.model)) finish('chat');
+      else error = 'Could not save this model. Check the daemon connection and try again.';
+    } finally {
+      saving = false;
+    }
   }
 </script>
 
@@ -136,66 +164,106 @@
     </div>
   {:else}
   <div class="flex items-center justify-between text-xs">
-    <span class="font-semibold tracking-widest text-[var(--accent-blue)]">COCKPIT / {selected ? '2' : '1'} OF 2</span>
+    <span class="font-semibold tracking-widest text-[var(--accent-blue)]">COCKPIT / PROVIDERS</span>
     <button disabled={saving} onclick={() => finish()}>Skip for now</button>
   </div>
   <h1 bind:this={heading} tabindex="-1" id="setup-heading" class="mt-4 text-xl font-semibold outline-none">
-    {selected ? name(selected) : 'Choose a provider'}
+    {selected ? name(selected) : 'Set up providers'}
   </h1>
   {#if !selected}
     <p class="mt-1 text-[var(--text-secondary)]">
-      {#if providers.some(p => cockpit.canInstallCli(p))}
-        Selecting a row marked Install CLI runs the provider’s installer in PowerShell on this computer.
-      {:else}
-        Choose what powers this chat. Cockpit checks the tools on {host}.
-      {/if}
+      Choose a provider to check its connection on {host}. You can set up more than one.
     </p>
     <div class="my-5 grid gap-2">
       {#each providers as p (p.id)}
         <button class="flex items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] p-3 text-left hover:bg-[var(--bg-hover)]"
-          disabled={!!cockpit.installingProviderId && !!cockpit.canInstallCli(p)}
-          onclick={() => { choose(p); if (cockpit.canInstallCli(p)) void refresh(p, true); }}>
-          <span class="font-medium">{name(p)}</span>
-          <span class="text-xs text-[var(--text-secondary)]">{cockpit.canInstallCli(p) ? 'Install CLI' : status(p)} ›</span>
+          disabled={saving} onclick={() => choose(p)}>
+          <span class="font-medium">{name(p)}{#if connected.some(c => c.provider === p.id)} ✓{/if}</span>
+          <span class="text-xs text-[var(--text-secondary)]">{cockpit.canInstallCli(p) ? 'Setup required' : status(p)} ›</span>
         </button>
       {:else}
         <p>Enable a provider on {host} to get started.</p>
       {/each}
     </div>
-    <button class="text-[var(--accent-blue)]" onclick={() => finish('providers')}>Configure providers</button>
-    <button class="ml-4 text-[var(--text-secondary)]" onclick={() => step = 0}>Replay tour</button>
+    {#if connected.length}
+      <label for="setup-lead" class="font-medium">Starting model</label>
+      <div class="mt-2 mb-4 flex gap-2">
+        <select id="setup-lead" bind:value={lead} disabled={saving}
+          class="min-w-0 flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] p-2">
+          {#each connected as choice (choice.key)}
+            <option value={choice.key}>{choice.label}</option>
+          {/each}
+        </select>
+        <button disabled={saving || !cockpit.activeSession.id} onclick={start}
+          class="rounded-lg bg-[var(--btn-primary-bg)] px-4 py-2 font-semibold text-[var(--btn-primary-text)] disabled:opacity-40">
+          {saving ? 'Saving…' : 'Next'}
+        </button>
+      </div>
+    {/if}
+    {#if error}<p role="alert">{error}</p>{/if}
+    <button disabled={saving} class="text-[var(--accent-blue)]" onclick={() => finish('providers')}>Configure providers</button>
+    <button disabled={saving} class="ml-4 text-[var(--text-secondary)]" onclick={() => step = 0}>Replay tour</button>
     <p class="mt-3 text-xs text-[var(--text-muted)]">Reopen this guide from Providers anytime.</p>
   {:else}
     <div class="my-4 rounded-lg border border-[var(--border-subtle)] p-3">
       <div class="flex justify-between gap-2 font-medium">
         <span aria-live="polite">{cockpit.installingProviderId === selected.id ? 'Installing…' : checking ? 'Checking…' : checkFailed ? 'Unavailable' : status(selected)}</span>
-        <button class="text-[var(--accent-blue)]" disabled={checking || saving} onclick={() => selected && refresh(selected)}>Check again</button>
+        <button class="text-[var(--accent-blue)]" disabled={!selected.enabled || checking || saving} onclick={() => selected && refresh(selected)}>Check again</button>
       </div>
       <p class="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
         {#if selected.transport === 'agy_acp' || selected.transport === 'agy_cli'}
-          {#if selected.transport === 'agy_acp'}Cockpit connects to Gemini through <code>agy acp --stdio</code>.{/if}
-          Run <code>agy</code> in a terminal on {host} to sign in.
+          {#if selected.transport === 'agy_acp'}Cockpit connects to Gemini through <code>agy acp</code>.{/if}
+          Run <code>agy login</code> in a terminal on {host} to sign in.
         {:else if selected.transport === 'codex_cli'}
           Run <code>codex login</code> in a terminal on {host}. Cockpit uses the CLI’s existing sign-in.
+        {:else if selected.transport === 'claude_cli'}
+          Run <code>claude auth login</code> on {host} and finish in your browser.
+        {:else if selected.transport === 'opencode_cli'}
+          Run <code>opencode auth login</code> on {host}. Choose your provider and a matching model.
+        {:else if selected.id === 'ollama'}
+          Start Ollama on {host}. Run <code>ollama list</code> to check installed models.
+          If the list is empty, download a model with <code>ollama pull &lt;model&gt;</code>.
         {:else}
-          Check {selected.name} settings on {host}.
+          Enter the name of an environment variable or an absolute key file path on {host}. The file takes priority. Never paste the key itself.
         {/if}
-        {#if !ready}Restart the daemon if PATH changed, then select Check again.{/if}
+        {#if status(selected) === 'UNVERIFIED'} Cockpit could not confirm login. You can try a model manually.{/if}
+        {#if cockpit.canInstallCli(selected)} The installer opens in PowerShell on this computer.{/if}
       </p>
+      {#if selected.enabled && selected.transport === 'openai_compat' && selected.id !== 'ollama'}
+        <div class="mt-3 grid gap-2 text-xs">
+          <label>API key environment variable
+            <input class="mt-1 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)] p-2"
+              disabled={checking} bind:value={keyEnv} />
+          </label>
+          <label>API key file on {host}
+            <input class="mt-1 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-canvas)] p-2"
+              disabled={checking} bind:value={keyFile} />
+          </label>
+          <button class="justify-self-start font-medium text-[var(--accent-blue)]"
+            disabled={checking || (!keyFile.trim() && !keyEnv.trim())}
+            onclick={() => selected && refresh(selected, 'key')}>Save and check</button>
+        </div>
+      {/if}
       {#if error}<p role="alert" class="mt-2 text-xs">{error}</p>{/if}
-      {#if cockpit.canInstallCli(selected) && !checking}
-        <button class="mt-2 font-medium" disabled={!!cockpit.installingProviderId} onclick={() => selected && refresh(selected, true)}>Install CLI</button>
+      {#if !selected.enabled}
+        <button disabled={checking} class="mt-2 font-medium" onclick={() => selected && refresh(selected, 'enable')}>Enable provider</button>
+      {:else if selected.id === 'gemini' && selected.transport === 'agy_cli'}
+        <button disabled={checking} class="mt-2 font-medium" onclick={() => selected && refresh(selected, 'acp')}>Switch to ACP</button>
+      {:else if cockpit.canLoginCli(selected) && selected.health.authenticated !== true}
+        <button disabled={checking} class="mt-2 font-medium" onclick={() => selected && refresh(selected, 'login')}>Sign in with CLI</button>
+      {:else if cockpit.canInstallCli(selected) && !checking}
+        <button class="mt-2 font-medium" disabled={!!cockpit.installingProviderId} onclick={() => selected && refresh(selected, 'install')}>Install CLI</button>
       {/if}
     </div>
     {#if ready && selected.models.length}
-      <label for="setup-model" class="font-medium">Model for this chat</label>
+      <label for="setup-model" class="font-medium">Model</label>
       <select id="setup-model" bind:value={modelId} disabled={checking || saving}
         class="mt-2 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] p-2">
         {#each selected.models as m}
           <option value={m.model_id}>{m.display_name || m.model_id}</option>
         {/each}
       </select>
-      <p class="mt-2 text-xs text-[var(--text-muted)]">The selected model receives shared chat context and attached memory.</p>
+      <p class="mt-2 text-xs text-[var(--text-muted)]">Add another model or provider, then choose your starting model.</p>
     {:else}
       {#if ready}<p class="mb-2">No models available. Check again or configure this provider.</p>{/if}
       <button class="text-[var(--accent-blue)]" onclick={() => finish('providers')}>Configure providers</button>
@@ -203,8 +271,8 @@
     <div class="mt-5 flex items-center justify-between">
       <button disabled={checking || saving} onclick={() => choose()}>Back</button>
       <button class="rounded-lg bg-[var(--btn-primary-bg)] px-4 py-2 font-semibold text-[var(--btn-primary-text)] disabled:opacity-40"
-        disabled={!ready || checking || saving || !cockpit.activeSession || !selected.models.some(m => m.model_id === modelId)}
-        onclick={start}>{saving ? 'Saving…' : 'Use model'}</button>
+        disabled={!ready || checking || saving || !cockpit.activeSession.id || !selected.models.some(m => m.model_id === modelId)}
+        onclick={addModel}>Add model</button>
     </div>
   {/if}
   {/if}

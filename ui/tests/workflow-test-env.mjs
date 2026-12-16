@@ -10,7 +10,9 @@ export const server = await createServer({
   plugins: [svelte()],
   resolve: { alias: { $lib: fileURLToPath(new URL('../src/lib', import.meta.url)) } },
   server: { middlewareMode: true, hmr: false, watch: null, ws: false },
-  optimizeDeps: { noDiscovery: true }
+  // SSR-only tests don't need the client bundle. Parallel Vite servers would
+  // otherwise race to replace the same dependency cache.
+  optimizeDeps: { noDiscovery: true, exclude: ['svelte'] }
 });
 after(() => server.close());
 export const { cockpit } = await server.ssrLoadModule('/src/lib/stores/cockpit.svelte.ts');

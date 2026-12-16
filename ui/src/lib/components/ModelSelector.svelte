@@ -10,6 +10,14 @@
   let query = $state('');
   let highlightedIdx = $state(0);
 
+  let collapsed = $state<Record<string, boolean>>({});
+  function rank(p: ProviderProfile) {
+    if (p.id === cockpit.activeSession.active_provider) return 0;
+    if (cockpit.providerStatus(p) === 'READY') return 1;
+    if (p.enabled && p.health.reachable && p.health.authenticated !== false) return 2;
+    return p.enabled ? 3 : 4;
+  }
+
   let filteredGroups = $derived.by(() => {
     const q = query.trim().toLowerCase();
     return cockpit.providers
@@ -23,15 +31,20 @@
             provider.transport.toLowerCase().includes(q)
           );
         });
-        return { provider, models };
+        if (provider.id === cockpit.activeSession.active_provider) {
+          const active = cockpit.activeSession.active_model;
+          models.sort((a, b) => Number(b.model_id === active) - Number(a.model_id === active));
+        }
+        return { provider, models, expanded: !collapsed[provider.id] };
       })
-      .filter((g) => g.models.length > 0);
+      .filter((g) => g.models.length > 0)
+      .sort((a, b) => rank(a.provider) - rank(b.provider));
   });
 
   let flatOptions = $derived.by(() => {
     const items: Array<{ provider: ProviderProfile; model: ModelSpec }> = [];
     for (const g of filteredGroups) {
-      if (!g.provider.enabled) continue;
+      if (!g.expanded || !g.provider.enabled || cockpit.providerStatus(g.provider) === 'PAUSED') continue;
       for (const m of g.models) items.push({ provider: g.provider, model: m });
     }
     return items;
@@ -92,10 +105,10 @@
       type="text"
       autofocus
       bind:value={query}
+      oninput={() => { highlightedIdx = 0; collapsed = {}; }}
       onkeydown={handleKeydown}
-      placeholder="Filter models…"
       aria-label="Search models"
-      class="mc-well-input w-full bg-transparent text-[12.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+      class="mc-well-input w-full bg-transparent text-[12.5px] text-[var(--text-primary)] outline-none"
     />
     {#if query}
       <button
@@ -118,10 +131,13 @@
       {#each filteredGroups as group (group.provider.id)}
         <div>
           <!-- Provider spec metadata bar -->
-          <div class="flex items-center justify-between border-b border-[var(--line)] bg-[var(--bg-surface)] px-3 py-1.5">
-            <div class="flex items-center gap-1.5">
+          <button type="button" aria-expanded={group.expanded}
+            onclick={() => { collapsed[group.provider.id] = group.expanded; highlightedIdx = 0; }}
+            class="flex w-full items-center justify-between border-b border-[var(--line)] bg-[var(--bg-surface)] px-3 py-1.5">
+            <span class="flex items-center gap-1.5">
+              <Icon name={group.expanded ? 'chevron-down' : 'chevron-right'} size={12} />
               <span
-                class="mc-lamp {group.provider.health.reachable
+                class="mc-lamp {cockpit.providerStatus(group.provider) === 'READY'
                   ? `prov-dot-${group.provider.accent}`
                   : 'bg-[var(--text-muted)] opacity-50'}"
               ></span>
@@ -132,22 +148,19 @@
               <span class="mc-mono text-[10px] uppercase text-[var(--text-muted)]">
                 {group.provider.transport}
               </span>
-            </div>
+            </span>
             <span
               class="mc-label text-[10px] {!group.provider.enabled
                 ? 'text-[var(--accent-amber-badge)]'
-                : group.provider.health.reachable
+                : cockpit.providerStatus(group.provider) === 'READY'
                   ? 'text-[var(--accent-green)]'
                   : 'text-[var(--accent-amber-badge)]'}"
             >
-              {!group.provider.enabled
-                ? 'DISABLED'
-                : group.provider.health.reachable
-                  ? 'ONLINE'
-                  : 'OFFLINE'}
+              {cockpit.providerStatus(group.provider)}
             </span>
-          </div>
+          </button>
 
+          {#if group.expanded}
           <div class="py-0.5">
             {#each group.models as model (model.model_id)}
               {@const isSelected =
@@ -164,7 +177,7 @@
               )}
               <button
                 type="button"
-                disabled={!group.provider.enabled}
+                disabled={!group.provider.enabled || cockpit.providerStatus(group.provider) === 'PAUSED'}
                 class="flex w-full items-center justify-between gap-2 border-l-2 px-3 py-1.5 text-left transition-colors duration-100 ease-out {isSelected
                   ? 'border-l-[var(--active-rail)] bg-[var(--bg-active)]'
                   : flatIndex === highlightedIdx && group.provider.enabled
@@ -210,6 +223,7 @@
               </button>
             {/each}
           </div>
+          {/if}
         </div>
       {/each}
     {/if}

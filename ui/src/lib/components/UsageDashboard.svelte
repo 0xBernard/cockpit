@@ -364,9 +364,9 @@
                             <span class="font-semibold text-[var(--text-primary)]">
                               {formatWindowReading(w)}
                             </span>
-                            {#if w.resets_in}
+                            {#if w.resets_in || (w.resets_at && Number.isFinite(Date.parse(w.resets_at)))}
                               <span class="text-[10px] text-[var(--text-muted)]">
-                                · {w.resets_in}
+                                · {w.resets_in || new Date(w.resets_at!).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' })}
                               </span>
                             {/if}
                           </div>

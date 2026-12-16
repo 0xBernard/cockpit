@@ -1,5 +1,5 @@
 use crate::{
-    adapters::{build_command, resolve_binary},
+    adapters::{build_command, resolve_binary, openai_compat::{is_go, OpenAiCompatAdapter}},
     config::{Config, ProviderConfig},
 };
 use serde::{Deserialize, Serialize};
@@ -92,6 +92,16 @@ impl QuotaWindow {
             resets_in: None,
         }
     }
+}
+
+fn go_windows(data: &Value) -> Vec<QuotaWindow> {
+    let mut windows = default_windows();
+    for (window, name) in windows.iter_mut().zip(["rolling", "weekly", "monthly"]) {
+        let meter = &data["usage"][name];
+        window.used_percent = meter["percent"].as_f64().filter(|v| (0.0..=100.0).contains(v)).map(|v| v as f32);
+        window.resets_at = meter["resetsAt"].as_str().map(str::to_owned);
+    }
+    windows
 }
 
 pub fn default_windows() -> Vec<QuotaWindow> {
@@ -374,6 +384,26 @@ pub async fn check_all_provider_quotas_for_config(config: &Config) -> Vec<Provid
         let provider_name = pcfg.display_label(id);
         let billing_mode = BillingMode::from_str_lossy(pcfg.resolved_billing_mode());
 
+        if pcfg.transport == "openai_compat" && is_go(pcfg.base_url.as_deref()) {
+            let mut windows = default_windows();
+            if pcfg.enabled {
+                if let Some(data) = OpenAiCompatAdapter::new(id.clone(), pcfg).go_usage().await {
+                    windows = go_windows(&data);
+                }
+            }
+            let status = match windows.iter().filter(|w| w.used_percent.is_some()).count() {
+                3 => QuotaStatus::Available,
+                0 => QuotaStatus::Unavailable,
+                _ => QuotaStatus::Partial,
+            };
+            results.push(ProviderQuota {
+                provider_id: id.clone(), provider_name, billing_mode: BillingMode::Subscription,
+                source: "OpenCode Go".into(), status, windows, spend_usd: None,
+                credits_remaining_usd: None, credits_total_usd: None, checked_at: checked_at.clone(), note: None,
+            });
+            continue;
+        }
+
         if billing_mode == BillingMode::Payg {
             // Live-probe OpenRouter credits if base_url points to openrouter.ai and a key is available.
             let mut spend_usd = None;
@@ -596,4 +626,16 @@ mod tests {
         assert!((rem - 21.25).abs() < 1e-6);
         assert!((total - 25.0).abs() < 1e-6);
     }
+}
+
+#[test]
+fn go_usage_preserves_resets_and_distinguishes_zero_from_missing() {
+    let windows = go_windows(&serde_json::json!({"usage":{
+        "rolling":{"percent":0, "resetsAt":"2026-12-17T01:00:00Z"},
+        "weekly":{"percent":100}, "monthly":{"percent":101}
+    }}));
+    assert_eq!(windows[0].used_percent, Some(0.0));
+    assert_eq!(windows[0].resets_at.as_deref(), Some("2026-12-17T01:00:00Z"));
+    assert_eq!(windows[1].used_percent, Some(100.0));
+    assert_eq!(windows[2].used_percent, None);
 }

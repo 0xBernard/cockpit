@@ -378,7 +378,7 @@ export function createDefaultStep(
         kind: 'script',
         id,
         title: 'Run Script',
-        command: 'echo "{}"',
+        command: '',
         timeout_secs: 120,
         side_effecting: false,
         capture_stdout_as: null,
@@ -405,23 +405,9 @@ export function createDefaultStep(
   }
 }
 
-// These literal sample commands run under cmd.exe on Windows and sh elsewhere.
-// Only use the fixed JSON strings below, never interpolate workflow inputs here.
-function sampleCommand(data: 'items' | 'result' | 'trigger') {
-  const sample = {
-    items: '{"items":[{"id":"sample","title":"Check the README for test instructions"}]}',
-    result: '{"ok":true}',
-    trigger: '{"fire":false}'
-  }[data];
-  return typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent)
-    ? `echo ${sample}`
-    : `echo '${sample}'`;
-}
-
 export interface WorkflowTemplate {
   key: string;
   label: string;
-  tagline: string;
   build: (id: string) => WorkflowDefinition;
 }
 
@@ -429,7 +415,6 @@ export const WORKFLOW_TEMPLATES: WorkflowTemplate[] = [
   {
     key: 'plan-build-verify',
     label: 'Plan · Gate · Build · Verify',
-    tagline: 'Draft a plan in read-only mode, approve it, implement, and auto-verify',
     build: (id) => ({
       id,
       title: 'Plan & Deliver',
@@ -498,12 +483,10 @@ export const WORKFLOW_TEMPLATES: WorkflowTemplate[] = [
   {
     key: 'triage-fix-ship',
     label: 'Fetch · Triage · Fix · Draft · Push',
-    tagline: 'Example only. Replace the Fetch and Publish commands before use.',
     build: (id) => ({
       id,
       title: 'Triage & Ship Pipeline',
-      description:
-        'Try triage, fixes and reply review. Replace the sample fetch and publish commands to connect a real service.',
+      description: 'Triage, fixes, review and publishing.',
       trigger: null,
       worktree: null,
       on_failure: null,
@@ -511,8 +494,8 @@ export const WORKFLOW_TEMPLATES: WorkflowTemplate[] = [
         {
           kind: 'script',
           id: 'fetch',
-          title: 'Fetch Sample Items',
-          command: sampleCommand('items'),
+          title: 'Fetch Items',
+          command: '',
           timeout_secs: 60,
           side_effecting: false,
           capture_stdout_as: 'items.json',
@@ -606,8 +589,8 @@ export const WORKFLOW_TEMPLATES: WorkflowTemplate[] = [
         {
           kind: 'script',
           id: 'publish',
-          title: 'Simulate Publishing',
-          command: sampleCommand('result'),
+          title: 'Publish',
+          command: '',
           timeout_secs: 120,
           side_effecting: true,
           capture_stdout_as: 'result.json',
@@ -621,7 +604,6 @@ export const WORKFLOW_TEMPLATES: WorkflowTemplate[] = [
   {
     key: 'review-count-loop',
     label: 'Build · Review · Count Loop',
-    tagline: 'Implement, review, and retry until critical and major findings are resolved',
     build: (id) => ({
       id,
       title: 'Build & Review Loop',
@@ -700,7 +682,6 @@ export const WORKFLOW_TEMPLATES: WorkflowTemplate[] = [
   {
     key: 'blank',
     label: 'Blank Pipeline',
-    tagline: 'Minimal single-step workflow ready to customize from scratch',
     build: (id) => ({
       id,
       title: 'New Workflow',
@@ -714,7 +695,7 @@ export const WORKFLOW_TEMPLATES: WorkflowTemplate[] = [
           id: 'step_1',
           title: 'Initial Step',
           skill: null,
-          prompt: 'Describe what this step should accomplish.',
+          prompt: '',
           sandbox: 'read_only',
           fresh_context: false,
           captures_plan: false,
@@ -742,12 +723,12 @@ export function createDefaultTriggerDef(opts: {
 }): TriggerDef {
   return {
     kind: 'script',
-    command: sampleCommand('trigger'),
+    command: '',
     every_minutes: 5,
     timeout_secs: 30,
     workspace_id: null,
     workspace_path: opts.workspacePath ?? '',
-    provider: opts.provider || 'claude',
+    provider: opts.provider || '',
     model: opts.model || '',
     reasoning_effort: null,
     allowed_workflows: opts.allowedWorkflows ?? [],
