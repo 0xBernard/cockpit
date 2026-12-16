@@ -277,6 +277,7 @@ mod tests {
             approval_policy: crate::ApprovalPolicy::Yolo,
             sandbox_policy,
             network_access: false,
+            structured_output: false,
             workspace_root: Some(PathBuf::from("/tmp/repo")),
             seed_prefix: None,
             context_delta: None,

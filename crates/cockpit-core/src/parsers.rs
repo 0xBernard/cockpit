@@ -12,12 +12,44 @@ pub enum Cli {
     Claude,
 }
 
+#[cfg(test)]
+mod structured_tests;
+
+// A Codex final answer may attach its opening JSON fence to a preamble.
+// Accept exactly one terminal document. Never search for an object in prose,
+// recover an earlier example, or turn invalid output into an empty finding list.
+// Schema and finding validation still belong to the workflow.
+fn codex_json_reply(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let body = if text.starts_with('{') {
+        text
+    } else {
+        let (prefix, fenced) = text.split_once("```")?;
+        let (language, rest) = fenced.split_once('\n')?;
+        let (body, close) = rest.rsplit_once('\n')?;
+        let tagged = language.trim().eq_ignore_ascii_case("json");
+        if close.trim() != "```"
+            || !(tagged || (prefix.is_empty() && language.trim().is_empty()))
+            || prefix.contains(['`', '{', '}', '[', ']'])
+        {
+            return None;
+        }
+        body.trim()
+    };
+    serde_json::from_str::<Value>(body)
+        .ok()?
+        .is_object()
+        .then_some(body)
+}
+
 /// Stateful incremental JSONL line parser used by live CLI adapters and fixture tests.
 pub struct StreamParser {
     cli: Cli,
     bound: bool,
     has_text: bool,
     codex_streamed_items: HashSet<String>,
+    codex_json_only: bool,
+    codex_last_message: Option<String>,
     claude_msg_streamed_text: bool,
     claude_msg_streamed_thinking: bool,
     claude_emitted_tool_ids: HashSet<String>,
@@ -30,10 +62,23 @@ impl StreamParser {
             bound: false,
             has_text: false,
             codex_streamed_items: HashSet::new(),
+            codex_json_only: false,
+            codex_last_message: None,
             claude_msg_streamed_text: false,
             claude_msg_streamed_thinking: false,
             claude_emitted_tool_ids: HashSet::new(),
         }
+    }
+
+    pub(crate) fn codex(structured_output: bool) -> Self {
+        Self {
+            codex_json_only: structured_output,
+            ..Self::new(Cli::Codex)
+        }
+    }
+
+    pub(crate) fn requires_explicit_completion(&self) -> bool {
+        self.codex_json_only
     }
 
     pub fn feed_line(&mut self, line: &str) -> Result<Vec<TurnEvent>, serde_json::Error> {
@@ -41,11 +86,14 @@ impl StreamParser {
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
+        // Only the immediately preceding complete item can be a structured
+        // answer. Later work, a malformed event, or a truncated turn invalidates it.
+        let candidate = self.codex_last_message.take();
         let value: Value = serde_json::from_str(trimmed)?;
         let mut events = Vec::new();
         match self.cli {
             Cli::Agy => self.handle_agy(&value, &mut events),
-            Cli::Codex => self.handle_codex(&value, &mut events),
+            Cli::Codex => self.handle_codex(&value, candidate, &mut events),
             Cli::OpenCode => self.handle_opencode(&value, &mut events),
             Cli::Claude => self.handle_claude(&value, &mut events),
         }
@@ -161,8 +209,50 @@ impl StreamParser {
         }
     }
 
-    fn handle_codex(&mut self, value: &Value, events: &mut Vec<TurnEvent>) {
-        let ev_type = value.get("type").and_then(Value::as_str).unwrap_or("");
+    fn handle_codex(
+        &mut self,
+        value: &Value,
+        candidate: Option<String>,
+        events: &mut Vec<TurnEvent>,
+    ) {
+        let mut ev_type = value.get("type").and_then(Value::as_str).unwrap_or("");
+        if ev_type == "turn.completed" {
+            if let Some(usage) = value.get("usage") {
+                events.push(TurnEvent::UsageReport {
+                    input: usage["input_tokens"].as_u64(),
+                    output: usage["output_tokens"].as_u64(),
+                    cache_read: usage["cached_input_tokens"].as_u64(),
+                    cache_write: usage["cache_write_input_tokens"].as_u64(),
+                    reasoning: usage["reasoning_output_tokens"].as_u64(),
+                    raw_json: Some(usage.clone()),
+                });
+            }
+        }
+        // A failed final message or turn is a provider failure, not a format
+        // error. A failed tool call, on the other hand, can still be recovered.
+        let item = &value["item"];
+        let final_message = ev_type == "item.completed"
+            && item["type"] == "agent_message"
+            && (item["phase"].is_null() || item["phase"] == "final_answer");
+        let outcome = if final_message { item } else { value };
+        if self.codex_json_only {
+            let terminal = final_message || ev_type == "turn.completed";
+            if matches!(ev_type, "turn.cancelled" | "turn.canceled")
+                || (terminal
+                    && matches!(outcome["status"].as_str(), Some("cancelled" | "canceled")))
+            {
+                events.push(TurnEvent::TurnComplete {
+                    stop_reason: Some("cancelled".into()),
+                });
+                return;
+            }
+            if terminal
+                && (!outcome["error"].is_null()
+                    || (!outcome["status"].is_null() && outcome["status"] != "completed"))
+            {
+                ev_type = "turn.failed";
+            }
+        }
         match ev_type {
             "thread.started" => {
                 if !self.bound {
@@ -195,7 +285,7 @@ impl StreamParser {
                     if !delta.is_empty() {
                         if item_type == "reasoning" {
                             events.push(TurnEvent::ReasoningDelta { text: delta.into() });
-                        } else {
+                        } else if !self.codex_json_only {
                             events.push(TurnEvent::TextDelta { text: delta.into() });
                             self.has_text = true;
                             if !item_id.is_empty() {
@@ -235,6 +325,11 @@ impl StreamParser {
                     let item_id = item.get("id").and_then(Value::as_str).unwrap_or("");
                     let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
                     match item_type {
+                        "agent_message" if self.codex_json_only => {
+                            if final_message {
+                                self.codex_last_message = item["text"].as_str().map(str::to_owned);
+                            }
+                        }
                         "agent_message" => {
                             if !self.codex_streamed_items.contains(item_id) {
                                 if let Some(text) = item.get("text").and_then(Value::as_str) {
@@ -275,21 +370,16 @@ impl StreamParser {
                 }
             }
             "turn.completed" => {
-                if let Some(usage) = value.get("usage") {
-                    events.push(TurnEvent::UsageReport {
-                        input: usage["input_tokens"].as_u64(),
-                        output: usage["output_tokens"].as_u64(),
-                        cache_read: usage["cached_input_tokens"].as_u64(),
-                        cache_write: usage["cache_write_input_tokens"].as_u64(),
-                        reasoning: usage["reasoning_output_tokens"].as_u64(),
-                        raw_json: Some(usage.clone()),
-                    });
+                if let Some(text) = candidate.as_deref().and_then(codex_json_reply) {
+                    events.push(TurnEvent::TextDelta { text: text.into() });
+                    self.has_text = true;
                 }
                 events.push(TurnEvent::TurnComplete {
                     stop_reason: Some("completed".into()),
                 });
             }
             "turn.failed" | "error" => {
+                let value = outcome;
                 let msg = value
                     .get("error")
                     .and_then(|e| e.get("message").or(Some(e)))

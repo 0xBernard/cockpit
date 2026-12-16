@@ -97,6 +97,7 @@ Each step has a unique `id`, `title`, and `kind` (`"skill"`, `"gate"`, `"check"`
 **Context & binding reuse**:
 - `read_only` steps never modify `session_bindings` (a `captures_plan` or schema-retry attempt resumes its own prior step thread unless `fresh_context = true`).
 - `workspace_write` steps with `fresh_context = false` share a cached write binding across implement → auto-fix → revise cycles.
+- If an automatic retry starts a new thread, Cockpit includes the original goal alongside the latest feedback. A resumed thread keeps its existing context. Edits made at a plan gate remain in effect.
 
 **Structured `output.schema` contracts**:
 - `triage_items` — `{"items": [{"id", "title", "body"?, "default"?, "link"?, "meta"?, "images"?: [{"path", "caption"?, "url"?}]}], "images"?}`
@@ -106,7 +107,13 @@ Each step has a unique `id`, `title`, and `kind` (`"skill"`, `"gate"`, `"check"`
 - `json_object` — Any valid JSON object `{ ... }`
 - `markdown` — Non-empty Markdown text
 
-JSON schemas accept raw JSON or the last fenced ```` ```json ```` block. On the first schema validation or missing-artifact failure, Cockpit automatically retries the step once with diagnostic feedback; a second failure parks an escalation gate (`<id>_output_escalation` or `<id>_artifact_escalation`).
+For JSON output, return a single object. With the Codex CLI, Cockpit reads only the final answer immediately before the turn completes and waits for a successful CLI exit. The answer can also contain a single JSON code block at the end. Progress messages and earlier examples cannot clear a review. Other providers still accept raw JSON or the last fenced ```` ```json ```` block. Markdown and ordinary chat keep their usual streaming behavior.
+
+**What happens on a retry?**
+
+- If a completed step returns invalid output or omits a required file, Cockpit gives it one correction attempt with feedback. A second failure opens `<id>_output_escalation` or `<id>_artifact_escalation`.
+- A failed or cancelled Codex JSON turn, a lost connection, or an unsuccessful CLI exit stops the step without a format retry. In a stack, the next plan waits.
+- A valid review that reports a bug goes through the workflow's normal findings policy. The `check` and `count` steps each use their own `max_auto_fix_attempts` for repairs. Correcting the review format does not spend a repair attempt.
 
 ---
 

@@ -450,6 +450,24 @@ pub fn spawn_streaming_cli(
     stdin_payload: Option<String>,
     envs: BTreeMap<String, String>,
 ) -> TurnHandle {
+    spawn_streaming_cli_with_parser(
+        StreamParser::new(cli),
+        resolved_binary,
+        args,
+        cwd,
+        stdin_payload,
+        envs,
+    )
+}
+
+fn spawn_streaming_cli_with_parser(
+    mut parser: StreamParser,
+    resolved_binary: PathBuf,
+    args: Vec<String>,
+    cwd: PathBuf,
+    stdin_payload: Option<String>,
+    envs: BTreeMap<String, String>,
+) -> TurnHandle {
     let (handle, events_tx, mut cancel_rx) = TurnHandle::channel(128);
 
     tokio::spawn(async move {
@@ -512,8 +530,12 @@ pub fn spawn_streaming_cli(
         });
 
         let mut lines = BufReader::new(stdout).lines();
-        let mut parser = StreamParser::new(cli);
         let mut saw_terminal = false;
+        // A structured review needs both a successful turn and a successful
+        // CLI exit. Hold just the final answer while tools and usage stream.
+        let structured = parser.requires_explicit_completion();
+        let mut answer = None;
+        let mut completed = false;
 
         loop {
             if *cancel_rx.borrow() {
@@ -543,13 +565,35 @@ pub fn spawn_streaming_cli(
                             if trimmed.is_empty() {
                                 continue;
                             }
+                            if completed {
+                                let _ = events_tx.send(TurnEvent::TurnError {
+                                    code: "stream_error".into(),
+                                    message: "Unexpected output after Codex turn completion".into(),
+                                    retryable: false,
+                                }).await;
+                                kill_process_tree(&mut child, child_pid).await;
+                                return;
+                            }
                             match parser.feed_line(trimmed) {
                                 Ok(parsed) => {
                                     for ev in parsed {
+                                        if structured {
+                                            match &ev {
+                                                TurnEvent::TextDelta { .. } => {
+                                                    answer = Some(ev);
+                                                    continue;
+                                                }
+                                                TurnEvent::TurnComplete { stop_reason } if stop_reason.as_deref() == Some("completed") => {
+                                                    completed = true;
+                                                    continue;
+                                                }
+                                                _ => {}
+                                            }
+                                        }
                                         if matches!(ev, TurnEvent::TurnComplete { .. } | TurnEvent::TurnError { .. }) {
                                             saw_terminal = true;
                                         }
-                                        if events_tx.send(ev).await.is_err() {
+                                        if events_tx.send(ev).await.is_err() || (structured && saw_terminal) {
                                             kill_process_tree(&mut child, child_pid).await;
                                             return;
                                         }
@@ -575,15 +619,52 @@ pub fn spawn_streaming_cli(
             }
         }
 
-        let status = child.wait().await;
+        let status = tokio::select! {
+            biased;
+            _ = cancel_rx.changed(), if structured => {
+                kill_process_tree(&mut child, child_pid).await;
+                let _ = events_tx.send(TurnEvent::TurnComplete {
+                    stop_reason: Some("cancelled".into()),
+                }).await;
+                return;
+            }
+            status = child.wait() => status,
+        };
+        // A descendant can inherit stderr after the CLI exits. Never hold
+        // a finished JSON step open for an unused diagnostic.
         let stderr_text = match stderr_handle {
+            Some(h) if structured && status.as_ref().is_ok_and(|s| s.success()) => {
+                h.abort();
+                String::new()
+            }
+            Some(mut h) if structured => {
+                match tokio::time::timeout(Duration::from_secs(1), &mut h).await {
+                    Ok(result) => result.unwrap_or_default(),
+                    Err(_) => {
+                        h.abort();
+                        String::new()
+                    }
+                }
+            }
             Some(h) => h.await.unwrap_or_default(),
             None => String::new(),
         };
 
         if !saw_terminal {
             match status {
+                Ok(s) if s.success() && structured && !completed => {
+                    let _ = events_tx
+                        .send(TurnEvent::TurnError {
+                            code: "stream_closed".into(),
+                            message: "Codex exited before reporting turn completion".into(),
+                            retryable: false,
+                        })
+                        .await;
+                }
                 Ok(s) if s.success() => {
+                    if let Some(event) = answer {
+                        let _ = events_tx.send(event).await;
+                    }
                     let _ = events_tx
                         .send(TurnEvent::TurnComplete {
                             stop_reason: Some("completed".into()),
@@ -666,6 +747,67 @@ mod tests {
             TurnEvent::TurnComplete {
                 stop_reason: Some(ref r)
             } if r == "cancelled"
+        ));
+    }
+
+    #[cfg(unix)]
+    async fn structured_cli(after_reply: &str) -> TurnHandle {
+        let reply = r#"
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"{\"items\":[]}"}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1}}'
+"#;
+        let mut handle = spawn_streaming_cli_with_parser(
+            StreamParser::codex(true),
+            PathBuf::from("sh"),
+            vec!["-c".into(), format!("{reply}{after_reply}")],
+            chat_scratch_dir(),
+            None,
+            BTreeMap::new(),
+        );
+        // Synchronize on the actual completion event before testing process exit.
+        assert!(matches!(
+            next_event(&mut handle).await,
+            TurnEvent::UsageReport { .. }
+        ));
+        handle
+    }
+
+    #[cfg(unix)]
+    async fn next_event(handle: &mut TurnHandle) -> TurnEvent {
+        tokio::time::timeout(Duration::from_secs(2), handle.events.recv())
+            .await
+            .expect("timed out waiting for CLI event")
+            .expect("CLI stream closed early")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn structured_cli_finishes_while_grandchild_holds_stderr() {
+        let mut handle = structured_cli("sleep 5 >/dev/null &").await;
+        assert!(matches!(
+            next_event(&mut handle).await,
+            TurnEvent::TextDelta { text } if text == r#"{"items":[]}"#
+        ));
+        assert!(matches!(
+            next_event(&mut handle).await,
+            TurnEvent::TurnComplete { stop_reason } if stop_reason.as_deref() == Some("completed")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn structured_cli_can_cancel_after_stdout_closes() {
+        let mut handle = structured_cli("exec sleep 5 >&-").await;
+        // EOF alone must not release the answer while the process is still alive.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), handle.events.recv())
+                .await
+                .is_err()
+        );
+        handle.cancel();
+        assert!(matches!(
+            next_event(&mut handle).await,
+            TurnEvent::TurnComplete { stop_reason } if stop_reason.as_deref() == Some("cancelled")
         ));
     }
 }

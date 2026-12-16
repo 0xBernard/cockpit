@@ -129,6 +129,7 @@ fn request() -> TurnRequest {
         approval_policy: crate::ApprovalPolicy::Manual,
         sandbox_policy: None,
         network_access: false,
+        structured_output: false,
         workspace_root: None,
         seed_prefix: None,
         context_delta: None,
