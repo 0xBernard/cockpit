@@ -229,6 +229,17 @@ timeout_secs = 60
   - Batch events: `{"events": [ { "dedupe_key": "...", "user_goal": "...", "workflow_id": "...", "payload": { ... } } ]}`
 - **Deduplication**: Active runs (`running`, `awaiting_decision`, `unknown`) with the same `(workflow_id, dedupe_key)` are skipped, and each `(trigger_id, workflow_id, dedupe_key, watermark)` generates a deterministic idempotency key.
 
+For a pull command that claims external work, configure
+`[trigger.on_start_failure]` to return the claim in `COCKPIT_TRIGGER_JSON`.
+Cockpit checks capacity before polling. If a run takes the last slot while
+the poll is in progress, Cockpit calls that hook in the trigger workspace
+for each new payload blocked by the concurrency or rolling window limit.
+It leaves the watermark unchanged. The hook should be safe to repeat across
+polls and should confirm ownership before releasing a claim. A failed hook
+shows up in the trigger result. Check the claim at its source before retrying.
+Overlapping requests to poll the same configured pull trigger return
+`poll_in_progress`.
+
 ---
 
 ## 5. Launching, Plan Approval & Following Runs

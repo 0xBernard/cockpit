@@ -75,6 +75,15 @@ impl Drop for ActiveRunGuard {
     }
 }
 
+// Drop also runs when a manual poll is cancelled. Other triggers can proceed.
+struct PollGuard<'a>(&'a Mutex<HashSet<String>>, &'a str);
+
+impl Drop for PollGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(self.1);
+    }
+}
+
 pub struct PipelineRunner {
     db: Arc<CockpitDb>,
     turns: Arc<TurnExecutor>,
@@ -86,6 +95,7 @@ pub struct PipelineRunner {
     workflows_dir: Option<PathBuf>,
     sink: Arc<dyn WorkflowEventSink>,
     active_runs: Arc<Mutex<HashMap<String, ActiveRunEntry>>>,
+    polling: Mutex<HashSet<String>>,
 }
 
 impl PipelineRunner {
@@ -109,6 +119,7 @@ impl PipelineRunner {
             workflows_dir,
             sink: Arc::new(NoopEventSink),
             active_runs: Arc::new(Mutex::new(HashMap::new())),
+            polling: Mutex::new(HashSet::new()),
         }
     }
 
@@ -299,6 +310,21 @@ impl PipelineRunner {
             .into_iter()
             .find(|t| t.trigger_id == trigger_id)
             .ok_or_else(|| WorkflowError::NotFound(format!("Trigger '{trigger_id}' not found.")))?;
+        // A manual tick and a scheduled tick must not both claim the same
+        // payload while one of them is deciding whether to give it back.
+        let _poll = if def.trigger.on_start_failure.is_some() {
+            if !self.polling.lock().unwrap().insert(trigger_id.to_owned()) {
+                return Ok(TriggerTickOutcome {
+                    trigger_id: trigger_id.to_owned(),
+                    checked_at: now_iso(),
+                    skipped_reasons: vec!["poll_in_progress".into()],
+                    ..Default::default()
+                });
+            }
+            Some(PollGuard(&self.polling, trigger_id))
+        } else {
+            None
+        };
         Ok(evaluate_trigger_tick(&self.db, self, &self.data_dir, &def).await)
     }
 
@@ -903,6 +929,72 @@ impl PipelineRunner {
         self.decide_gate_inner(run_id, Some(gate_id), Some(expected_revision), answer)
     }
 
+    /// Revalidate external ownership before consuming a decision or starting another turn.
+    /// Read the host policy even for runs whose workflow snapshot predates the check.
+    fn check_trigger_resume(
+        &self,
+        run: &WorkflowRunRecord,
+        workspace: &WorkspaceRecord,
+        root: &Path,
+        run_dir: &Path,
+    ) -> Result<(), WorkflowError> {
+        if run.trigger_dedupe_key.is_none() {
+            return Ok(());
+        }
+        let (command, mut env) = {
+            let cfg = self.config.read().unwrap();
+            let Some(command) = cfg.trigger_resume_checks.get(&run.workflow_id) else {
+                return Ok(());
+            };
+            (
+                command.clone(),
+                resolve_workspace_env(&cfg, workspace, &self.home_dir, &self.data_dir, root),
+            )
+        };
+        let trigger = run_dir.join("trigger.json");
+        let closed = || {
+            WorkflowError::InvalidState(
+                "Trigger ownership could not be confirmed. The run is still paused. Check the original claim before retrying or aborting.".into(),
+            )
+        };
+        if command.trim().is_empty()
+            || run.trigger_payload_json.is_none()
+            || std::fs::read_to_string(&trigger).ok() != run.trigger_payload_json
+        {
+            return Err(closed());
+        }
+        env.insert("COCKPIT_TRIGGER_JSON".into(), trigger.display().to_string());
+        env.insert("COCKPIT_RUN_ID".into(), run.id.clone());
+        env.insert("COCKPIT_WORKFLOW_ID".into(), run.workflow_id.clone());
+        env.insert("COCKPIT_RUN_DIR".into(), run_dir.display().to_string());
+        // The decision API is synchronous and can be called from a Tokio runtime.
+        // Never expose command output (which may contain credentials) to clients.
+        let cwd = run_dir.to_owned();
+        let ok = std::thread::Builder::new()
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return false;
+                };
+                rt.block_on(async {
+                    let (_tx, mut rx) = watch::channel(false);
+                    let check =
+                        run_shell_check(&cwd, &command, Duration::from_secs(30), &env, &mut rx)
+                            .await;
+                    !check.timed_out && !check.cancelled && check.exit_code == Some(0)
+                })
+            })
+            .map_err(|_| closed())?
+            .join()
+            .map_err(|_| closed())?;
+        if !ok {
+            return Err(closed());
+        }
+        Ok(())
+    }
+
     fn decide_gate_inner(
         &self,
         run_id: &str,
@@ -1064,6 +1156,9 @@ impl PipelineRunner {
             .unwrap_or_else(|| run_dir_for(&self.data_dir, &run.id));
 
         let action = answer.action.trim().to_ascii_lowercase();
+        if matches!(action.as_str(), "approve" | "revise") {
+            self.check_trigger_resume(&run, &workspace, &workspace_root, &run_dir)?;
+        }
         match action.as_str() {
             "abort" => {
                 let applied = self
@@ -1404,6 +1499,7 @@ impl PipelineRunner {
             .as_deref()
             .map(PathBuf::from)
             .unwrap_or_else(|| run_dir_for(&self.data_dir, &run.id));
+        self.check_trigger_resume(&run, &workspace, &workspace_root, &resume_run_dir)?;
         let _ = std::fs::remove_file(resume_run_dir.join("on_failure.ran"));
 
         self.db
@@ -1801,17 +1897,36 @@ impl PipelineRunner {
         let Some(hook) = hook else {
             return;
         };
+        self.notify_start_failure(workflow_id, &ws, payload_json, reason, &hook)
+            .await;
+    }
+
+    /// A poll that loses capacity before launch belongs to the trigger's
+    /// workspace. Use the operator's hook without loading code from the event.
+    pub(crate) async fn notify_start_failure(
+        &self,
+        workflow_id: &str,
+        ws: &WorkspaceRecord,
+        payload_json: Option<&str>,
+        reason: &str,
+        hook: &super::schema::FailureHookDef,
+    ) -> bool {
+        let workspace_root = PathBuf::from(&ws.root_path);
         let synthetic_id = format!("start-fail-{}", new_id());
         let run_dir = run_dir_for(&self.data_dir, &synthetic_id);
-        let _ = std::fs::create_dir_all(&run_dir);
+        if std::fs::create_dir_all(&run_dir).is_err() {
+            return false;
+        }
         if let Some(payload) = payload_json {
-            let _ = write_file_atomic(&run_dir.join("trigger.json"), payload.as_bytes());
+            if write_file_atomic(&run_dir.join("trigger.json"), payload.as_bytes()).is_err() {
+                return false;
+            }
         }
         let base_env = {
             let cfg = self.config.read().unwrap();
             let mut env = crate::config::resolve_workspace_env(
                 &cfg,
-                &ws,
+                ws,
                 &self.home_dir,
                 &self.data_dir,
                 &workspace_root,
@@ -1827,7 +1942,7 @@ impl PipelineRunner {
             env
         };
         run_hook_command_async(
-            &hook,
+            hook,
             workflow_id,
             &base_env,
             &synthetic_id,
@@ -1837,7 +1952,7 @@ impl PipelineRunner {
             reason,
             None,
         )
-        .await;
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3534,9 +3649,9 @@ async fn run_hook_command_async(
     status: &str,
     reason: &str,
     step_id: Option<&str>,
-) {
+) -> bool {
     if !claim_failure_hook_marker(run_dir) {
-        return;
+        return false;
     }
     let env = build_failure_hook_env(
         base_env,
@@ -3558,6 +3673,7 @@ async fn run_hook_command_async(
     )
     .await;
     write_failure_hook_log(run_dir, status, reason, &res);
+    !res.timed_out && !res.cancelled && res.exit_code == Some(0)
 }
 
 #[allow(clippy::too_many_arguments)]

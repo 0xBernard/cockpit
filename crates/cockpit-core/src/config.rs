@@ -179,6 +179,9 @@ pub struct Config {
     pub workspace_defaults: WorkspaceDefaultsConfig,
     #[serde(default)]
     pub workspaces: BTreeMap<String, WorkspaceOverrideConfig>,
+    /// Operator-owned commands keyed by workflow ID. Applies to already parked triggers too.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trigger_resume_checks: BTreeMap<String, String>,
 }
 
 /// Validates user-supplied workspace environment key/value pairs.
@@ -645,6 +648,7 @@ impl Config {
             worktrees: WorktreesConfig::default(),
             workspace_defaults: WorkspaceDefaultsConfig::default(),
             workspaces: BTreeMap::new(),
+            trigger_resume_checks: BTreeMap::new(),
         }
     }
 
@@ -669,6 +673,7 @@ impl Config {
             base.worktrees = loaded.worktrees;
             base.workspace_defaults = loaded.workspace_defaults;
             base.workspaces = loaded.workspaces;
+            base.trigger_resume_checks = loaded.trigger_resume_checks;
         }
         base
     }
