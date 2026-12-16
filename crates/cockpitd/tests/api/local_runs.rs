@@ -666,3 +666,117 @@ form = "approve"
     assert!(!repo.join("progress.txt").exists());
     daemon.shutdown().await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_runs_require_a_finished_codex_review() {
+    const REVIEW: &str = r#"
+[[steps]]
+id = "review"
+kind = "skill"
+title = "Review changes"
+sandbox = "read_only"
+fresh_context = true
+prompt = "Review the changes."
+output = { file = "findings.json", schema = "findings" }
+
+[[steps]]
+id = "clean"
+kind = "count"
+title = "No findings"
+source_step = "review"
+file = "findings.json"
+max_count = 0
+max_auto_fix_attempts = 0
+"#;
+    // Go through the real CLI adapter, including EOF and the process exit code.
+    // Only an invalid answer on a successful turn should cost another review.
+    const CLI: &str = r#"
+[ "$1" = exec ] || exit 0
+if grep -F 'Chapter two' >/dev/null; then echo goal; else echo missing; fi >> "$0.calls"
+clean='{"type":"item.completed","item":{"type":"agent_message","text":"{\"items\":[]}"}}'
+completed='{"type":"turn.completed"}'
+case CASE_NAME in
+    cancelled) printf '%s\n' "$clean" '{"type":"turn.completed","status":"cancelled"}' ;;
+    failed) printf '%s\n' "$clean" '{"type":"turn.completed","status":"failed"}' ;;
+    error) printf '%s\n' "$clean" '{"type":"turn.completed","error":{"code":"rate_limit_exceeded"}}' ;;
+    eof) printf '%s\n' "$clean" ;;
+    nonzero) printf '%s\n' "$clean" "$completed"; exit 17 ;;
+    retry)
+        if [ "$(wc -l < "$0.calls")" -eq 1 ]; then
+            printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"invalid"}}'
+        else
+            printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"{\"items\":[]}"}}'
+            printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"{\"items\":[{\"id\":\"1\",\"title\":\"Bug\",\"severity\":\"MAJOR\"}]}"}}'
+        fi
+        printf '%s\n' "$completed" ;;
+esac
+"#;
+    for (case, status, expected, diagnostic) in [
+        ("cancelled", "blocked", "aborted", None),
+        ("failed", "uncertain", "interrupted", Some("failed turn")),
+        ("error", "uncertain", "interrupted", Some("rate limit")),
+        ("eof", "uncertain", "interrupted", Some("connection closed")),
+        ("nonzero", "uncertain", "interrupted", Some("code 17")),
+        ("retry", "running", "awaiting_decision", None),
+    ] {
+        let tmp = TempDir::new(case);
+        let daemon = launch(tmp.path()).await;
+        fs::write(
+            tmp.path().join("workflows/append.toml"),
+            format!("{APPEND}{REVIEW}"),
+        )
+        .unwrap();
+        write_api_script(tmp.path(), "review", "", &CLI.replace("CASE_NAME", case));
+        let cfg = ProviderConfig {
+            enabled: true,
+            transport: "codex_cli".into(),
+            binary: Some(tmp.path().join("review.sh")),
+            ..Default::default()
+        };
+        let backend = cockpit_core::adapters::build_backend_for_config("codex", &cfg).unwrap();
+        daemon
+            .state
+            .config
+            .write()
+            .unwrap()
+            .providers
+            .insert("codex".into(), cfg);
+        daemon.state.registry.write().unwrap().register(backend);
+        let mut task = request(&daemon, tmp.path());
+        task["provider_id"] = json!("codex");
+        task["model_id"] = json!("offline");
+        let preview = api(&daemon, "/preview", Some(&task), StatusCode::OK).await;
+        let sub = json!({"request":task, "digest":preview["digest"], "key":case});
+        let run = api(&daemon, "", Some(&sub), StatusCode::OK).await;
+        daemon.state.local_runs.tick().unwrap();
+        let result = wait_for_parent(&daemon, &run, |v| {
+            v["phase"].as_str().is_some_and(|s| s.contains("gate"))
+                || !matches!(v["status"].as_str(), Some("running" | "queued"))
+        })
+        .await;
+        assert_eq!(result["status"], status, "{case}: {result}");
+        if let Some(text) = diagnostic {
+            let reason = result["reason"].as_str().unwrap();
+            assert!(reason.contains(text), "{case}: {reason}");
+        }
+        assert!(result["items"][0]["head"].is_null());
+        assert!(result["items"][1]["workflow_run_id"].is_null());
+        assert!(git(&tmp.path().join("notes"), &["branch", "--list", "local/*"]).is_empty());
+        let children = daemon.state.db.list_workflow_runs().unwrap();
+        assert_eq!(children.len(), 1, "{case}");
+        assert_eq!(children[0].status, expected, "{case}");
+        let calls = fs::read_to_string(tmp.path().join("review.sh.calls")).unwrap();
+        // The first plan's goal includes "Chapter two". Log only its presence per call.
+        if case == "retry" {
+            assert_eq!(calls, "goal\ngoal\n");
+            assert_eq!(
+                children[0].steps.last().unwrap().step_id,
+                "clean_escalation"
+            );
+        } else {
+            assert_eq!(calls, "goal\n", "{case}");
+        }
+        daemon.shutdown().await.unwrap();
+    }
+}

@@ -1,7 +1,7 @@
 use super::{
     artifacts::{output_contract_prompt, resolve_input_ref, DEFAULT_INPUT_MAX_BYTES},
     checks::truncate_utf8_prefix,
-    schema::{OutputSpec, WorkflowDefinition},
+    schema::{OutputSchema, OutputSpec, WorkflowDefinition},
     skills::resolve_skill_markdown,
     StepFeedback,
 };
@@ -181,8 +181,15 @@ pub(crate) async fn build_skill_turn_input(
         }
     }
 
+    let structured_output = transport_kind == "codex_cli"
+        && output.is_some_and(|spec| spec.schema != OutputSchema::Markdown);
     if let Some(spec) = output {
         delta_parts.push(output_contract_prompt(spec));
+        if structured_output {
+            delta_parts.push(
+                "Do not send progress messages. Finish all tool calls, then return one JSON object as your entire final answer.".into(),
+            );
+        }
         if has_plan_gate && !after_plan_gate {
             delta_parts.push(super::approval::plan_draft_instruction());
         }
@@ -271,7 +278,7 @@ pub(crate) async fn build_skill_turn_input(
         .map(|s| format!(" · skill: {s}"))
         .unwrap_or_default();
 
-    let user_text = match feedback {
+    let mut user_text = match feedback {
         StepFeedback::None => {
             format!(
                 "[Workflow: {} · {}{}]\nGoal: {}",
@@ -323,6 +330,18 @@ pub(crate) async fn build_skill_turn_input(
         }
     };
 
+    // Cold automatic retries need the original goal alongside the feedback.
+    // Any edited plan is still sourced exclusively from the decision above.
+    if !has_existing_remote
+        && !matches!(
+            feedback,
+            StepFeedback::None | StepFeedback::HumanRevision { .. }
+        )
+    {
+        user_text.push_str("\nGoal: ");
+        user_text.push_str(&run.user_goal);
+    }
+
     let mut input = TurnInput::new(
         &run.session_id,
         provider_id,
@@ -331,6 +350,7 @@ pub(crate) async fn build_skill_turn_input(
         Mode::Work,
         user_text,
     );
+    input.structured_output = structured_output;
     input.sandbox_policy = Some(sandbox);
     input.reasoning_effort = reasoning_effort;
     input.seed_prefix = seed_prefix;

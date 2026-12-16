@@ -110,6 +110,9 @@ pub struct TurnRequest {
     pub sandbox_policy: Option<SandboxPolicy>,
     #[serde(default)]
     pub network_access: bool,
+    /// Workflow expects a single JSON artifact in the final assistant message.
+    #[serde(skip)]
+    pub structured_output: bool,
     pub workspace_root: Option<PathBuf>,
     pub seed_prefix: Option<String>,
     pub context_delta: Option<String>,

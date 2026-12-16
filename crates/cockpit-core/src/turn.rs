@@ -55,6 +55,8 @@ pub struct TurnInput {
     pub sandbox_policy: Option<SandboxPolicy>,
     /// Opt-in outbound network access for `WorkspaceWrite` steps (e.g. `git push`, `gh pr create`).
     pub network_access: bool,
+    /// Workflow expects a single JSON artifact in the final assistant message.
+    pub structured_output: bool,
     pub user_text: String,
     pub reasoning_effort: Option<String>,
     pub attachments: Vec<Attachment>,
@@ -96,6 +98,7 @@ impl TurnInput {
             approval_policy: ApprovalPolicy::Manual,
             sandbox_policy: None,
             network_access: false,
+            structured_output: false,
             user_text: user_text.into(),
             reasoning_effort: None,
             attachments: Vec::new(),
@@ -444,6 +447,7 @@ impl TurnExecutor {
             approval_policy: input.approval_policy,
             sandbox_policy: input.sandbox_policy,
             network_access: input.network_access,
+            structured_output: input.structured_output,
             workspace_root,
             seed_prefix: input.seed_prefix.clone(),
             context_delta: input.context_delta.clone(),

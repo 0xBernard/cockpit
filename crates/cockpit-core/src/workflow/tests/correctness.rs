@@ -205,6 +205,7 @@ kind="skill"
 id="draft"
 title="Draft"
 sandbox="workspace_write"
+fresh_context=true
 prompt="Write a draft"
 [[steps]]
 kind="skill"
@@ -309,6 +310,12 @@ fix_step="draft"
     assert_eq!(done.status, "completed");
     let calls = seen.lock().unwrap();
     assert_eq!(calls.len(), 6);
+    // Both the automatic repair and the later human revision start fresh.
+    for call in [&calls[2], &calls[4]] {
+        assert!(call.provider_session_id.is_none());
+        assert_eq!(call.cli_prompt().matches("Prepare an update").count(), 1);
+    }
+    assert!(calls[2].cli_prompt().contains("Try first"));
     let feedback = calls[4].context_delta.as_ref().unwrap();
     assert!(feedback.contains("Critical typo") && feedback.contains("Use UK spelling."));
     assert!(!feedback.contains("Major typo"));
@@ -509,4 +516,121 @@ max_auto_fix_attempts=0
     );
     assert!(seen.lock().unwrap().is_empty());
     let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
+
+#[tokio::test]
+async fn fresh_output_retry_still_reviews_the_original_goal() {
+    let (backend, seen) = recording_backend(&[
+        "I'll read both files.",
+        "```json\n{\"items\":[{\"id\":\"a\",\"severity\":\"MAJOR\",\"title\":\"Missing test\"}]}\n```",
+    ]);
+    let (db, _, runner, sink, ws, sid) = setup_harness(backend);
+    let def = WorkflowDefinition::parse_toml(
+        r#"
+id="independent"
+title="Independent review"
+[[steps]]
+kind="skill"
+id="review"
+title="Review"
+sandbox="read_only"
+fresh_context=true
+prompt="Review the code and tests against the goal."
+output={file="findings.json",schema="findings"}
+[[steps]]
+kind="count"
+id="clean"
+title="No remaining issues"
+source_step="review"
+file="findings.json"
+max_count=0
+max_auto_fix_attempts=0
+"#,
+    )
+    .unwrap();
+    let mut req = request(&sid, "independent");
+    req.user_goal = "Handle multi-digit checked items".into();
+    let run = runner.start_custom_definition(def, req).unwrap();
+    let held = wait_for_run_status(&db, &sink, &run.id, "awaiting_decision").await;
+    assert_eq!(held.steps[0].status, "failed");
+    assert_eq!(held.steps[1].status, "completed");
+    assert_eq!(held.steps[2].step_id, "clean");
+    assert_eq!(held.steps[2].check_exit_code, Some(1));
+    assert_eq!(held.steps[3].step_id, "clean_escalation");
+    let calls = seen.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1]
+        .cli_prompt()
+        .contains("output_schema_validation_failed"));
+    for call in calls.iter() {
+        assert!(call.provider_session_id.is_none());
+        assert_eq!(call.sandbox_policy, Some(SandboxPolicy::ReadOnly));
+        let prompt = call.cli_prompt();
+        assert!(call.structured_output);
+        assert_eq!(
+            prompt.matches("Handle multi-digit checked items").count(),
+            1
+        );
+        assert!(prompt.contains("Do not send progress messages"));
+    }
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
+
+#[tokio::test]
+async fn check_and_artifact_retries_restore_the_goal_only_for_a_new_thread() {
+    let check = r#"
+[[steps]]
+kind="check"
+id="verify"
+title="Verify"
+command="echo missing-section && exit 1"
+fix_step="write"
+max_auto_fix_attempts=1
+"#;
+    for (requirement, marker) in [
+        (check, "verification_check_failed"),
+        (
+            r#"required_artifacts=["report.md"]"#,
+            "required_artifacts_missing",
+        ),
+    ] {
+        for fresh in [true, false] {
+            let (backend, seen) = recording_backend(&[]);
+            let (db, _turns, runner, sink, ws, sid) = setup_harness(backend);
+            let def = WorkflowDefinition::parse_toml(&format!(
+                r#"
+id="report"
+title="Report"
+[[steps]]
+kind="skill"
+id="write"
+title="Write"
+sandbox="workspace_write"
+prompt="Follow the approved plan."
+fresh_context={fresh}
+{requirement}
+"#
+            ))
+            .unwrap();
+            let mut req = request(&sid, "report");
+            req.approved_plan_md = Some("Include a change log".into());
+            let run = runner.start_custom_definition(def, req).unwrap();
+            wait_for_run_status(&db, &sink, &run.id, "awaiting_decision").await;
+
+            let calls = seen.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(
+                calls[1].provider_session_id.as_deref(),
+                (!fresh).then_some("thread-0")
+            );
+            let retry = calls[1].cli_prompt();
+            assert!(retry.contains(marker));
+            assert!(retry.contains("Include a change log"));
+            assert_eq!(
+                retry.matches("Prepare an update").count(),
+                usize::from(fresh)
+            );
+            let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+        }
+    }
 }

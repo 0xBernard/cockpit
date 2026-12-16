@@ -1,6 +1,6 @@
 use crate::{
-    adapters::{probe_cli_version, resolve_binary, select_cwd, spawn_streaming_cli},
-    parsers::Cli,
+    adapters::{probe_cli_version, resolve_binary, select_cwd, spawn_streaming_cli_with_parser},
+    parsers::StreamParser,
     ApprovalPolicy, Backend, BackendCapabilities, BackendFuture, BackendHealth, Mode, ModelSpec,
     ProviderId, SandboxPolicy, TurnHandle, TurnRequest, UsageGranularity,
 };
@@ -234,8 +234,8 @@ impl Backend for CodexCliAdapter {
             let cwd = select_cwd(req.mode, req.workspace_root.as_ref());
             let args = build_codex_args_with_effort(&req, &cwd, self.default_effort.as_deref());
 
-            Ok(spawn_streaming_cli(
-                Cli::Codex,
+            Ok(spawn_streaming_cli_with_parser(
+                StreamParser::codex(req.structured_output),
                 resolved,
                 args,
                 cwd,
@@ -268,6 +268,7 @@ mod tests {
             approval_policy: ApprovalPolicy::Yolo,
             sandbox_policy,
             network_access: false,
+            structured_output: false,
             workspace_root: Some(PathBuf::from("/repo")),
             seed_prefix: None,
             context_delta: None,
