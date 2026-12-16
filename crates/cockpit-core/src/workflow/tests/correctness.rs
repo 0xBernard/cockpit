@@ -518,7 +518,6 @@ max_auto_fix_attempts=0
     let _ = std::fs::remove_dir_all(ws.parent().unwrap());
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn post_poll_caps_return_only_new_claims_and_surface_callback_failures() {
     for (capacity, cap, fail) in [(1, "cap_concurrent", false), (2, "cap_window", true)] {
@@ -536,7 +535,7 @@ async fn post_poll_caps_return_only_new_claims_and_surface_callback_failures() {
             })
         };
         let mut events = serde_json::json!({"events": [
-            claimed("existing"), claimed("new"), claimed(" new "),
+            claimed("existing"), claimed(" existing "), claimed("new"), claimed(" new "),
             {"workflow_id":"quick-change", "dedupe_key":"notification", "user_goal":"notify"}
         ]});
         if capacity == 1 {
@@ -545,11 +544,33 @@ async fn post_poll_caps_return_only_new_claims_and_surface_callback_failures() {
             events["events"].as_array_mut().unwrap().push(active);
         }
         std::fs::write(ws.join("events"), events.to_string()).unwrap();
+        #[cfg(unix)]
         let callback = if fail {
             "echo private-output; exit 9"
         } else {
             "exit 0"
         };
+        #[cfg(unix)]
+        let poll = "echo tick >> polled; until test -f release; do sleep 0.02; done; cat events";
+        #[cfg(unix)]
+        let handback = format!(r#"cat "$COCKPIT_TRIGGER_JSON" >> receipts; {callback}"#);
+        #[cfg(windows)]
+        let poll = write_test_script(
+            &ws,
+            "poll",
+            "echo tick>>polled\r\n:wait\r\nif not exist release goto wait\r\ntype events",
+            "",
+        );
+        #[cfg(windows)]
+        let handback = write_test_script(
+            &ws,
+            "handback",
+            &format!(
+                "type \"%COCKPIT_TRIGGER_JSON%\" >> receipts\r\necho private-output\r\nexit /b {}",
+                if fail { 9 } else { 0 }
+            ),
+            "",
+        );
         std::fs::write(
             triggers.join("pull.toml"),
             format!(
@@ -558,7 +579,7 @@ id = "pull"
 title = "Test pull"
 [trigger]
 kind = "script"
-command = "echo tick >> polled; until test -f release; do sleep 0.02; done; cat events"
+command = '{poll}'
 timeout_secs = 8
 every_minutes = 30
 workspace_id = "{}"
@@ -569,7 +590,7 @@ max_concurrent_runs = {capacity}
 max_runs_per_window = 1
 window_hours = 4
 [trigger.on_start_failure]
-command = 'cat "$COCKPIT_TRIGGER_JSON" >> receipts; {callback}'
+command = '{handback}'
 timeout_secs = 5
 "#,
                 workspace.id
@@ -650,8 +671,11 @@ timeout_secs = 5
         let next = runner.tick_trigger("pull").await.unwrap();
         assert!(next.fired_run_ids.is_empty());
         assert_eq!(
-            std::fs::read_to_string(ws.join("polled")).unwrap(),
-            "tick\n"
+            std::fs::read_to_string(ws.join("polled"))
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            ["tick"]
         );
         assert_eq!(
             std::fs::read_to_string(ws.join("receipts")).unwrap(),

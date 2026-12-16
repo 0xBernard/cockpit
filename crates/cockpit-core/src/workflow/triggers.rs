@@ -651,7 +651,9 @@ pub async fn evaluate_trigger_tick(
     );
 
     let mut returned = std::collections::HashSet::new();
-    for event in events {
+    for mut event in events {
+        // Match the claim stored by the runner for replay, handback and watermark keys.
+        event.dedupe_key = event.dedupe_key.trim().to_owned();
         let payload_json = event
             .payload
             .as_ref()
@@ -703,7 +705,7 @@ pub async fn evaluate_trigger_tick(
 
         // 1. Check active trigger dedupe before admission caps or launching.
         // Match the normalization applied when a workflow records its claim.
-        match db.has_active_trigger_run(&target_workflow_id, event.dedupe_key.trim()) {
+        match db.has_active_trigger_run(&target_workflow_id, &event.dedupe_key) {
             Ok(true) => {
                 outcome.skipped_reasons.push(format!(
                     "dedupe_active:{target_workflow_id}:{}",
@@ -762,7 +764,7 @@ pub async fn evaluate_trigger_tick(
         // watermark, release a replay, or start a duplicate after a handback.
         let claim = (
             target_workflow_id.clone(),
-            event.dedupe_key.trim().to_owned(),
+            event.dedupe_key.clone(),
             wm_hash,
         );
         if returned.contains(&claim) {
