@@ -1,10 +1,12 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import { cockpit } from '$lib/stores/cockpit.svelte';
-  import type { QuotaWindow } from '$lib/types/cockpit';
+  import AccountUsage from './AccountUsage.svelte';
   import { formatTokens, formatUsd } from '$lib/utils/format';
   import Icon from './Icon.svelte';
 
   type WindowFilter = 'today' | '7d' | '30d' | 'all';
+  onMount(() => cockpit.checkUsageAge());
   let windowFilter = $state<WindowFilter>('today');
 
   let sinceMs = $derived.by(() => {
@@ -33,8 +35,8 @@
       turns += summary.turns;
       input += summary.inputTokens;
       output += summary.outputTokens;
-      if (summary.billingMode === 'payg' && summary.spendUsd !== null) {
-        paygSpend += summary.spendUsd;
+      if (summary.billingMode === 'payg' && summary.estimatedSpendUsd !== null) {
+        paygSpend += summary.estimatedSpendUsd;
         hasPaygSpend = true;
       }
     }
@@ -46,13 +48,6 @@
     };
   });
 
-  function quotaBarColor(pct: number | null): string {
-    if (pct === null) return 'bg-[var(--border-strong)]';
-    if (pct >= 90) return 'bg-[var(--accent-red)]';
-    if (pct >= 75) return 'bg-[var(--accent-amber)]';
-    return 'bg-[var(--accent-green)]';
-  }
-
   function creditsBarColor(remainingPct: number | null): string {
     if (remainingPct === null) return 'bg-[var(--border-strong)]';
     if (remainingPct <= 10) return 'bg-[var(--accent-red)]';
@@ -60,11 +55,7 @@
     return 'bg-[var(--accent-green)]';
   }
 
-  function shortWindowValue(w: QuotaWindow): string {
-    if (w.used_percent !== null) return `${Math.round(w.used_percent)}%`;
-    if (w.used_label) return w.used_label.split(' ')[0];
-    return '—';
-  }
+
 </script>
 
 <!-- Transparent dismiss backdrop -->
@@ -77,9 +68,9 @@
 
 <!-- Side flyout panel anchored beside sidebar -->
 <div
-  class="fixed bottom-3 z-40 w-[372px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-[var(--radius-dialog)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] {cockpit.sidebarCollapsed
+  class="fixed bottom-3 z-40 max-h-[calc(100vh-1.5rem)] overflow-y-auto w-[372px] max-w-[calc(100vw-2rem)] rounded-[var(--radius-dialog)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] {cockpit.sidebarCollapsed
     ? 'left-3'
-    : 'left-[280px]'}"
+    : 'left-3 sm:left-[280px]'}"
   style="box-shadow: var(--shadow-popover);"
   role="dialog"
   aria-label="Usage and credits summary"
@@ -149,21 +140,19 @@
       </div>
     </div>
     <div class="bg-[var(--bg-surface)] px-3 py-2">
-      <div class="mc-mono text-[9.5px] uppercase tracking-[0.06em] text-[var(--text-muted)]">PAYG spend</div>
+      <div class="mc-mono text-[9.5px] uppercase tracking-[0.06em] text-[var(--text-muted)]">Est. PAYG</div>
       <div class="mc-mono mt-0.5 text-[15px] font-semibold text-[var(--text-primary)]">
         {totals.paygSpend !== null ? formatUsd(totals.paygSpend) : '—'}
       </div>
     </div>
   </div>
 
+  <p class="border-b border-[var(--line)] px-3.5 py-1.5 text-[10.5px] text-[var(--text-muted)]">Dates filter Cockpit activity. Account limits and balances are current.</p>
   <!-- Per-provider breakdown -->
   <div class="max-h-[320px] divide-y divide-[var(--line-muted)] overflow-y-auto">
-    {#each cockpit.providers as provider (provider.id)}
+    {#each cockpit.providers.filter(p => p.enabled) as provider (provider.id)}
       {@const summary = cockpit.getProviderUsageSummary(provider.id, sinceMs)}
       {@const quota = summary.quota}
-      {@const hasSubLimits = Boolean(
-        quota?.windows.some((w) => w.used_percent !== null || w.used_label || w.limit_label)
-      )}
       <div class="space-y-1.5 px-3.5 py-2.5">
         <div class="flex items-center justify-between gap-2">
           <div class="flex min-w-0 items-center gap-2">
@@ -189,7 +178,7 @@
           <div class="space-y-1">
             <div class="mc-mono flex items-center justify-between text-[11px]">
               <span class="text-[var(--text-muted)]">
-                Spent <strong class="text-[var(--text-primary)]">{formatUsd(summary.spendUsd)}</strong>
+                {summary.isLiveCredits ? 'Account spend' : 'Est. spend'} <strong class="text-[var(--text-primary)]">{formatUsd(summary.spendUsd)}</strong>
               </span>
               {#if summary.creditsRemainingUsd !== null}
                 <span class="text-[var(--accent-green)]">
@@ -215,29 +204,13 @@
               <div class="h-1 overflow-hidden bg-[var(--track-bg)]">
                 <div
                   class="h-full transition-all duration-100 ease-out {creditsBarColor(summary.remainingPercent)}"
-                  style="width: {Math.max(3, summary.remainingPercent)}%;"
+                  style="width: {summary.remainingPercent}%;"
                 ></div>
               </div>
             {/if}
           </div>
-        {:else if summary.billingMode === 'subscription' && quota && hasSubLimits}
-          <div class="space-y-1">
-            <div class="mc-mono flex items-center justify-between text-[10.5px] text-[var(--text-muted)]">
-              <span>5h {shortWindowValue(quota.windows[0])}</span>
-              <span>Weekly {shortWindowValue(quota.windows[1])}</span>
-              <span>Monthly {shortWindowValue(quota.windows[2])}</span>
-            </div>
-            <div class="grid grid-cols-3 gap-1">
-              {#each quota.windows as w (w.kind)}
-                <div class="h-[3px] overflow-hidden bg-[var(--track-bg)]">
-                  <div
-                    class="h-full transition-all duration-100 ease-out {quotaBarColor(w.used_percent)}"
-                    style="width: {w.used_percent !== null ? Math.max(4, w.used_percent) : 0}%;"
-                  ></div>
-                </div>
-              {/each}
-            </div>
-          </div>
+        {:else if summary.billingMode === 'subscription'}
+          <AccountUsage {quota} />
         {:else if summary.billingMode === 'local'}
           <div class="mc-mono text-[10.5px] text-[var(--text-muted)]">
             Local inference · no API spend

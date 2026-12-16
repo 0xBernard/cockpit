@@ -1,5 +1,13 @@
 # Cockpit changelog
 
+## Provider setup and usage · 2026-12-15
+
+- Set up Ollama Cloud and OpenCode Go in Providers. Local Windows users can save keys in Credential Manager or verify and move an existing key file. The migration removes the matching plaintext file only after confirming the connection.
+- See subscription windows, reset times, purchased balances and credit units separately. Usage filters apply to local activity. Missing account data no longer produces sample balances.
+- While active, Cockpit checks account usage every minute in Usage and every five minutes elsewhere. Automatic checks pause when hidden, offline or idle for five minutes. The daemon shares results across clients and honors HTTP retry delays, including for manual requests.
+- The chat status now reflects provider health and model availability. Type `/swarm` in the composer to run the command.
+- Install this release from **Settings → Check for updates → Install and restart** after the Windows release workflow publishes the setup executable.
+
 ## Unreleased · 2026-12-12
 
 This update adds remote development, background teams and reviewed Git integration. It covers the changes since `763eaf1` on `feat/remote-dev-box`.

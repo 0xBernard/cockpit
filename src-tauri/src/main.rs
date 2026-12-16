@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod updates;
+mod cloud_keys;
 mod provider_install;
 
 use cockpit_core::{
@@ -404,6 +405,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            cloud_keys::cloud_key,
             updates::check_update,
             provider_install::install_cli,
             updates::prepare_update,

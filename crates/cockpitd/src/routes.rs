@@ -1722,10 +1722,8 @@ async fn get_bootstrap(State(state): State<Arc<DaemonState>>) -> Response {
         }
     });
 
-    let (providers, quotas) = tokio::join!(
-        join_all(provider_futs),
-        cockpit_core::quota::check_all_provider_quotas_with_config(Some(&cfg)),
-    );
+    let providers = join_all(provider_futs).await;
+    let quotas = state.quotas.snapshot(&cfg);
     // Provider probes may take seconds. Read the transcript afterwards so a
     // reconnect during a completed turn observes the final SQLite state.
     let sessions = match state.db.list_sessions() {
@@ -3351,9 +3349,18 @@ async fn cancel_turn(
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn get_provider_quotas(State(state): State<Arc<DaemonState>>) -> impl IntoResponse {
+#[derive(Deserialize)]
+struct QuotaQuery {
+    #[serde(default)]
+    mode: cockpit_core::quota::Refresh,
+}
+
+async fn get_provider_quotas(
+    State(state): State<Arc<DaemonState>>,
+    Query(query): Query<QuotaQuery>,
+) -> impl IntoResponse {
     let cfg = state.config.read().unwrap().clone();
-    Json(cockpit_core::quota::check_all_provider_quotas_with_config(Some(&cfg)).await)
+    Json(state.quotas.refresh(&cfg, query.mode).await)
 }
 
 async fn check_provider_health(
@@ -3683,6 +3690,7 @@ async fn update_provider_config(
             e.to_string(),
         );
     }
+    state.quotas.invalidate(provider_id.trim()).await;
     let new_reg = BackendRegistry::from_config(&updated_cfg);
     *state.registry.write().unwrap() = new_reg;
     StatusCode::NO_CONTENT.into_response()

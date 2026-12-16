@@ -235,8 +235,8 @@
                 {cockpit.activeModel.display_name}
               </span>
             </div>
-            <span class="mc-mono text-[11px] uppercase tracking-[0.06em] text-[var(--accent-green)]">
-              READY
+            <span class="mc-mono text-[11px] uppercase tracking-[0.06em] " style:color={cockpit.providerStatus === 'READY' ? 'var(--accent-green)' : 'var(--accent-amber)'}>
+              {cockpit.providerStatus}
             </span>
           </div>
 

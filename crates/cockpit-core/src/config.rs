@@ -510,6 +510,10 @@ impl ProviderConfig {
 }
 
 pub fn is_builtin_provider(id: &str) -> bool {
+    #[cfg(windows)]
+    if crate::adapters::cloud::Cloud::from_id(id).is_some() {
+        return true;
+    }
     matches!(
         id,
         "gemini" | "codex" | "opencode" | "ollama" | "claude" | "chatgpt"
@@ -525,6 +529,20 @@ impl Config {
     /// Default provider definitions matching `config.example.toml`.
     pub fn default_providers() -> Self {
         let mut providers = BTreeMap::new();
+        #[cfg(windows)]
+        for cloud in crate::adapters::cloud::Cloud::ALL {
+            providers.insert(
+                cloud.id().into(),
+                ProviderConfig {
+                    enabled: false,
+                    transport: "openai_compat".into(),
+                    display_name: Some(cloud.label().into()),
+                    base_url: Some(cloud.base().into()),
+                    billing_mode: Some("subscription".into()),
+                    ..Default::default()
+                },
+            );
+        }
         providers.insert(
             "gemini".into(),
             ProviderConfig {

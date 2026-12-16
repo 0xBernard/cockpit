@@ -1,4 +1,6 @@
 <script lang="ts">
+  import CloudKey from './CloudKey.svelte';
+  import { isCloudProfile } from './cloudProfiles';
   import { onMount } from 'svelte';
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import type { ProviderProfile } from '$lib/types/cockpit';
@@ -47,7 +49,7 @@
   let checkFailed = $state(false);
   let error = $state('');
   const providers = $derived(cockpit.providers.filter(p =>
-    cockpit.liveProviderIds.includes(p.id) && p.enabled && p.transport !== 'chatgpt_plan'
+    cockpit.liveProviderIds.includes(p.id) && (p.enabled || isCloudProfile(p)) && p.transport !== 'chatgpt_plan'
   ));
   const selected = $derived(providers.find(p => p.id === providerId));
   const host = $derived(cockpit.daemonMode?.startsWith('remote') ? 'the daemon host' : 'this computer');
@@ -62,6 +64,7 @@
   }
 
   function status(p: ProviderProfile) {
+    if (!p.enabled && isCloudProfile(p)) return 'Connect';
     if (!p.health.reachable) return 'Unavailable';
     if (p.health.authenticated === false) return 'Login required';
     if (p.transport === 'agy_acp') return 'ACP connected';
@@ -167,6 +170,10 @@
     <p class="mt-3 text-xs text-[var(--text-muted)]">Reopen this guide from Providers anytime.</p>
   {:else}
     <div class="my-4 rounded-lg border border-[var(--border-subtle)] p-3">
+      {#if isCloudProfile(selected)}
+        {@const profile = selected}
+        <CloudKey provider={profile} onconnected={() => choose(profile)} />
+      {:else}
       <div class="flex justify-between gap-2 font-medium">
         <span aria-live="polite">{cockpit.installingProviderId === selected.id ? 'Installing…' : checking ? 'Checking…' : checkFailed ? 'Unavailable' : status(selected)}</span>
         <button class="text-[var(--accent-blue)]" disabled={checking || saving} onclick={() => selected && refresh(selected)}>Check again</button>
@@ -185,6 +192,7 @@
       {#if error}<p role="alert" class="mt-2 text-xs">{error}</p>{/if}
       {#if cockpit.canInstallCli(selected) && !checking}
         <button class="mt-2 font-medium" disabled={!!cockpit.installingProviderId} onclick={() => selected && refresh(selected, true)}>Install CLI</button>
+      {/if}
       {/if}
     </div>
     {#if ready && selected.models.length}

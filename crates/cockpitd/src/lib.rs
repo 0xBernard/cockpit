@@ -28,6 +28,7 @@ use webhooks::{DaemonBroadcastEvent, DaemonEventSink};
 pub const EVENT_CHANNEL_CAPACITY: usize = 512;
 
 pub struct DaemonState {
+    quotas: cockpit_core::quota::QuotaCache,
     consult_locks: std::sync::Mutex<std::collections::HashSet<String>>,
     pub db: Arc<CockpitDb>,
     pub data_dir: PathBuf,
@@ -82,6 +83,7 @@ impl DaemonState {
         );
 
         Arc::new(Self {
+            quotas: Default::default(),
             consult_locks: Default::default(),
             db,
             data_dir,

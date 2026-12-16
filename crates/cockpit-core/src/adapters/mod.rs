@@ -3,6 +3,10 @@ pub mod agy_acp;
 #[cfg(windows)]
 pub mod chatgpt;
 pub mod claude;
+#[cfg(any(windows, test))]
+pub mod cloud;
+#[cfg(windows)]
+mod cloud_legacy;
 pub mod codex;
 pub mod openai_compat;
 pub mod opencode;

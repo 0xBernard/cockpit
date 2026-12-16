@@ -13,6 +13,7 @@ url = "2"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 globset = "0.4"
 ignore = "0.4"
+httpdate = "1"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -23,4 +24,4 @@ toml = "0.8"
 uuid = { version = "1", features = ["v7"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Security_Cryptography", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem"] }

@@ -53,7 +53,7 @@ Pushes to `main` build an installer and portable ZIP and publish a GitHub releas
 and permission to write repository contents.
 
 Open **Settings → Check for updates → Install and restart** on Windows.
-Cockpit reads the public [latest release](https://github.com/miranorthstar/cockpit/releases/latest)
+Cockpit reads the public [latest release](https://github.com/0xBernard/cockpit/releases/latest)
 without signing in. It reuses an installer from Downloads only if the size
 and SHA-256 digest match the release asset. Otherwise it fetches a new copy.
 The installer runs from the app cache and reopens Cockpit on success.

@@ -31,6 +31,8 @@ pub struct OpenAiCompatAdapter {
 }
 
 enum KeySource {
+    #[cfg(windows)]
+    Windows(super::cloud::Cloud),
     File(PathBuf),
     Env(String),
 }
@@ -38,6 +40,8 @@ enum KeySource {
 impl KeySource {
     async fn read(&self) -> BackendResult<Credential> {
         let (source, key) = match self {
+            #[cfg(windows)]
+            Self::Windows(cloud) => ("Windows Credential Manager".to_owned(), cloud.read()?),
             Self::File(path) => {
                 let source = path.display().to_string();
                 if !path.is_absolute() {
@@ -97,6 +101,12 @@ impl OpenAiCompatAdapter {
             .as_ref()
             .map(|path| KeySource::File(PathBuf::from(path)))
             .or_else(|| cfg.api_key_env.clone().map(KeySource::Env));
+        // Never use a stored secret with a user-edited destination. Existing
+        // file/env profiles stay explicit until the user switches them over.
+        #[cfg(windows)]
+        let key_source = key_source.or_else(|| {
+            super::cloud::Cloud::bound(&provider_id, cfg.base_url.as_deref()).map(KeySource::Windows)
+        });
         Self {
             provider_id: ProviderId(provider_id),
             base_url: cfg
@@ -137,6 +147,10 @@ impl OpenAiCompatAdapter {
     }
 
     async fn fetch_models(&self) -> BackendResult<Vec<String>> {
+        #[cfg(windows)]
+        if let Some(KeySource::Windows(cloud)) = &self.key_source {
+            return Ok(cloud.catalog(&cloud.read()?).await?);
+        }
         let (request, credential) = self.request(Method::GET, "models").await?;
         let response = request
             .timeout(PROBE_TIMEOUT)
@@ -181,6 +195,18 @@ impl Backend for OpenAiCompatAdapter {
                 version: None,
                 message: Some(message),
             };
+            #[cfg(windows)]
+            if matches!(&self.key_source, Some(KeySource::Windows(_))) {
+                return Ok(match self.fetch_models().await {
+                    Ok(_) => BackendHealth {
+                        reachable: true,
+                        authenticated: Some(true),
+                        version: None,
+                        message: None,
+                    },
+                    Err(error) => unreachable(error.to_string()),
+                });
+            }
             let (request, credential) = match self.request(Method::GET, "models").await {
                 Ok(prepared) => prepared,
                 Err(error) => return Ok(unreachable(error.to_string())),

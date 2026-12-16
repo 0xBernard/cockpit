@@ -1,8 +1,8 @@
+import { watchUsage, type RefreshMode } from './usageRefresh';
 import { invoke } from '@tauri-apps/api/core';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import {
   INITIAL_PROVIDERS,
-  INITIAL_QUOTAS,
   INITIAL_SESSIONS,
   INITIAL_USAGE_EVENTS,
   INITIAL_WORKFLOWS,
@@ -159,7 +159,7 @@ class CockpitStore {
   workspaces = $state<Workspace[]>(structuredClone(INITIAL_WORKSPACES));
   sessions = $state<Session[]>(structuredClone(INITIAL_SESSIONS));
   usageEvents = $state<UsageEvent[]>(structuredClone(INITIAL_USAGE_EVENTS));
-  quotas = $state<ProviderQuota[]>(structuredClone(INITIAL_QUOTAS));
+  quotas = $state<ProviderQuota[]>([]);
   workflows = $state<WorkflowSummary[]>(structuredClone(INITIAL_WORKFLOWS));
   triggers = $state<TriggerSummary[]>([]);
   workflowRuns = $state<WorkflowRun[]>([]);
@@ -250,6 +250,14 @@ class CockpitStore {
   get activeProvider(): ProviderProfile {
     const s = this.activeSession;
     return this.providers.find((p) => p.id === s?.active_provider) ?? this.providers[0];
+  }
+
+  get providerStatus() {
+    const p = this.activeProvider;
+    if (!p?.enabled || !this.liveProviderIds.includes(p.id) || !p.health.reachable) return 'OFFLINE';
+    if (p.health.authenticated === false) return 'SIGN IN';
+    if (p.health.authenticated == null && p.billing_mode !== 'local') return 'UNVERIFIED';
+    return p.models.some(m => m.model_id === this.activeSession.active_model) ? 'READY' : 'SELECT MODEL';
   }
 
   get activeModel(): ModelSpec {
@@ -537,9 +545,7 @@ class CockpitStore {
       usage_source: u.usage_source,
       created_at: u.created_at
     }));
-    if (data.quotas.length > 0) {
-      this.quotas = data.quotas;
-    }
+    if (!this.checkingQuotas) this.quotas = data.quotas;
     if (data.workflows && this.activeView !== 'workflows' && !this.workflowPickerOpen) {
       this.workflows = data.workflows;
     }
@@ -706,8 +712,14 @@ class CockpitStore {
     });
 
     await this.resyncFromDaemon();
+    this.usageWatcher = watchUsage(
+      () => this.usagePopoverOpen || this.activeView === 'usage',
+      mode => void this.refreshQuotas(mode)
+    );
 
     return () => {
+      this.usageWatcher?.stop();
+      this.usageWatcher = undefined;
       this.disposed = true;
       clearTimeout(this.retrySync);
       this.retrySync = undefined;
@@ -772,12 +784,22 @@ class CockpitStore {
     }, 3600);
   }
 
-  async refreshQuotas() {
+  private usageWatcher?: ReturnType<typeof watchUsage>;
+
+  checkUsageAge() {
+    this.usageWatcher?.check();
+  }
+
+  async refreshQuotas(mode: RefreshMode = 'manual') {
     if (this.checkingQuotas) return;
     this.checkingQuotas = true;
     try {
-      this.quotas = await transport.checkProviderQuotas();
+      this.quotas = await transport.checkProviderQuotas(mode);
+    } catch {
+      this.quotas = [];
+      this.pushToast('Could not refresh account usage.', 'warning');
     } finally {
+      this.usageWatcher?.mark();
       this.checkingQuotas = false;
     }
   }
@@ -1831,9 +1853,13 @@ class CockpitStore {
     let inputTokens = 0;
     let outputTokens = 0;
     let cacheReadTokens = 0;
+    let allInput = 0;
+    let allOutput = 0;
 
     for (const ev of this.usageEvents) {
       if (ev.provider_id !== providerId) continue;
+      allInput += ev.input_tokens ?? 0;
+      allOutput += ev.output_tokens ?? 0;
       if (sinceMs !== undefined && new Date(ev.created_at).getTime() < sinceMs) continue;
       turns += 1;
       inputTokens += ev.input_tokens ?? 0;
@@ -1852,7 +1878,7 @@ class CockpitStore {
         : null;
 
     const isLiveCredits =
-      quota?.spend_usd !== null && quota?.spend_usd !== undefined;
+      quota?.spend_usd != null || (quota?.source !== 'payg' && quota?.credits_remaining_usd != null);
     const spendUsd = isLiveCredits ? (quota?.spend_usd ?? null) : estimatedSpendUsd;
     const creditsTotalUsd =
       isLiveCredits
@@ -1861,7 +1887,7 @@ class CockpitStore {
     const creditsRemainingUsd = isLiveCredits
       ? (quota?.credits_remaining_usd ?? null)
       : creditsTotalUsd !== null
-        ? Math.max(0, creditsTotalUsd - (estimatedSpendUsd ?? 0))
+        ? Math.max(0, creditsTotalUsd - (allInput * (inRate ?? 0) + allOutput * (outRate ?? 0)) / 1_000_000)
         : null;
     const remainingPercent =
       creditsTotalUsd !== null && creditsTotalUsd > 0 && creditsRemainingUsd !== null

@@ -46,7 +46,7 @@ impl AcpClient {
         resolved_binary: &PathBuf,
         env: &BTreeMap<String, String>,
     ) -> Result<Arc<Self>, String> {
-        let mut cmd = build_command(resolved_binary, &["acp".into(), "--stdio".into()]);
+        let mut cmd = build_command(resolved_binary, &["acp".into()]);
         cmd.envs(env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -777,7 +777,7 @@ impl Backend for AgyAcpAdapter {
                         reachable: true,
                         authenticated: Some(true),
                         version,
-                        message: Some("agy acp --stdio (warm)".into()),
+                        message: Some("agy acp (warm)".into()),
                     })
                 }
                 Err(msg) => Ok(BackendHealth {

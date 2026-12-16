@@ -1,5 +1,5 @@
+import type { RefreshMode } from '$lib/stores/usageRefresh';
 import { invoke, isTauri } from '@tauri-apps/api/core';
-import { INITIAL_QUOTAS } from '$lib/data/seed';
 import type {
   ApprovalPolicy,
   AttachmentItem,
@@ -791,16 +791,9 @@ export class CockpitTransport {
     await this.requestJson<void>('POST', `/api/sessions/${encodeURIComponent(sessionId)}/cancel`);
   }
 
-  async checkProviderQuotas(): Promise<ProviderQuota[]> {
-    if (this.isDesktop) {
-      try {
-        return await this.requestJson<ProviderQuota[]>('GET', '/api/providers/quotas');
-      } catch {
-        // Fallback below
-      }
-    }
-    const checked_at = new Date().toISOString();
-    return INITIAL_QUOTAS.map((q) => ({ ...q, checked_at }));
+  async checkProviderQuotas(mode: RefreshMode = 'visible'): Promise<ProviderQuota[]> {
+    if (!this.isDesktop) return [];
+    return this.requestJson<ProviderQuota[]>('GET', `/api/providers/quotas?mode=${mode}`);
   }
 
   async checkProviderHealth(provider: ProviderProfile): Promise<BackendHealth> {

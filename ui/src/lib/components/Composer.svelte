@@ -35,6 +35,7 @@
     if (blockingWorkflow?.status === 'awaiting_decision') return { label: 'GATE', tone: 'amber' as const };
     if (isStreaming) return { label: 'ACTIVE', tone: 'live' as const };
     if (blockingWorkflow?.status === 'running') return { label: 'CHAIN', tone: 'cyan' as const };
+    if (cockpit.providerStatus !== 'READY') return { label: cockpit.providerStatus, tone: 'amber' as const };
     return { label: 'READY', tone: 'nominal' as const };
   });
 
@@ -341,9 +342,6 @@
           {#key cockpit.activeSession.id}
             <Consult bind:draft blocked={Boolean(blockingWorkflow) || isStreaming} />
             {#if cockpit.isDesktop}<ContextPreview {draft} />{/if}
-            <button class="rounded-md px-2 py-1 text-xs hover:bg-[var(--bg-hover)]" style:color={swarm ? 'var(--accent-blue)' : undefined}
-              aria-pressed={swarm} disabled={isStreaming || Boolean(blockingWorkflow)}
-              onclick={() => { draft = swarm ? draft.trimStart().slice(6).trimStart() : '/swarm ' + draft; textareaEl?.focus(); }}>/swarm</button>
           {/key}
 
           <input

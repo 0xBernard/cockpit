@@ -26,8 +26,8 @@
       const s = cockpit.getProviderUsageSummary(p.id, todayStartMs);
       turns += s.turns;
       totalTokens += s.totalTokens;
-      if (s.billingMode === 'payg' && s.spendUsd !== null) {
-        paygSpend += s.spendUsd;
+      if (s.billingMode === 'payg' && s.estimatedSpendUsd !== null) {
+        paygSpend += s.estimatedSpendUsd;
         hasPaygSpend = true;
       }
     }
@@ -539,9 +539,9 @@
                 </span>
               {:else if summary.billingMode === 'subscription' && quota && hasSubLimits}
                 <span class="mc-mono flex shrink-0 items-center gap-1 text-[10.5px] text-[var(--text-muted)]">
-                  <span>5H {shortWindowValue(quota.windows[0])}</span>
-                  <span>·</span>
-                  <span>W {shortWindowValue(quota.windows[1])}</span>
+                  {#each quota.windows.filter(w => w.used_percent != null || w.used_label).slice(0, 2) as w}
+                    <span>{w.label.split(' · ').at(-1)} {shortWindowValue(w)}</span>
+                  {/each}
                 </span>
               {:else if summary.billingMode === 'local'}
                 <span class="mc-mono shrink-0 text-[10.5px] text-[var(--text-muted)]">
@@ -554,20 +554,25 @@
               {/if}
             </div>
 
+            {#if summary.billingMode === 'subscription' && (quota?.credits_remaining_usd != null || quota?.credit_units != null)}
+              <div class="mc-mono text-[10px] text-[var(--text-muted)]">
+                {quota?.credits_remaining_usd != null ? formatUsd(quota.credits_remaining_usd) + ' prepaid' : quota?.credit_units + ' credits left'}
+              </div>
+            {/if}
             {#if summary.billingMode === 'payg' && summary.remainingPercent !== null}
               <div class="h-[3px] overflow-hidden bg-[var(--track-bg)]">
                 <div
                   class="h-full transition-all duration-100 ease-out {creditsBarColor(summary.remainingPercent)}"
-                  style="width: {Math.max(4, summary.remainingPercent)}%;"
+                  style="width: {summary.remainingPercent}%;"
                 ></div>
               </div>
             {:else if summary.billingMode === 'subscription' && quota && hasSubLimits}
               <div class="grid grid-cols-3 gap-1">
-                {#each quota.windows as w (w.kind)}
+                {#each quota.windows.filter(w => w.used_percent != null).slice(0, 3) as w}
                   <div class="h-[3px] overflow-hidden bg-[var(--track-bg)]">
                     <div
                       class="h-full transition-all duration-100 ease-out {quotaBarColor(w.used_percent)}"
-                      style="width: {w.used_percent !== null ? Math.max(4, w.used_percent) : 0}%;"
+                      style="width: {w.used_percent !== null ? w.used_percent : 0}%;"
                     ></div>
                   </div>
                 {/each}

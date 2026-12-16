@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
+  onMount(() => cockpit.checkUsageAge());
   import { cockpit } from '$lib/stores/cockpit.svelte';
-  import type { QuotaWindow } from '$lib/types/cockpit';
+  import AccountUsage from './AccountUsage.svelte';
   import {
     computeCacheHitRate,
     exportUsageCsv,
@@ -148,13 +150,6 @@
       .sort((a, b) => (b.input ?? 0) + (b.output ?? 0) - ((a.input ?? 0) + (a.output ?? 0)));
   });
 
-  function quotaBarColor(pct: number | null): string {
-    if (pct === null) return 'bg-[var(--border-strong)]';
-    if (pct >= 90) return 'bg-[var(--accent-red)]';
-    if (pct >= 75) return 'bg-[var(--accent-amber)]';
-    return 'bg-[var(--accent-green)]';
-  }
-
   function creditsBarColor(remainingPct: number | null): string {
     if (remainingPct === null) return 'bg-[var(--border-strong)]';
     if (remainingPct <= 10) return 'bg-[var(--accent-red)]';
@@ -162,11 +157,7 @@
     return 'bg-[var(--accent-green)]';
   }
 
-  function formatWindowReading(w: QuotaWindow): string {
-    if (w.used_percent !== null) return `${Math.round(w.used_percent)}%`;
-    if (w.used_label) return w.used_label;
-    return '—';
-  }
+
 
   function handleExportCsv() {
     triggerDownload(
@@ -280,7 +271,7 @@
           />
 
           <div class="grid min-w-0 grid-cols-12 gap-6">
-            {#each cockpit.providers as prov (prov.id)}
+            {#each cockpit.providers.filter(p => p.enabled) as prov (prov.id)}
               {@const summary = cockpit.getProviderUsageSummary(prov.id)}
               {@const quota = summary.quota}
               <div
@@ -337,7 +328,7 @@
                       <div class="h-1 overflow-hidden bg-[var(--track-bg)]">
                         <div
                           class="h-full transition-all duration-100 ease-out {creditsBarColor(summary.remainingPercent)}"
-                          style="width: {summary.remainingPercent !== null ? Math.max(4, summary.remainingPercent) : 0}%;"
+                          style="width: {summary.remainingPercent !== null ? summary.remainingPercent : 0}%;"
                         ></div>
                       </div>
                     </div>
@@ -356,29 +347,7 @@
                   </div>
                 {:else}
                   <div class="space-y-3">
-                    {#each quota?.windows ?? [] as w (w.kind)}
-                      <div class="space-y-1">
-                        <div class="mc-mono flex items-center justify-between text-[11px]">
-                          <span class="uppercase text-[var(--text-secondary)]">{w.label}</span>
-                          <div class="flex items-center gap-1.5">
-                            <span class="font-semibold text-[var(--text-primary)]">
-                              {formatWindowReading(w)}
-                            </span>
-                            {#if w.resets_in}
-                              <span class="text-[10px] text-[var(--text-muted)]">
-                                · {w.resets_in}
-                              </span>
-                            {/if}
-                          </div>
-                        </div>
-                        <div class="h-1 overflow-hidden bg-[var(--track-bg)]">
-                          <div
-                            class="h-full transition-all duration-100 ease-out {quotaBarColor(w.used_percent)}"
-                            style="width: {w.used_percent !== null ? Math.max(4, w.used_percent) : 0}%;"
-                          ></div>
-                        </div>
-                      </div>
-                    {/each}
+                    <AccountUsage {quota} />
                     <div class="mc-mono flex items-center justify-between border-t border-[var(--line-muted)] pt-1.5 text-[10.5px] text-[var(--text-muted)]">
                       <span>Cockpit usage</span>
                       <span>{summary.turns}T · {formatTokens(summary.totalTokens)}</span>
