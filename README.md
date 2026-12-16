@@ -23,12 +23,12 @@ On first launch, take the six-step tour (or click **Skip tour**) to open **Provi
 
 | Provider | How to Connect | Notes |
 | --- | --- | --- |
-| **Antigravity / Gemini** (`agy_acp`) | Click **Install CLI** (Windows local) or install `agy`, then run `agy` on the daemon host to sign in. | Enabled by default; uses official `agy acp --stdio`. |
+| **Antigravity / Gemini** (`agy_acp`) | Click **Install CLI** (Windows local) or install `agy`, then use **Sign in with CLI** or run `agy login` on the daemon host. | Enabled by default; uses official `agy acp`. |
 | **Codex CLI** (`codex_cli`) | Click **Install CLI** (Windows local) or install `codex`, run `codex login` on the daemon host, then click **Check again**. | Uses ChatGPT OAuth; `codex login status` verifies sign-in. |
 | **Direct ChatGPT** (`chatgpt_plan`) | On local Windows desktop: **Providers → ChatGPT → Continue with ChatGPT**. | Browser OAuth2 + PKCE stored with Windows DPAPI under `%LOCALAPPDATA%\Cockpit\identity`. Requires eligible plan; local desktop only; excludes attachments. |
 | **OpenCode CLI** (`opencode_cli`) | Click **Install CLI** (uses `npm`) or install `opencode` on the daemon host. | Enabled by default. |
 | **Claude Code CLI** (`claude_cli`) | Click **Install CLI** or install `claude`, sign in, and enable **Claude** in **Providers** (or `config.toml`). | Disabled by default (opt-in). |
-| **Ollama** (`openai_compat`) | Run local Ollama on `http://localhost:11434/v1`—no API key needed. | Enabled by default. |
+| **Ollama** (`openai_compat`) | Choose **Install CLI** on local Windows or run Ollama on `http://localhost:11434/v1`—no API key needed. | Enabled by default. |
 
 > Restart `cockpitd` if you updated `PATH` while installing a CLI. Remote daemons and custom binary paths require installing and signing in on the daemon host.
 

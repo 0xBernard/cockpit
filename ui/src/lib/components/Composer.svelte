@@ -37,8 +37,11 @@
     if (blockingWorkflow?.status === 'awaiting_decision') return { label: 'GATE', tone: 'amber' as const };
     if (isStreaming) return { label: 'ACTIVE', tone: 'live' as const };
     if (blockingWorkflow?.status === 'running') return { label: 'CHAIN', tone: 'cyan' as const };
-    if (cockpit.providerStatus !== 'READY') return { label: cockpit.providerStatus, tone: 'amber' as const };
-    return { label: 'READY', tone: 'nominal' as const };
+    const provider = cockpit.activeProvider;
+    if (!provider.enabled || !provider.models.some(m => m.model_id === cockpit.activeSession.active_model))
+      return { label: 'IDLE', tone: 'amber' as const };
+    const label = cockpit.providerStatus(provider);
+    return { label, tone: label === 'READY' ? 'nominal' as const : 'amber' as const };
   });
 
   let mentionMatch = $derived.by(() => {
@@ -50,7 +53,7 @@
   let mentionCandidates = $derived.by(() => {
     if (mentionMatch === null || !cockpit.activeWorkspace) return [];
     const q = mentionMatch.toLowerCase();
-    return cockpit.activeWorkspace.sample_files
+    return cockpit.activeWorkspace.indexed_files
       .filter((f) => f.toLowerCase().includes(q))
       .slice(0, 6);
   });
@@ -133,8 +136,12 @@
     }
     if (isStreaming || blockingWorkflow || unsupportedAttachmentWarning) return;
     if (!draft.trim() && attachments.length === 0) return;
-    const { active_provider, active_model } = cockpit.activeSession;
-    if (!cockpit.getProvider(active_provider)?.enabled || !cockpit.getModel(active_provider, active_model)) {
+    if (!cockpit.getModel(cockpit.activeProvider.id, cockpit.activeSession.active_model) ||
+        !['READY', 'UNVERIFIED'].includes(cockpit.providerStatus(cockpit.activeProvider))) {
+      if (!cockpit.healthyProviderCount) {
+        cockpit.setupOpen = true;
+        return;
+      }
       cockpit.pushToast('Choose an available model before sending.', 'warning');
       cockpit.modelPickerOpen = true;
       return;
@@ -291,15 +298,8 @@
         onkeydown={handleKeydown}
         disabled={Boolean(blockingWorkflow)}
         rows="1"
-        placeholder={blockingWorkflow
-          ? blockingWorkflow.status === 'awaiting_decision'
-            ? 'Waiting on decision gate…'
-            : blockingWorkflow.status === 'unknown'
-              ? 'Unknown workflow state'
-              : `Chain active · ${blockingWorkflow.workflow_title}`
-          : 'Message…'}
         aria-label="Message input"
-        class="mc-well-input block max-h-[220px] w-full resize-none bg-transparent px-3.5 pt-2.5 pb-2 text-[14px] leading-[21px] text-[var(--text-primary)] outline-none placeholder:text-[13.5px] placeholder:text-[var(--text-muted)] disabled:cursor-not-allowed disabled:opacity-55"
+        class="mc-well-input block max-h-[220px] w-full resize-none bg-transparent px-3.5 pt-2.5 pb-2 text-[14px] leading-[21px] text-[var(--text-primary)] outline-none disabled:cursor-not-allowed disabled:opacity-55"
       ></textarea>
 
       <!-- Well action strip -->
@@ -318,11 +318,11 @@
               }}
               title="Switch model (Ctrl+M)"
             >
-              <span class="mc-lamp prov-dot-{cockpit.activeProvider.accent}"></span>
+              {#if cockpit.activeModelReady}<span class="mc-lamp prov-dot-{cockpit.activeProvider.accent}"></span>{/if}
               <span class="text-[12px] font-medium text-[var(--text-primary)]">
-                {cockpit.activeModel.display_name}
+                {cockpit.activeModelReady || cockpit.providerStatus(cockpit.activeProvider) === 'UNVERIFIED' ? cockpit.activeModel.display_name : 'Select a model'}
               </span>
-              {#if cockpit.activeModel.supports_reasoning}
+              {#if cockpit.activeModelReady && cockpit.activeModel.supports_reasoning}
                 <span
                   class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-input)] px-1 py-0 text-[10px] uppercase text-[var(--text-secondary)]"
                 >
@@ -352,20 +352,16 @@
               e.currentTarget.value = '';
             }}
           />
-          <button
-            type="button"
-            disabled={cockpit.isDesktop || !cockpit.activeProvider.capabilities.supports_attachments}
-            class="rounded-[var(--radius-ctrl)] border border-transparent p-1.5 text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:border-[var(--line)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40"
-            onclick={() => fileInputEl?.click()}
-            title={cockpit.isDesktop
-              ? 'File attachments coming soon'
-              : cockpit.activeProvider.capabilities.supports_attachments
-                ? 'Attach'
-                : 'Active provider does not support attachments'}
-            aria-label="Attach"
-          >
-            <Icon name="paperclip" size={14} />
-          </button>
+          {#if !cockpit.isDesktop && cockpit.activeProvider.capabilities.supports_attachments}
+            <button
+              type="button"
+              class="rounded-[var(--radius-ctrl)] border border-transparent p-1.5 text-[var(--text-secondary)] transition-colors duration-100 ease-out hover:border-[var(--line)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40"
+              onclick={() => fileInputEl?.click()}
+              aria-label="Attach"
+            >
+              <Icon name="paperclip" size={14} />
+            </button>
+          {/if}
 
           {#if cockpit.activeSession.mode === 'work' && cockpit.activeWorkspace}
             <button
@@ -467,19 +463,21 @@
       role="status"
     >
       <div class="flex flex-wrap items-center gap-1.5">
-        <span class="text-[var(--text-secondary)]">
-          {cockpit.activeProvider.name} · {cockpit.activeModel.display_name}
-        </span>
-        <span>·</span>
-        {#if activeBinding}
-          <span class="flex items-center gap-1 text-[var(--accent-green)]">
-            <span class="mc-lamp bg-[var(--accent-green)]"></span>
-            <span>SYNC #{activeBinding.last_synced_msg_seq}</span>
+        {#if cockpit.activeModelReady}
+          <span class="text-[var(--text-secondary)]">
+            {cockpit.activeProvider.name} · {cockpit.activeModel.display_name}
           </span>
-        {:else}
-          <span>Unbound</span>
+          <span>·</span>
+          {#if activeBinding}
+            <span class="flex items-center gap-1 text-[var(--accent-green)]">
+              <span class="mc-lamp bg-[var(--accent-green)]"></span>
+              <span>SYNC #{activeBinding.last_synced_msg_seq}</span>
+            </span>
+          {:else}
+            <span>Unbound</span>
+          {/if}
+          <span>·</span>
         {/if}
-        <span>·</span>
         {#if stats.turns > 0}
           <span>
             {stats.turns}T · {formatTokens(stats.input)} in · {formatTokens(stats.output)} out

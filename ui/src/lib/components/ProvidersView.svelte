@@ -40,7 +40,7 @@
       billing_mode: 'payg',
       base_url: 'https://api.openai.com/v1',
       api_key_env: 'OPENAI_API_KEY',
-      model_catalog: 'gpt-4.1, o4-mini'
+      model_catalog: ''
     },
     {
       label: 'DeepSeek',
@@ -50,7 +50,7 @@
       billing_mode: 'payg',
       base_url: 'https://api.deepseek.com/v1',
       api_key_env: 'DEEPSEEK_API_KEY',
-      model_catalog: 'deepseek-chat, deepseek-reasoner'
+      model_catalog: ''
     },
     {
       label: 'Groq',
@@ -312,7 +312,6 @@
                     oninput={() => {
                       if (!idTouched) draftId = slugify(draftName);
                     }}
-                    placeholder="OpenRouter"
                     class="w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
                   />
                 </div>
@@ -327,7 +326,6 @@
                     required
                     bind:value={draftId}
                     oninput={() => (idTouched = true)}
-                    placeholder="openrouter"
                     class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
                   />
                 </div>
@@ -380,7 +378,6 @@
                       type="text"
                       required
                       bind:value={draftBaseUrl}
-                      placeholder="https://openrouter.ai/api/v1"
                       class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
                     />
                   </div>
@@ -392,7 +389,6 @@
                       id="new-prov-env"
                       type="text"
                       bind:value={draftApiKeyEnv}
-                      placeholder="OPENROUTER_API_KEY"
                       class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
                     />
                   </div>
@@ -404,7 +400,6 @@
                       id="new-prov-file"
                       type="text"
                       bind:value={draftApiKeyFile}
-                      placeholder="C:\Users\...\openrouter.key"
                       class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
                     />
                   </div>
@@ -418,7 +413,6 @@
                     id="new-prov-bin"
                     type="text"
                     bind:value={draftBinary}
-                    placeholder="codex"
                     class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
                   />
                 </div>
@@ -448,7 +442,6 @@
                       step="0.01"
                       min="0"
                       bind:value={draftCredits}
-                      placeholder="25.00"
                       class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
                     />
                   </div>
@@ -462,7 +455,6 @@
                       step="0.01"
                       min="0"
                       bind:value={draftInPrice}
-                      placeholder="3.00"
                       class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
                     />
                   </div>
@@ -476,7 +468,6 @@
                       step="0.01"
                       min="0"
                       bind:value={draftOutPrice}
-                      placeholder="15.00"
                       class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
                     />
                   </div>
@@ -510,7 +501,7 @@
         <div class="col-span-12">
           <FigurePlate
             title="Registered providers"
-            meta={`${cockpit.healthyProviderCount}/${cockpit.providers.length} reachable`}
+            meta={`${cockpit.healthyProviderCount}/${cockpit.providers.length} ready`}
             class="bg-[var(--bg-canvas)] px-2"
           />
         </div>
@@ -542,19 +533,19 @@
                   <span
                     class="mc-mono inline-flex shrink-0 items-center gap-1.5 rounded-[var(--radius-ctrl)] border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.06em] {!provider.enabled
                       ? 'border-[var(--accent-amber-border)] bg-[var(--accent-amber-soft)] text-[var(--accent-amber-badge)]'
-                      : provider.health.reachable
+                      : cockpit.providerStatus(provider) === 'READY'
                         ? 'border-[var(--accent-green-border)] bg-[var(--accent-green-soft)] text-[var(--accent-green)]'
                         : 'border-[var(--accent-amber-border)] bg-[var(--accent-amber-soft)] text-[var(--accent-amber-badge)]'}"
                   >
                     <span
                       class="mc-lamp {!provider.enabled
                         ? 'bg-[var(--accent-amber)]'
-                        : provider.health.reachable
+                        : cockpit.providerStatus(provider) === 'READY'
                           ? 'bg-[var(--accent-green)]'
                           : 'bg-[var(--accent-amber)]'}"
                     ></span>
                     <span>
-                      {!provider.enabled ? 'DISABLED' : provider.health.reachable ? 'ONLINE' : 'OFFLINE'}
+                      {cockpit.providerStatus(provider)}
                     </span>
                   </span>
 
@@ -693,7 +684,6 @@
                         id="env-{provider.id}"
                         type="text"
                         value={provider.api_key_env ?? ''}
-                        placeholder="ENV_VAR_NAME"
                         onchange={(e) =>
                           cockpit.updateProviderConfig(provider.id, { api_key_env: e.currentTarget.value })}
                         class="mc-mono min-w-0 w-full truncate rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
@@ -710,7 +700,6 @@
                         id="file-{provider.id}"
                         type="text"
                         value={provider.api_key_file ?? ''}
-                        placeholder="/abs/path/to/key"
                         onchange={(e) =>
                           cockpit.updateProviderConfig(provider.id, { api_key_file: e.currentTarget.value })}
                         class="mc-mono min-w-0 w-full truncate rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
@@ -747,7 +736,6 @@
                           step="0.01"
                           min="0"
                           value={provider.credits_balance_usd ?? ''}
-                          placeholder="Auto / set"
                           onchange={(e) =>
                             cockpit.updateProviderConfig(provider.id, {
                               credits_balance_usd: parseOptionalNumber(e.currentTarget.value)
@@ -765,7 +753,6 @@
                           step="0.01"
                           min="0"
                           value={provider.input_price_per_mtok ?? ''}
-                          placeholder="0.00"
                           onchange={(e) =>
                             cockpit.updateProviderConfig(provider.id, {
                               input_price_per_mtok: parseOptionalNumber(e.currentTarget.value)
@@ -783,7 +770,6 @@
                           step="0.01"
                           min="0"
                           value={provider.output_price_per_mtok ?? ''}
-                          placeholder="0.00"
                           onchange={(e) =>
                             cockpit.updateProviderConfig(provider.id, {
                               output_price_per_mtok: parseOptionalNumber(e.currentTarget.value)

@@ -40,43 +40,16 @@ impl ClaudeCliAdapter {
     }
 
     fn default_models(&self) -> Vec<ModelSpec> {
-        vec![
-            ModelSpec {
-                provider_id: self.provider_id.clone(),
-                model_id: "claude-opus-5-5".into(),
-                display_name: "Claude Opus 5.5".into(),
-                context_window: Some(1_000_000),
-                supports_reasoning: Some(true),
-            },
-            ModelSpec {
-                provider_id: self.provider_id.clone(),
-                model_id: "claude-fable-5-2".into(),
-                display_name: "Claude Fable 5.2".into(),
-                context_window: Some(1_000_000),
-                supports_reasoning: Some(true),
-            },
-            ModelSpec {
-                provider_id: self.provider_id.clone(),
-                model_id: "claude-sonnet-5-5".into(),
-                display_name: "Claude Sonnet 5.5".into(),
-                context_window: Some(1_000_000),
-                supports_reasoning: Some(true),
-            },
-            ModelSpec {
-                provider_id: self.provider_id.clone(),
-                model_id: "claude-haiku-5-5".into(),
-                display_name: "Claude Haiku 5.5".into(),
-                context_window: Some(1_000_000),
-                supports_reasoning: Some(true),
-            },
-            ModelSpec {
-                provider_id: self.provider_id.clone(),
-                model_id: "default".into(),
-                display_name: "Claude Default".into(),
-                context_window: Some(1_000_000),
-                supports_reasoning: Some(true),
-            },
-        ]
+        if resolve_binary(&self.binary).is_none() {
+            return Vec::new();
+        }
+        vec![ModelSpec {
+            provider_id: self.provider_id.clone(),
+            model_id: "default".into(),
+            display_name: "CLI default".into(),
+            context_window: None,
+            supports_reasoning: Some(true),
+        }]
     }
 }
 
@@ -197,7 +170,13 @@ impl Backend for ClaudeCliAdapter {
     }
 
     fn health_check(&self) -> BackendFuture<'_, BackendHealth> {
-        Box::pin(async move { Ok(probe_cli_version(&self.binary, &["--version"]).await) })
+        Box::pin(async move {
+            let mut health = probe_cli_version(&self.binary, &["--version"]).await;
+            if health.reachable {
+                health.authenticated = super::login_status(&self.binary, &["auth", "status"]).await;
+            }
+            Ok(health)
+        })
     }
 
     fn list_models(&self) -> BackendFuture<'_, Vec<ModelSpec>> {

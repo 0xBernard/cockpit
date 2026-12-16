@@ -97,7 +97,7 @@
     {#if missing}
       <button onclick={()=>routing='/swarm '}>Clear unavailable roles</button>
     {/if}
-    <textarea class="w-full" rows="2" aria-label="Background assignment" bind:value={prompt} placeholder="Assignment"></textarea>
+    <textarea class="w-full" rows="2" aria-label="Background assignment" bind:value={prompt}></textarea>
     <div class="flex flex-wrap items-center gap-2">
       <label>Max workers <input type="number" min="2" max="16" bind:value={workers}/></label>
       <label>Reported team tokens <input type="number" min="1" bind:value={tokens}/></label>
@@ -110,7 +110,7 @@
   <details>
     <summary>Team presets</summary>
     <div class="flex flex-wrap gap-2">
-      <input aria-label="New preset" placeholder="Team name" bind:value={preset}/>
+      <input aria-label="New preset" bind:value={preset}/>
       <button disabled={busy || !preset.trim() || !board.roles.length} onclick={()=>act(async()=>{await api({action:'preset',save:true,name:preset.trim()});preset='';})}>Save current roles</button>
       <select aria-label="Saved teams" bind:value={selected}><option value="">Select team</option>
         {#each progress?.presets ?? [] as name}<option value={name}>{name}</option>{/each}

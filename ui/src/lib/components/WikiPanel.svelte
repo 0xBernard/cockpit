@@ -81,12 +81,12 @@
           {#each links as p}<button class="action" onclick={() => open(p)}>{p.title}</button>{/each}
         {/if}
       {:else}
-        <input placeholder="Page title" aria-label="Page title" bind:value={title} />
+        <input aria-label="Page title" bind:value={title} />
         <select aria-label="Memory scope" bind:value={project} disabled={!!selected}>
           <option value={false}>Harness · all chats</option>
           {#if wiki.workspace_id}<option value={true}>Project · {cockpit.activeWorkspace?.name}</option>{/if}
         </select>
-        <textarea rows="10" aria-label="Page content" placeholder="Markdown" bind:value={body}></textarea>
+        <textarea rows="10" aria-label="Page content" bind:value={body}></textarea>
         <label><input type="checkbox" bind:checked={pinned} /> Pin for recall</label>
         <div class="flex items-center justify-between">
           <button disabled={busy || !title.trim() || !body.trim()} class="action" onclick={save}>Save page</button>
@@ -103,7 +103,7 @@
         onchange={e => change({action:'settings',enabled:e.currentTarget.checked,advisers:wiki?.advisers})}/> Recall in this chat</label>
       <label><input type="checkbox" checked={wiki.advisers && wiki.enabled} disabled={busy || !wiki.enabled}
         onchange={e => change({action:'settings',enabled:true,advisers:e.currentTarget.checked})}/> Share recall with advisers</label>
-      <input aria-label="Search memory" type="search" placeholder="Search wiki" bind:value={search} />
+      <input aria-label="Search memory" type="search" bind:value={search} />
       {#each pages as p (p.id)}
         <button class="page" onclick={() => open(p)}>
           <span class="muted">{p.project ? 'Project' : 'Harness'} {p.pinned ? '· Pinned' : ''} · v{p.revision}</span>

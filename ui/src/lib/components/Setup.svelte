@@ -49,15 +49,15 @@
   let checkFailed = $state(false);
   let error = $state('');
   const providers = $derived(cockpit.providers.filter(p =>
-    cockpit.liveProviderIds.includes(p.id) && (p.enabled || isCloudProfile(p)) && p.transport !== 'chatgpt_plan'
+    cockpit.liveProviderIds.includes(p.id) && p.transport !== 'chatgpt_plan'
   ));
   const selected = $derived(providers.find(p => p.id === providerId));
   const host = $derived(cockpit.daemonMode?.startsWith('remote') ? 'the daemon host' : 'this computer');
-  const ready = $derived(!checkFailed && selected && selected.health.reachable && selected.health.authenticated !== false);
+  const ready = $derived(!checkFailed && selected && ['READY', 'UNVERIFIED'].includes(cockpit.providerStatus(selected)));
   onMount(() => dialog.showModal());
 
   function name(p: ProviderProfile) {
-    if (p.transport === 'agy_acp') return 'Antigravity · ACP';
+    if (p.transport === 'agy_acp') return 'Gemini · Antigravity ACP';
     if (p.transport === 'agy_cli') return 'Antigravity · CLI';
     if (p.transport === 'codex_cli') return 'Codex · CLI';
     return p.name;
@@ -65,11 +65,7 @@
 
   function status(p: ProviderProfile) {
     if (!p.enabled && isCloudProfile(p)) return 'Connect';
-    if (!p.health.reachable) return 'Unavailable';
-    if (p.health.authenticated === false) return 'Login required';
-    if (p.transport === 'agy_acp') return 'ACP connected';
-    if (p.health.authenticated) return 'Signed in';
-    return p.transport.endsWith('_cli') ? 'CLI detected' : 'Reachable';
+    return cockpit.providerStatus(p);
   }
 
   function choose(p?: ProviderProfile) {
@@ -80,11 +76,14 @@
     heading?.focus();
   }
 
-  async function refresh(p: ProviderProfile, install = false) {
+  async function refresh(p: ProviderProfile, action: 'check' | 'install' | 'login' | 'enable' | 'acp' = 'check') {
     checking = true;
     error = '';
     try {
-      if (install) await cockpit.installCli(p);
+      if (action === 'install') await cockpit.installCli(p);
+      else if (action === 'login') await cockpit.loginCli(p);
+      else if (action === 'enable') await cockpit.updateProviderConfig(p.id, { enabled: true });
+      else if (action === 'acp') await cockpit.updateProviderConfig(p.id, { transport: 'agy_acp' });
       else await cockpit.checkProviderHealth(p.id);
       checkFailed = false;
       if (!p.models.some(m => m.model_id === modelId)) modelId = p.models[0]?.model_id ?? '';
@@ -147,19 +146,14 @@
   </h1>
   {#if !selected}
     <p class="mt-1 text-[var(--text-secondary)]">
-      {#if providers.some(p => cockpit.canInstallCli(p))}
-        Selecting a row marked Install CLI runs the provider’s installer in PowerShell on this computer.
-      {:else}
-        Choose what powers this chat. Cockpit checks the tools on {host}.
-      {/if}
+      Choose a provider to check its connection on {host}. You can set up more than one.
     </p>
     <div class="my-5 grid gap-2">
       {#each providers as p (p.id)}
         <button class="flex items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] p-3 text-left hover:bg-[var(--bg-hover)]"
-          disabled={!!cockpit.installingProviderId && !!cockpit.canInstallCli(p)}
-          onclick={() => { choose(p); if (cockpit.canInstallCli(p)) void refresh(p, true); }}>
+          onclick={() => choose(p)}>
           <span class="font-medium">{name(p)}</span>
-          <span class="text-xs text-[var(--text-secondary)]">{cockpit.canInstallCli(p) ? 'Install CLI' : status(p)} ›</span>
+          <span class="text-xs text-[var(--text-secondary)]">{cockpit.canInstallCli(p) ? 'Setup required' : status(p)} ›</span>
         </button>
       {:else}
         <p>Enable a provider on {host} to get started.</p>
@@ -176,22 +170,36 @@
       {:else}
       <div class="flex justify-between gap-2 font-medium">
         <span aria-live="polite">{cockpit.installingProviderId === selected.id ? 'Installing…' : checking ? 'Checking…' : checkFailed ? 'Unavailable' : status(selected)}</span>
-        <button class="text-[var(--accent-blue)]" disabled={checking || saving} onclick={() => selected && refresh(selected)}>Check again</button>
+        <button class="text-[var(--accent-blue)]" disabled={!selected.enabled || checking || saving} onclick={() => selected && refresh(selected)}>Check again</button>
       </div>
       <p class="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
         {#if selected.transport === 'agy_acp' || selected.transport === 'agy_cli'}
-          {#if selected.transport === 'agy_acp'}Cockpit connects to Gemini through <code>agy acp --stdio</code>.{/if}
-          Run <code>agy</code> in a terminal on {host} to sign in.
+          {#if selected.transport === 'agy_acp'}Cockpit connects to Gemini through <code>agy acp</code>.{/if}
+          Run <code>agy login</code> in a terminal on {host} to sign in.
         {:else if selected.transport === 'codex_cli'}
           Run <code>codex login</code> in a terminal on {host}. Cockpit uses the CLI’s existing sign-in.
+        {:else if selected.transport === 'claude_cli'}
+          Run <code>claude auth login</code> on {host} and finish in your browser.
+        {:else if selected.transport === 'opencode_cli'}
+          Run <code>opencode auth login</code> on {host}. Choose your provider and a matching model.
+        {:else if selected.id === 'ollama'}
+          Start Ollama on {host}. Run <code>ollama list</code> to check installed models.
+          If the list is empty, download a model with <code>ollama pull &lt;model&gt;</code>.
         {:else}
-          Check {selected.name} settings on {host}.
+          Check the endpoint and API key settings for {selected.name} on {host}.
         {/if}
-        {#if !ready}Restart the daemon if PATH changed, then select Check again.{/if}
+        {#if status(selected) === 'UNVERIFIED'} Cockpit could not confirm login. You can try a model manually.{/if}
+        {#if cockpit.canInstallCli(selected)} The installer opens in PowerShell on this computer.{/if}
       </p>
       {#if error}<p role="alert" class="mt-2 text-xs">{error}</p>{/if}
-      {#if cockpit.canInstallCli(selected) && !checking}
-        <button class="mt-2 font-medium" disabled={!!cockpit.installingProviderId} onclick={() => selected && refresh(selected, true)}>Install CLI</button>
+      {#if !selected.enabled}
+        <button disabled={checking} class="mt-2 font-medium" onclick={() => selected && refresh(selected, 'enable')}>Enable provider</button>
+      {:else if selected.id === 'gemini' && selected.transport === 'agy_cli'}
+        <button disabled={checking} class="mt-2 font-medium" onclick={() => selected && refresh(selected, 'acp')}>Switch to ACP</button>
+      {:else if cockpit.canLoginCli(selected) && selected.health.authenticated !== true}
+        <button disabled={checking} class="mt-2 font-medium" onclick={() => selected && refresh(selected, 'login')}>Sign in with CLI</button>
+      {:else if cockpit.canInstallCli(selected) && !checking}
+        <button class="mt-2 font-medium" disabled={!!cockpit.installingProviderId} onclick={() => selected && refresh(selected, 'install')}>Install CLI</button>
       {/if}
       {/if}
     </div>
@@ -211,7 +219,7 @@
     <div class="mt-5 flex items-center justify-between">
       <button disabled={checking || saving} onclick={() => choose()}>Back</button>
       <button class="rounded-lg bg-[var(--btn-primary-bg)] px-4 py-2 font-semibold text-[var(--btn-primary-text)] disabled:opacity-40"
-        disabled={!ready || checking || saving || !cockpit.activeSession || !selected.models.some(m => m.model_id === modelId)}
+        disabled={!ready || checking || saving || !cockpit.activeSession.id || !selected.models.some(m => m.model_id === modelId)}
         onclick={start}>{saving ? 'Saving…' : 'Use model'}</button>
     </div>
   {/if}

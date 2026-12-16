@@ -733,7 +733,6 @@
                     type="text"
                     value={triageNotes[item.id] ?? ''}
                     disabled={busy}
-                    placeholder="ITEM NOTE…"
                     aria-label="Note for {item.title}"
                     oninput={(e) => {
                       triageNotes = {
@@ -741,7 +740,7 @@
                         [item.id]: e.currentTarget.value
                       };
                     }}
-                    class="w-full rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-input)] px-2.5 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)] placeholder:font-mono placeholder:text-[10.5px] placeholder:text-[var(--text-muted)]"
+                    class="w-full rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-input)] px-2.5 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
                   />
                 {/if}
               </div>
@@ -822,8 +821,8 @@
           bind:this={noteInputEl}
           bind:value={note}
           rows="3"
-          placeholder={retry ? 'Why retry this step?' : 'REVISION NOTE…'}
-          class="w-full rounded-[var(--radius-ctrl)] border border-[var(--border-focus)] bg-[var(--bg-input)] px-3 py-2 text-xs leading-relaxed text-[var(--text-primary)] outline-none placeholder:font-mono placeholder:text-[11px] placeholder:text-[var(--text-muted)]"
+          aria-label={retry ? 'Retry reason' : 'Revision note'}
+          class="w-full rounded-[var(--radius-ctrl)] border border-[var(--border-focus)] bg-[var(--bg-input)] px-3 py-2 text-xs leading-relaxed text-[var(--text-primary)] outline-none"
         ></textarea>
         <div class="flex items-center justify-end gap-2">
           <button

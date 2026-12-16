@@ -115,11 +115,11 @@
       </select>
     </label>
     <label>Adviser name
-      <input bind:value={agent} disabled={!!controller} placeholder="default" maxlength="40"
+      <input bind:value={agent} disabled={!!controller} maxlength="40"
         class="mt-1 w-full rounded-lg border border-[var(--border-strong)] bg-transparent p-2" />
     </label>
   </div>
-  <input type="search" placeholder="Filter models" aria-label="Filter models" bind:value={query}
+  <input type="search" aria-label="Filter models" bind:value={query}
     class="mt-3 w-full rounded-lg border border-[var(--border-strong)] bg-transparent px-3 py-2" />
   <div class="my-2 max-h-40 overflow-auto">
     {#each options.filter(o => (o.label + ' ' + o.model).toLowerCase().includes(query.trim().toLowerCase())) as option (option.key)}

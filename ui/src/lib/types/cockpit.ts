@@ -143,7 +143,7 @@ export interface Workspace {
   memory_md: string;
   memory_sha256: string;
   git_changes: GitChange[];
-  sample_files: string[];
+  indexed_files: string[];
   wiki_pages?: WikiPage[];
   instructions?: InstructionDoc[];
   created_at: string;

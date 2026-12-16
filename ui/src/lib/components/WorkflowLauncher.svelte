@@ -223,8 +223,8 @@
               autofocus
               bind:value={goalText}
               rows="2"
-              placeholder="GOAL / WORK ITEM…"
-              class="w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)] placeholder:font-mono placeholder:text-[11px] placeholder:text-[var(--text-muted)]"
+              aria-label="GOAL / WORK ITEM"
+              class="w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
             ></textarea>
           </div>
 
@@ -239,7 +239,6 @@
                 rows="3"
                 required
                 aria-invalid={Boolean(payloadText.trim() && payload === null)}
-                placeholder="Paste the JSON data for this run"
                 class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-3 py-2 text-xs"
               ></textarea>
               {#if payloadText.trim() && payload === null}
@@ -293,9 +292,8 @@
           <input
             type="text"
             bind:value={skillSearch}
-            placeholder="Filter skills…"
             aria-label="Filter discovered skills"
-            class="mc-well-input w-full bg-transparent text-[12.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+            class="mc-well-input w-full bg-transparent text-[12.5px] text-[var(--text-primary)] outline-none"
           />
         </div>
 

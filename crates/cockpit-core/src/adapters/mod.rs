@@ -217,6 +217,7 @@ pub fn resolve_binary(configured: &Path) -> Option<PathBuf> {
         }
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             let l = PathBuf::from(local);
+            dirs.push(l.join("Programs").join("Ollama"));
             dirs.push(l.join("agy").join("bin"));
             dirs.push(l.join("Programs").join("OpenAI").join("Codex").join("bin"));
             dirs.push(l.join("Programs").join("Antigravity").join("bin"));
@@ -316,6 +317,27 @@ pub fn select_cwd(mode: Mode, workspace_root: Option<&PathBuf>) -> PathBuf {
             .cloned()
             .unwrap_or_else(chat_scratch_dir),
         Mode::Chat => chat_scratch_dir(),
+    }
+}
+
+// Status exit codes only. Do not collect account details or credentials.
+async fn login_status(binary: &Path, args: &[&str]) -> Option<bool> {
+    let path = resolve_binary(binary)?;
+    let args: Vec<_> = args.iter().map(|s| s.to_string()).collect();
+    let mut cmd = build_command(&path, &args);
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    match tokio::time::timeout(Duration::from_secs(6), cmd.status())
+        .await
+        .ok()?
+        .ok()?
+        .code()?
+    {
+        0 => Some(true),
+        1 => Some(false),
+        _ => None,
     }
 }
 

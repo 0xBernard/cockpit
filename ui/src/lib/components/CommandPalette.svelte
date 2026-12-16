@@ -191,9 +191,8 @@
         autofocus
         bind:value={query}
         onkeydown={handleKeydown}
-        placeholder="Type a command…"
         aria-label="Search commands"
-        class="mc-well-input w-full bg-transparent text-[13.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+        class="mc-well-input w-full bg-transparent text-[13.5px] text-[var(--text-primary)] outline-none"
       />
       <kbd
         class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]"

@@ -217,51 +217,7 @@
     onscroll={handleScroll}
     class="relative z-10 flex-1 overflow-y-auto px-5 py-5 sm:px-8 nasa-manual-pad"
   >
-    {#if messages.length === 0 && !awaitingGate}
-      <!-- Calm readiness empty state -->
-      <div class="flex h-full items-center justify-center">
-        <div
-          class="w-full max-w-[440px] rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-5 py-4"
-        >
-          <div class="flex items-center justify-between border-b border-[var(--line)] pb-2.5">
-            <div class="flex items-center gap-2">
-              <span class="mc-lamp prov-dot-{cockpit.activeProvider.accent}"></span>
-              <span class="nasa-title text-[14px] text-[var(--text-primary)]">
-                {cockpit.activeModel.display_name}
-              </span>
-            </div>
-            <span class="mc-mono text-[11px] uppercase tracking-[0.06em] " style:color={cockpit.providerStatus === 'READY' ? 'var(--accent-green)' : 'var(--accent-amber)'}>
-              {cockpit.providerStatus}
-            </span>
-          </div>
-
-          <div class="mt-2.5 flex flex-wrap items-center gap-2 text-[12.5px] text-[var(--text-secondary)]">
-            <span>{cockpit.activeProvider.name}</span>
-            <span class="text-[var(--text-muted)]">·</span>
-            <span>{cockpit.activeSession.mode === 'work' ? 'Work mode' : 'Chat mode'}</span>
-            {#if cockpit.activeSession.mode === 'work' && cockpit.activeWorkspace}
-              <span class="text-[var(--text-muted)]">·</span>
-              <span class="mc-mono text-[11.5px] text-[var(--text-primary)]">
-                {cockpit.activeWorkspace.name}
-              </span>
-            {/if}
-          </div>
-
-          {#if cockpit.activeSession.mode === 'work' && cockpit.activeWorkspace}
-            <div class="mt-3.5 flex flex-wrap items-center gap-2 border-t border-[var(--line-muted)] pt-3">
-              <button
-                type="button"
-                class="inline-flex items-center gap-1.5 rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[12px] font-medium text-[var(--text-primary)] transition-colors duration-100 ease-out hover:border-[var(--accent-paper)] hover:text-[var(--accent-paper)]"
-                onclick={() => cockpit.openWorkflowLauncher()}
-              >
-                <Icon name="layers" size={12} />
-                <span>Start chain</span>
-              </button>
-            </div>
-          {/if}
-        </div>
-      </div>
-    {:else}
+    {#if messages.length || awaitingGate}
       <div class="mx-auto w-full max-w-[820px]">
         <div class="divide-y divide-[var(--line)]">
           {#each messages as msg, idx (msg.id)}
@@ -277,6 +233,12 @@
         {#if activeRun && awaitingGate}
           <DecisionGateCard run={activeRun} gate={awaitingGate} />
         {/if}
+      </div>
+    {:else if cockpit.bootstrapped && !cockpit.activeModelReady}
+      <div class="grid h-full place-content-center gap-3 text-center">
+        <p class="text-sm text-[var(--text-secondary)]">{cockpit.healthyProviderCount ? 'Choose a model for this chat' : 'No verified provider connected'}</p>
+        <button class="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-4 py-2 text-sm hover:bg-[var(--bg-hover)]"
+          onclick={() => cockpit.setupOpen = true}>Set up providers</button>
       </div>
     {/if}
   </div>

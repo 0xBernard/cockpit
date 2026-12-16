@@ -707,39 +707,6 @@ impl AgyAcpAdapter {
         guard.push((key, spawned.clone()));
         Ok(spawned)
     }
-
-    fn fallback_models(&self) -> Vec<ModelSpec> {
-        vec![
-            ModelSpec {
-                provider_id: self.provider_id.clone(),
-                model_id: "gemini-4-neon".into(),
-                display_name: "Gemini 4 Neon".into(),
-                context_window: Some(1_000_000),
-                supports_reasoning: Some(true),
-            },
-            ModelSpec {
-                provider_id: self.provider_id.clone(),
-                model_id: "gemini-4-carbon".into(),
-                display_name: "Gemini 4 Carbon".into(),
-                context_window: Some(1_000_000),
-                supports_reasoning: Some(true),
-            },
-            ModelSpec {
-                provider_id: self.provider_id.clone(),
-                model_id: "gemini-4-argon".into(),
-                display_name: "Gemini 4 Argon".into(),
-                context_window: Some(1_000_000),
-                supports_reasoning: Some(true),
-            },
-            ModelSpec {
-                provider_id: self.provider_id.clone(),
-                model_id: "gemini-3.8-flash".into(),
-                display_name: "Gemini 3.8 Flash".into(),
-                context_window: Some(1_000_000),
-                supports_reasoning: Some(true),
-            },
-        ]
-    }
 }
 
 impl Backend for AgyAcpAdapter {
@@ -771,7 +738,8 @@ impl Backend for AgyAcpAdapter {
                     };
                     Ok(BackendHealth {
                         reachable: true,
-                        authenticated: Some(true),
+                        authenticated: super::login_status(&self.binary, &["login", "--status"])
+                            .await,
                         version,
                         message: Some("agy acp (warm)".into()),
                     })
@@ -819,7 +787,7 @@ impl Backend for AgyAcpAdapter {
                     }
                 }
             }
-            Ok(self.fallback_models())
+            Ok(Vec::new())
         })
     }
 

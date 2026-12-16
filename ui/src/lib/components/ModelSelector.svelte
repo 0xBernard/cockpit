@@ -93,9 +93,8 @@
       autofocus
       bind:value={query}
       onkeydown={handleKeydown}
-      placeholder="Filter models…"
       aria-label="Search models"
-      class="mc-well-input w-full bg-transparent text-[12.5px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+      class="mc-well-input w-full bg-transparent text-[12.5px] text-[var(--text-primary)] outline-none"
     />
     {#if query}
       <button
@@ -121,7 +120,7 @@
           <div class="flex items-center justify-between border-b border-[var(--line)] bg-[var(--bg-surface)] px-3 py-1.5">
             <div class="flex items-center gap-1.5">
               <span
-                class="mc-lamp {group.provider.health.reachable
+                class="mc-lamp {cockpit.providerStatus(group.provider) === 'READY'
                   ? `prov-dot-${group.provider.accent}`
                   : 'bg-[var(--text-muted)] opacity-50'}"
               ></span>
@@ -136,15 +135,11 @@
             <span
               class="mc-label text-[10px] {!group.provider.enabled
                 ? 'text-[var(--accent-amber-badge)]'
-                : group.provider.health.reachable
+                : cockpit.providerStatus(group.provider) === 'READY'
                   ? 'text-[var(--accent-green)]'
                   : 'text-[var(--accent-amber-badge)]'}"
             >
-              {!group.provider.enabled
-                ? 'DISABLED'
-                : group.provider.health.reachable
-                  ? 'ONLINE'
-                  : 'OFFLINE'}
+              {cockpit.providerStatus(group.provider)}
             </span>
           </div>
 

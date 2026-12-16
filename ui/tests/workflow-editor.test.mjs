@@ -19,8 +19,9 @@ const startWorkflowRun = transport.startWorkflowRun;
 beforeEach(() => {
   cockpit.isDesktop = true;
   cockpit.pushToast = () => {};
+  cockpit.liveProviderIds = ['codex'];
   cockpit.providers = [{
-    id: 'codex', enabled: true, health: { reachable: true },
+    id: 'codex', transport: 'codex_cli', enabled: true, health: { reachable: true, authenticated: true },
     models: [{ model_id: 'test', display_name: 'Test' }]
   }];
   cockpit.workspaces = [{ id: 'beacon', name: 'Beacon' }, { id: 'atlas', name: 'Atlas' }];
@@ -212,9 +213,7 @@ test('triage scripts capture the expected JSON files and checks can ask for huma
   assert.deepEqual(scripts.map((s) => s.capture_stdout_as), ['items.json', 'result.json']);
   for (const step of scripts) {
     assert.equal(step.capture_stdout_as, step.output.file);
-    const sample = JSON.parse(step.command.slice('echo '.length).replace(/^'|'$/g, ''));
-    if (step.id === 'fetch') assert.ok(sample.items.length > 0);
-    else assert.equal(sample.ok, true);
+    assert.equal(step.command, '');
   }
   for (const kind of ['check', 'count']) {
     const human = createDefaultStep(kind, scripts, scripts.length);

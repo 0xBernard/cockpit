@@ -408,6 +408,7 @@ fn main() {
             cloud_keys::cloud_key,
             updates::check_update,
             provider_install::install_cli,
+            provider_install::login_cli,
             updates::prepare_update,
             updates::install_update,
             get_daemon_connection,

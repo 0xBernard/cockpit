@@ -6,7 +6,7 @@ Cockpit wraps official AI CLIs and OpenAI-compatible HTTP endpoints behind a uni
 
 | Provider ID (Default) | Transport | Enabled by Default | Auth Mechanism | Session Resume | Read-Only Sandbox Enforced | Attachments | Notes / Limitations |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `gemini` | `agy_acp` | Yes | Local `agy` CLI auth (ACP) | Stateful (`session/resume` → `session/load` → `session/new`) | Yes (via `session/request_permission`) | No | Warm `agy acp --stdio` pool (max 4 processes, 600 s prompt timeout). Supports `-low`/`-medium`/`-high`/`-xhigh` effort levels. |
+| `gemini` | `agy_acp` | Yes | Local `agy` CLI auth (ACP) | Stateful (`session/resume` → `session/load` → `session/new`) | Yes (via `session/request_permission`) | No | Warm `agy acp` pool (max 4 processes, 600 s prompt timeout). Supports `-low`/`-medium`/`-high`/`-xhigh` effort levels. |
 | *(legacy opt-in)* | `agy_cli` | No | Local `agy` CLI auth | Stateful (`--conversation <id>`) | **No** | No | Legacy CLI transport; subject to Windows 7,500-byte argv prompt cap (prefer `agy_acp`). |
 | `codex` | `codex_cli` | Yes | Local `codex login` (ChatGPT OAuth) | Stateful (`codex exec resume <id> -`) | Yes (`-s read-only` / `workspace-write`) | No | Prompt piped over stdin (no argv cap). Cannot disable native tools (`supports_tool_disable = false`). |
 | `chatgpt` *(Win)* | `chatgpt_plan` | Yes *(Windows only)* | Browser OAuth2 + PKCE + OIDC, Windows DPAPI token store | Stateless (bounded history replay, `store: false`) | Yes (in-process Cockpit tools) | **No** (errors if attached) | Direct ChatGPT plan preview via `https://api.openai.com/v1/responses`. Windows local desktop only; no API billing fallback. |
@@ -18,15 +18,15 @@ Cockpit wraps official AI CLIs and OpenAI-compatible HTTP endpoints behind a uni
 ## Provider Setup Details
 
 ### Antigravity / Gemini (`agy_acp`)
-- Default Gemini backend; wraps `agy acp --stdio` (permitted under Antigravity ToS §6).
-- Run `agy` on the daemon host to authenticate.
+- Default Gemini backend; wraps `agy acp` (permitted under Antigravity ToS §6).
+- Use **Sign in with CLI** on local Windows or run `agy login` on the daemon host. Cockpit checks `agy login --status` and lists the models returned by ACP.
 - Supports native tools, read-only sandboxing, streaming text and thoughts, exact token usage, and reasoning effort (`default_effort = "high"`).
 - When a stored ACP session expires, Cockpit falls back to a fresh session and emits a `stale_acp_session` warning.
 
 ### Codex CLI (`codex_cli`)
 - Run `codex login` on the daemon host and click **Check again** in Cockpit.
-- Health checks rely on the exit status of `codex login status` (4 s timeout); passing does not guarantee quota or access to every model.
-- Reads the default model from `$CODEX_HOME/config.toml` or `~/.codex/config.toml` unless `model_catalog` is configured.
+- Health checks rely on the exit status of `codex login status` (6 s timeout); passing does not guarantee quota or access to every model.
+- Reads the default model from `$CODEX_HOME/config.toml` or `~/.codex/config.toml` and lists visible models from the CLI’s `models_cache.json`. An explicit `model_catalog` takes precedence.
 - In Work mode, `Manual` maps to `-s read-only`, `YOLO` maps to `-s workspace-write`, and workflow `network = true` enables `sandbox_workspace_write.network_access=true`.
 
 ### Direct ChatGPT Access (`chatgpt_plan`, Windows Only)

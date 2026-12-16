@@ -166,7 +166,7 @@
 
     <div class="flex h-full items-stretch border-l border-[var(--line)]">
       {#key cockpit.activeSession.id}
-        <Whiteboard session={cockpit.activeSession.id} />
+        {#if cockpit.activeSession.id}<Whiteboard session={cockpit.activeSession.id} />{/if}
       {/key}
       <button
         type="button"

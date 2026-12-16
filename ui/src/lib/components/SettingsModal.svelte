@@ -195,9 +195,8 @@
             <input
               type="text"
               bind:value={newSkillDir}
-              placeholder="/path/to/skills"
               aria-label="Add skill directory path"
-              class="mc-mono w-full border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+              class="mc-mono w-full border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none"
             />
             <button
               type="submit"

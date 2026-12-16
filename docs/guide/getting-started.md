@@ -44,9 +44,9 @@ On first launch (when at least one live provider is configured), Cockpit opens t
    - **5. Move from planning to code** — Toggle between Chat and Work mode, add projects, run read-only or background swarms.
    - **6. Chain skills into a workflow** — Build multi-step pipelines in **Workflows**.
 2. **Two-Step Provider Setup**:
-   - Lists enabled CLI/API providers with live status (`Install CLI`, `Unavailable`, `Login required`, `ACP connected`, `Signed in`, `CLI detected`, `Reachable`), plus built-in Windows **Ollama Cloud** and **OpenCode Go API** key setup backed by Windows Credential Manager.
-   - On **local Windows connections**, clicking a provider marked **Install CLI** opens a PowerShell window to run its official installer (`agy`, `codex`, `claude`) or `npm install -g @opencode/cli` (`opencode`), then rechecks availability.
-   - Step 2 displays login instructions (e.g., `agy` or `codex login`), a **Check again** button, and a model picker for the initial chat.
+   - Select a provider to see its status and setup steps. On Windows, **Ollama Cloud** and **OpenCode Go API** can save a key in Windows Credential Manager.
+   - For a local Windows daemon, choose **Enable provider** if needed, then **Install CLI** to install a missing tool. Selecting a provider alone does not start an installer.
+   - Choose **Sign in with CLI** where available or follow the terminal instructions on the daemon host. Click **Check again** and select a model for the chat. You can also leave setup and choose a model later.
 
 You can reopen onboarding anytime from **Providers → Setup guide** (and select **Replay tour** to revisit the walkthrough).
 
