@@ -18,31 +18,22 @@ fn io(error: std::io::Error) -> String {
     format!("Local plan workspace: {error}")
 }
 
-// Clear inherited repository/index overrides, disable lazy fetches, config from
-// outside the repository, replacements, hooks and signing. Never run a filter.
 fn git(repo: &Path, args: &[&str], input: &[u8], limit: usize) -> Result<Vec<u8>> {
     with_index(repo, None, args, input, limit)
 }
 
-fn with_index(
-    repo: &Path,
-    index: Option<&Path>,
-    args: &[&str],
-    input: &[u8],
-    limit: usize,
-) -> Result<Vec<u8>> {
+// Checkout and checkpoint must agree on Git settings. In particular, a system
+// core.autocrlf=true must not turn an untouched file into a stack edit.
+pub(crate) fn stack_git() -> Command {
     let mut command = Command::new("git");
-    command.current_dir(repo).env_clear();
+    command.env_clear();
     for key in ["PATH", "SYSTEMROOT", "WINDIR"] {
         if let Some(value) = env::var_os(key) {
             command.env(key, value);
         }
     }
     let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
-    if let Some(index) = index {
-        command.env("GIT_INDEX_FILE", index);
-    }
-    let mut child = command
+    command
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_LITERAL_PATHSPECS", "1")
         .env("GIT_ATTR_NOSYSTEM", "1")
@@ -69,7 +60,23 @@ fn with_index(
             "submodule.recurse=false",
             "-c",
             "core.splitIndex=false",
-        ])
+        ]);
+    command
+}
+
+fn with_index(
+    repo: &Path,
+    index: Option<&Path>,
+    args: &[&str],
+    input: &[u8],
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let mut command = stack_git();
+    command.current_dir(repo);
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index);
+    }
+    let mut child = command
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -337,13 +344,13 @@ impl Drop for PrivateIndex {
 impl PrivateIndex {
     fn new() -> Result<Self> {
         let path = env::temp_dir().join(format!("cockpit-index-{}", uuid::Uuid::now_v7()));
-        let mut dir = fs::DirBuilder::new();
+        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
-            dir.mode(0o700);
+            builder.mode(0o700);
         }
-        dir.create(&path).map_err(io)?;
+        builder.recursive(false).create(&path).map_err(io)?;
         Ok(Self(path))
     }
 

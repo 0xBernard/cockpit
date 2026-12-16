@@ -63,7 +63,7 @@ esac
 printf '%s\n' "$COCKPIT_USER_GOAL" >> page
 "#;
 #[cfg(windows)]
-const SCRIPT: &str = r#"if "%COCKPIT_USER_GOAL%"=="fail" exit /b 7 & if "%COCKPIT_USER_GOAL%"=="empty" exit /b 0 & if "%COCKPIT_USER_GOAL%"=="outside" (echo unwanted > other & exit /b 0) & echo %COCKPIT_USER_GOAL% >> page"#;
+const SCRIPT: &str = r#"if "%COCKPIT_USER_GOAL%"=="fail" (exit /b 7) else if "%COCKPIT_USER_GOAL%"=="empty" (exit /b 0) else if "%COCKPIT_USER_GOAL%"=="outside" (echo unwanted>other) else (echo %COCKPIT_USER_GOAL%>>page)"#;
 
 fn workflow(command: &str) -> String {
     format!(
@@ -286,6 +286,9 @@ async fn one_shot_fires_once_after_wake_and_recovery() {
     f.controller.tick().unwrap();
     assert_eq!(f.children().len(), 1);
     assert_eq!(f.child(&run, 0).unwrap().status, "completed");
+    let saved = format!("{}:page", run.items[0].head.as_deref().unwrap());
+    let page = git_output(&f.root.join("repo"), &["show", &saved]);
+    assert_eq!(page.lines().collect::<Vec<_>>(), ["base", "draft"]);
     assert_eq!(run.items[0].completed, 1);
     assert_eq!(run.items[0].status, "verified");
 }

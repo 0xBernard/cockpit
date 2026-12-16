@@ -632,8 +632,15 @@ impl PipelineRunner {
                         WorktreeManager::default_run_branch(&plan.branch_prefix, &def.id, &run_id)
                     }))
                 };
-                let prov = self
-                    .worktrees
+                let worktrees = if clean_idempotency
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("local-stack:"))
+                {
+                    self.worktrees.for_stack()
+                } else {
+                    self.worktrees.clone()
+                };
+                let prov = worktrees
                     .create_worktree_sync(
                         &base_workspace_root,
                         &wt_root,
@@ -1341,7 +1348,8 @@ impl PipelineRunner {
             .is_some_and(|key| key.starts_with("local-stack:"))
         {
             return Err(WorkflowError::InvalidState(
-                "Inspect the interrupted plan in Stacks. Its workflow cannot restart separately.".into(),
+                "Inspect the interrupted plan in Stacks. Its workflow cannot restart separately."
+                    .into(),
             ));
         }
         match run.status.as_str() {

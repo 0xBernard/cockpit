@@ -5,6 +5,7 @@ mod definition;
 mod execute;
 mod git;
 pub use controller::Controller;
+pub(crate) use git::stack_git;
 pub(crate) use definition::Journal;
 pub use definition::{Item, ItemResult, Mode, Preview, Request, Run, StageModel, Submission};
 
