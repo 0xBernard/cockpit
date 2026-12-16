@@ -569,10 +569,13 @@ pub fn spawn_streaming_cli(
                         .await;
                 }
                 Ok(s) => {
-                    let code = s
-                        .code()
-                        .map(|c| format!("process_exit_{c}"))
-                        .unwrap_or_else(|| "process_terminated".into());
+                    let code = s.code().map(|c| format!("process_exit_{c}"));
+                    #[cfg(unix)]
+                    let code = code.or_else(|| {
+                        use std::os::unix::process::ExitStatusExt;
+                        s.signal().map(|n| format!("process_signal_{n}"))
+                    });
+                    let code = code.unwrap_or_else(|| "process_terminated".into());
                     let msg = if stderr_text.trim().is_empty() {
                         format!("{} exited with {s}", resolved_binary.display())
                     } else {

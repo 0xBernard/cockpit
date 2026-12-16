@@ -144,12 +144,13 @@ Credential resolution order for `openai_compat`: **`api_key_file` → `api_key_e
 - Define multi-step TOML pipelines (`skill`, `gate`, `check`, `script`, `count`) globally in `~/.config/cockpit/workflows/*.toml` or per-repo in `.cockpit/workflows/*.toml`, and edit them visually in **Workflows** (**Flight Plan**).
 - Launch from **Chain** in Work mode with workflow search, expandable **Review steps** permission previews, optional `trigger.json` inputs, and definition-pinned `plan_approval` verification.
 - Monitor attempts, 256 KiB artifact previews, crash recovery (`interrupted` vs. `unknown`), and scheduled script triggers in **Workflow runs**.
+- Open **Workflow runs → Stack plans** to run an existing workflow on a series of plans. In **Stacked branches** mode, each successful plan gets a local branch and the next plan starts from that commit. Preview the branch order and models before starting. Track progress and approvals in **Stacks**. See the [stack guide](docs/local-runs.md) for Git behavior and recovery.
 - See [Workflows, Skills, Triggers & Live Runs](docs/guide/workflows.md).
 
 ### Usage, Live Quotas & Windows Updates
 - **Usage** combines local turn telemetry with shared daemon-cached account probes (`agy usage --json`, `codex app-server`, `opencode`, `ollama-cloud`, `opencode-go`, OpenRouter `/credits`) while honoring HTTP `Retry-After` headers and pausing when idle/hidden.
 - On Windows, update in-app via **Settings → Check for updates → Install and restart** (reads the public [latest release](https://github.com/0xBernard/cockpit/releases/latest) and verifies SHA-256 before staging).
-- Always run matching `cockpit-desktop` and `cockpitd` versions—current database schema is **version 11** (`001`–`011`), and older binaries refuse newer schemas.
+- Always run matching `cockpit-desktop` and `cockpitd` versions. Migration **012** adds local run history. Older binaries refuse newer schemas. To keep a rollback option, stop the daemon and back up its data directory before upgrading.
 
 ---
 

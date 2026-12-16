@@ -233,6 +233,12 @@ Open **Chain** in a Work session (or **Workflows** in the sidebar):
 - **Draft handoff**: The goal pre-fills from your current chat draft (cleared on start only if unchanged); chat attachments are not forwarded to workflows.
 - **Definition-pinned `plan_approval` workflows**: Workflows whose step 0 is a read-only `codex_cli` `draft_plan` (`output.schema = "edit_drafts"`, containing a `"plan"` draft) followed by an `approve_plan` (`edit_text`) gate before any write step automatically send `expected_definition_sha256` and `expected_scope` on launch. If the TOML changed on disk, refresh and review again before starting. Pinned runs lock out `lock_provider = true` and per-run check/worktree overrides, and regenerate `approve_plan/decision.json` from committed SQLite state on continuation.
 
+### Stacking Plans on Local Branches
+
+Open **Workflow runs → Stack plans**, put the plans in order, and choose a trusted workflow. Preview the models, commands, and approval steps before starting or scheduling the stack. In **Stacked branches** mode, each successful plan creates a local branch that becomes the starting point for the next plan.
+
+Follow progress in **Stacks**. If a workflow stops, inspect the last attempt and its worktree before continuing. The standalone resume controls below do not apply to workflows owned by a stack. See [Stack plans and recover interrupted work](../local-runs.md).
+
 ### Following Runs, Artifacts & Crash Recovery
 
 Open **Workflow runs** in the sidebar (or click **View run** inside a session):

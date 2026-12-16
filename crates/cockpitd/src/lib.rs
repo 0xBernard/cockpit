@@ -6,8 +6,8 @@ pub mod webhooks;
 
 use auth::{resolve_or_create_token, TokenSource};
 use cockpit_core::{
-    config::Config, workflow::default_workflows_dir, BackendRegistry, CockpitDb, PipelineRunner,
-    TurnExecutor, WorktreeManager,
+    config::Config, plan_run::Controller, workflow::default_workflows_dir, BackendRegistry,
+    CockpitDb, PipelineRunner, TurnExecutor, WorktreeManager,
 };
 use lock::{now_iso_utc, DaemonDiscovery, DaemonLock, DiscoveryGuard};
 use routes::{build_router, DAEMON_VERSION};
@@ -39,6 +39,7 @@ pub struct DaemonState {
     pub worktrees: WorktreeManager,
     pub turns: Arc<TurnExecutor>,
     pub workflows: Arc<PipelineRunner>,
+    pub local_runs: Arc<Controller>,
     pub events_tx: broadcast::Sender<DaemonBroadcastEvent>,
     pub shutdown_tx: watch::Sender<bool>,
     pub token: Arc<String>,
@@ -82,6 +83,7 @@ impl DaemonState {
             .with_event_sink(sink),
         );
 
+        let local_runs = Controller::new(db.clone(), workflows.clone(), config.clone());
         Arc::new(Self {
             quotas: Default::default(),
             consult_locks: Default::default(),
@@ -94,6 +96,7 @@ impl DaemonState {
             worktrees,
             turns,
             workflows,
+            local_runs,
             events_tx,
             shutdown_tx,
             token: Arc::new(token),
@@ -119,9 +122,18 @@ pub struct RunningDaemon {
     pub state: Arc<DaemonState>,
     join_handle: Option<JoinHandle<Result<(), String>>>,
     trigger_handle: Option<JoinHandle<()>>,
+    local_run_handle: Option<JoinHandle<()>>,
     reaper_handle: Option<JoinHandle<()>>,
     _discovery: DiscoveryGuard,
-    _lock: DaemonLock,
+    _lock: Arc<DaemonLock>,
+}
+
+impl Drop for RunningDaemon {
+    fn drop(&mut self) {
+        // Even an embedding which forgets to await shutdown must not leave a
+        // detached scheduler starting new jobs after losing daemon ownership.
+        let _ = self.state.shutdown_tx.send(true);
+    }
 }
 
 impl RunningDaemon {
@@ -137,7 +149,7 @@ impl RunningDaemon {
         registry: BackendRegistry,
     ) -> Result<Self, String> {
         // 1. Acquire exclusive single-writer lock BEFORE opening SQLite or running recovery.
-        let lock = DaemonLock::acquire(&options.data_dir)?;
+        let lock = Arc::new(DaemonLock::acquire(&options.data_dir)?);
 
         // 2. Resolve or generate Bearer token (always enabled).
         let (token, token_source) = resolve_or_create_token(&options.data_dir, &config.daemon)?;
@@ -179,6 +191,9 @@ impl RunningDaemon {
             token.clone(),
         );
 
+        // Reconcile interrupted work under the daemon lock before accepting a
+        // new start or waking a one-shot schedule.
+        state.local_runs.recover()?;
         let discovery = DiscoveryGuard::write(
             &options.data_dir,
             &DaemonDiscovery {
@@ -192,6 +207,11 @@ impl RunningDaemon {
         let router = build_router(state.clone());
         let mut shutdown_rx = state.shutdown_tx.subscribe();
         let trigger_handle = spawn_trigger_scheduler(state.clone(), state.shutdown_tx.subscribe());
+        let local_run_handle = spawn_local_runs(
+            state.local_runs.clone(),
+            state.shutdown_tx.subscribe(),
+            lock.clone(),
+        );
         let reaper_handle = spawn_worktree_reaper(state.clone(), state.shutdown_tx.subscribe());
 
         let join_handle = tokio::spawn(async move {
@@ -215,6 +235,7 @@ impl RunningDaemon {
             state,
             join_handle: Some(join_handle),
             trigger_handle: Some(trigger_handle),
+            local_run_handle: Some(local_run_handle),
             reaper_handle: Some(reaper_handle),
             _discovery: discovery,
             _lock: lock,
@@ -223,6 +244,13 @@ impl RunningDaemon {
 
     pub async fn shutdown(mut self) -> Result<(), String> {
         let _ = self.state.shutdown_tx.send(true);
+        if let Some(handle) = self.local_run_handle.take() {
+            if handle.await.is_err() {
+                // Even when the timer itself exits abnormally, workers must
+                // lose permission to write before releasing the daemon lock.
+                self.state.local_runs.shutdown().await;
+            }
+        }
         if let Some(th) = self.trigger_handle.take() {
             let _ = th.await;
         }
@@ -238,6 +266,34 @@ impl RunningDaemon {
         // `_discovery` and `_lock` drop here, removing `daemon.json` and releasing `cockpitd.lock`.
         Ok(())
     }
+}
+
+// Keep the clock independent of trigger scripts, which can block their own
+// loop for minutes. The controller owns admission, persistence and worker jobs.
+fn spawn_local_runs(
+    controller: Arc<Controller>,
+    mut shutdown: watch::Receiver<bool>,
+    lock: Arc<DaemonLock>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() { break; }
+                }
+                _ = interval.tick() => {
+                    if let Err(err) = controller.tick() {
+                        eprintln!("cockpitd local run clock error: {err}");
+                    }
+                }
+            }
+        }
+        controller.shutdown().await;
+        drop(lock);
+    })
 }
 
 fn spawn_trigger_scheduler(

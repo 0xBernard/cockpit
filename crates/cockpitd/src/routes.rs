@@ -503,6 +503,8 @@ fn build_cors() -> CorsLayer {
         ])
 }
 
+mod local_runs;
+
 pub fn build_router(state: Arc<DaemonState>) -> Router {
     let auth_token = AuthToken(state.token.clone());
 
@@ -528,6 +530,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             get(get_workflow).put(save_workflow).delete(delete_workflow),
         )
         .route("/api/skills", get(list_skills))
+        .merge(local_runs::router())
         .route("/api/runs", get(list_runs).post(start_run))
         .route("/api/runs/{id}", get(get_run))
         .route(
@@ -631,6 +634,7 @@ async fn get_capabilities() -> impl IntoResponse {
             "worktrees": true,
             "workspace_env": true,
             "workspace_workflows": true,
+            "workflow_stacks_v1": true,
         }
     }))
 }
@@ -1175,6 +1179,16 @@ async fn start_run(
         }
     }
     let idempotency_key = body_idem.map(String::from).or(header_idem);
+    if idempotency_key
+        .as_deref()
+        .is_some_and(|key| key.starts_with("local-stack:"))
+    {
+        return error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_request",
+            "This request key prefix is reserved for plan stacks.",
+        );
+    }
 
     let trigger_payload_json = body
         .payload

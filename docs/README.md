@@ -1,6 +1,6 @@
 # Cockpit Documentation
 
-> **Documented baseline:** Published `origin/main` commit `b9273c8` (SQLite schema `user_version = 11`).
+> **Documented baseline:** SQLite schema `user_version = 12` with [workflow stacks](local-runs.md).
 
 **Cockpit** is a standalone desktop harness and local/remote daemon that puts multiple AI CLIs and OpenAI-compatible APIs behind one workspace, one session store, shared curated memory, multi-model collaboration, and deterministic skill workflows.
 

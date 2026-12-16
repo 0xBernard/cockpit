@@ -51,7 +51,7 @@ All routes below require `Authorization: Bearer <token>` except `GET /api/health
 | Method | Path | Description |
 | --- | --- | --- |
 | `GET` | `/api/health` | *(Unauthenticated)* Returns `{ ok, version, pid, uptime_secs }`. |
-| `GET` | `/api/capabilities` | Returns daemon `version` and feature flags (`can_observe`, `can_dispatch`, `can_cancel`, `can_answer_gate`, `streaming_sse`, `webhooks`, `typed_gates`, `triggers`, `worktrees`, `workspace_env`, `workspace_workflows`). |
+| `GET` | `/api/capabilities` | Returns daemon `version` and feature flags (`can_observe`, `can_dispatch`, `can_cancel`, `can_answer_gate`, `streaming_sse`, `webhooks`, `typed_gates`, `triggers`, `worktrees`, `workspace_env`, `workspace_workflows`, `workflow_stacks_v1`). |
 | `GET` | `/api/bootstrap` | Full initial state snapshot (returns cached `quotas` without spawning live probes). |
 
 ### Providers, Skills & Global Instructions
@@ -123,13 +123,18 @@ All routes below require `Authorization: Bearer <token>` except `GET /api/health
 | `GET` | `/api/workflows/{id}` | Query `?scope=&workspace_id=`; returns definition, `raw_toml`, and validation `issues`. |
 | `PUT` | `/api/workflows/{id}` | Saves workflow TOML (preserving comments when `source_toml` is supplied; `create_only` returns `409 already_exists`). |
 | `DELETE` | `/api/workflows/{id}` | Query `?scope=&workspace_id=` (`204`). |
+| `POST` | `/api/local-runs/preview` | Preview a [workflow stack](../local-runs.md) and get the pinned request and digest. |
+| `POST` | `/api/local-runs` | Submit `{ request, digest, key }`. Reuse the same key and payload on retry. A conflicting reuse returns `409`. |
+| `GET` | `/api/local-runs` | List stacks and any warnings about unreadable completed records. |
+| `GET` | `/api/local-runs/{id}` | Get progress and results for one stack. |
+| `POST` | `/api/local-runs/{id}/{action}` | Send `pause`, `resume`, or `stop` with an empty body. |
 | `GET` | `/api/runs` | Query `?status=&workspace_id=`; lists workflow runs. |
 | `POST` | `/api/runs` | Starts a workflow run (`201 Created`, or `200 OK` on idempotent replay via `Idempotency-Key` header / `idempotency_key` body; supports `expected_scope` and `expected_definition_sha256`; `409` on mismatch, `422` if header and body keys disagree). |
 | `GET` | `/api/runs/{id}` | Returns `WorkflowRunDetail` (including `open_gate` when awaiting decision). |
 | `GET` | `/api/runs/{id}/artifacts/{*rel_path}` | Streams raw artifact bytes with inferred `Content-Type` (strictly confined to `run_dir`). |
 | `POST` | `/api/runs/{id}/gates/{gate_id}` | Body `{ gate_revision, action, note?, choice?, drafts?, items? }` (`409 gate_conflict`, `422 invalid_gate_answer`). |
 | `POST` | `/api/runs/{id}/abort` | Optional `{ note? }`; cancels active step/run, runs `[on_failure]`, cleans `on_finish` worktree. |
-| `POST` | `/api/runs/{id}/resume` | Optional `{ confirm_unknown?: bool }`; resumes `interrupted` or confirmed `unknown` runs. |
+| `POST` | `/api/runs/{id}/resume` | Optional `{ confirm_unknown?: bool }`; resumes standalone `interrupted` or confirmed `unknown` runs. |
 | `GET` | `/api/gates` | Query `?status=open` (optional); lists all open `OpenGateEnvelope[]`. |
 | `GET` | `/api/triggers` | Lists all inline and standalone `TriggerSummary[]`. |
 | `GET` | `/api/triggers/{trigger_id}` | Returns trigger config, source, `is_inline`, and `raw_toml`. |

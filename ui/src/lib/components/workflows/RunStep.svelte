@@ -123,7 +123,9 @@
 {/if}
 
 {#each message?.warnings ?? [] as warning}
-  <p class="p-3 text-xs text-[var(--accent-amber-badge)]">{warning.message}</p>
+  {#if warning.message !== step?.check_output}
+    <p class="p-3 text-xs text-[var(--accent-amber-badge)]">{warning.message}</p>
+  {/if}
 {/each}
 {#if message?.tool_invocations.length}
   <h4 class="run-rule run-caption">Tool log · {message.tool_invocations.length}</h4>

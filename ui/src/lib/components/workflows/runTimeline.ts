@@ -15,6 +15,12 @@ export function needsAttention(status: WorkflowRunStatus) {
   return status === 'awaiting_decision' || status === 'interrupted' || status === 'unknown';
 }
 
+// Stack workflows must stay attached to the controller that owns their worktree.
+export function canResumeRun(run: WorkflowRun) {
+  return (run.status === 'interrupted' || run.status === 'unknown')
+    && !run.idempotency_key?.startsWith('local-stack:');
+}
+
 export function activeGate(run: WorkflowRun) {
   if (run.status !== 'awaiting_decision') return null;
   return run.steps.findLast((s) => s.step_kind === 'gate' && s.status === 'awaiting_decision') ?? null;

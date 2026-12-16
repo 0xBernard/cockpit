@@ -1,6 +1,6 @@
 # Configuration, Data Layout & Environment Variables
 
-This reference documents every `config.toml` section, workspace environment resolution rule, `COCKPIT_*` environment variable, on-disk path, and SQLite schema table in Cockpit (`origin/main` `b9273c8`, schema version `11`).
+This reference documents every `config.toml` section, workspace environment resolution rule, `COCKPIT_*` environment variable, on-disk path, and SQLite schema table in Cockpit (schema version `12`).
 
 ---
 
@@ -24,7 +24,7 @@ Resolved in this order:
 ### Files Inside `<data_dir>`
 | Path | Purpose |
 | --- | --- |
-| `cockpit.db` (+ `-wal`, `-shm`) | SQLite WAL database (`PRAGMA user_version = 11`). |
+| `cockpit.db` (+ `-wal`, `-shm`) | SQLite WAL database (`PRAGMA user_version = 12`). |
 | `cockpitd.lock` | Exclusive OS file lock held by the active `cockpitd` instance (`pid=<pid>`). |
 | `daemon.json` | Atomic discovery file (`pid`, `base_url`, `version`, `started_at`); removed on graceful exit. |
 | `daemon.token` | Auto-generated 64-hex CSPRNG Bearer token (mode `0600` on Unix) used unless overridden. |
@@ -85,6 +85,7 @@ Built-in provider IDs are `gemini`, `codex`, `opencode`, `ollama`, `claude`, and
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
+| `local_run_capacity` | `integer` | `2` | Maximum number of repositories running local stacks concurrently. Set to `0` to pause new starts. |
 | `bind` | `string` | `"127.0.0.1:7420"` | TCP bind address for `cockpitd` (overridden by `--bind`). |
 | `persist_on_close` | `bool` | `false` | Keep an auto-spawned local `cockpitd` running after closing `cockpit-desktop`. |
 | `auth_token_env` | `string` | — | Env var name for `cockpitd` Bearer token (highest precedence). |
@@ -159,7 +160,7 @@ RUST_LOG = "info"
 
 ## 4. SQLite Database Schema & Migrations
 
-`cockpit.db` runs in `WAL` journal mode with `foreign_keys = ON` and `busy_timeout = 5000`, using UUIDv7 primary keys and UTC RFC3339 timestamps. Current schema version is **`PRAGMA user_version = 11`**.
+`cockpit.db` runs in `WAL` journal mode with `foreign_keys = ON` and `busy_timeout = 5000`, using UUIDv7 primary keys and UTC RFC3339 timestamps. Current schema version is **`PRAGMA user_version = 12`**.
 
 | Migration | Tables / Changes |
 | --- | --- |
@@ -174,6 +175,7 @@ RUST_LOG = "info"
 | `009_collaboration.sql` | `branches`, `assignments`, `team_presets` |
 | `010_board_artifacts.sql` | `board_artifacts`, `board_acp` (session-scoped Markdown snapshots & per-chat AGY role opt-in) |
 | `011_board_plans.sql` | Adds `board_artifacts.version`, `board_versions` (with version triggers), and `board_tasks` |
+| `012_local_runs.sql` | Adds `local_runs` for workflow stack requests, schedules, progress and recovery |
 
 ### Upgrade & Backup Guidance
 - Always run matching `cockpit-desktop` and `cockpitd` versions.

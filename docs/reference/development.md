@@ -1,6 +1,6 @@
 # Building, Testing & Releases
 
-This reference covers the repository layout, local development commands, test suites, Windows packaging, and release automation for Cockpit (`origin/main` `b9273c8`).
+This reference covers the repository layout, local development commands, test suites, Windows packaging, and release automation for Cockpit.
 
 ---
 
@@ -11,7 +11,7 @@ Cockpit/
 ├── Cargo.toml                  # Workspace members: cockpit-core, cockpitd, src-tauri
 ├── config.example.toml         # Annotated example ~/.config/cockpit/config.toml
 ├── crates/
-│   ├── cockpit-core/           # SQLite store (migrations 001–011), config, adapters,
+│   ├── cockpit-core/           # SQLite store (migrations 001–012), config, adapters,
 │   │                           # turns, tools, memory, consultations, swarms, review,
 │   │                           # worktrees, quotas, and workflow engine
 │   └── cockpitd/               # Axum HTTP/SSE daemon, auth, lock, webhooks, TOML editor

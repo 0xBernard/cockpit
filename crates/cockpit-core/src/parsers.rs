@@ -297,8 +297,22 @@ impl StreamParser {
                     .and_then(Value::as_str)
                     .unwrap_or("Codex turn failed")
                     .to_string();
+                // Normalize only explicit codes. An error message may contain
+                // quoted prompts or unrelated model output.
+                let code = match value["error"]["code"]
+                    .as_str()
+                    .or_else(|| value["code"].as_str())
+                {
+                    Some("invalid_api_key" | "authentication_error") => "auth",
+                    Some("rate_limit_exceeded" | "rate_limited") => "rate_limited",
+                    Some("insufficient_quota" | "usage_limit_reached") => "quota",
+                    Some("model_not_found") => "model_not_found",
+                    Some("context_length_exceeded") => "context_length_exceeded",
+                    Some("server_error") => "upstream",
+                    _ => ev_type,
+                };
                 events.push(TurnEvent::TurnError {
-                    code: ev_type.into(),
+                    code: code.into(),
                     message: msg,
                     retryable: false,
                 });

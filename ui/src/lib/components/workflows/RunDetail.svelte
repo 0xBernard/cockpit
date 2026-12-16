@@ -6,7 +6,7 @@
   import DecisionGateCard from '../DecisionGateCard.svelte';
   import Icon from '../Icon.svelte';
   import RunStep from './RunStep.svelte';
-  import { activeGate, elapsed, runEnd, runLabels, stepUsage, timeline, totals } from './runTimeline';
+  import { activeGate, canResumeRun, elapsed, runEnd, runLabels, stepUsage, timeline, totals } from './runTimeline';
 
   let { run, workspace }: { run: WorkflowRun; workspace: string } = $props();
   let now = $state(Date.now());
@@ -29,7 +29,8 @@
   let messages = $derived(new Map(session?.messages.map((message) => [message.id, message])));
   let usage = $derived(totals(run.steps, messages, cockpit.providers));
   let end = $derived(runEnd(run));
-  let resumable = $derived(run.status === 'interrupted' || run.status === 'unknown');
+  let interrupted = $derived(run.status === 'interrupted' || run.status === 'unknown');
+  let resumable = $derived(canResumeRun(run));
 
   $effect(() => {
     if (end) return;
@@ -57,7 +58,7 @@
     if (action === 'resume' && resumable) {
       await cockpit.resumeWorkflow(run.id, run.status === 'unknown');
       await inspect(null);
-    } else if (action === 'abort' && (resumable || run.status === 'running')) {
+    } else if (action === 'abort' && (interrupted || run.status === 'running')) {
       await cockpit.abortWorkflow(run.id);
     }
   }
@@ -76,7 +77,7 @@
           <button class="run-control" onclick={() => cockpit.openRunSession(run)}>
             <Icon name="message" size={13} /> Open session
           </button>
-          {#if resumable || run.status === 'running'}
+          {#if interrupted || run.status === 'running'}
             <button class="run-control danger" disabled={busy} onclick={() => confirmAction('abort')}>Abort</button>
           {/if}
         </div>
@@ -127,7 +128,14 @@
       </details>
     </div>
 
-    {#if resumable}
+    {#if interrupted && !resumable}
+      <div class="recovery">
+        <div class="min-w-0">
+          <strong>Stack interrupted</strong>
+          <p>Check the failed step and any edits in the worktree before starting a new stack. This workflow can't resume separately.</p>
+        </div>
+      </div>
+    {:else if resumable}
       <div class="recovery">
         <div class="min-w-0">
           <strong>{run.status === 'unknown' ? 'Verify the last step before resuming' : 'Execution interrupted'}</strong>

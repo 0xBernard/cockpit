@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import Icon from '../Icon.svelte';
+  import LocalRuns from './LocalRuns.svelte';
   import RunDetail from './RunDetail.svelte';
   import { needsAttention, runLabels, runOrder } from './runTimeline';
   import './runs.css';
@@ -66,6 +67,7 @@
           {waiting} {waiting === 1 ? 'needs' : 'need'} attention
         </span>
       </div>
+      <LocalRuns onWorkflow={id => { resetFilters(); showHistory = false; cockpit.openWorkflowRuns(id); }} />
       <button class="run-nav history-toggle" onclick={() => (showHistory = !showHistory)} aria-expanded={showHistory}>
         <Icon name="layers" size={13} /> History
       </button>
@@ -193,6 +195,7 @@
   .search { background: var(--bg-input); border: 1px solid var(--border-strong); }
   .search:focus-within { border-color: var(--border-focus); }
   .detail { height: 100%; container-type: inline-size; }
+  @container (max-width: 985px) { .summary-counts { display:none; } }
   @container (max-width: 760px) {
     .history-toggle { display: flex; }
     .summary-counts, .history, .show-history .detail { display: none; }
