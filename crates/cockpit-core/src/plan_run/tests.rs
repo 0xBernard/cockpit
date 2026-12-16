@@ -551,8 +551,19 @@ async fn recovery_after_publishing_only_accepts_the_exact_saved_commit() {
         let repo = f.root.join("repo");
         let branch = finished.items[0].branch.as_deref().unwrap();
         let saved = finished.items[0].head.as_deref().unwrap();
-        // Recreate the last checkpoint before Git updated the branch. A
-        // crash here loses the acknowledgement, not the actual commit.
+        // Recreate the original worker checkout and the last checkpoint
+        // before the branch update was acknowledged. A restart must only
+        // release the checkout if that exact result is still published.
+        let child = f.child(&finished, 0).unwrap();
+        let path = child.worktree_path.as_deref().unwrap();
+        let base = finished.items[0].base.as_deref().unwrap();
+        git_output(&repo, &["worktree", "add", "--detach", path, base]);
+        git_output(
+            Path::new(path),
+            &["restore", "--source", saved, "--worktree", "--", "page"],
+        );
+        f.db.update_workflow_run_worktree_status(&child.id, "active", None)
+            .unwrap();
         let mut job = f.db.local(&id).unwrap();
         job.index = 0;
         job.run.status = "running".into();
@@ -571,6 +582,11 @@ async fn recovery_after_publishing_only_accepts_the_exact_saved_commit() {
         let run = f.wait(&id, status).await;
         assert_eq!(run.items[0].head.as_deref(), (!moved).then_some(saved));
         assert_eq!(git_output(&repo, &["rev-parse", branch]), expected);
+        assert_eq!(Path::new(path).try_exists().unwrap(), moved);
+        assert_eq!(
+            f.child(&run, 0).unwrap().worktree_cleaned_at.is_some(),
+            !moved
+        );
         assert_eq!(f.children().len(), 1);
     }
 }

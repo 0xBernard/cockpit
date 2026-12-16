@@ -1,5 +1,6 @@
 //! Turn a completed detached workflow into one local commit. Only publish
-//! moves a branch. The controller never stages into either working index.
+//! moves a branch. Checkpointing uses a private index. Cleanup can advance
+//! a detached worker to the published commit without writing any files.
 use std::{
     env, fs,
     io::{Read, Write},
@@ -355,6 +356,26 @@ impl PrivateIndex {
             4 * MIB,
         )?)
     }
+    fn matches_files(&self, worktree: &Path, tree: &str, include_ignored: bool) -> Result<bool> {
+        self.run(
+            worktree,
+            &[
+                "diff",
+                "--quiet",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=none",
+                tree,
+                "--",
+            ],
+            &[],
+        )?;
+        let mut others = vec!["ls-files", "--others", "-z"];
+        if !include_ignored {
+            others.push("--exclude-standard");
+        }
+        Ok(self.run(worktree, &others, &[])?.is_empty())
+    }
 }
 
 fn check_scope(path: &str, allowed: &[String]) -> Result<()> {
@@ -545,76 +566,172 @@ pub fn prepare_worktree(
     let written = index.run(worktree, &["write-tree"], &[])?;
     let tree = oid(written.trim())?;
     validate_diff(repo, base, tree, allowed)?;
-    if detached(repo, worktree, base)? != tip
-        || index
-            .run(
-                worktree,
-                &[
-                    "diff",
-                    "--quiet",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    tree,
-                    "--",
-                ],
-                &[],
-            )
-            .is_err()
-        || !index
-            .run(
-                worktree,
-                &["ls-files", "--others", "--exclude-standard", "-z"],
-                &[],
-            )?
-            .is_empty()
-    {
+    if detached(repo, worktree, base)? != tip || !index.matches_files(worktree, tree, false)? {
         return Err("The workflow checkout changed while saving".into());
     }
     object(repo, &["commit-tree", tree, "-p", base], title.as_bytes())
 }
 
-/// Called only for the controller-owned checkout after publishing the exact
-/// checkpoint. Retain evidence if there are any differences, including ignored
-/// output. Git performs its own final dirty check. Never force removal.
-pub fn cleanup(repo: &Path, worktree: &Path, base: &str, candidate: &str) -> Result<()> {
-    oid(candidate)?;
-    let tip = detached(repo, worktree, base)?;
-    let published = git(
-        repo,
-        &[
-            "for-each-ref",
-            "--count=1",
-            "--format=%(objectname)",
-            &format!("--points-at={candidate}"),
-            "refs/heads/",
-        ],
+// A workflow can stage all, some or none of its edits. Every path in the
+// real index must match either the starting point or the saved result. A
+// third version exists only in the index and must never be discarded.
+fn check_staging(worktree: &Path, base: &str, candidate: &str) -> Result<()> {
+    let changed = |rev: &str| {
+        git(
+            worktree,
+            &[
+                "diff",
+                "--cached",
+                "--name-only",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=none",
+                "-z",
+                rev,
+                "--",
+            ],
+            &[],
+            4 * MIB,
+        )
+    };
+    let from_base = changed(base)?;
+    if !from_base.is_empty() {
+        let staged: std::collections::HashSet<_> = from_base
+            .split(|&b| b == 0)
+            .filter(|p| !p.is_empty())
+            .collect();
+        if changed(candidate)?
+            .split(|&b| b == 0)
+            .any(|p| staged.contains(p))
+        {
+            return Err("Kept a separate staged version of the workflow edits".into());
+        }
+    }
+    Ok(())
+}
+
+fn check_idle(worktree: &Path) -> Result<()> {
+    let admin = text(git(
+        worktree,
+        &["rev-parse", "--absolute-git-dir"],
         &[],
-        128,
-    )?;
-    // A normal status check can silently ignore edits marked assume-unchanged
-    // or skip-worktree. Keep the directory if its index hides any path.
+        8192,
+    )?)?;
+    let admin = Path::new(admin.trim_end());
+    for marker in [
+        "locked",
+        "index.lock",
+        "HEAD.lock",
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_START",
+        "rebase-apply",
+        "rebase-merge",
+        "sequencer",
+    ] {
+        if admin.join(marker).try_exists().map_err(io)? {
+            return Err("Kept a locked checkout or unfinished Git operation".into());
+        }
+    }
+    Ok(())
+}
+
+/// Retire only the detached checkout for this exact published checkpoint.
+/// Never overwrite a file or force removal. Git does its own final dirty check.
+pub fn cleanup(
+    repo: &Path,
+    worktree: &Path,
+    base: &str,
+    branch: &str,
+    candidate: &str,
+) -> Result<()> {
+    oid(candidate)?;
+    let original = detached(repo, worktree, base)?;
+    let published = || -> Result<bool> { Ok(tip(repo, branch)?.as_deref() == Some(candidate)) };
+    check_idle(worktree)?;
+    // Status can silently ignore assume-unchanged and skip-worktree paths.
     let tracked = git(worktree, &["ls-files", "-v", "-z"], &[], 16 * MIB)?;
-    if published.is_empty()
+    if !published()?
+        || object(
+            repo,
+            &["rev-parse", "--verify", &format!("{candidate}^")],
+            &[],
+        )? != base
         || tracked
             .split(|&b| b == 0)
             .any(|e| !e.is_empty() && !e.starts_with(b"H "))
     {
         return Err("Kept the workflow checkout. Confirm its saved branch and index.".into());
     }
-    if object(
-        repo,
-        &["rev-parse", "--verify", &format!("{candidate}^")],
-        &[],
-    )? != base
-        || object(
-            repo,
-            &["rev-parse", "--verify", &format!("{candidate}^{{tree}}")],
+
+    // Compare the files to the published result using a fresh index, not the
+    // pre-workflow HEAD. Omitting --exclude-standard catches ignored output too.
+    let index = PrivateIndex::new()?;
+    index.run(worktree, &["read-tree", candidate], &[])?;
+    if !index.matches_files(worktree, candidate, true)? {
+        return Err("Kept extra files in the workflow checkout".into());
+    }
+
+    let expected = if original == base {
+        check_staging(worktree, base, candidate)?;
+        if detached(repo, worktree, base)? != base || !published()? {
+            return Err("Workflow checkout or saved branch moved".into());
+        }
+        // Two-tree merge in the worker index only (-i, never -u). Git refuses
+        // conflicting staged edits. The conditional HEAD update cannot move a
+        // branch. A late filesystem edit still blocks normal worktree removal.
+        git(
+            worktree,
+            &["read-tree", "-i", "-m", base, candidate],
             &[],
-        )? != object(
-            repo,
-            &["rev-parse", "--verify", &format!("{tip}^{{tree}}")],
+            MIB,
+        )?;
+        git(
+            worktree,
+            &[
+                "diff",
+                "--cached",
+                "--quiet",
+                "--ignore-submodules=none",
+                candidate,
+                "--",
+            ],
             &[],
-        )?
+            MIB,
+        )?;
+        if detached(repo, worktree, base)? != base {
+            return Err("Workflow checkout moved".into());
+        }
+        git(
+            worktree,
+            &["update-ref", "--no-deref", "HEAD", candidate, base],
+            &[],
+            MIB,
+        )?;
+        candidate
+    } else {
+        // A workflow that made its own commits must already be clean and at
+        // the saved tree. Never move it over any distinct detached work.
+        git(
+            worktree,
+            &[
+                "diff",
+                "--quiet",
+                "--ignore-submodules=none",
+                &original,
+                candidate,
+                "--",
+            ],
+            &[],
+            MIB,
+        )?;
+        &original
+    };
+    check_idle(worktree)?;
+    if detached(repo, worktree, base)? != expected
+        || !published()?
         || !git(
             worktree,
             &[
@@ -629,7 +746,6 @@ pub fn cleanup(repo: &Path, worktree: &Path, base: &str, candidate: &str) -> Res
             MIB,
         )?
         .is_empty()
-        || detached(repo, worktree, base)? != tip
     {
         return Err("Kept the workflow checkout because it contains work or local outputs".into());
     }
@@ -1001,7 +1117,7 @@ mod tests {
         .is_err());
         assert_eq!(head(wd).unwrap(), detached);
         assert_eq!(before, fs::read(index).unwrap());
-        assert!(cleanup(&f.repo, wd, &f.base, &id).is_err());
+        assert!(cleanup(&f.repo, wd, &f.base, "one", &id).is_err());
         assert!(wd.join("target/.env").exists());
     }
 
@@ -1043,19 +1159,86 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_releases_saved_edits_without_touching_the_primary_index() {
+        let f = Fixture::new();
+        let wd = &f.source;
+        let index = f.repo.join(".git/index");
+        let before = fs::read(&index).unwrap();
+        fs::write(wd.join("src/staged"), "staged").unwrap();
+        git(wd, &["add", "src/staged"], &[], 128).unwrap();
+        fs::write(wd.join("src/new file"), "new").unwrap();
+        fs::remove_file(wd.join("src/file")).unwrap();
+        let id = f.candidate().unwrap();
+        publish(&f.repo, "one", None, &id, &[]).unwrap();
+        let retire = || cleanup(&f.repo, wd, &f.base, "one", &id);
+        // Neither a different branch with the right SHA nor a locked worktree
+        // grants permission to advance the detached checkout.
+        assert!(cleanup(&f.repo, wd, &f.base, "missing", &id).is_err());
+        git(
+            &f.repo,
+            &["worktree", "lock", wd.to_str().unwrap()],
+            &[],
+            128,
+        )
+        .unwrap();
+        assert!(retire().is_err());
+        assert_eq!(head(wd).unwrap(), f.base);
+        git(
+            &f.repo,
+            &["worktree", "unlock", wd.to_str().unwrap()],
+            &[],
+            128,
+        )
+        .unwrap();
+        retire().unwrap();
+        assert!(!wd.exists());
+        assert_eq!(head(&f.repo).unwrap(), f.base);
+        assert_eq!(fs::read(index).unwrap(), before);
+        assert_eq!(contents(&f.repo, "one", "src/new file"), "new");
+        assert_eq!(contents(&f.repo, "one", "src/staged"), "staged");
+        assert!(git(&f.repo, &["cat-file", "-e", "one:src/file"], &[], 128).is_err());
+    }
+
+    #[test]
+    fn cleanup_keeps_distinct_staged_edits_and_late_or_ignored_files() {
+        let f = Fixture::new();
+        let wd = &f.source;
+        fs::write(wd.join("src/file"), "final").unwrap();
+        let id = f.candidate().unwrap();
+        publish(&f.repo, "one", None, &id, &[]).unwrap();
+        let retire = || cleanup(&f.repo, wd, &f.base, "one", &id);
+        fs::create_dir(wd.join("target")).unwrap();
+        for file in ["src/extra", "target/ignored"] {
+            fs::write(wd.join(file), "keep").unwrap();
+            assert!(retire().is_err());
+            assert_eq!(fs::read_to_string(wd.join(file)).unwrap(), "keep");
+            assert_eq!(head(wd).unwrap(), f.base);
+            fs::remove_file(wd.join(file)).unwrap();
+        }
+        fs::write(wd.join("src/file"), "late").unwrap();
+        assert!(retire().is_err());
+        git(wd, &["add", "src/file"], &[], 128).unwrap();
+        fs::write(wd.join("src/file"), "final").unwrap();
+        assert!(retire().is_err());
+        assert_eq!(contents(wd, "", "src/file"), "late");
+        assert_eq!(fs::read_to_string(wd.join("src/file")).unwrap(), "final");
+        assert_eq!(head(wd).unwrap(), f.base);
+    }
+
+    #[test]
     fn cleanup_requires_exact_clean_checkpoint_without_ignored_outputs() {
         let f = Fixture::new();
         fs::write(f.source.join("src/file"), "updated").unwrap();
         record(&f.source);
         let id = f.candidate().unwrap();
-        assert!(cleanup(&f.repo, &f.source, &f.base, &id).is_err());
+        assert!(cleanup(&f.repo, &f.source, &f.base, "one", &id).is_err());
         publish(&f.repo, "one", None, &id, &[]).unwrap();
         fs::create_dir(f.source.join("target")).unwrap();
         fs::write(f.source.join("target/ignored"), "keep").unwrap();
-        assert!(cleanup(&f.repo, &f.source, &f.base, &id).is_err());
+        assert!(cleanup(&f.repo, &f.source, &f.base, "one", &id).is_err());
         fs::remove_file(f.source.join("target/ignored")).unwrap();
         fs::write(f.source.join("src/file"), "changed again").unwrap();
-        assert!(cleanup(&f.repo, &f.source, &f.base, &id).is_err());
+        assert!(cleanup(&f.repo, &f.source, &f.base, "one", &id).is_err());
         git(
             &f.source,
             &["update-index", "--assume-unchanged", "src/file"],
@@ -1063,7 +1246,7 @@ mod tests {
             128,
         )
         .unwrap();
-        assert!(cleanup(&f.repo, &f.source, &f.base, &id).is_err());
+        assert!(cleanup(&f.repo, &f.source, &f.base, "one", &id).is_err());
         git(
             &f.source,
             &["update-index", "--no-assume-unchanged", "src/file"],
@@ -1072,7 +1255,7 @@ mod tests {
         )
         .unwrap();
         fs::write(f.source.join("src/file"), "updated").unwrap();
-        cleanup(&f.repo, &f.source, &f.base, &id).unwrap();
+        cleanup(&f.repo, &f.source, &f.base, "one", &id).unwrap();
         assert!(!f.source.exists());
         assert_eq!(tip(&f.repo, "one").unwrap(), Some(id));
     }

@@ -478,6 +478,7 @@ async fn local_runs_stack_three_workflows_at_verified_tips_then_replay_once() {
     let task = request(&daemon, tmp.path());
     let repo = tmp.path().join("notes");
     let before = git(&repo, &["rev-parse", "HEAD"]);
+    let checkouts = git(&repo, &["worktree", "list", "--porcelain"]);
     fs::write(repo.join("README.md"), "Staged work").unwrap();
     git(&repo, &["add", "README.md"]);
     fs::write(repo.join("README.md"), "Unsaved work").unwrap();
@@ -509,7 +510,13 @@ async fn local_runs_stack_three_workflows_at_verified_tips_then_replay_once() {
         assert_eq!(child.workflow_id, "append");
         assert_eq!(child.user_goal, goal);
         assert!(child.approved_plan_md.is_none());
-        assert!(child.worktree_path.is_some());
+        // The writer only edited files. Saving the verified branch should
+        // also release the detached checkout and its Git registration.
+        let checkout = Path::new(child.worktree_path.as_deref().unwrap());
+        assert!(child.worktree_branch.is_none());
+        assert_eq!(child.worktree_status.as_deref(), Some("cleaned"));
+        assert!(child.worktree_cleaned_at.is_some());
+        assert!(!checkout.try_exists().unwrap(), "Retained {checkout:?}");
         assert_eq!(child.worktree_base_ref.as_deref(), Some(parent.as_str()));
         assert_eq!(item["status"], "verified");
         assert_eq!(item["total"], 2);
@@ -528,6 +535,7 @@ async fn local_runs_stack_three_workflows_at_verified_tips_then_replay_once() {
         );
         parent = head;
     }
+    assert_eq!(git(&repo, &["worktree", "list", "--porcelain"]), checkouts);
     assert_eq!(git(&repo, &["rev-parse", "HEAD"]), before);
     assert_eq!(git(&repo, &["show", ":README.md"]), "Staged work");
     assert_eq!(
@@ -635,6 +643,19 @@ form = "approve"
     assert_eq!(blocked["items"][2]["status"], "waiting");
     let repo = tmp.path().join("notes");
     assert_eq!(daemon.state.db.list_workflow_runs().unwrap().len(), 2);
+    let aborted = daemon
+        .state
+        .db
+        .get_workflow_run(blocked["items"][1]["workflow_run_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(aborted.status, "aborted");
+    assert_ne!(aborted.worktree_status.as_deref(), Some("cleaned"));
+    assert!(aborted.worktree_cleaned_at.is_none());
+    let checkout = Path::new(aborted.worktree_path.as_deref().unwrap());
+    let unsaved = fs::read_to_string(checkout.join("progress.txt")).unwrap();
+    assert!(unsaved.ends_with("A literal $(echo example)\n"));
+    assert_eq!(git(checkout, &["status", "--porcelain"]), " M progress.txt");
     assert_eq!(
         git(
             &repo,

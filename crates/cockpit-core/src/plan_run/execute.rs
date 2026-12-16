@@ -305,17 +305,42 @@ impl Controller {
             &job.snapshot.request.allowed,
             &item.title,
         )?;
-        job.candidate = Some(sha.clone());
+        job.candidate = Some(sha);
         self.checkpoint(job, false)?;
         if cancel.load(Ordering::Acquire) || self.now() >= job.run.stop_at {
             return Err("Stopped before saving the branch".into());
         }
-        job.publish(&root)?;
-        // Keep failed runs and any worktree with uncommitted or ignored data.
-        if git::cleanup(&root, path, &base, &sha).is_ok() {
-            let _ =
-                self.db
-                    .update_workflow_run_worktree_status(&child.id, "cleaned", Some(&now_iso()));
+        self.publish_plan(job, &root)
+    }
+
+    // A restart can resume between saving the candidate and publishing it.
+    // Cleanup is best-effort in both paths and never invalidates a saved plan.
+    fn publish_plan(&self, job: &mut Journal, root: &Path) -> Outcome<()> {
+        job.publish(root)?;
+        let item = &job.run.items[job.index];
+        let Ok(Some(child)) = self.find_child(job) else {
+            return Ok(());
+        };
+        if child.status != "completed"
+            || child.worktree_branch.is_some()
+            || child.worktree_cleaned_at.is_some()
+            || item.workflow_run_id.as_ref() != Some(&child.id)
+        {
+            return Ok(());
+        }
+        if let (Some(path), Some(base), Some(branch), Some(sha)) = (
+            child.worktree_path.as_deref(),
+            item.base.as_deref(),
+            item.branch.as_deref(),
+            item.head.as_deref(),
+        ) {
+            let (status, at) = match git::cleanup(root, Path::new(path), base, branch, sha) {
+                Ok(()) => ("cleaned", Some(now_iso())),
+                Err(_) => ("retained_dirty", None),
+            };
+            let _ = self
+                .db
+                .update_workflow_run_worktree_status(&child.id, status, at.as_deref());
         }
         Ok(())
     }
@@ -329,7 +354,7 @@ impl Controller {
                 if cancel.load(Ordering::Acquire) || self.now() >= job.run.stop_at {
                     return Err("Stopped before saving the branch".into());
                 }
-                job.publish(&root)?;
+                self.publish_plan(job, &root)?;
                 job.run.items[i].status = "verified".into();
             } else {
                 let child = if job.in_flight {
