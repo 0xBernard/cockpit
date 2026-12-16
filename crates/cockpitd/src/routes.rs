@@ -3121,17 +3121,7 @@ async fn send_turn(
             .insert("COCKPIT_DRIVER_SESSION_ID".into(), session_id.clone());
     }
     input.catch_up = true;
-    let swarm = cockpit_core::team::command(&input.user_text).map(|text| {
-        if let Some(rest) = text
-            .strip_prefix("--read-only")
-            .filter(|s| s.is_empty() || s.starts_with(char::is_whitespace))
-        {
-            input.sandbox_policy = Some(cockpit_core::SandboxPolicy::ReadOnly);
-            rest.trim().to_owned()
-        } else {
-            text.to_owned()
-        }
-    });
+    let swarm = cockpit_core::team::command(&input.user_text).map(str::to_owned);
     let acp = swarm.is_none()
         && input.transport_kind == "agy_acp"
         && state.db.acp_roles(&session_id).unwrap_or(false);
@@ -3178,6 +3168,11 @@ async fn send_turn(
                     return error_response(StatusCode::CONFLICT, "budget", "Budget unavailable");
                 };
                 team.worker_limit = limit;
+                match team.configure_swarm() {
+                    Ok(true) => input.sandbox_policy = Some(cockpit_core::SandboxPolicy::ReadOnly),
+                    Ok(false) => {}
+                    Err(e) => return error_response(StatusCode::BAD_REQUEST, "swarm_setup", e),
+                }
                 team.isolation = Some((state.worktrees.clone(), root));
                 if let Ok(history) = state.db.driver_history(&session_id, 0, i64::MAX) {
                     let recent:Vec<_>=history.iter().rev().take(8).rev().map(|m|json!({"role":m.role,"content":m.content.chars().take(2000).collect::<String>()})).collect();

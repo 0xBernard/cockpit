@@ -79,13 +79,23 @@ The Codex CLI remains independently selectable.
 
 ## Swarms and driver changes
 
-Type `/swarm` then Tab, or use the composer button. For example, try
+Type `/swarm` in the composer (or type `/s` then Tab). For example, try
 `/swarm Review onboarding, persistence, cancellation and the installation flow. Give each area its own worker and verify the findings.`
 
 - The current model creates a plan with **2–16 workers and 1–8 verifiers**.
-  It chooses the number and models. Each member defaults to the current
-  driver model. Assigned Board roles make other models available. The same
-  model can run multiple independent members. No MCP setup required.
+  The current model coordinates and summarizes. To choose other models, use
+  **Board → Assign role** and give each role a name, model and instructions.
+  Save the roster under **Team presets** to use it in another chat.
+- In the `/swarm` composer or **Board → Run a background swarm**, check roles
+  under **Worker** and **Verifier**. Each populated column requires all and
+  only the checked roles. A role can run multiple independent assignments.
+  An empty column lets the planner choose from the Board and current model.
+- For example, `/swarm --worker "Code Writer" --worker Docs --verifier QA Implement and document search`
+  uses both worker roles and sends verification to QA. Use exact names, quote
+  names with spaces, and use `@driver` for the current model. Add `--read-only`
+  for inspection. Corrections and rechecks keep their original assignments.
+  Unknown roles fail before planning. A plan that ignores your selections stops
+  before workers launch, though the planning call may count toward usage.
 - Each swarm starts fresh. The planner gets the task, roster and up to eight
   recent transcript entries (2,000 characters each). Workers see the shared
   briefs and their enabled memory. Chat swarms have no project tools.

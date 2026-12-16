@@ -1,5 +1,10 @@
 # Cockpit changelog
 
+## Swarm role selection · 2026-12-15
+
+- Pick Board roles for workers and verifiers from the `/swarm` composer or background swarm form. Repeat `--worker` and `--verifier` to select multiple roles. Unselected columns stay automatic.
+- Reject unknown roles before planning and reject plans that substitute or omit selected roles before dispatch. Show the actual provider and model for each dispatched assignment on the Board.
+
 ## Board plans and handoffs · 2026-12-15
 
 - Turn notes into editable tasks, assign roles and link prerequisites. Approving an output unlocks downstream work. Each new consultation requires a user action.
