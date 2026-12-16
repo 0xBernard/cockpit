@@ -634,7 +634,7 @@ async fn get_capabilities() -> impl IntoResponse {
             "worktrees": true,
             "workspace_env": true,
             "workspace_workflows": true,
-            "local_runs_v1": true,
+            "workflow_stacks_v1": true,
         }
     }))
 }
@@ -1179,6 +1179,16 @@ async fn start_run(
         }
     }
     let idempotency_key = body_idem.map(String::from).or(header_idem);
+    if idempotency_key
+        .as_deref()
+        .is_some_and(|key| key.starts_with("local-stack:"))
+    {
+        return error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_request",
+            "This request key prefix is reserved for plan stacks.",
+        );
+    }
 
     let trigger_payload_json = body
         .payload

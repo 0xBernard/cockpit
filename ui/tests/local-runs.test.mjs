@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { server, transport } from './workflow-test-env.mjs';
 
-const { defaults, editScope, makeItems, preset, schedule } =
+const { defaults, editScope, makeItems, preset, schedule, stackRequest, workflowKey } =
   await server.ssrLoadModule('/src/lib/components/workflows/localRuns.ts');
 
 const list = [{ title: 'Two features', text: [
@@ -12,7 +12,7 @@ const list = [{ title: 'Two features', text: [
 ].join('\n') }];
 
 test('one file can supply one brief, ordered steps, two items or five unchecked tasks', () => {
-  const { mapping } = defaults('example', 'high');
+  const { mapping } = defaults();
   assert.deepEqual(makeItems(list, mapping), [{ title: list[0].title, steps: [list[0].text] }]);
   const two = makeItems(list, { ...mapping, split: 'heading' });
   assert.deepEqual(two.map(i => i.title), ['First feature','Second feature']);
@@ -26,7 +26,7 @@ test('one file can supply one brief, ordered steps, two items or five unchecked 
 });
 
 test('literal separator handles CRLF and ambiguous splits fail without dropping the source', () => {
-  const { mapping } = defaults('example', 'low');
+  const { mapping } = defaults();
   const split = { ...mapping, split: 'separator', separator: '.*' };
   const source = text => [{ title: '', text }];
   assert.deepEqual(makeItems(source('Alpha\r\n.*\r\nBeta'), split).map(i => i.title), ['Alpha','Beta']);
@@ -34,29 +34,30 @@ test('literal separator handles CRLF and ambiguous splits fail without dropping 
     assert.throws(() => makeItems(source(invalid), split));
   }
   assert.throws(() => makeItems(source('- [X] all done'), { ...mapping, split:'checkbox' }));
-  assert.throws(() => makeItems(source('A\n.*\n'.repeat(32) + 'B'), split), /32 items/);
-  assert.throws(() => makeItems(source('A\n.*\n'.repeat(100) + 'B'), { ...split, group:'steps' }), /100 steps/);
+  assert.throws(() => makeItems(source('A\n.*\n'.repeat(32) + 'B'), split), /32 plans/);
+  assert.throws(() => makeItems(source('A\n.*\n'.repeat(100) + 'B'), { ...split, group:'steps' }), /100 sections/);
   assert.throws(() => makeItems(source('é'.repeat(132000)), mapping), /256 KiB/);
 });
 
 test('preset saves a detached copy and excludes commands, prompts, credentials and timing', () => {
-  const settings = defaults('example', 'medium');
+  const settings = defaults();
   settings.limitPaths = true;
   settings.paths = 'src\ntests';
   settings.mapping.split = 'heading';
   settings.mapping.extra = 'SECRET';
-  settings.writer.api_key = 'SECRET';
+  settings.model_id = 'example';
+  settings.writer = {api_key:'SECRET'};
   const saved = preset('  By section ', {
     ...settings, workspace_id:'SECRET', checks:['SECRET'], sources:['SECRET'], start_at:123
   });
-  settings.writer.model = 'changed';
+  settings.model_id = 'changed';
   settings.mapping.level = 3;
   assert.equal(saved.name, 'By section');
-  assert.equal(saved.settings.writer.model, 'example');
+  assert.equal(saved.settings.model_id, 'example');
   assert.equal(saved.settings.mapping.level, 2);
   assert.equal(saved.settings.paths, 'src\ntests');
   assert.doesNotMatch(JSON.stringify(saved), /SECRET|start_at/);
-  assert.throws(() => preset('invalid', { ...settings, max_sessions: 0 }));
+  assert.throws(() => preset('invalid', { ...settings, timeout_minutes: 0 }));
 });
 
 test('one-shot schedule converts the local window to Unix seconds and rejects invalid times', () => {
@@ -95,7 +96,10 @@ test('authenticated local preview, submission retries and controls use isolated 
 });
 
 test('new changes use the isolated project by default and restrictions cannot silently widen', () => {
-  const settings = defaults('example','high');
+  const settings = defaults();
+  assert.equal(settings.mode, 'linked');
+  assert.deepEqual(editScope(settings), ['.']);
+  settings.mode = 'read_only';
   assert.deepEqual(editScope(settings), []);
   settings.mode = 'linked';
   assert.deepEqual(editScope(settings), ['.']);
@@ -116,4 +120,36 @@ test('new changes use the isolated project by default and restrictions cannot si
   assert.deepEqual(editScope(existing), ['src','docs']);
   settings.paths = '';
   assert.throws(() => editScope(preset('Old empty preset',settings).settings));
+});
+
+
+const workflow = { id: 'publish', scope:'workspace', workspace_id:'p' };
+
+test('workflow stacks use one full document per plan, in order, with workflow defaults', () => {
+  const second = { title:'Later task', text:'One more feature' };
+  const request = stackRequest('p',workflow,[...list,second],defaults());
+  assert.deepEqual(request,{
+    workspace_id:'p', workflow_id:'publish', workflow_scope:'workspace',
+    items:[{title:list[0].title,steps:[list[0].text]}, {title:second.title,steps:[second.text]}],
+    mode:'linked', branch_prefix:'local', allowed:['.'], timeout_minutes:240
+  });
+  assert.notEqual(workflowKey(workflow),workflowKey({...workflow, scope:'global'}));
+  assert.throws(() => stackRequest('other',workflow,list,defaults()), /project/);
+  assert.throws(() => stackRequest('p',{...workflow,trigger_input_step:'dispatch'},list,defaults()), /trigger/);
+});
+
+test('explicit overrides and schedule are sent without fixed roles or scripts', () => {
+  const opts = { ...defaults(), provider_id:'local', model_id:'example', reasoning_effort:'medium',
+    mode:'read_only', checks:['ignored'], writer:{ model:'ignored' } };
+  const window = {start_at:60,last_start:3600,stop_at:7260};
+  const req = stackRequest('p',{...workflow,scope:'global'},list,opts,window);
+  assert.equal(req.workflow_scope,'global');
+  assert.deepEqual(req.allowed,[]);
+  assert.equal(req.timeout_minutes,120);
+  assert.equal(req.model_id,'example');
+  assert.equal(req.reasoning_effort,'medium');
+  assert.equal(req.start_at,60);
+  assert.equal(req.stop_at,7260);
+  assert.doesNotMatch(JSON.stringify(req),/ignored/);
+  assert.throws(() => stackRequest('p',workflow,list,opts,{...window,stop_at:90060}), /one day/);
 });

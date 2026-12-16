@@ -1,14 +1,14 @@
 //! Admission, idempotency and lifecycle for one daemon. No remote queue is required.
-use super::{git, runner::CodexRunner, Executor, Journal, Mode, Preview, Request, Run, Submission};
+use super::{git, Journal, Mode, Preview, Request, Run, StageModel, Submission};
 use crate::{
-    adapters::resolve_binary,
     config::Config,
     store::{now_unix_secs, sha256_hex},
-    CockpitDb,
+    workflow::{LocalWorkflow, WorkflowStepDef},
+    CockpitDb, PipelineRunner,
 };
 use std::{
     collections::HashMap,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, MutexGuard, RwLock,
@@ -26,16 +26,14 @@ pub(super) struct Active {
 }
 
 pub struct Controller {
-    db: Arc<CockpitDb>,
-    pub(super) data_dir: PathBuf,
+    pub(super) db: Arc<CockpitDb>,
+    pub(super) workflows: Arc<PipelineRunner>,
     config: Arc<RwLock<Config>>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     // Serializes admission, user actions and checkpoints. Never held around
     // provider calls, project checks or long-running repository operations.
     active: Mutex<HashMap<String, Active>>,
-    closing: AtomicBool,
-    #[cfg(test)]
-    fake: Option<Arc<dyn Executor>>,
+    pub(super) closing: AtomicBool,
 }
 
 fn hash(value: impl serde::Serialize) -> Outcome<String> {
@@ -45,29 +43,29 @@ fn hash(value: impl serde::Serialize) -> Outcome<String> {
 }
 
 impl Controller {
-    pub fn new(db: Arc<CockpitDb>, data_dir: PathBuf, config: Arc<RwLock<Config>>) -> Arc<Self> {
+    pub fn new(
+        db: Arc<CockpitDb>,
+        workflows: Arc<PipelineRunner>,
+        config: Arc<RwLock<Config>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             db,
-            data_dir,
+            workflows,
             config,
             clock: Arc::new(now_unix_secs),
             active: Mutex::default(),
             closing: AtomicBool::new(false),
-            #[cfg(test)]
-            fake: None,
         })
     }
 
     #[cfg(test)]
     pub(super) fn for_test(
         db: Arc<CockpitDb>,
-        data_dir: PathBuf,
-        executor: Arc<dyn Executor>,
+        workflows: Arc<PipelineRunner>,
         clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     ) -> Arc<Self> {
-        let mut ctrl = Self::new(db, data_dir, Arc::new(RwLock::new(Config::default())));
+        let mut ctrl = Self::new(db, workflows, Arc::new(RwLock::new(Config::default())));
         let c = Arc::get_mut(&mut ctrl).unwrap();
-        c.fake = Some(executor);
         c.clock = clock;
         ctrl
     }
@@ -80,33 +78,6 @@ impl Controller {
         self.active
             .lock()
             .map_err(|_| "Local run controller unavailable".into())
-    }
-
-    fn provider(&self) -> Outcome<(String, Arc<dyn Executor>)> {
-        #[cfg(test)]
-        if let Some(e) = &self.fake {
-            return Ok(("fixture".into(), e.clone()));
-        }
-        if !cfg!(any(target_os = "linux", target_os = "macos")) {
-            return Err("Local agent isolation requires macOS or Linux".into());
-        }
-        let cfg = self
-            .config
-            .read()
-            .map_err(|_| "Provider settings unavailable")?;
-        let p = cfg
-            .providers
-            .get("codex")
-            .filter(|p| p.enabled && p.transport == "codex_cli")
-            .ok_or("Enable the Codex CLI provider before starting a local run")?;
-        let binary = resolve_binary(p.binary.as_deref().unwrap_or(Path::new("codex")))
-            .and_then(|p| p.canonicalize().ok())
-            .ok_or("The configured Codex executable is unavailable")?;
-        let meta = binary
-            .metadata()
-            .map_err(|_| "Cannot inspect the configured Codex executable")?;
-        let identity = hash((&binary, meta.len(), meta.modified().ok(), &p.model_catalog))?;
-        Ok((identity, Arc::new(CodexRunner::new(binary))))
     }
 
     fn workspace(&self, q: &Request) -> Outcome<(PathBuf, String, Option<String>)> {
@@ -134,25 +105,38 @@ impl Controller {
         Ok((root, repository, Some(base)))
     }
 
-    fn pin(q: &Request, repo: &str, base: &Option<String>, provider: &str) -> Outcome<String> {
-        hash(("local-run-v1", q, repo, base, provider))
-    }
-
     fn resolve(&self, q: Request) -> Outcome<(Preview, String)> {
-        let max_sessions = q.validate()?;
+        q.validate()?;
         let (root, repo, base) = self.workspace(&q)?;
-        let (provider, mut readiness) = match self.provider() {
-            Ok((identity, _)) => (identity, None),
-            Err(why) => (String::new(), Some(why)),
-        };
-        if self.capacity()? == 0 {
-            readiness = Some("New local runs are disabled in daemon settings".into());
-        }
-        let digest = Self::pin(&q, &repo, &base, &provider)?;
+        let workflow = self.workflows.resolve_local_workflow(&root, &q)?;
+        let digest = hash((
+            "local-stack-v2",
+            &q,
+            &repo,
+            &root,
+            &base,
+            &workflow.identity,
+        ))?;
+        let mut readiness = (self.capacity()? == 0)
+            .then(|| "New local runs are disabled in daemon settings".to_string());
         let mut branches = vec![];
         if q.mode != Mode::ReadOnly {
-            for i in 1..=q.items.len() {
-                let branch = format!("{}/{}-{i}", q.branch_prefix, &digest[..12]);
+            for (index, item) in q.items.iter().enumerate() {
+                let slug = item
+                    .title
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("-")
+                    .to_ascii_lowercase();
+                let stem = slug[..slug.len().min(36)].trim_end_matches('-');
+                let label = if stem.is_empty() { "plan" } else { stem };
+                let branch = format!(
+                    "{}/{:02}-{label}-{}",
+                    q.branch_prefix,
+                    index + 1,
+                    &digest[..8]
+                );
                 if git::tip(&root, &branch)?.is_some() {
                     readiness =
                         Some("An output branch already exists. Choose a fresh prefix.".into());
@@ -160,17 +144,47 @@ impl Controller {
                 branches.push(branch);
             }
         }
-        Ok((
-            Preview {
-                digest,
-                base,
-                branches,
-                max_sessions,
-                request: q,
-                readiness,
-            },
-            repo,
-        ))
+        let def = workflow.definition;
+        let mut preview = Preview {
+            digest,
+            base,
+            branches,
+            request: q,
+            readiness,
+            workflow_title: def.title,
+            step_count: def.steps.len(),
+            provider_id: workflow.provider_id,
+            model_id: workflow.model_id,
+            ..Preview::default()
+        };
+        for step in def.steps {
+            match step {
+                WorkflowStepDef::Skill {
+                    id,
+                    title,
+                    provider: Some(provider_id),
+                    model: Some(model_id),
+                    ..
+                } => preview.models.push(StageModel {
+                    step_id: id,
+                    title,
+                    provider_id,
+                    model_id,
+                }),
+                WorkflowStepDef::Gate { .. } => preview.gate_count += 1,
+                WorkflowStepDef::Check {
+                    command,
+                    skipped: false,
+                    ..
+                } => {
+                    preview.check_count += 1;
+                    preview.commands.push(command);
+                }
+                WorkflowStepDef::Script { command, .. } => preview.commands.push(command),
+                _ => (),
+            }
+        }
+        Ok((preview, repo))
     }
 
     pub fn preview(&self, q: Request) -> Outcome<Preview> {
@@ -198,7 +212,7 @@ impl Controller {
             return Ok(old.run);
         }
         if sub.digest != preview.digest {
-            return Err("Workspace, provider or run settings changed. Preview again.".into());
+            return Err("Project, workflow or settings changed. Preview again.".into());
         }
         if let Some(why) = preview.readiness {
             return Err(why);
@@ -238,8 +252,13 @@ impl Controller {
                 job.run.phase = "Waiting to resume".into();
                 job.run.reason.clear();
             }
-            ("pause", "scheduled" | "queued") => job.finish("paused", "Paused before start"),
-            ("stop", "paused" | "scheduled" | "queued") => job.finish("stopped", "Stopped by user"),
+            ("pause", "scheduled" | "queued") if !job.in_flight => {
+                job.finish("paused", "Paused before start")
+            }
+            ("stop", "paused" | "scheduled" | "queued") => {
+                self.close_gate(&job)?;
+                job.finish("stopped", "Stopped by user");
+            }
             ("pause" | "stop", "running") => {
                 let worker = guard.get_mut(id).ok_or("Worker is no longer active")?;
                 if worker.request.as_deref() == Some("stop") {
@@ -272,19 +291,51 @@ impl Controller {
         if !guard.is_empty() {
             return Err("Local workers are still active".into());
         }
-        for mut j in self
-            .db
-            .local_rows(None)?
-            .into_iter()
-            .filter(|j| j.run.status == "running")
-        {
-            if j.requested.as_deref() == Some("stop") {
+        for mut j in self.db.local_rows(None)? {
+            if j.run.workflow_id.is_empty() {
+                // Preserve history from the pre-workflow experimental build.
+                // It did not ask the user to choose a workflow.
+                if matches!(
+                    j.run.status.as_str(),
+                    "running" | "scheduled" | "queued" | "paused"
+                ) {
+                    j.finish(
+                        "blocked",
+                        "This earlier run has no workflow. Preview a new stack.",
+                    );
+                    self.db.save_local(&j)?;
+                }
+                continue;
+            }
+            if j.run.status != "running" {
+                continue;
+            }
+            let stopping = j.requested.as_deref() == Some("stop");
+            if j.in_flight {
+                // A crash between creating the child row and attaching its
+                // worktree must only quarantine that stack, never the daemon.
+                match self.find_child(&j) {
+                    Ok(Some(child)) if child.status == "awaiting_decision" => {
+                        j.run.items[j.index].workflow_run_id = Some(child.id);
+                        if stopping || self.now() >= j.run.stop_at {
+                            self.close_gate(&j)?;
+                            j.finish(
+                                "stopped",
+                                "Stack stopped or expired before the daemon restarted",
+                            );
+                        } else {
+                            j.run.status = "queued".into();
+                        }
+                    }
+                    other => {
+                        if let Ok(Some(child)) = other {
+                            j.run.items[j.index].workflow_run_id = Some(child.id);
+                        }
+                        j.finish("uncertain", "Interrupted during a workflow. Inspect its run before starting new work.");
+                    }
+                }
+            } else if stopping {
                 j.finish("stopped", "Stopped before the daemon restarted");
-            } else if j.in_flight {
-                j.finish(
-                    "uncertain",
-                    "Interrupted during an agent session. Inspect the result before starting new work.",
-                );
             } else {
                 j.finish(
                     "paused",
@@ -326,6 +377,7 @@ impl Controller {
                     .is_some_and(|item| item.status == "waiting")
                     && job.snapshot.request.last_start.is_some_and(|t| now > t))
             {
+                self.close_gate(&job)?;
                 job.finish(
                     "missed",
                     "The start window closed. This run will not roll over.",
@@ -339,7 +391,7 @@ impl Controller {
             let id = job.run.id.clone();
             let cancel = Arc::new(AtomicBool::new(false));
             job.run.status = "running".into();
-            job.run.phase = "Checking the workspace and coding tool".into();
+            job.run.phase = "Checking the project and workflow".into();
             self.db.save_local(&job)?;
             guard.insert(
                 id.clone(),
@@ -347,7 +399,7 @@ impl Controller {
                     repository: job.repository.clone(),
                     stop_at: job.run.stop_at,
                     cancel: cancel.clone(),
-                    request: None,
+                    request: job.requested.clone(),
                 },
             );
             let controller = self.clone();
@@ -364,6 +416,7 @@ impl Controller {
                         Err(_) => Some("Worker interrupted".to_owned()),
                     };
                     if active.request.as_deref() == Some("stop") {
+                        let _ = controller.close_gate(&job);
                         job.finish("stopped", "Stopped by user");
                     } else if let Some(why) = failed {
                         if job.in_flight {
@@ -385,41 +438,46 @@ impl Controller {
         Ok(())
     }
 
-    pub(super) fn verify(&self, job: &Journal) -> Outcome<(PathBuf, Arc<dyn Executor>)> {
+    /// Execute this exact resolved definition, even if a catalog file is
+    /// replaced while the runner is creating the worktree.
+    pub(super) fn verify(&self, job: &Journal) -> Outcome<(PathBuf, LocalWorkflow)> {
         let snap = &job.snapshot;
         let (root, repo, base) = self.workspace(&snap.request)?;
-        let (provider, executor) = self.provider()?;
-        if job.repository != repo
-            || snap.digest != Self::pin(&snap.request, &repo, &base, &provider)?
-        {
-            return Err("Workspace, base revision or provider changed. Preview again.".into());
+        let workflow = self
+            .workflows
+            .resolve_local_workflow(&root, &snap.request)?;
+        let digest = hash((
+            "local-stack-v2",
+            &snap.request,
+            &repo,
+            &root,
+            &base,
+            &workflow.identity,
+        ))?;
+        if job.repository != repo || snap.digest != digest {
+            return Err("Project, base revision or workflow changed. Preview again.".into());
         }
-        Ok((root, executor))
+        Ok((root, workflow))
     }
 
-    /// Authorize the next action and persist it while holding the same mutex
-    /// that processes pause and stop. No race between admitting and recording a call.
-    pub(super) fn checkpoint(&self, job: &mut Journal, starting_session: bool) -> Outcome<bool> {
+    /// Authorize a dispatch under the same lock as pause and stop.
+    pub(super) fn checkpoint(&self, job: &mut Journal, dispatch: bool) -> Outcome<bool> {
         let guard = self.lock()?;
         let owner = guard.get(&job.run.id).ok_or("Worker ownership lost")?;
         job.requested = owner.request.clone();
         if owner.request.as_deref() == Some("stop") {
             return Err("Stopped by user".into());
         }
-        // Complete a pending ref transaction before pausing. No new call starts.
         if owner.request.as_deref() == Some("pause") && !job.in_flight && job.candidate.is_none() {
-            job.finish("paused", "Paused at a safe checkpoint");
+            job.finish("paused", "Paused between plans");
             return Ok(false);
         }
-        if starting_session {
-            if job.run.sessions >= job.run.max_sessions {
-                return Err("Session limit reached".into());
-            }
+        if dispatch {
             if owner.cancel.load(Ordering::Acquire) || self.now() >= job.run.stop_at {
-                return Err("No time left to start another session".into());
+                return Err("No time left to start another workflow".into());
             }
+            job.run.items[job.index].status = "running".into();
             job.in_flight = true;
-            job.run.sessions += 1;
         }
         self.db.save_local(job)?;
         Ok(true)

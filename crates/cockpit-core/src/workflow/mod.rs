@@ -28,6 +28,7 @@ pub use gates::{
     GateEditDraft, GateImage, GateLink, GatePayload, GatePickOption, GateTriageAnswer,
     GateTriageItem,
 };
+pub(crate) use runner::LocalWorkflow;
 pub use runner::PipelineRunner;
 pub use schema::{
     default_workflows_dir, find_standalone_trigger_file, find_workflow_file, load_triggers,

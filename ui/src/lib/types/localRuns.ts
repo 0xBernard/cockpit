@@ -2,30 +2,36 @@ import type { ReasoningEffort } from './cockpit';
 
 export type RunMode = 'read_only' | 'linked' | 'independent';
 export type RunAction = 'pause' | 'resume' | 'stop';
-export type RunAgent = { model: string; effort: ReasoningEffort };
 export type RunItem = { title: string; steps: string[] };
 export interface LocalRunRequest {
   workspace_id: string;
+  workflow_id: string;
+  workflow_scope: 'workspace' | 'global';
+  provider_id?: string | null;
+  model_id?: string | null;
+  reasoning_effort?: ReasoningEffort | null;
   items: RunItem[];
   mode: RunMode;
   branch_prefix: string;
   allowed: string[];
-  checks: string[];
-  writer: RunAgent;
-  reviewer: RunAgent;
-  repairs: number;
-  max_sessions: number;
   timeout_minutes: number;
-  start_at?: number;
-  last_start?: number;
-  stop_at?: number;
+  start_at?: number | null;
+  last_start?: number | null;
+  stop_at?: number | null;
 }
 export interface LocalRunPreview {
   digest: string;
   readiness: string | null;
   base: string | null;
   branches: string[];
-  max_sessions: number;
+  workflow_title: string;
+  gate_count: number;
+  check_count: number;
+  step_count: number;
+  provider_id: string;
+  model_id: string;
+  commands: string[];
+  models: Array<{ step_id: string; title: string; provider_id: string; model_id: string }>;
   request: LocalRunRequest;
 }
 export interface LocalRun {
@@ -38,8 +44,8 @@ export interface LocalRun {
   status: 'scheduled' | 'queued' | 'running' | 'paused' | 'stopped' | 'completed' | 'blocked' | 'missed' | 'uncertain';
   phase: string;
   reason: string;
-  sessions: number;
-  max_sessions: number;
+  workflow_id: string;
+  workflow_title: string;
   items: Array<{
     title: string;
     status: 'waiting' | 'running' | 'verified' | 'blocked' | 'stopped';
@@ -52,7 +58,7 @@ export interface LocalRun {
     manual_checks: string[];
     checks_passed: number;
     checks_total: number;
-    repairs: number;
+    workflow_run_id: string | null;
     reason: string;
   }>;
 }

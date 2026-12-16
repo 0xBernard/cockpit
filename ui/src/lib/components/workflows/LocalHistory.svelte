@@ -6,7 +6,7 @@
   import Icon from '../Icon.svelte';
   import { dateTime, modeLabels } from './localRuns';
 
-  let { initial }: { initial?: LocalRun } = $props();
+  let { initial, onWorkflow }: { initial?: LocalRun; onWorkflow: (id: string) => void } = $props();
   let runs = $state<LocalRun[]>([]);
   let selected = $state('');
   let active = $derived(runs.find(run => run.id === selected) ?? runs[0]);
@@ -33,8 +33,18 @@
       if (!runs.some(r => r.id === selected)) selected = runs[0]?.id ?? '';
       message = '';
     } catch (e) {
-      if (token === revision) message = 'Could not refresh local runs. ' + String(e);
+      if (token === revision) message = 'Could not refresh stacks. ' + String(e);
     } finally { if (token === revision) loading = false; }
+  }
+
+  async function inspectWorkflow(id: string) {
+    actionError = '';
+    await cockpit.refreshWorkflowRuns();
+    if (!cockpit.workflowRuns.some(w => w.id === id)) {
+      actionError = cockpit.runsError || 'This workflow run is unavailable. Refresh and try again.';
+      return;
+    }
+    onWorkflow(id);
   }
 
   async function act(run: LocalRun, action: RunAction) {
@@ -63,15 +73,15 @@
   });
 </script>
 
-<section class="local-history" aria-label="Local run history">
+<section class="local-history" aria-label="Stack history">
   <div class="row">
-    <select aria-label="Select local run" value={active?.id ?? ''} class="grow" disabled={!runs.length || sending}
+    <select aria-label="Select stack" value={active?.id ?? ''} class="grow" disabled={!runs.length || sending}
       onchange={e => { selected = e.currentTarget.value; stopping = ''; actionError = ''; }}>
       {#each runs as run (run.id)}
         <option value={run.id}>{workspace(run)} · {run.items[0]?.title} · {run.status} · {dateTime(run.created_at)}</option>
       {/each}
     </select>
-    <button class="run-control" aria-label="Refresh local runs" onclick={refresh} disabled={loading || sending}>
+    <button class="run-control" aria-label="Refresh stacks" onclick={refresh} disabled={loading || sending}>
       <Icon name="refresh" size={14} class={loading ? 'animate-spin' : ''} />
     </button>
   </div>
@@ -82,7 +92,7 @@
     {@const stoppable = ['running','queued','scheduled','paused'].includes(run.status)}
     <div class="row">
       <span class="run-status" data-state={run.status} aria-live="polite">{run.status}{run.phase ? ' · ' + run.phase : ''}</span>
-      <span class="run-caption">{run.sessions} / {run.max_sessions} sessions</span>
+      <span class="run-caption">{run.items.filter(i => i.status === 'verified').length} / {run.items.length} plans complete</span>
       {#if stoppable}
         <div class="row ml-auto">
           {#if stopping === run.id}
@@ -91,20 +101,22 @@
             <button class="run-control danger" disabled={sending} onclick={() => act(run,'stop')}>Stop run</button>
           {:else}
             <button class="run-control" disabled={sending} onclick={() => act(run,paused ? 'resume' : 'pause')}>
-              {paused ? 'Resume' : run.status === 'running' ? 'Pause at checkpoint' : 'Pause'}
+              {paused ? 'Resume' : run.status === 'running' ? 'Pause after plan' : 'Pause'}
             </button>
             <button class="run-control danger" disabled={sending} onclick={() => stopping = run.id}>Stop</button>
           {/if}
         </div>
       {/if}
     </div>
-    <p>{modeLabels[run.mode]} · {dateTime(run.start_at)} to {dateTime(run.stop_at)}</p>
+    <p>{run.workflow_title} · {modeLabels[run.mode]} · {dateTime(run.start_at)} to {dateTime(run.stop_at)}</p>
     {#if run.reason}<p role="status">{run.reason}</p>{/if}
     {#each run.items as item, i}
       <article class="run-panel">
         <header class="run-rule">
           <strong>{i+1}. {item.title}</strong>
-          <span class="run-status" data-state={item.status}>{item.status}</span>
+          <span class="run-status" data-state={item.status}>
+            {item.status === 'verified' ? run.mode === 'read_only' ? 'Completed' : 'Branch saved' : item.status}
+          </span>
         </header>
         <div class="flow">
           {#if item.summary}<p class="summary">{item.summary}</p>{/if}
@@ -112,12 +124,9 @@
           {#if item.manual_checks.length}
             <strong class="mt-1">What to test</strong>
             <ul class="list-disc pl-5">{#each item.manual_checks as check}<li>{check}</li>{/each}</ul>
-          {:else if item.status === 'verified'}
-            <p>No manual checks requested.</p>
           {/if}
           <span class="run-caption">{item.completed}/{item.total} steps
             {#if item.checks_total} · {item.checks_passed}/{item.checks_total} checks passed{/if}
-            {#if item.repairs} · {item.repairs} repair{/if}
           </span>
           {#if item.branch}
             <p class="row mc-mono text-xs">
@@ -125,12 +134,21 @@
               {#if item.head}<span title={item.head}>· {item.head.slice(0,12)}</span>{/if}
             </p>
           {/if}
+          {#if item.workflow_run_id}
+            {@const id = item.workflow_run_id}
+            {@const waiting = cockpit.workflowRuns.find(w => w.id === id)?.status === 'awaiting_decision'}
+            <div class="row">
+              <button class="run-control" class:primary={waiting} onclick={() => inspectWorkflow(id)}>
+                {waiting ? 'Review decision' : 'Open workflow'}
+              </button>
+            </div>
+          {/if}
         </div>
       </article>
     {/each}
-    <p class="mc-mono text-xs">Run {run.id} · Local only</p>
+    <p class="mc-mono text-xs">Stack {run.id}</p>
   {:else if !message}
-    <p>{loading ? 'Loading local runs…' : 'No local runs yet. Choose New run to get started.'}</p>
+    <p>{loading ? 'Loading stacks…' : 'No stacks yet. Choose Stack plans to get started.'}</p>
   {/if}
 </section>
 

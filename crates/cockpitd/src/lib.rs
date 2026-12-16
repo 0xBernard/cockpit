@@ -83,7 +83,7 @@ impl DaemonState {
             .with_event_sink(sink),
         );
 
-        let local_runs = Controller::new(db.clone(), data_dir.clone(), config.clone());
+        let local_runs = Controller::new(db.clone(), workflows.clone(), config.clone());
         Arc::new(Self {
             quotas: Default::default(),
             consult_locks: Default::default(),

@@ -44,6 +44,9 @@ use std::{
 };
 use tokio::sync::{watch, Notify};
 
+mod local;
+pub(crate) use local::LocalWorkflow;
+
 struct ActiveRunEntry {
     run_id: String,
     cancel_tx: watch::Sender<bool>,
@@ -921,6 +924,12 @@ impl PipelineRunner {
             )));
         }
 
+        if !answer.action.trim().eq_ignore_ascii_case("abort") {
+            self.db
+                .check_stack_gate_owner(&run)
+                .map_err(WorkflowError::InvalidState)?;
+        }
+
         let def: WorkflowDefinition = serde_json::from_str(&run.definition_json)
             .map_err(|e| WorkflowError::InvalidDefinition(e.to_string()))?;
 
@@ -1325,6 +1334,15 @@ impl PipelineRunner {
             .map_err(|e| WorkflowError::Storage(e.to_string()))?
             .ok_or_else(|| WorkflowError::NotFound(format!("Workflow run '{run_id}' not found")))?;
 
+        if run
+            .idempotency_key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("local-stack:"))
+        {
+            return Err(WorkflowError::InvalidState(
+                "Inspect the interrupted plan in Stacks. Its workflow cannot restart separately.".into(),
+            ));
+        }
         match run.status.as_str() {
             "interrupted" => {}
             "unknown" => {
@@ -1893,6 +1911,10 @@ impl PipelineRunner {
             let _guard = guard;
             let run_id = initial_run.id.clone();
             let session_id = initial_run.session_id.clone();
+            let local_read_only = initial_run
+                .idempotency_key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("local-stack:read_only:"));
             let base_repo_root = PathBuf::from(&workspace.root_path);
             let base_env = {
                 let cfg = config.read().unwrap();
@@ -2132,9 +2154,16 @@ impl PipelineRunner {
                             }
                         };
 
-                        // A resumed planner must still be sandboxed after provider changes.
+                        // A replacement backend must still enforce read-only decisions
+                        // after a gate or restart, even if preview used a different one.
                         let backend_and_transport =
                             backend_and_transport.filter(|(backend, transport, _)| {
+                                if local_read_only
+                                    && (*sandbox != SandboxPolicy::ReadOnly
+                                        || !backend.capabilities().supports_readonly_sandbox)
+                                {
+                                    return false;
+                                }
                                 step_idx != 0
                                     || !def.has_plan_gate()
                                     || (transport == "codex_cli"

@@ -1,7 +1,8 @@
-import type { RunAgent, RunItem, RunMode } from '$lib/types/localRuns';
+import type { ReasoningEffort, WorkflowSummary } from '$lib/types/cockpit';
+import type { LocalRunRequest, RunItem, RunMode } from '$lib/types/localRuns';
 
 export const modeLabels: Record<RunMode, string> = {
-  read_only: 'Read-only report', linked: 'Linked changes', independent: 'Independent changes'
+  linked: 'Stacked branches', independent: 'Independent branches', read_only: 'Read-only'
 };
 export const efforts = ['low', 'medium', 'high', 'xhigh'] as const;
 export type Source = { title: string; text: string };
@@ -18,7 +19,7 @@ export function titleOf(brief: string) {
 
 // Parse the selected boundaries locally. Never infer an executable setting from a file.
 function splitBrief(text: string, mapping: Mapping): { intro: string; parts: string[] } {
-  if (mapping.split === 'whole') return { intro: '', parts: [text.trim()] };
+  if (mapping.split === 'whole') return { intro: '', parts: [text] };
   if (mapping.split === 'separator' && !mapping.separator.trim()) throw Error('Enter a separator.');
   const intro: string[] = [];
   const parts: string[][] = [];
@@ -58,16 +59,16 @@ export function makeItems(sources: Source[], mapping: Mapping): RunItem[] {
   let steps = 0;
   let bytes = 0;
   for (const { title, text } of sources) {
-    if (!text.trim()) throw Error('Add text to each input or remove empty inputs.');
+    if (!text.trim()) throw Error('Paste a plan or remove empty plans.');
     const { intro, parts } = splitBrief(text, mapping);
     const grouped = mapping.group === 'steps' || mapping.split === 'whole';
     steps += parts.length;
     if (steps > 100 || items.length + (grouped ? 1 : parts.length) > 32)
-      throw Error('Reduce the selection to 32 items and 100 steps or fewer.');
+      throw Error('Reduce the selection to 32 plans and 100 sections or fewer.');
     const briefs = parts.map(part => {
       const brief = intro ? intro + '\n\n' + part : part;
       bytes += new TextEncoder().encode(brief).length;
-      if (bytes > 256 * 1024) throw Error('Keep the inputs below 256 KiB. Shared introductions count for every step.');
+      if (bytes > 256 * 1024) throw Error('Keep the inputs below 256 KiB. Shared introductions count for every section.');
       return brief;
     });
     if (grouped) items.push({ title: title.trim() || titleOf(text), steps: briefs });
@@ -95,11 +96,12 @@ export function dateTime(seconds: number) {
   });
 }
 
-export function defaults(model: string, effort: RunAgent['effort']) {
+export function defaults() {
   const mapping: Mapping = { split: 'whole', level: 2, separator: '---', group: 'items' };
   return {
-    mapping, mode: 'read_only' as RunMode, writer: { model, effort }, reviewer: { model, effort },
-    repairs: 1, max_sessions: 12, timeout_minutes: 60, branch_prefix: 'local', limitPaths: false, paths: ''
+    mapping, mode: 'linked' as RunMode, provider_id: '', model_id: '',
+    reasoning_effort: '' as ReasoningEffort | '', timeout_minutes: 240,
+    branch_prefix: 'local', limitPaths: false, paths: ''
   };
 }
 
@@ -114,30 +116,55 @@ export function editScope(settings: Settings): string[] {
   if (settings.limitPaths === false) return ['.'];
   const paths = settings.paths.split('\n').map(s => s.trim()).filter(Boolean);
   if (!paths.length || paths.includes('.'))
-    throw Error('Enter a file or folder, or turn off “Limit edits to selected paths”.');
+    throw Error('Enter a file or folder, or turn off “Only save changes from selected paths”.');
   return paths;
 }
 
 // Only named, reusable options are retained. Never persist prompts, commands, project IDs or schedules.
 export function preset(name: string, settings: Settings): Preset {
-  const { mode, mapping, writer, reviewer, repairs, max_sessions, timeout_minutes, branch_prefix, paths } = settings;
+  const { mode, mapping, timeout_minutes, branch_prefix, paths } = settings;
+  // The former fixed writer/reviewer cannot override the selected workflow.
+  const { provider_id = '', model_id = '', reasoning_effort = '' } = settings;
   // Older presets required a path list. Keep that constraint even when
   // their paths are blank, so the user must fix them or explicitly opt out.
   const limitPaths = settings.limitPaths ?? true;
   if (typeof limitPaths !== 'boolean' || typeof name !== 'string' || !name.trim() || name.length > 64 || !Object.hasOwn(modeLabels, mode)
     || !['whole','heading','checkbox','separator'].includes(mapping.split) || !['steps','items'].includes(mapping.group)
     || !Number.isInteger(mapping.level) || mapping.level < 1 || mapping.level > 6 || typeof mapping.separator !== 'string'
-    || typeof paths !== 'string' || typeof branch_prefix !== 'string' || ![0,1].includes(repairs)
-    || !Number.isInteger(max_sessions) || max_sessions < 1 || max_sessions > 200
+    || typeof paths !== 'string' || typeof branch_prefix !== 'string'
+    || typeof provider_id !== 'string' || typeof model_id !== 'string'
+    || (reasoning_effort !== '' && !efforts.includes(reasoning_effort))
     || !Number.isInteger(timeout_minutes) || timeout_minutes < 1 || timeout_minutes > 1440)
     throw Error('Check preset name, options and limits.');
-  const agent = ({ model, effort }: RunAgent) => {
-    if (typeof model !== 'string' || !efforts.includes(effort)) throw Error('Check the model and effort.');
-    return { model, effort };
-  };
   const { split, level, separator, group } = mapping;
   return { name: name.trim(), settings: {
-    mode, mapping: { split, level, separator, group }, writer: agent(writer), reviewer: agent(reviewer),
-    repairs, max_sessions, timeout_minutes, branch_prefix, limitPaths, paths: limitPaths ? paths : ''
+    mode, mapping: { split, level, separator, group }, provider_id, model_id, reasoning_effort,
+    timeout_minutes, branch_prefix, limitPaths, paths: limitPaths ? paths : ''
   } };
+}
+
+export function workflowKey(workflow: WorkflowSummary) {
+  return (workflow.scope ?? 'global') + '/' + workflow.id;
+}
+
+export function stackRequest(workspace: string, workflow: WorkflowSummary, sources: Source[], settings: Settings,
+  scheduleWindow?: ReturnType<typeof schedule>): LocalRunRequest {
+  if (!workspace || (workflow.scope === 'workspace' && workflow.workspace_id !== workspace))
+    throw Error('Choose a workflow from this project.');
+  if (workflow.scope && !['workspace','global'].includes(workflow.scope)) throw Error('Unknown workflow scope.');
+  if (workflow.trigger_input_step) throw Error('This workflow requires trigger data. Choose a workflow that accepts a goal.');
+  const timeout = scheduleWindow ? (scheduleWindow.stop_at - scheduleWindow.start_at) / 60 : settings.timeout_minutes;
+  if (!Number.isInteger(timeout) || timeout < 1 || timeout > 1440)
+    throw Error('Choose a time limit from one minute to one day.');
+  return {
+    workspace_id: workspace, workflow_id: workflow.id,
+    workflow_scope: workflow.scope === 'workspace' ? 'workspace' : 'global',
+    items: makeItems(sources,settings.mapping), mode: settings.mode, allowed: editScope(settings),
+    branch_prefix: settings.mode === 'read_only' ? 'local' : settings.branch_prefix,
+    timeout_minutes: timeout,
+    ...(settings.provider_id && { provider_id: settings.provider_id }),
+    ...(settings.model_id.trim() && { model_id: settings.model_id.trim() }),
+    ...(settings.reasoning_effort && { reasoning_effort: settings.reasoning_effort }),
+    ...scheduleWindow
+  };
 }

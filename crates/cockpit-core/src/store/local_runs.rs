@@ -9,10 +9,55 @@ fn storage(_: impl std::fmt::Display) -> String {
 }
 
 fn decode(text: String) -> Result<Journal, String> {
-    serde_json::from_str(&text).map_err(storage)
+    serde_json::from_str(&text).or_else(|_| {
+        // The earlier experimental controller used the same table but had no
+        // workflow selection. Preserve results only. Recovery blocks pending
+        // rows rather than inferring which workflow should be authorized.
+        let mut old: serde_json::Value = serde_json::from_str(&text).map_err(storage)?;
+        if old.pointer("/snapshot/request/writer").is_none()
+            || old.pointer("/run/workflow_id").is_some()
+        {
+            return Err(storage("invalid journal"));
+        }
+        old["snapshot"] =
+            serde_json::to_value(crate::plan_run::Preview::default()).map_err(storage)?;
+        old["run"]["workflow_title"] = "Earlier local run".into();
+        serde_json::from_value(old).map_err(storage)
+    })
 }
 
 impl CockpitDb {
+    // A decision on a stale workflow card must never restart a stopped stack.
+    pub(crate) fn check_stack_gate_owner(
+        &self,
+        child: &super::WorkflowRunRecord,
+    ) -> Result<(), String> {
+        let Some(key) = child
+            .idempotency_key
+            .as_deref()
+            .filter(|k| k.starts_with("local-stack:"))
+        else {
+            return Ok(());
+        };
+        let parent_id = key.split(':').nth(2).ok_or("Missing stack identifier")?;
+        let job = self.local(parent_id)?;
+        if job.run.status != "running"
+            || !job.in_flight
+            || job.requested.as_deref() == Some("stop")
+            || job.run.stop_at <= super::now_unix_secs()
+            || job.child_key() != key
+            || job
+                .run
+                .items
+                .get(job.index)
+                .and_then(|item| item.workflow_run_id.as_ref())
+                != Some(&child.id)
+        {
+            return Err("This plan is no longer active. Check its stack before continuing.".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn local_by_key(
         &self,
         key: &str,

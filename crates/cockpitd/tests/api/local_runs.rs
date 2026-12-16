@@ -1,27 +1,42 @@
 use super::*;
 
-// Never use a live provider. Even the deliberately enabled configuration points
-// to a binary which exits unsuccessfully without reading credentials or stdin.
-async fn launch(root: &Path, enabled: bool) -> RunningDaemon {
-    launch_with(root, enabled, "/usr/bin/false".into()).await
-}
+// No providers or account access. All commands come from this disposable,
+// trusted workflow. The goal (including shell metacharacters) is only data.
+const APPEND: &str = r#"
+id = "append"
+title = "Append notes"
 
-async fn launch_with(root: &Path, enabled: bool, binary: PathBuf) -> RunningDaemon {
-    let mut config = Config::default_providers();
-    let provider = config.providers.get_mut("codex").unwrap();
-    provider.enabled = enabled;
-    provider.binary = Some(binary);
-    let registry = BackendRegistry::from_config(&config);
+[[steps]]
+id = "append-notes"
+kind = "script"
+title = "Append this item"
+command = 'printf "%s\n" "$COCKPIT_USER_GOAL" >> progress.txt'
+
+[[steps]]
+id = "verify"
+kind = "check"
+title = "Verify output"
+command = "test -s progress.txt"
+max_auto_fix_attempts = 0
+"#;
+
+async fn launch(root: &Path) -> RunningDaemon {
+    let workflows = root.join("workflows");
+    fs::create_dir_all(&workflows).unwrap();
+    let fixture = workflows.join("append.toml");
+    if !fixture.exists() {
+        fs::write(fixture, APPEND).unwrap();
+    }
     RunningDaemon::start_with_config_and_registry(
         DaemonOptions {
             bind_addr: Some("127.0.0.1:0".into()),
             data_dir: root.join("data"),
             config_path: root.join("config.toml"),
             home_dir: root.join("home"),
-            workflows_dir: Some(root.join("workflows")),
+            workflows_dir: Some(workflows),
         },
-        config,
-        registry,
+        Config::default(),
+        BackendRegistry::new(),
     )
     .await
     .unwrap()
@@ -29,8 +44,7 @@ async fn launch_with(root: &Path, enabled: bool, binary: PathBuf) -> RunningDaem
 
 fn request(daemon: &RunningDaemon, dir: &Path) -> Value {
     let workspace = dir.join("notes");
-    fs::create_dir_all(&workspace).unwrap();
-    fs::write(workspace.join("notes.md"), "Test notes").unwrap();
+    init_git_repo_for_api(&workspace);
     let ws = daemon
         .state
         .db
@@ -38,11 +52,14 @@ fn request(daemon: &RunningDaemon, dir: &Path) -> Value {
         .unwrap();
     json!({
         "workspace_id": ws.id,
-        "items": [{"title": "Read notes", "steps": ["Summarize notes.md"]}],
-        "mode": "read_only", "branch_prefix": "local", "allowed": [], "checks": [],
-        "writer": {"model": "test-model", "effort": "medium"},
-        "reviewer": {"model": "test-model", "effort": "high"},
-        "repairs": 0, "max_sessions": 1, "timeout_minutes": 10,
+        "workflow_id": "append", "workflow_scope":"global",
+        "items": [
+            {"title":"First", "steps":["Outline", "Chapter one", "Chapter two"]},
+            {"title":"Second", "steps":["A literal $(echo example)"]},
+            {"title":"Third", "steps":["Conclusion"]}
+        ],
+        "mode":"linked", "branch_prefix":"local", "allowed":["progress.txt"],
+        "timeout_minutes":1
     })
 }
 
@@ -69,7 +86,7 @@ async fn api(
 #[tokio::test]
 async fn local_runs_protect_every_route_and_preview_without_side_effects() {
     let tmp = TempDir::new("local-api");
-    let daemon = launch(tmp.path(), false).await;
+    let daemon = launch(tmp.path()).await;
     let client = reqwest::Client::new();
     let base = format!("{}/api/local-runs", daemon.base_url);
     for request in [
@@ -89,17 +106,27 @@ async fn local_runs_protect_every_route_and_preview_without_side_effects() {
 
     let task = request(&daemon, tmp.path());
     let preview = api(&daemon, "/preview", Some(&task), StatusCode::OK).await;
-    assert_eq!(preview["max_sessions"], 1);
-    assert_eq!(preview["branches"], json!([]));
-    assert!(preview["readiness"].is_string());
-    let disabled = json!({"request":task,"digest":preview["digest"],"key":"local-disabled-1"});
-    api(
-        &daemon,
-        "",
-        Some(&disabled),
-        StatusCode::UNPROCESSABLE_ENTITY,
-    )
-    .await;
+    assert_eq!(preview["step_count"], 2);
+    assert_eq!(preview["check_count"], 1);
+    assert_eq!(preview["workflow_title"], "Append notes");
+    assert_eq!(preview["commands"].as_array().unwrap().len(), 2);
+    assert_eq!(preview["provider_id"], "");
+    assert!(preview["readiness"].is_null());
+    // The ordinary workflow API cannot manufacture a child for a local run.
+    let forged = client
+        .post(format!("{}/api/runs", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .header("idempotency-key", "local-stack:write:example:0")
+        .json(&json!({
+            "workspace_id":task["workspace_id"],
+            "workflow_id":"append",
+            "user_goal":"Unowned child"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forged.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(daemon.state.db.list_workflow_runs().unwrap().is_empty());
     let mut tampered = task.clone();
     tampered["workspace_id"] = json!("unknown");
     api(
@@ -110,7 +137,7 @@ async fn local_runs_protect_every_route_and_preview_without_side_effects() {
     )
     .await;
     let mut injected = task.clone();
-    injected["binary"] = json!("/tmp/not-a-configured-provider");
+    injected["checks"] = json!(["exit 0"]);
     api(
         &daemon,
         "/preview",
@@ -123,16 +150,15 @@ async fn local_runs_protect_every_route_and_preview_without_side_effects() {
     daemon.shutdown().await.unwrap();
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn local_runs_dedupe_across_restart_and_reject_stale_inputs() {
     let tmp = TempDir::new("local-replay");
-    let daemon = launch(tmp.path(), true).await;
+    let daemon = launch(tmp.path()).await;
     let mut task = request(&daemon, tmp.path());
     let start = cockpit_core::store::now_unix_secs() + 3600;
     task["start_at"] = json!(start);
-    task["last_start"] = json!(start + 300);
-    task["stop_at"] = json!(start + 600);
+    task["last_start"] = json!(start + 30);
+    task["stop_at"] = json!(start + 60);
     let preview = api(&daemon, "/preview", Some(&task), StatusCode::OK).await;
     let submission =
         json!({"request": task, "digest": preview["digest"], "key":"local-scheduled-1"});
@@ -145,6 +171,17 @@ async fn local_runs_dedupe_across_restart_and_reject_stale_inputs() {
         .await
         .unwrap();
     assert_eq!(conflicting.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    // Change only the trusted workflow. A previous preview can no longer run.
+    let source = tmp.path().join("workflows/append.toml");
+    fs::write(&source, APPEND.replace("test -s", "test -f")).unwrap();
+    api(
+        &daemon,
+        "",
+        Some(&submission),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    fs::write(&source, APPEND).unwrap();
     let mut changed = submission.clone();
     changed["request"]["items"][0]["steps"][0] = json!("Changed instructions");
     api(
@@ -164,7 +201,7 @@ async fn local_runs_dedupe_across_restart_and_reject_stale_inputs() {
     assert_eq!(created["status"], "scheduled");
     let id = created["id"].as_str().unwrap();
     daemon.shutdown().await.unwrap();
-    let daemon = launch(tmp.path(), true).await;
+    let daemon = launch(tmp.path()).await;
     let replay = api(&daemon, "", Some(&submission), StatusCode::OK).await;
     assert_eq!(created, replay);
     let modified = api(
@@ -197,7 +234,7 @@ async fn local_runs_dedupe_across_restart_and_reject_stale_inputs() {
     .await;
     let stopped = api(&daemon, &stop, Some(&Value::Null), StatusCode::OK).await;
     assert_eq!(stopped["status"], "stopped");
-    assert_eq!(stopped["sessions"], 0);
+    assert!(stopped["items"][0]["workflow_run_id"].is_null());
     assert_eq!(
         api(&daemon, "", None, StatusCode::OK).await,
         json!([stopped])
@@ -216,132 +253,395 @@ async fn local_runs_dedupe_across_restart_and_reject_stale_inputs() {
     daemon.shutdown().await.unwrap();
 }
 
-#[cfg(unix)]
 #[tokio::test]
-async fn local_runs_clock_reports_launch_failure_without_spending_a_session() {
-    let tmp = TempDir::new("local-bootstrap");
-    let daemon = launch(tmp.path(), true).await;
+async fn local_runs_reject_unusable_workflows_before_creating_runs() {
+    let tmp = TempDir::new("local-invalid");
+    let daemon = launch(tmp.path()).await;
     let task = request(&daemon, tmp.path());
+    let source = tmp.path().join("workflows/append.toml");
+    let mut wrong_scope = task.clone();
+    wrong_scope["workflow_scope"] = json!("workspace");
+    let mut read_only = task.clone();
+    read_only["mode"] = json!("read_only");
+    read_only["allowed"] = json!([]);
+    let mut missing = task.clone();
+    missing["workflow_id"] = json!("missing");
+    let mut disabled = task.clone();
+    disabled["provider_id"] = json!("disabled");
+    disabled["model_id"] = json!("test-model");
+    let disabled_skill = r#"
+id = "append"
+title = "Offline"
+[[steps]]
+id = "write"
+kind = "skill"
+title = "Write"
+sandbox = "workspace_write"
+prompt = "Write the notes"
+"#;
+    let side_effect = APPEND.replace(
+        "kind = \"script\"",
+        "kind = \"script\"\nside_effecting = true",
+    );
+    for (input, definition) in [
+        (&wrong_scope, APPEND),
+        (&read_only, APPEND),
+        (&missing, APPEND),
+        (&task, "not valid TOML"),
+        (&task, side_effect.as_str()),
+        (&disabled, disabled_skill),
+    ] {
+        fs::write(&source, definition).unwrap();
+        let rejection = api(
+            &daemon,
+            "/preview",
+            Some(input),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await;
+        assert_eq!(rejection["error"]["code"], "local_run_rejected");
+    }
+    // A valid workflow can still be inspected when new runs are disabled.
+    fs::write(&source, APPEND).unwrap();
+    daemon
+        .state
+        .config
+        .write()
+        .unwrap()
+        .daemon
+        .local_run_capacity = 0;
     let preview = api(&daemon, "/preview", Some(&task), StatusCode::OK).await;
-    let submission =
-        json!({"request": task, "digest": preview["digest"], "key":"local-now-123456"});
+    let submission = json!({"request":task,"digest":preview["digest"],"key":"disabled"});
+    assert!(preview["readiness"].as_str().unwrap().contains("disabled"));
+    let rejection = api(
+        &daemon,
+        "",
+        Some(&submission),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    assert_eq!(rejection["error"]["message"], preview["readiness"]);
+    assert_eq!(api(&daemon, "", None, StatusCode::OK).await, json!([]));
+    assert!(daemon.state.db.list_workflow_runs().unwrap().is_empty());
+    daemon.shutdown().await.unwrap();
+}
+
+async fn wait_for_parent(
+    daemon: &RunningDaemon,
+    run: &Value,
+    ready: impl Fn(&Value) -> bool,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let suffix = format!("/{}", run["id"].as_str().unwrap());
+    loop {
+        let value = api(daemon, &suffix, None, StatusCode::OK).await;
+        if ready(&value) {
+            return value;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline
+                && matches!(value["status"].as_str(), Some("running" | "queued")),
+            "Unexpected or stalled parent: {value}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn local_runs_use_previewed_stage_models_for_read_only_non_git_work() {
+    let tmp = TempDir::new("local-read-only");
+    let daemon = launch(tmp.path()).await;
+    let writer = Arc::new(StubBackend::new("writer"));
+    let reviewer = Arc::new(StubBackend::new("reviewer"));
+    for backend in [&writer, &reviewer] {
+        daemon.state.config.write().unwrap().providers.insert(
+            backend.id.clone(),
+            ProviderConfig {
+                enabled: true,
+                transport: "stub".into(),
+                ..Default::default()
+            },
+        );
+        daemon
+            .state
+            .registry
+            .write()
+            .unwrap()
+            .register(backend.clone());
+    }
+    let notes = tmp.path().join("drafts");
+    let local = notes.join(".cockpit/workflows");
+    fs::create_dir_all(&local).unwrap();
+    fs::write(
+        local.join("summarize.toml"),
+        r#"
+id = "summarize"
+title = "Summarize notes"
+[[steps]]
+id = "summary"
+kind = "skill"
+title = "Summarize"
+sandbox = "read_only"
+provider = "writer"
+model = "quick-summary"
+prompt = "Summarize {{user_goal}}."
+
+[[steps]]
+id = "review"
+kind = "skill"
+title = "Review"
+sandbox = "read_only"
+fresh_context = true
+provider = "reviewer"
+model = "careful-review"
+prompt = "Review the summary."
+"#,
+    )
+    .unwrap();
+    let workspace = daemon
+        .state
+        .db
+        .upsert_workspace("Drafts", notes.to_str().unwrap(), None, None)
+        .unwrap();
+    let task = json!({
+        "workspace_id": workspace.id, "mode": "read_only", "allowed": [], "branch_prefix": "",
+        "workflow_id": "summarize", "workflow_scope": "workspace", "timeout_minutes": 10,
+        "provider_id": "writer", "model_id": "launch-default", "reasoning_effort": "high",
+        "items": [{"title":"Outline", "steps":["Today's meeting notes"]}]
+    });
+    let preview = api(&daemon, "/preview", Some(&task), StatusCode::OK).await;
+    assert_eq!(preview["provider_id"], "writer");
+    assert_eq!(preview["model_id"], "launch-default");
+    assert_eq!(
+        preview["models"],
+        json!([
+            {"step_id":"summary","title":"Summarize","provider_id":"writer","model_id":"quick-summary"},
+            {"step_id":"review","title":"Review","provider_id":"reviewer","model_id":"careful-review"}
+        ])
+    );
+    assert_eq!(writer.turn_counter.load(Ordering::SeqCst), 0);
+    assert_eq!(reviewer.turn_counter.load(Ordering::SeqCst), 0);
+    assert!(preview["base"].is_null());
+    assert_eq!(preview["branches"], json!([]));
+    let submission = json!({"request":task, "digest":preview["digest"], "key":"notes"});
     let run = api(&daemon, "", Some(&submission), StatusCode::OK).await;
-    let failed = finished(&daemon, &run).await;
-    assert_eq!(failed["status"], "blocked");
-    assert_eq!(failed["sessions"], 0);
-    assert!(!failed["reason"].as_str().unwrap().is_empty());
-    assert!(!failed.to_string().contains(tmp.path().to_str().unwrap()));
+    let done = wait_for_parent(&daemon, &run, |v| v["status"] == "completed").await;
+    assert_eq!(done["items"][0]["status"], "verified");
+    assert!(done["items"][0]["head"].is_null());
+    let children = daemon.state.db.list_workflow_runs().unwrap();
+    assert_eq!(children.len(), 1);
+    assert_eq!(done["items"][0]["workflow_run_id"], children[0].id);
+    assert_eq!(children[0].reasoning_effort.as_deref(), Some("high"));
+    assert!(children[0].worktree_path.is_none());
+    assert_eq!(writer.turn_counter.load(Ordering::SeqCst), 1);
+    assert_eq!(reviewer.turn_counter.load(Ordering::SeqCst), 1);
+    assert_eq!(children[0].steps.len(), 2);
+    for (index, step) in children[0].steps.iter().enumerate() {
+        let expected = &preview["models"][index];
+        assert_eq!(expected["step_id"], step.step_id);
+        assert_eq!(
+            step.assistant_provider_id.as_deref(),
+            expected["provider_id"].as_str()
+        );
+        assert_eq!(
+            step.assistant_model_id.as_deref(),
+            expected["model_id"].as_str()
+        );
+    }
+    assert!(!notes.join(".git").exists());
     daemon.shutdown().await.unwrap();
 }
 
 #[cfg(unix)]
-async fn finished(daemon: &RunningDaemon, run: &Value) -> Value {
-    let suffix = format!("/{}", run["id"].as_str().unwrap());
-    tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            let state = api(daemon, &suffix, None, StatusCode::OK).await;
-            if !matches!(state["status"].as_str(), Some("running" | "queued")) {
-                return state;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .unwrap()
+fn git(repo: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .current_dir(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .trim_end()
+        .to_string()
 }
 
-// Simulate only the provider and its sandbox protocol. Git, the daemon clock,
-// the private working copies and the project check run for real.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 #[tokio::test]
-async fn local_runs_verify_an_isolated_change_then_replay_its_receipt() {
-    use cockpit_core::plan_run::git;
-    use std::os::unix::fs::PermissionsExt;
-    let tmp = TempDir::new("local-change");
-    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    let bin = tmp.path().join("fixture-cli");
-    fs::write(&bin, r#"#!/bin/sh
-set -eu
-test ! -e .git
-trace="${0%/*}/trace"
-case "$1:$2" in
-exec:--help) echo '--ignore-user-config --ignore-rules --ephemeral --output-schema' ;;
-login:status) exit 0 ;;
-sandbox:-P)
-    while test "$1" != /bin/sh; do shift; done
-    case "${4-}" in
-    probe)
-        if test "$8" = write; then echo edited > "$6"; fi
-        echo probe-ok ;;
-    check-availability) test "$5" = 'grep -qx Updated notes.md && touch checked' ;;
-    *)
-        test "$3" = 'grep -qx Updated notes.md && touch checked'
-        echo check >> "$trace"
-        exec "$@" ;;
-    esac ;;
-exec:--ignore-user-config)
-    while test "$1" != -m; do shift; done
-    role="$2"
-    while test "$1" != --output-last-message; do shift; done
-    echo "$role" >> "$trace"
-    case "$role" in
-    writer)
-        grep -q 'Update the notes'
-        grep -qx 'Test notes' notes.md
-        echo Updated > notes.md ;;
-    reviewer)
-        grep -qx '+Updated'
-        test ! -e checked
-        grep -qx Updated notes.md ;;
-    *) exit 2 ;;
-    esac
-    echo '{"approved":true,"summary":"Updated the notes","issues":[],"manual_checks":["Read the title"]}' > "$2" ;;
-*) exit 3 ;;
-esac
-"#).unwrap();
-    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
-    let daemon = launch_with(tmp.path(), true, bin).await;
-    let mut task = request(&daemon, tmp.path());
+async fn local_runs_stack_three_workflows_at_verified_tips_then_replay_once() {
+    let tmp = TempDir::new("local-stack");
+    let daemon = launch(tmp.path()).await;
+    let task = request(&daemon, tmp.path());
     let repo = tmp.path().join("notes");
-    init_git_repo_for_api(&repo);
-    let before = git::head(&repo).unwrap();
-    task["mode"] = json!("linked");
-    task["items"] = json!([{"title":"Notes","steps":["Update the notes"]}]);
-    task["allowed"] = json!(["."]);
-    task["checks"] = json!(["grep -qx Updated notes.md && touch checked"]);
-    task["max_sessions"] = json!(2);
-    task["writer"]["model"] = json!("writer");
-    task["reviewer"]["model"] = json!("reviewer");
+    let before = git(&repo, &["rev-parse", "HEAD"]);
+    fs::write(repo.join("README.md"), "Staged work").unwrap();
+    git(&repo, &["add", "README.md"]);
+    fs::write(repo.join("README.md"), "Unsaved work").unwrap();
     let preview = api(&daemon, "/preview", Some(&task), StatusCode::OK).await;
-    let branch = preview["branches"][0].as_str().unwrap();
-    assert_eq!(git::tip(&repo, branch).unwrap(), None);
-    let submission = json!({"request":task,"digest":preview["digest"],"key":"local-notes-1"});
+    assert_eq!(preview["base"], before);
+    assert_eq!(preview["branches"].as_array().unwrap().len(), 3);
+    let submission = json!({"request":task,"digest":preview["digest"],"key":"stack"});
     let run = api(&daemon, "", Some(&submission), StatusCode::OK).await;
-    let result = finished(&daemon, &run).await;
-    assert_eq!(result["status"], "completed", "{result}");
-    assert_eq!(result["sessions"], 2);
-    let item = &result["items"][0];
-    assert_eq!(item["status"], "verified");
-    assert_eq!(item["checks_passed"], 1);
-    assert_eq!(item["summary"], "Updated the notes");
-    assert_eq!(item["manual_checks"], json!(["Read the title"]));
-    assert_eq!(git::head(&repo).unwrap(), before);
+    let done = wait_for_parent(&daemon, &run, |value| value["status"] == "completed").await;
+    assert_eq!(done["items"].as_array().unwrap().len(), 3);
+
+    let mut parent = before.clone();
+    let mut goals = vec![];
+    for (index, item) in done["items"].as_array().unwrap().iter().enumerate() {
+        let goal = task["items"][index]["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let child = daemon
+            .state
+            .db
+            .get_workflow_run(item["workflow_run_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(child.status, "completed");
+        assert_eq!(child.workflow_id, "append");
+        assert_eq!(child.user_goal, goal);
+        assert!(child.approved_plan_md.is_none());
+        assert!(child.worktree_path.is_some());
+        assert_eq!(child.worktree_base_ref.as_deref(), Some(parent.as_str()));
+        assert_eq!(item["status"], "verified");
+        assert_eq!(item["total"], 2);
+        assert_eq!(item["completed"], 2);
+        assert_eq!(item["checks_passed"], 1);
+        assert_eq!(item["branch"], preview["branches"][index]);
+        let branch = item["branch"].as_str().unwrap();
+        let head = git(&repo, &["rev-parse", branch]);
+        assert_eq!(item["head"], head);
+        assert_eq!(item["base"], parent);
+        assert_eq!(git(&repo, &["rev-parse", &format!("{head}^")]), parent);
+        goals.push(goal);
+        assert_eq!(
+            git(&repo, &["show", &format!("{head}:progress.txt")]),
+            goals.join("\n")
+        );
+        parent = head;
+    }
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), before);
+    assert_eq!(git(&repo, &["show", ":README.md"]), "Staged work");
     assert_eq!(
-        fs::read_to_string(repo.join("notes.md")).unwrap(),
-        "Test notes"
+        git(&repo, &["show", &format!("{parent}:README.md")]),
+        "api test"
     );
-    let head = git::tip(&repo, branch).unwrap().unwrap();
-    assert_eq!(item["head"], head);
-    assert!(git::diff(&repo, &before, &head)
-        .unwrap()
-        .contains("+Updated"));
+    assert_eq!(
+        fs::read_to_string(repo.join("README.md")).unwrap(),
+        "Unsaved work"
+    );
+    assert!(!repo.join("progress.txt").exists());
     assert_eq!(
         api(&daemon, "", Some(&submission), StatusCode::OK).await,
-        result
+        done
     );
+    assert_eq!(daemon.state.db.list_workflow_runs().unwrap().len(), 3);
+    daemon.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_runs_wait_for_real_gates_and_hold_dependents_after_abort() {
+    let tmp = TempDir::new("local-gate");
+    let mut daemon = launch(tmp.path()).await;
+    let task = request(&daemon, tmp.path());
+    let gated = format!(
+        r#"{APPEND}
+[[steps]]
+kind = "gate"
+id = "confirm"
+title = "Confirm"
+form = "approve"
+"#
+    );
+    fs::write(tmp.path().join("workflows/append.toml"), gated).unwrap();
+    let preview = api(&daemon, "/preview", Some(&task), StatusCode::OK).await;
+    assert_eq!(preview["gate_count"], 1);
+    let submission = json!({"request":task,"digest":preview["digest"],"key":"gated"});
+    let run = api(&daemon, "", Some(&submission), StatusCode::OK).await;
+    let client = reqwest::Client::new();
+    for index in 0..2 {
+        let parked = |v: &Value| {
+            v["status"] == "running"
+                && v["items"][index]["workflow_run_id"].is_string()
+                && v["phase"]
+                    .as_str()
+                    .is_some_and(|p| p.to_lowercase().contains("gate"))
+        };
+        let parent = wait_for_parent(&daemon, &run, parked).await;
+        assert_eq!(parent["items"][index]["status"], "running");
+        assert!(parent["items"][index + 1]["workflow_run_id"].is_null());
+        let id = parent["items"][index]["workflow_run_id"].as_str().unwrap();
+        let child = wait_for_run_status(
+            &client,
+            &daemon.base_url,
+            &daemon.token,
+            id,
+            "awaiting_decision",
+        )
+        .await;
+        let gate_id = child["open_gate"]["gate_id"].as_str().unwrap();
+        assert_eq!(child["open_gate"]["title"], "Confirm");
+        assert_eq!(child["open_gate"]["is_escalation"], false);
+        if index == 0 {
+            // Shutdown while a real decision is open. Restart must observe the
+            // same child and gate, without rerunning the script or deciding.
+            daemon.shutdown().await.unwrap();
+            daemon = launch(tmp.path()).await;
+            let resumed = wait_for_parent(&daemon, &run, parked).await;
+            assert_eq!(resumed["items"][index]["workflow_run_id"], id);
+            let same = wait_for_run_status(
+                &client,
+                &daemon.base_url,
+                &daemon.token,
+                id,
+                "awaiting_decision",
+            )
+            .await;
+            assert_eq!(same["open_gate"]["gate_id"], gate_id);
+            assert_eq!(
+                same["open_gate"]["gate_revision"],
+                child["open_gate"]["gate_revision"]
+            );
+            assert_eq!(daemon.state.db.list_workflow_runs().unwrap().len(), 1);
+        }
+        let path = format!("{}/api/runs/{id}", daemon.base_url);
+        let action = if index == 0 {
+            client.post(format!("{path}/gates/{gate_id}")).json(
+                &json!({"action":"approve","gate_revision":child["open_gate"]["gate_revision"]}),
+            )
+        } else {
+            client.post(format!("{path}/abort"))
+        };
+        action
+            .bearer_auth(&daemon.token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    let blocked = wait_for_parent(&daemon, &run, |v| v["status"] == "blocked").await;
+    assert_eq!(blocked["items"][0]["status"], "verified");
+    assert_eq!(blocked["items"][1]["status"], "blocked");
+    assert_eq!(blocked["items"][2]["status"], "waiting");
+    let repo = tmp.path().join("notes");
+    assert_eq!(daemon.state.db.list_workflow_runs().unwrap().len(), 2);
     assert_eq!(
-        fs::read_to_string(tmp.path().join("trace")).unwrap(),
-        "writer\ncheck\nreviewer\n"
+        git(
+            &repo,
+            &["branch", "--format=%(refname:short)", "--list", "local/*"]
+        ),
+        preview["branches"][0].as_str().unwrap()
     );
+    assert!(!repo.join("progress.txt").exists());
     daemon.shutdown().await.unwrap();
 }

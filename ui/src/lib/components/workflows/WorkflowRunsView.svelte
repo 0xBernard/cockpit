@@ -67,7 +67,7 @@
           {waiting} {waiting === 1 ? 'needs' : 'need'} attention
         </span>
       </div>
-      <LocalRuns />
+      <LocalRuns onWorkflow={id => { resetFilters(); showHistory = false; cockpit.openWorkflowRuns(id); }} />
       <button class="run-nav history-toggle" onclick={() => (showHistory = !showHistory)} aria-expanded={showHistory}>
         <Icon name="layers" size={13} /> History
       </button>

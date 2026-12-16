@@ -1,10 +1,11 @@
-use super::{git, Agent};
+use super::git;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     ReadOnly,
+    #[default]
     Linked,
     Independent,
 }
@@ -13,22 +14,23 @@ pub enum Mode {
 #[serde(deny_unknown_fields)]
 pub struct Item {
     pub title: String,
+    /// Sections in one document are supplied together to one workflow.
     pub steps: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub workspace_id: String,
+    pub workflow_id: String,
+    pub workflow_scope: String,
     pub items: Vec<Item>,
     pub mode: Mode,
     pub branch_prefix: String,
     pub allowed: Vec<String>,
-    pub checks: Vec<String>,
-    pub writer: Agent,
-    pub reviewer: Agent,
-    pub repairs: usize,
-    pub max_sessions: usize,
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
+    pub reasoning_effort: Option<String>,
     pub timeout_minutes: u64,
     pub start_at: Option<u64>,
     pub last_start: Option<u64>,
@@ -44,11 +46,27 @@ pub struct Submission {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StageModel {
+    pub step_id: String,
+    pub title: String,
+    pub provider_id: String,
+    pub model_id: String,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Preview {
+    #[serde(default)]
+    pub models: Vec<StageModel>,
     pub digest: String,
     pub base: Option<String>,
     pub branches: Vec<String>,
-    pub max_sessions: usize,
+    pub workflow_title: String,
+    pub gate_count: usize,
+    pub step_count: usize,
+    pub check_count: usize,
+    pub provider_id: String,
+    pub model_id: String,
+    pub commands: Vec<String>,
     pub request: Request,
     pub readiness: Option<String>,
 }
@@ -57,6 +75,7 @@ pub struct Preview {
 pub struct ItemResult {
     pub title: String,
     pub status: String,
+    pub workflow_run_id: Option<String>,
     pub branch: Option<String>,
     pub base: Option<String>,
     pub head: Option<String>,
@@ -67,13 +86,16 @@ pub struct ItemResult {
     pub checks_passed: usize,
     pub checks_total: usize,
     pub reason: String,
-    pub repairs: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Run {
     pub id: String,
     pub workspace_id: String,
+    #[serde(default)]
+    pub workflow_id: String,
+    #[serde(default)]
+    pub workflow_title: String,
     pub mode: Mode,
     pub created_at: u64,
     pub start_at: u64,
@@ -81,8 +103,6 @@ pub struct Run {
     pub status: String,
     pub phase: String,
     pub reason: String,
-    pub sessions: usize,
-    pub max_sessions: usize,
     pub items: Vec<ItemResult>,
 }
 
@@ -92,27 +112,15 @@ pub(crate) struct Journal {
     pub snapshot: Preview,
     pub repository: String,
     pub index: usize,
-    /// Never automatically replay an interrupted provider call.
+    /// Durable intent precedes dispatch. Never guess that a lost reply means no run.
     pub in_flight: bool,
-    /// Unreferenced commit persisted before the compare-and-swap of the branch.
+    /// Durable intent precedes creation of the local branch.
     pub candidate: Option<String>,
-    pub repair: Option<String>,
     pub requested: Option<String>,
 }
 
-fn valid_agent(a: &Agent) -> bool {
-    !a.model.is_empty()
-        && a.model != "default"
-        && a.model.len() <= 128
-        && a.model.as_bytes()[0].is_ascii_alphanumeric()
-        && a.model
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
-        && matches!(a.effort.as_str(), "low" | "medium" | "high" | "xhigh")
-}
-
 impl Request {
-    pub(super) fn validate(&self) -> Result<usize, String> {
+    pub(super) fn validate(&self) -> Result<(), String> {
         if serde_json::to_vec(self)
             .map_err(|_| "Invalid local run")?
             .len()
@@ -120,24 +128,24 @@ impl Request {
         {
             return Err("Keep the run under 256 KiB".into());
         }
-        let count = self.items.len();
-        let steps: usize = self.items.iter().map(|i| i.steps.len()).sum();
-        if !(1..=32).contains(&count)
-            || steps > 100
+        if !(1..=32).contains(&self.items.len())
+            || self.items.iter().map(|i| i.steps.len()).sum::<usize>() > 100
             || self.items.iter().any(|i| {
                 i.title.trim().is_empty()
                     || i.title.len() > 256
+                    || i.title.chars().any(char::is_control)
                     || i.steps.is_empty()
-                    || i.steps.iter().any(|s| s.trim().is_empty())
+                    || i.steps
+                        .iter()
+                        .any(|s| s.trim().is_empty() || s.contains('\0'))
             })
         {
-            return Err("Supply 1–32 titled items with up to 100 nonempty steps in total".into());
+            return Err(
+                "Supply 1–32 titled plans with up to 100 nonempty sections in total".into(),
+            );
         }
-        if self.repairs > 1
-            || !(1..=1440).contains(&self.timeout_minutes)
-            || !(1..=200).contains(&self.max_sessions)
-        {
-            return Err("Choose 0–1 repairs, 1–1440 minutes and 1–200 sessions".into());
+        if !(1..=1440).contains(&self.timeout_minutes) {
+            return Err("Choose a time limit from 1 to 1440 minutes".into());
         }
         match (self.start_at, self.last_start, self.stop_at) {
             (None, None, None) => (),
@@ -149,20 +157,30 @@ impl Request {
                 )
             }
         }
-        if !valid_agent(&self.reviewer)
-            || (self.mode != Mode::ReadOnly && !valid_agent(&self.writer))
+        if !matches!(self.workflow_scope.as_str(), "workspace" | "global")
+            || self.workflow_id.trim().is_empty()
         {
-            return Err(
-                "Choose an explicit model and supported reasoning effort for each role".into(),
-            );
+            return Err("Choose a workflow from this project".into());
         }
-        let worst = if self.mode == Mode::ReadOnly {
-            if !self.checks.is_empty() || !self.allowed.is_empty() || self.repairs != 0 {
-                return Err(
-                    "Read-only runs cannot edit files, run project commands or repair".into(),
-                );
+        for field in [&self.provider_id, &self.model_id, &self.reasoning_effort]
+            .into_iter()
+            .flatten()
+        {
+            if field.trim().is_empty() || field.len() > 256 || field.chars().any(char::is_control) {
+                return Err("Choose valid workflow model settings".into());
             }
-            count
+        }
+        if self
+            .reasoning_effort
+            .as_deref()
+            .is_some_and(|v| !matches!(v, "low" | "medium" | "high" | "xhigh"))
+        {
+            return Err("Choose a supported reasoning effort".into());
+        }
+        if self.mode == Mode::ReadOnly {
+            if !self.allowed.is_empty() {
+                return Err("Read-only workflows cannot save edits".into());
+            }
         } else {
             if self.allowed.is_empty() || self.allowed.len() > 64 {
                 return Err(
@@ -170,14 +188,6 @@ impl Request {
                 );
             }
             git::validate_scope(&self.allowed)?;
-            if self.checks.is_empty()
-                || self.checks.len() > 10
-                || self.checks.iter().any(|s| {
-                    s.trim().is_empty() || s.len() > 1024 || s.contains(['\n', '\r', '\0'])
-                })
-            {
-                return Err("Choose 1–10 trusted, single-line verification commands".into());
-            }
             let prefix = &self.branch_prefix;
             if prefix.is_empty()
                 || prefix.len() > 60
@@ -189,14 +199,8 @@ impl Request {
                 return Err("Choose a short branch prefix with letters, digits, hyphens, slashes or underscores".into());
             }
             git::validate_branch(prefix)?;
-            steps + count * (1 + 2 * self.repairs)
-        };
-        if worst > self.max_sessions {
-            return Err(format!(
-                "This run may need {worst} sessions. Reduce the work or increase the limit."
-            ));
         }
-        Ok(worst)
+        Ok(())
     }
 }
 
@@ -206,8 +210,7 @@ impl Journal {
         let start_at = q.start_at.unwrap_or(now);
         let stop_at = q
             .stop_at
-            .unwrap_or(u64::MAX)
-            .min(start_at.saturating_add(q.timeout_minutes * 60));
+            .unwrap_or_else(|| start_at.saturating_add(q.timeout_minutes * 60));
         let scheduled = start_at > now;
         let items = q
             .items
@@ -217,14 +220,16 @@ impl Journal {
                 title: item.title.clone(),
                 status: "waiting".into(),
                 branch: snapshot.branches.get(i).cloned(),
-                total: item.steps.len(),
-                checks_total: q.checks.len(),
+                total: snapshot.step_count,
+                checks_total: snapshot.check_count,
                 ..Default::default()
             })
             .collect();
         let run = Run {
             id: crate::store::new_id(),
             workspace_id: q.workspace_id.clone(),
+            workflow_id: q.workflow_id.clone(),
+            workflow_title: snapshot.workflow_title.clone(),
             mode: q.mode,
             created_at: now,
             start_at,
@@ -237,8 +242,6 @@ impl Journal {
             }
             .into(),
             reason: String::new(),
-            sessions: 0,
-            max_sessions: snapshot.max_sessions,
             items,
         };
         Self {
@@ -248,9 +251,17 @@ impl Journal {
             index: 0,
             in_flight: false,
             candidate: None,
-            repair: None,
             requested: None,
         }
+    }
+
+    pub(crate) fn child_key(&self) -> String {
+        let mode = if self.run.mode == Mode::ReadOnly {
+            "read_only"
+        } else {
+            "write"
+        };
+        format!("local-stack:{mode}:{}:{}", self.run.id, self.index)
     }
 
     pub(super) fn finish(&mut self, status: &str, reason: &str) {

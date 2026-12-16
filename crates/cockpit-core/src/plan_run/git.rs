@@ -1,10 +1,9 @@
-//! Local plan snapshots. Use Git plumbing, never a checkout, the user's index,
-//! or a Git command in the agent's working directory. Only publish updates refs.
+//! Turn a completed detached workflow into one local commit. Only publish
+//! moves a branch. The controller never stages into either working index.
 use std::{
-    collections::BTreeMap,
     env, fs,
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -21,6 +20,16 @@ fn io(error: std::io::Error) -> String {
 // Clear inherited repository/index overrides, disable lazy fetches, config from
 // outside the repository, replacements, hooks and signing. Never run a filter.
 fn git(repo: &Path, args: &[&str], input: &[u8], limit: usize) -> Result<Vec<u8>> {
+    with_index(repo, None, args, input, limit)
+}
+
+fn with_index(
+    repo: &Path,
+    index: Option<&Path>,
+    args: &[&str],
+    input: &[u8],
+    limit: usize,
+) -> Result<Vec<u8>> {
     let mut command = Command::new("git");
     command.current_dir(repo).env_clear();
     for key in ["PATH", "SYSTEMROOT", "WINDIR"] {
@@ -29,7 +38,13 @@ fn git(repo: &Path, args: &[&str], input: &[u8], limit: usize) -> Result<Vec<u8>
         }
     }
     let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index);
+    }
     let mut child = command
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", null)
         .env("GIT_NO_LAZY_FETCH", "1")
@@ -49,6 +64,10 @@ fn git(repo: &Path, args: &[&str], input: &[u8], limit: usize) -> Result<Vec<u8>
             "commit.gpgSign=false",
             "-c",
             "gc.auto=0",
+            "-c",
+            "submodule.recurse=false",
+            "-c",
+            "core.splitIndex=false",
         ])
         .args(args)
         .stdin(Stdio::piped())
@@ -250,238 +269,374 @@ pub fn validate_scope(allowed: &[String]) -> Result<()> {
     Ok(())
 }
 
-struct File {
-    id: String,
-    mode: &'static str,
-    data: Vec<u8>,
-}
-type Tree = BTreeMap<String, File>;
-
-fn snapshot(repo: &Path, commit: &str) -> Result<Tree> {
-    let listing = text(git(
-        repo,
-        &["ls-tree", "-rlz", "--full-tree", oid(commit)?],
+/// A linked worktree has a back reference from the same Git directory. Do
+/// not accept a second clone, a plain directory, a switched branch or a
+/// different history, even if its files happen to match.
+fn detached(repo: &Path, worktree: &Path, base: &str) -> Result<String> {
+    oid(base)?;
+    let marker = worktree.join(".git");
+    if !worktree.symlink_metadata().map_err(io)?.is_dir()
+        || !marker.symlink_metadata().map_err(io)?.is_file()
+        || repo.canonicalize().map_err(io)? == worktree.canonicalize().map_err(io)?
+        || repo_key(repo)? != repo_key(worktree)?
+    {
+        return Err("Expected a separate linked checkout of this repository".into());
+    }
+    let admin = text(git(
+        worktree,
+        &["rev-parse", "--absolute-git-dir"],
         &[],
-        4 * MIB,
+        8192,
     )?)?;
-    let mut files = Tree::new();
-    let mut total = 0;
-    let mut ids = String::new();
-    let mut entries = Vec::new();
-    for entry in listing.split_terminator('\0') {
-        let (attrs, path) = entry.split_once('\t').ok_or("Invalid Git tree entry")?;
-        safe_path(path)?;
-        let fields: Vec<_> = attrs.split_ascii_whitespace().collect();
-        let [mode, "blob", id, len] = fields[..] else {
-            return Err("Local plans require regular tracked files".into());
-        };
-        let mode = match mode {
-            "100644" => "100644",
-            "100755" => "100755",
-            _ => return Err("Links are not supported in a local plan".into()),
-        };
-        let len: usize = len.parse().map_err(|_| "Missing local Git blob")?;
-        if len > FILE_LIMIT || total + len > TREE_LIMIT || entries.len() >= ENTRY_LIMIT {
-            return Err("Local plan exceeds 8 MiB per file, 64 MiB total or 10,000 files".into());
-        }
-        total += len;
-        ids.push_str(oid(id)?);
-        ids.push('\n');
-        entries.push((path, mode, id, len));
+    let admin = Path::new(admin.trim_end());
+    let back = fs::read_to_string(admin.join("gitdir")).map_err(io)?;
+    if admin.join(back.trim_end()).canonicalize().map_err(io)?
+        != marker.canonicalize().map_err(io)?
+        || text(git(
+            worktree,
+            &["rev-parse", "--symbolic-full-name", "HEAD"],
+            &[],
+            1024,
+        )?)?
+        .trim()
+            != "HEAD"
+    {
+        return Err("The workflow checkout is no longer detached".into());
     }
-    let bytes = git(
-        repo,
-        &["cat-file", "--batch"],
-        ids.as_bytes(),
-        total + 128 * entries.len(),
-    )?;
-    let mut rest = bytes.as_slice();
-    for (path, mode, id, len) in entries {
-        let header = format!("{id} blob {len}\n");
-        rest = rest
-            .strip_prefix(header.as_bytes())
-            .ok_or("Unexpected Git blob")?;
-        if rest.get(len) != Some(&b'\n') {
-            return Err("Truncated Git blob".into());
-        }
-        if files
-            .insert(
-                path.to_owned(),
-                File {
-                    id: id.to_owned(),
-                    mode,
-                    data: rest[..len].to_vec(),
-                },
-            )
-            .is_some()
-        {
-            return Err("Duplicate Git path".into());
-        }
-        rest = &rest[len + 1..];
+    let tip = head(worktree)?;
+    git(repo, &["merge-base", "--is-ancestor", base, &tip], &[], 128)
+        .map_err(|_| "The workflow left its approved starting commit")?;
+    // The temporary index must represent a complete working tree. A sparse
+    // checkout would turn skipped paths into unintended deletions. Never invoke
+    // a repository's custom clean/smudge commands while inspecting a result.
+    let keys = text(git(
+        worktree,
+        &["config", "--name-only", "--list", "-z"],
+        &[],
+        MIB,
+    )?)?;
+    if keys
+        .split('\0')
+        .any(|key| key.starts_with("filter.") || key == "core.sparsecheckout")
+    {
+        return Err("Custom Git filters and sparse checkouts require manual review".into());
     }
-    Ok(files)
+    if !git(worktree, &["ls-files", "--unmerged", "-z"], &[], MIB)?.is_empty() {
+        return Err("Resolve the workflow checkout's conflicts before saving".into());
+    }
+    Ok(tip)
 }
 
-/// The caller provides a private parent outside the user's checkout. Refuse to
-/// reuse a previous export or to write through a path collision.
-pub fn export(repo: &Path, commit: &str, dest: &Path) -> Result<()> {
-    let files = snapshot(repo, commit)?;
-    let parent = dest
-        .parent()
-        .ok_or("Missing snapshot parent")?
-        .canonicalize()
-        .map_err(io)?;
-    if parent.starts_with(repo.canonicalize().map_err(io)?) {
-        return Err("Keep the private snapshot outside the checkout".into());
+struct PrivateIndex(PathBuf);
+impl Drop for PrivateIndex {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
-    fs::create_dir(dest).map_err(io)?;
-    for (path, file) in files {
-        let path = dest.join(path);
-        fs::create_dir_all(path.parent().unwrap()).map_err(io)?;
-        let mut output = fs::File::create_new(&path).map_err(io)?;
-        output.write_all(&file.data).map_err(io)?;
+}
+impl PrivateIndex {
+    fn new() -> Result<Self> {
+        let path = env::temp_dir().join(format!("cockpit-index-{}", uuid::Uuid::now_v7()));
+        let mut dir = fs::DirBuilder::new();
         #[cfg(unix)]
-        if file.mode == "100755" {
-            use std::os::unix::fs::PermissionsExt;
-            output
-                .set_permissions(fs::Permissions::from_mode(0o700))
-                .map_err(io)?;
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dir.mode(0o700);
         }
+        dir.create(&path).map_err(io)?;
+        Ok(Self(path))
+    }
+
+    fn run(&self, cwd: &Path, args: &[&str], input: &[u8]) -> Result<String> {
+        text(with_index(
+            cwd,
+            Some(&self.0.join("index")),
+            args,
+            input,
+            4 * MIB,
+        )?)
+    }
+}
+
+fn check_scope(path: &str, allowed: &[String]) -> Result<()> {
+    safe_path(path)?;
+    if !whole_project(allowed)
+        && !allowed
+            .iter()
+            .any(|prefix| Path::new(path).starts_with(prefix))
+    {
+        return Err(format!("Edit outside the approved paths: {path}"));
     }
     Ok(())
 }
 
-fn inspect(
-    root: &Path,
-    dir: &Path,
-    base: &Tree,
-    files: &mut BTreeMap<String, Vec<u8>>,
-    total: &mut usize,
-) -> Result<()> {
-    if !dir.symlink_metadata().map_err(io)?.is_dir() {
-        return Err("Expected a private directory, not a link".into());
-    }
-    for item in fs::read_dir(dir).map_err(io)? {
-        let path = item.map_err(io)?.path();
-        let rel = path
-            .strip_prefix(root)
-            .unwrap()
-            .to_str()
-            .ok_or("Invalid filename")?;
-        #[cfg(windows)]
-        let rel = &rel.replace('\\', "/");
-        safe_path(rel)?;
-        let meta = path.symlink_metadata().map_err(io)?;
+fn check_edit(worktree: &Path, path: &str, allowed: &[String]) -> Result<u64> {
+    check_scope(path, allowed)?;
+    let mut current = worktree.to_owned();
+    for part in path.split('/') {
+        current.push(part);
+        let meta = match current.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0), // deletion
+            Err(e) => return Err(io(e)),
+        };
         #[cfg(windows)]
         {
             use std::os::windows::fs::MetadataExt;
             if meta.file_attributes() & 0x400 != 0 {
-                return Err("Reparse points are not permitted in a local plan".into());
+                return Err("Workflow edits cannot use reparse points".into());
             }
         }
         if meta.is_dir() {
-            inspect(root, &path, base, files, total)?;
             continue;
         }
-        if !meta.is_file() || files.len() >= ENTRY_LIMIT || meta.len() > FILE_LIMIT as u64 {
-            return Err("Unsupported file or link in the agent's changes".into());
+        if !meta.is_file() || meta.len() > FILE_LIMIT as u64 {
+            return Err(
+                "Expected regular files up to 8 MiB, without links or special files".into(),
+            );
         }
-        let file = fs::File::open(&path).map_err(io)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let opened = file.metadata().map_err(io)?;
-            if opened.nlink() != 1 || opened.ino() != meta.ino() || opened.dev() != meta.dev() {
-                return Err("Linked or replaced file in the agent's changes".into());
-            }
-            let executable = base.get(rel).is_some_and(|f| f.mode == "100755");
-            if (opened.mode() & 0o111 != 0) != executable {
-                return Err("Changing executable permissions requires manual review".into());
+            if meta.nlink() != 1 {
+                return Err("Hard links require manual review".into());
             }
         }
-        let mut data = Vec::new();
-        file.take((FILE_LIMIT + 1) as u64)
-            .read_to_end(&mut data)
-            .map_err(io)?;
-        *total += data.len();
-        if *total > TREE_LIMIT || data.len() > FILE_LIMIT {
-            return Err("Edited snapshot exceeds the local plan size limit".into());
+        return Ok(meta.len());
+    }
+    Ok(0)
+}
+
+// Validate the actual tree, including both sides of renames and edits already
+// committed by the workflow. Bound only the delta, never the full repository.
+fn validate_diff(repo: &Path, base: &str, tree: &str, allowed: &[String]) -> Result<()> {
+    let raw = text(git(
+        repo,
+        &[
+            "diff-tree",
+            "--no-commit-id",
+            "--raw",
+            "--no-abbrev",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=none",
+            "-r",
+            "-z",
+            base,
+            tree,
+            "--",
+        ],
+        &[],
+        4 * MIB,
+    )?)?;
+    if raw.is_empty() {
+        return Err("The workflow made no changes".into());
+    }
+    let mut records = raw.split_terminator('\0');
+    let mut blobs = String::new();
+    let mut changes = 0;
+    while let Some(record) = records.next() {
+        changes += 1;
+        if changes > ENTRY_LIMIT {
+            return Err("Too many files changed".into());
         }
-        files.insert(rel.to_string(), data);
+        let path = records.next().ok_or("Missing Git path")?;
+        check_scope(path, allowed)?;
+        let fields: Vec<_> = record
+            .trim_start_matches(':')
+            .split_ascii_whitespace()
+            .collect();
+        let [a, b, old, new, _] = fields[..] else {
+            return Err("Invalid Git change".into());
+        };
+        for (mode, id) in [(a, old), (b, new)] {
+            match mode {
+                "000000" => continue,
+                "100644" | "100755" => {}
+                _ => return Err("Changes to links and submodules require manual review".into()),
+            }
+            blobs.push_str(oid(id)?);
+            blobs.push('\n');
+        }
+    }
+    let data = git(
+        repo,
+        &["cat-file", "--batch"],
+        blobs.as_bytes(),
+        TREE_LIMIT + 256 * changes,
+    )?;
+    let mut rest = data.as_slice();
+    for id in blobs.lines() {
+        let line = rest
+            .iter()
+            .position(|&b| b == b'\n')
+            .ok_or("Missing Git blob")?;
+        let header = std::str::from_utf8(&rest[..line]).map_err(|_| "Invalid Git blob")?;
+        let len: usize = header
+            .strip_prefix(&format!("{id} blob "))
+            .and_then(|s| s.parse().ok())
+            .ok_or("Missing local Git blob")?;
+        rest = &rest[line + 1..];
+        if len > FILE_LIMIT || rest.get(len) != Some(&b'\n') {
+            return Err("Expected Git files up to 8 MiB".into());
+        }
+        if rest[..len].contains(&0) || std::str::from_utf8(&rest[..len]).is_err() {
+            return Err("Binary changes require manual review".into());
+        }
+        rest = &rest[len + 1..];
     }
     Ok(())
 }
 
-// Rebuild directories bottom up from validated names and raw blob IDs. This
-// avoids applying .gitattributes filters or ever reading the user's index.
-fn write_tree(repo: &Path, files: Tree) -> Result<String> {
-    let mut dirs = BTreeMap::<String, String>::new();
-    for (path, file) in files {
-        let (dir, name) = path.rsplit_once('/').unwrap_or(("", &path));
-        dirs.entry(dir.to_owned())
-            .or_default()
-            .push_str(&format!("{} blob {}\t{name}\0", file.mode, file.id));
-    }
-    while let Some((dir, listing)) = dirs.pop_last() {
-        let tree = object(repo, &["mktree", "-z"], listing.as_bytes())?;
-        if dir.is_empty() {
-            return Ok(tree);
-        }
-        let (parent, name) = dir.rsplit_once('/').unwrap_or(("", &dir));
-        dirs.entry(parent.to_owned())
-            .or_default()
-            .push_str(&format!("040000 tree {tree}\t{name}\0"));
-    }
-    Err("Cannot save an empty tree".into())
-}
-
-/// Produce a commit object without moving a branch. The caller must journal
-/// the candidate and recheck ownership immediately before publishing it.
-pub fn prepare(
+/// Keep commits made inside the workflow as evidence in its detached checkout.
+/// The candidate has a single parent, the approved base, and no public ref.
+/// The final filesystem wins over partially staged edits. Preserve ignored files
+/// and both real indexes exactly as the workflow left them.
+pub fn prepare_worktree(
     repo: &Path,
-    parent: &str,
-    src: &Path,
+    base: &str,
+    worktree: &Path,
     allowed: &[String],
-    message: &str,
+    title: &str,
 ) -> Result<String> {
     validate_scope(allowed)?;
-    let mut base = snapshot(repo, parent)?;
-    let mut edits = BTreeMap::new();
-    inspect(src, src, &base, &mut edits, &mut 0)?;
-    if base.keys().any(|path| !edits.contains_key(path)) {
-        return Err("Removing or renaming files requires manual review".into());
-    }
-    edits.retain(|path, bytes| base.get(path).is_none_or(|f| f.data != *bytes));
-    if edits.is_empty() {
-        return Err("The agent made no content changes".into());
-    }
-    for (path, bytes) in &edits {
-        if !whole_project(allowed)
-            && !allowed
-                .iter()
-                .any(|prefix| Path::new(path).starts_with(prefix))
-        {
-            return Err(format!("Edit outside the approved paths: {path}"));
+    let tip = detached(repo, worktree, base)?;
+    let index = PrivateIndex::new()?;
+    index.run(worktree, &["read-tree", &tip], &[])?;
+    let mut paths = index.run(
+        worktree,
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=none",
+            "-z",
+            &tip,
+            "--",
+        ],
+        &[],
+    )?;
+    paths.push_str(&index.run(
+        worktree,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        &[],
+    )?);
+    let mut total = 0;
+    for (i, path) in paths.split_terminator('\0').enumerate() {
+        total += check_edit(worktree, path, allowed)?;
+        if total > TREE_LIMIT as u64 || i >= ENTRY_LIMIT {
+            return Err("Workflow changes exceed the local checkpoint limits".into());
         }
-        if bytes.contains(&0) || std::str::from_utf8(bytes).is_err() {
-            return Err("Binary changes require manual review".into());
-        }
     }
-    for (path, data) in edits {
-        let mode = base.get(&path).map_or("100644", |f| f.mode);
-        let id = object(
-            repo,
-            &["hash-object", "--no-filters", "-w", "--stdin"],
-            &data,
+    if !paths.is_empty() {
+        index.run(
+            worktree,
+            &[
+                "add",
+                "--all",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+            ],
+            paths.as_bytes(),
         )?;
-        base.insert(path, File { id, mode, data });
     }
-    let tree = write_tree(repo, base)?;
-    object(
+    let written = index.run(worktree, &["write-tree"], &[])?;
+    let tree = oid(written.trim())?;
+    validate_diff(repo, base, tree, allowed)?;
+    if detached(repo, worktree, base)? != tip
+        || index
+            .run(
+                worktree,
+                &[
+                    "diff",
+                    "--quiet",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    tree,
+                    "--",
+                ],
+                &[],
+            )
+            .is_err()
+        || !index
+            .run(
+                worktree,
+                &["ls-files", "--others", "--exclude-standard", "-z"],
+                &[],
+            )?
+            .is_empty()
+    {
+        return Err("The workflow checkout changed while saving".into());
+    }
+    object(repo, &["commit-tree", tree, "-p", base], title.as_bytes())
+}
+
+/// Called only for the controller-owned checkout after publishing the exact
+/// checkpoint. Retain evidence if there are any differences, including ignored
+/// output. Git performs its own final dirty check. Never force removal.
+pub fn cleanup(repo: &Path, worktree: &Path, base: &str, candidate: &str) -> Result<()> {
+    oid(candidate)?;
+    let tip = detached(repo, worktree, base)?;
+    let published = git(
         repo,
-        &["commit-tree", &tree, "-p", parent],
-        message.as_bytes(),
-    )
+        &[
+            "for-each-ref",
+            "--count=1",
+            "--format=%(objectname)",
+            &format!("--points-at={candidate}"),
+            "refs/heads/",
+        ],
+        &[],
+        128,
+    )?;
+    // A normal status check can silently ignore edits marked assume-unchanged
+    // or skip-worktree. Keep the directory if its index hides any path.
+    let tracked = git(worktree, &["ls-files", "-v", "-z"], &[], 16 * MIB)?;
+    if published.is_empty()
+        || tracked
+            .split(|&b| b == 0)
+            .any(|e| !e.is_empty() && !e.starts_with(b"H "))
+    {
+        return Err("Kept the workflow checkout. Confirm its saved branch and index.".into());
+    }
+    if object(
+        repo,
+        &["rev-parse", "--verify", &format!("{candidate}^")],
+        &[],
+    )? != base
+        || object(
+            repo,
+            &["rev-parse", "--verify", &format!("{candidate}^{{tree}}")],
+            &[],
+        )? != object(
+            repo,
+            &["rev-parse", "--verify", &format!("{tip}^{{tree}}")],
+            &[],
+        )?
+        || !git(
+            worktree,
+            &[
+                "status",
+                "--porcelain=v1",
+                "--ignored",
+                "--untracked-files=all",
+                "--ignore-submodules=none",
+                "-z",
+            ],
+            &[],
+            MIB,
+        )?
+        .is_empty()
+        || detached(repo, worktree, base)? != tip
+    {
+        return Err("Kept the workflow checkout because it contains work or local outputs".into());
+    }
+    let absolute = worktree.canonicalize().map_err(io)?;
+    let path = absolute.to_str().ok_or("Invalid checkout path")?;
+    git(repo, &["worktree", "remove", "--", path], &[], MIB)?;
+    Ok(())
 }
 
 /// Compare and set a local branch in the same reference transaction as the
@@ -536,29 +691,44 @@ pub fn publish(
     Ok(())
 }
 
-pub fn diff(repo: &Path, base: &str, head: &str) -> Result<String> {
-    text(git(
-        repo,
-        &[
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--no-renames",
-            "--binary",
-            oid(base)?,
-            oid(head)?,
-            "--",
-        ],
-        &[],
-        MIB,
-    )?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+
+    fn checkout(repo: &Path, base: &str, dest: &Path) {
+        git(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                "-q",
+                dest.to_str().unwrap(),
+                base,
+            ],
+            &[],
+            4096,
+        )
+        .unwrap();
+    }
+
+    fn contents(repo: &Path, commit: &str, path: &str) -> String {
+        text(
+            git(
+                repo,
+                &["cat-file", "blob", &format!("{commit}:{path}")],
+                &[],
+                4096,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn record(repo: &Path) {
+        git(repo, &["add", "--all"], &[], 128).unwrap();
+        git(repo, &["commit", "-qm", "workflow work"], &[], 128).unwrap();
+    }
 
     struct Fixture {
         root: PathBuf,
@@ -569,16 +739,13 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let root = env::temp_dir().join(format!(
-                "cockpit-plan-git-{}-{:?}",
-                std::process::id(),
-                std::thread::current().id()
-            ));
+            let root = env::temp_dir().join(format!("cockpit-plan-git-{}", uuid::Uuid::now_v7()));
             fs::create_dir(&root).unwrap();
             let repo = root.join("repo");
             fs::create_dir(&repo).unwrap();
             git(&repo, &["init", "-b", "main"], &[], 4096).unwrap();
             fs::create_dir(repo.join("src")).unwrap();
+            fs::write(repo.join(".gitignore"), "target/\n").unwrap();
             fs::write(repo.join("src/file"), "original\n").unwrap();
             fs::write(repo.join("readme"), "docs\n").unwrap();
             git(&repo, &["add", "."], &[], 128).unwrap();
@@ -587,8 +754,8 @@ mod tests {
             fs::write(repo.join("readme"), "staged\n").unwrap();
             git(&repo, &["add", "readme"], &[], 128).unwrap();
             fs::write(repo.join(".env"), "ignore\n").unwrap();
-            let source = root.join("export");
-            export(&repo, &base, &source).unwrap();
+            let source = root.join("worktree");
+            checkout(&repo, &base, &source);
             Self {
                 root,
                 repo,
@@ -598,7 +765,7 @@ mod tests {
         }
 
         fn candidate(&self) -> Result<String> {
-            prepare(
+            prepare_worktree(
                 &self.repo,
                 &self.base,
                 &self.source,
@@ -615,13 +782,12 @@ mod tests {
     }
 
     #[test]
-    fn linked_slices_preserve_head_index_and_verified_parent() {
+    fn linked_workflows_preserve_head_index_and_verified_parent() {
         let f = Fixture::new();
         let repo = &f.repo;
-        assert!(!f.source.join(".git").exists() && !f.source.join(".env").exists());
+        assert!(!f.source.join(".env").exists());
         assert_eq!(fs::read(f.source.join("readme")).unwrap(), b"docs\n");
-        assert!(export(repo, &f.base, &f.source).is_err());
-        assert!(export(repo, &f.base, &repo.join("bad")).is_err());
+
         assert!(repo_key(&repo.join("src")).is_err());
         let index = fs::read(repo.join(".git/index")).unwrap();
         #[cfg(unix)]
@@ -638,19 +804,20 @@ mod tests {
         publish(repo, "one", None, &first, &[]).unwrap();
         assert!(publish(repo, "one", None, &first, &[]).is_err());
         let later = f.root.join("second");
-        export(repo, &first, &later).unwrap();
+        checkout(repo, &first, &later);
         assert_eq!(fs::read(later.join("src/file")).unwrap(), b"first\n");
         fs::create_dir(later.join("src/nested")).unwrap();
         fs::write(later.join("src/nested/new file"), "second\n").unwrap();
-        let second = prepare(repo, &first, &later, &["src".to_owned()], "second").unwrap();
+        let second = prepare_worktree(repo, &first, &later, &["src".to_owned()], "second").unwrap();
         assert!(publish(repo, "one", Some(&f.base), &second, &[]).is_err());
         publish(repo, "one", Some(&first), &second, &[]).unwrap();
-        let patch = diff(repo, &f.base, &second).unwrap();
-        assert!(patch.contains("+first") && patch.contains("+second"));
+        assert_eq!(contents(repo, &second, "src/nested/new file"), "second\n");
         assert!(publish(repo, "two", None, &second, &[("one".into(), first)]).is_err());
         assert_eq!(tip(repo, "two").unwrap(), None);
+        let later = f.root.join("third");
+        checkout(repo, &second, &later);
         fs::write(later.join("src/file"), "third\n").unwrap();
-        let third = prepare(repo, &second, &later, &["src".to_owned()], "third").unwrap();
+        let third = prepare_worktree(repo, &second, &later, &["src".to_owned()], "third").unwrap();
         publish(repo, "two", None, &third, &[("one".into(), second.clone())]).unwrap();
         assert_eq!(tip(repo, "one").unwrap().unwrap(), second);
         assert_eq!(tip(repo, "two").unwrap().unwrap(), third);
@@ -719,7 +886,7 @@ mod tests {
     fn project_scope_accepts_related_changes_but_protects_metadata_and_secrets() {
         let f = Fixture::new();
         let project = [String::from(".")];
-        let checkpoint = || prepare(&f.repo, &f.base, &f.source, &project, "local change");
+        let checkpoint = || prepare_worktree(&f.repo, &f.base, &f.source, &project, "local change");
         assert!(validate_scope(&[String::from("."), String::from("src")]).is_err());
         assert!(validate_scope(&[String::new()]).is_err());
         fs::create_dir(f.source.join("tests")).unwrap();
@@ -728,11 +895,11 @@ mod tests {
         fs::write(f.source.join("readme"), "new docs").unwrap();
         assert!(f.candidate().is_err());
         let sha = checkpoint().unwrap();
-        let delta = diff(&f.repo, &f.base, &sha).unwrap();
+
         for path in ["src/file", "tests/case", "readme"] {
-            assert!(delta.contains(path));
+            assert!(!contents(&f.repo, &sha, path).is_empty());
         }
-        for path in [".git", "tests/.env", "credentials.json"] {
+        for path in [".netrc", "tests/.env", "credentials.json"] {
             fs::write(f.source.join(path), "hidden").unwrap();
             assert!(checkpoint().is_err());
             fs::remove_file(f.source.join(path)).unwrap();
@@ -775,7 +942,7 @@ mod tests {
             "src2",
             "readme",
             "src/.env",
-            "src/.git",
+            "src/.gitmodules",
             "src/credential.key",
         ] {
             let file = f.source.join(name);
@@ -788,16 +955,131 @@ mod tests {
                 fs::remove_file(file).unwrap()
             }
         }
-        fs::remove_file(f.source.join("src/file")).unwrap();
+
+        fs::write(f.source.join("src/file"), b"bin\0ary").unwrap();
         assert!(f.candidate().is_err());
-        git(&f.repo, &["add", ".env"], &[], 128).unwrap();
-        git(&f.repo, &["commit", "-q", "-m", "unsafe"], &[], 128).unwrap();
-        assert!(export(&f.repo, &head(&f.repo).unwrap(), &f.root.join("unsafe")).is_err());
+    }
+
+    #[test]
+    fn squash_preserves_detached_commits_ignored_files_and_staged_changes() {
+        let f = Fixture::new();
+        let wd = &f.source;
+        fs::write(wd.join("src/file"), "one").unwrap();
+        record(wd);
+        fs::write(wd.join("src/new file"), "two").unwrap();
+        record(wd);
+        let detached = head(wd).unwrap();
+        fs::write(wd.join("src/staged"), "staged").unwrap();
+        git(wd, &["add", "src/staged"], &[], 128).unwrap();
+        fs::write(wd.join("src/new file"), "updated after commit").unwrap();
+        fs::write(wd.join("src/unstaged"), "unstaged").unwrap();
+        fs::create_dir(wd.join("target")).unwrap();
+        fs::write(wd.join("target/.env"), "ignored").unwrap();
+        let admin =
+            text(git(wd, &["rev-parse", "--absolute-git-dir"], &[], 8192).unwrap()).unwrap();
+        let index = Path::new(admin.trim()).join("index");
+        let before = fs::read(&index).unwrap();
+        let id = f.candidate().unwrap();
+        assert_eq!(
+            object(&f.repo, &["rev-parse", &format!("{id}^")], &[]).unwrap(),
+            f.base
+        );
+        for (path, value) in [
+            ("src/file", "one"),
+            ("src/new file", "updated after commit"),
+            ("src/staged", "staged"),
+            ("src/unstaged", "unstaged"),
+        ] {
+            assert_eq!(contents(&f.repo, &id, path), value);
+        }
+        assert!(git(
+            &f.repo,
+            &["cat-file", "-e", &format!("{id}:target/.env")],
+            &[],
+            128
+        )
+        .is_err());
+        assert_eq!(head(wd).unwrap(), detached);
+        assert_eq!(before, fs::read(index).unwrap());
+        assert!(cleanup(&f.repo, wd, &f.base, &id).is_err());
+        assert!(wd.join("target/.env").exists());
+    }
+
+    #[test]
+    fn rejects_other_checkouts_and_moved_or_switched_workflow() {
+        let f = Fixture::new();
+        let other = Fixture::new();
+        let project = [".".to_owned()];
+        let save = |base: &str, dir: &Path| prepare_worktree(&f.repo, base, dir, &project, "save");
+        fs::write(other.source.join("src/file"), "change").unwrap();
+        assert!(save(&f.base, &other.source).is_err());
+        assert!(save(&f.base, &f.repo).is_err());
+        fs::write(f.source.join("src/file"), "change").unwrap();
+        git(&f.repo, &["commit", "-qm", "moved"], &[], 128).unwrap();
+        assert!(save(&head(&f.repo).unwrap(), &f.source).is_err());
+        git(&f.source, &["switch", "-qc", "unexpected"], &[], 128).unwrap();
+        assert!(save(&f.base, &f.source).is_err());
+    }
+
+    #[test]
+    fn both_sides_of_renames_are_checked_even_when_already_committed() {
+        let f = Fixture::new();
+        fs::rename(f.source.join("readme"), f.source.join("src/docs")).unwrap();
+        assert!(f.candidate().is_err());
+        record(&f.source);
+        assert!(f.candidate().is_err());
+        fs::remove_file(f.source.join("src/file")).unwrap();
+        let id = prepare_worktree(&f.repo, &f.base, &f.source, &[".".into()], "docs").unwrap();
+        assert_eq!(contents(&f.repo, &id, "src/docs"), "docs\n");
+        for path in ["src/file", "readme"] {
+            assert!(git(
+                &f.repo,
+                &["cat-file", "-e", &format!("{id}:{path}")],
+                &[],
+                128
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn cleanup_requires_exact_clean_checkpoint_without_ignored_outputs() {
+        let f = Fixture::new();
+        fs::write(f.source.join("src/file"), "updated").unwrap();
+        record(&f.source);
+        let id = f.candidate().unwrap();
+        assert!(cleanup(&f.repo, &f.source, &f.base, &id).is_err());
+        publish(&f.repo, "one", None, &id, &[]).unwrap();
+        fs::create_dir(f.source.join("target")).unwrap();
+        fs::write(f.source.join("target/ignored"), "keep").unwrap();
+        assert!(cleanup(&f.repo, &f.source, &f.base, &id).is_err());
+        fs::remove_file(f.source.join("target/ignored")).unwrap();
+        fs::write(f.source.join("src/file"), "changed again").unwrap();
+        assert!(cleanup(&f.repo, &f.source, &f.base, &id).is_err());
+        git(
+            &f.source,
+            &["update-index", "--assume-unchanged", "src/file"],
+            &[],
+            128,
+        )
+        .unwrap();
+        assert!(cleanup(&f.repo, &f.source, &f.base, &id).is_err());
+        git(
+            &f.source,
+            &["update-index", "--no-assume-unchanged", "src/file"],
+            &[],
+            128,
+        )
+        .unwrap();
+        fs::write(f.source.join("src/file"), "updated").unwrap();
+        cleanup(&f.repo, &f.source, &f.base, &id).unwrap();
+        assert!(!f.source.exists());
+        assert_eq!(tip(&f.repo, "one").unwrap(), Some(id));
     }
 
     #[cfg(unix)]
     #[test]
-    fn no_link_import_or_export() {
+    fn rejects_links_in_worktree_or_ancestor_changes() {
         let f = Fixture::new();
         let path = f.source.join("src/link");
         fs::hard_link(f.repo.join("readme"), &path).unwrap();
@@ -805,9 +1087,7 @@ mod tests {
         fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(&f.repo, &path).unwrap();
         assert!(f.candidate().is_err());
-        std::os::unix::fs::symlink(".env", f.repo.join("link")).unwrap();
-        git(&f.repo, &["add", "link"], &[], 128).unwrap();
-        git(&f.repo, &["commit", "-q", "-m", "link"], &[], 128).unwrap();
-        assert!(export(&f.repo, &head(&f.repo).unwrap(), &f.root.join("unsafe")).is_err());
+        record(&f.source);
+        assert!(f.candidate().is_err());
     }
 }

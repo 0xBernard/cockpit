@@ -1,116 +1,24 @@
-//! Offline rehearsals: the provider and wall clock are fake, SQLite, files and Git are real.
-use super::{git, Agent, Control, Controller, Executor, Report, Run, Submission};
-use crate::{store::new_id, CockpitDb};
-use serde_json::{json, Value};
+//! Rehearse a stack with the real workflow driver, Git and SQLite, no providers.
+//! A controllable clock makes sleep and missed starts deterministic.
+use super::{Controller, Item, Mode, Request, Run, Submission};
+use crate::{
+    config::Config,
+    store::{new_id, WorkflowRunRecord},
+    workflow::GateDecision,
+    BackendRegistry, CockpitDb, PipelineRunner, TurnExecutor,
+};
 use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst},
-        Arc, Mutex,
+        atomic::{AtomicU64, Ordering::SeqCst},
+        Arc, RwLock,
     },
     time::{Duration, Instant},
 };
 
 const NOW: u64 = 2_000_000_000;
-
-#[derive(Default)]
-struct Provider {
-    calls: Mutex<Vec<&'static str>>,
-    deny_start: AtomicBool,
-    hold: AtomicBool,
-    hold_review: AtomicBool,
-    reject_reviews: AtomicUsize,
-    fail_after_first_check: AtomicBool,
-}
-
-impl Provider {
-    fn calls(&self) -> Vec<&'static str> {
-        self.calls.lock().unwrap().clone()
-    }
-}
-
-impl Executor for Provider {
-    fn preflight(
-        &self,
-        _: &Path,
-        _: bool,
-        _: &[String],
-        control: &Control<'_>,
-    ) -> Result<(), String> {
-        control.check()?;
-        if self.deny_start.load(SeqCst) {
-            return Err("Sandbox helper did not start".into());
-        }
-        Ok(())
-    }
-
-    fn agent(
-        &self,
-        dir: &Path,
-        agent: &Agent,
-        write: bool,
-        prompt: &str,
-        control: &Control<'_>,
-    ) -> Result<Report, String> {
-        control.check()?;
-        assert!(!dir.join(".git").exists() && !dir.join("untracked").exists());
-        assert!(!prompt.is_empty());
-        assert_eq!(agent.model, if write { "writer" } else { "reviewer" });
-        let rejected = {
-            let mut calls = self.calls.lock().unwrap();
-            calls.push(if write { "write" } else { "review" });
-            !write
-                && calls.iter().filter(|&&s| s == "review").count()
-                    <= self.reject_reviews.load(SeqCst)
-        };
-        let until = Instant::now() + Duration::from_secs(12);
-        while self.hold.load(SeqCst) || (!write && self.hold_review.load(SeqCst)) {
-            control.check()?;
-            if Instant::now() > until {
-                return Err("Test worker timed out".into());
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        if write {
-            let file = dir.join("page");
-            let previous = fs::read_to_string(&file).unwrap();
-            fs::write(file, previous + "edit\n").unwrap();
-        }
-        Ok(Report {
-            approved: !rejected,
-            summary: "Updated the page".into(),
-            manual_checks: vec!["Open the page".into()],
-            issues: if rejected {
-                vec!["Missing heading".into()]
-            } else {
-                vec![]
-            },
-        })
-    }
-
-    fn check(&self, dir: &Path, command: &str, control: &Control<'_>) -> Result<(), String> {
-        control.check()?;
-        let first = {
-            let mut calls = self.calls.lock().unwrap();
-            let first = !calls.contains(&"check");
-            calls.push("check");
-            first
-        };
-        assert_eq!(command, "check-page");
-        assert!(fs::read_to_string(dir.join("page"))
-            .unwrap()
-            .contains("edit"));
-        // A check can write temporary files. Never pass these on to a writer or reviewer.
-        fs::write(dir.join("untracked"), "test output").unwrap();
-        if !first && self.fail_after_first_check.load(SeqCst) {
-            Err("Page check failed".into())
-        } else {
-            Ok(())
-        }
-    }
-}
 
 fn git_output(dir: &Path, args: &[&str]) -> String {
     let mut cmd = Command::new("git");
@@ -140,17 +48,61 @@ fn git_output(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
+// Commands are trusted fixture definitions. Neither a goal nor a caller can
+// override them. The "hold" signal pauses a real child at a known point.
+#[cfg(not(windows))]
+const SCRIPT: &str = r#"
+case "$COCKPIT_USER_GOAL" in
+  fail) exit 7 ;;
+  empty) exit 0 ;;
+  outside) echo unwanted > other; exit 0 ;;
+  hold)
+    echo waiting > "$COCKPIT_OUT/ready"
+    while [ ! -f "$COCKPIT_OUT/go" ]; do sleep 0.05; done ;;
+esac
+printf '%s\n' "$COCKPIT_USER_GOAL" >> page
+"#;
+#[cfg(windows)]
+const SCRIPT: &str = r#"if "%COCKPIT_USER_GOAL%"=="fail" exit /b 7 & if "%COCKPIT_USER_GOAL%"=="empty" exit /b 0 & if "%COCKPIT_USER_GOAL%"=="outside" (echo unwanted > other & exit /b 0) & echo %COCKPIT_USER_GOAL% >> page"#;
+
+fn workflow(command: &str) -> String {
+    format!(
+        r#"
+id = "render"
+title = "Render note"
+
+[[steps]]
+kind = "script"
+id = "write"
+title = "Write goal"
+command = {}
+timeout_secs = 20
+"#,
+        serde_json::to_string(command).unwrap()
+    )
+}
+
+fn runner(root: &Path, db: Arc<CockpitDb>) -> Arc<PipelineRunner> {
+    Arc::new(PipelineRunner::new(
+        db.clone(),
+        Arc::new(TurnExecutor::new(db)),
+        Arc::new(RwLock::new(Config::default())),
+        Arc::new(RwLock::new(BackendRegistry::new())),
+        root.into(),
+        Some(root.join("workflows")),
+    ))
+}
+
 struct Fixture {
     root: PathBuf,
     now: Arc<AtomicU64>,
-    provider: Arc<Provider>,
+    db: Arc<CockpitDb>,
+    workflows: Arc<PipelineRunner>,
     controller: Arc<Controller>,
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        self.provider.hold.store(false, SeqCst);
-        self.provider.hold_review.store(false, SeqCst);
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -158,238 +110,160 @@ impl Drop for Fixture {
 impl Fixture {
     fn new() -> Self {
         let root = std::env::temp_dir().join(format!("cockpit-rehearsal-{}", new_id()));
-        fs::create_dir_all(root.join("data")).unwrap();
-        let now = Arc::new(AtomicU64::new(NOW));
-        let provider = Arc::new(Provider::default());
-        let clock = now.clone();
+        fs::create_dir_all(root.join("workflows")).unwrap();
+        fs::write(root.join("workflows/render.toml"), workflow(SCRIPT)).unwrap();
         let db = Arc::new(CockpitDb::open(root.join("data/state.db")).unwrap());
+        let workflows = runner(&root, db.clone());
+        let now = Arc::new(AtomicU64::new(NOW));
+        let clock = now.clone();
         let controller = Controller::for_test(
-            db,
-            root.join("data"),
-            provider.clone(),
+            db.clone(),
+            workflows.clone(),
             Arc::new(move || clock.load(SeqCst)),
         );
         Self {
             root,
             now,
-            provider,
+            db,
+            workflows,
             controller,
         }
     }
 
-    fn database(&self) -> CockpitDb {
-        CockpitDb::open(self.root.join("data/state.db")).unwrap()
-    }
-
-    fn request(&self, name: &str, mode: &str, counts: &[usize]) -> Value {
-        let path = self.root.join(name);
-        fs::create_dir(&path).unwrap();
-        let read_only = mode == "read_only";
-        if !read_only {
-            git_output(&path, &["init", "-q"]);
-            fs::write(path.join("page"), "base\n").unwrap();
-            git_output(&path, &["add", "page"]);
-            git_output(&path, &["commit", "-qm", "base"]);
-        }
-        fs::write(path.join("untracked"), "private").unwrap();
+    fn request(&self, project: &str, goals: &[&str]) -> Request {
+        let dir = self.root.join(project);
+        fs::create_dir(&dir).unwrap();
+        git_output(&dir, &["init", "-q"]);
+        fs::write(dir.join("page"), "base\n").unwrap();
+        git_output(&dir, &["add", "page"]);
+        git_output(&dir, &["commit", "-qm", "base"]);
         let workspace = self
-            .database()
-            .upsert_workspace(name, path.to_str().unwrap(), None, None)
+            .db
+            .upsert_workspace(project, dir.to_str().unwrap(), None, None)
             .unwrap();
-        let items: Vec<_> = counts
-            .iter()
-            .enumerate()
-            .map(|(i, n)| {
-                json!({
-                    "title":format!("Item {i}"),
-                    "steps": (0..*n).map(|s|format!("Change {i}.{s}")).collect::<Vec<_>>()
+        Request {
+            workspace_id: workspace.id,
+            workflow_id: "render".into(),
+            workflow_scope: "global".into(),
+            items: goals
+                .iter()
+                .enumerate()
+                .map(|(n, goal)| Item {
+                    title: format!("Item {n}"),
+                    steps: vec![(*goal).into()],
                 })
-            })
-            .collect();
-        json!({
-            "workspace_id":workspace.id,"items":items,"mode":mode,"branch_prefix":"local",
-            "allowed": if read_only { vec![] } else { vec!["page"] },
-            "checks": if read_only { vec![] } else { vec!["check-page"] },
-            "writer":{"model":"writer","effort":"high"},
-            "reviewer":{"model":"reviewer","effort":"medium"},
-            "repairs": usize::from(!read_only),"max_sessions":100,"timeout_minutes":30
-        })
+                .collect(),
+            branch_prefix: "local".into(),
+            allowed: vec!["page".into()],
+            timeout_minutes: 30,
+            ..Default::default()
+        }
     }
 
-    fn submission(&self, value: Value) -> Submission {
-        let preview = self
-            .controller
-            .preview(serde_json::from_value(value).unwrap())
-            .unwrap();
+    fn submission(&self, request: Request) -> Submission {
+        let p = self.controller.preview(request).unwrap();
+        assert!(p.readiness.is_none(), "{:?}", p.readiness);
         Submission {
-            request: preview.request,
-            digest: preview.digest,
+            request: p.request,
+            digest: p.digest,
             key: new_id(),
         }
     }
 
-    fn start(&self, value: Value) -> String {
-        self.controller.start(self.submission(value)).unwrap().id
+    fn start(&self, request: Request) -> String {
+        self.controller.start(self.submission(request)).unwrap().id
     }
 
-    async fn wait_for_calls(&self, count: usize) {
-        let until = Instant::now() + Duration::from_secs(10);
-        while self.provider.calls().len() < count {
+    fn children(&self) -> Vec<WorkflowRunRecord> {
+        self.db.list_workflow_runs().unwrap()
+    }
+
+    async fn until(&self, id: &str, done: impl Fn(&Run) -> bool) -> Run {
+        let until = Instant::now() + Duration::from_secs(12);
+        loop {
             self.controller.tick().unwrap();
+            let run = self.controller.get(id).unwrap();
+            if done(&run) {
+                return run;
+            }
             assert!(
-                Instant::now() < until,
-                "Waiting for call {count}: {:?}",
-                self.controller.list()
+                matches!(run.status.as_str(), "running" | "queued" | "scheduled")
+                    && Instant::now() < until,
+                "Unexpected or stalled result: {run:?}"
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
     async fn wait(&self, id: &str, status: &str) -> Run {
-        let until = Instant::now() + Duration::from_secs(40);
-        loop {
-            self.controller.tick().unwrap();
-            let run = self.controller.get(id).unwrap();
-            if run.status == status {
-                return run;
-            }
-            assert!(
-                matches!(
-                    run.status.as_str(),
-                    "scheduled" | "queued" | "running" | "paused"
-                ) && Instant::now() < until,
-                "Expected {status}, saw {} in {} ({})",
-                run.status,
-                run.phase,
-                run.reason
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        self.until(id, |r| r.status == status).await
+    }
+
+    fn child(&self, run: &Run, index: usize) -> Option<WorkflowRunRecord> {
+        self.db
+            .get_workflow_run(run.items[index].workflow_run_id.as_deref()?)
+            .unwrap()
+    }
+
+    async fn gate(&self, id: &str, index: usize) -> WorkflowRunRecord {
+        let parked = self
+            .until(id, |run| {
+                self.child(run, index)
+                    .is_some_and(|child| child.status == "awaiting_decision")
+            })
+            .await;
+        self.child(&parked, index).unwrap()
+    }
+
+    /// Snapshot both journals as they would be after a crash. Stop the live
+    /// worker before taking over the worktree with a fresh controller.
+    async fn restart(&self, id: &str, interrupted: usize) -> Arc<Controller> {
+        let copy = self.root.join("crash.db");
+        rusqlite::Connection::open(self.root.join("data/state.db"))
+            .unwrap()
+            .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+            .unwrap();
+        self.controller.action(id, "stop").unwrap();
+        self.wait(id, "stopped").await;
+        let db = Arc::new(CockpitDb::open(copy).unwrap());
+        let workflows = runner(&self.root, db.clone());
+        assert_eq!(db.recover_interrupted_workflow_runs().unwrap(), interrupted);
+        let clock = self.now.clone();
+        let recovered = Controller::for_test(db, workflows, Arc::new(move || clock.load(SeqCst)));
+        recovered.recover().unwrap();
+        recovered
+    }
+
+    #[cfg(not(windows))]
+    async fn held(&self, id: &str) -> PathBuf {
+        let marker = |r: &Run| {
+            self.child(r, 0)?
+                .steps
+                .first()?
+                .artifact_dir
+                .as_ref()
+                .map(PathBuf::from)
+        };
+        let run = self
+            .until(id, |r| marker(r).is_some_and(|p| p.join("ready").exists()))
+            .await;
+        marker(&run).unwrap().join("go")
+    }
+}
+
+fn scheduled(request: Request) -> Request {
+    Request {
+        start_at: Some(NOW + 60),
+        last_start: Some(NOW + 120),
+        stop_at: Some(NOW + 1800),
+        ..request
     }
 }
 
 #[tokio::test]
-async fn linked_batches_preserve_exact_ancestry_and_original_checkout() {
+async fn missed_window_cannot_roll_over_or_replay_after_a_clock_change() {
     let f = Fixture::new();
-    let req = f.request("repo", "linked", &[7, 6, 9]);
-    let repo = f.root.join("repo");
-    let base = git::head(&repo).unwrap();
-    let first = f.submission(req.clone());
-    let duplicate = first.clone();
-    let mut other = req;
-    other["checks"] = json!(["different-check"]);
-    let mut changed = f.submission(other);
-    changed.key = first.key.clone();
-    let id = f.controller.start(first).unwrap().id;
-    assert!(f.controller.start(changed).is_err());
-    let run = f.wait(&id, "completed").await;
-    assert_eq!(run.sessions, 25);
-    let mut previous = &base;
-    for (item, count) in run.items.iter().zip([7, 13, 22]) {
-        assert_eq!(item.status, "verified");
-        assert_eq!(item.base.as_ref().unwrap(), previous);
-        let tip = item.head.as_ref().unwrap();
-        assert_eq!(
-            &git::tip(&repo, item.branch.as_deref().unwrap())
-                .unwrap()
-                .unwrap(),
-            tip
-        );
-        assert_eq!(
-            git_output(&repo, &["rev-list", "--count", &format!("{base}..{tip}")]),
-            count.to_string()
-        );
-        assert_eq!(item.checks_passed, 1);
-        assert_eq!(item.manual_checks, ["Open the page"]);
-        previous = tip;
-    }
-    assert_eq!(git::head(&repo).unwrap(), base);
-    assert_eq!(fs::read_to_string(repo.join("page")).unwrap(), "base\n");
-    assert_eq!(
-        git_output(&repo, &["status", "--porcelain"]),
-        "?? untracked"
-    );
-    assert_eq!(f.controller.start(duplicate).unwrap().id, id);
-    assert_eq!(f.controller.list().unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn failed_middle_checks_repair_once_and_do_not_create_the_child() {
-    let f = Fixture::new();
-    let req = f.request("repo", "linked", &[1, 1, 1]);
-    let repo = f.root.join("repo");
-    f.provider.fail_after_first_check.store(true, SeqCst);
-    let id = f.start(req);
-    let run = f.wait(&id, "blocked").await;
-    assert_eq!(
-        f.provider.calls(),
-        ["write", "check", "review", "write", "check", "write", "check"]
-    );
-    let [first, second, third] = run.items.as_slice() else {
-        panic!("expected three items")
-    };
-    assert_eq!(first.status, "verified");
-    assert_eq!(
-        git::tip(&repo, first.branch.as_deref().unwrap()).unwrap(),
-        first.head
-    );
-    assert_eq!(second.status, "blocked");
-    assert_eq!(second.repairs, 1);
-    assert!(second.head.is_some());
-    assert_eq!(third.status, "waiting");
-    assert!(git::tip(&repo, third.branch.as_deref().unwrap())
-        .unwrap()
-        .is_none());
-}
-
-#[tokio::test]
-async fn fresh_review_follows_repair_and_independent_items_use_the_original_base() {
-    let f = Fixture::new();
-    f.provider.reject_reviews.store(2, SeqCst);
-    let id = f.start(f.request("repo", "independent", &[1, 1]));
-    let run = f.wait(&id, "blocked").await;
-    assert_eq!(run.items[0].status, "blocked");
-    assert_eq!(run.items[1].status, "verified");
-    assert_eq!(run.items[1].base, run.items[0].base);
-    assert_eq!(f.provider.calls(), ["write", "check", "review"].repeat(3));
-}
-
-#[tokio::test]
-async fn startup_failure_spends_nothing_and_creates_no_branch() {
-    let f = Fixture::new();
-    f.provider.deny_start.store(true, SeqCst);
-    let id = f.start(f.request("repo", "linked", &[1]));
-    let run = f.wait(&id, "blocked").await;
-    assert_eq!(run.sessions, 0);
-    assert!(f.provider.calls().is_empty());
-    assert!(!run.reason.is_empty());
-    assert!(git::tip(
-        &f.root.join("repo"),
-        run.items[0].branch.as_deref().unwrap()
-    )
-    .unwrap()
-    .is_none());
-}
-
-#[tokio::test]
-async fn read_only_outside_git_uses_one_session_and_preserves_the_workspace() {
-    let f = Fixture::new();
-    let id = f.start(f.request("notes", "read_only", &[3]));
-    let run = f.wait(&id, "completed").await;
-    assert_eq!(f.provider.calls(), ["review"]);
-    assert_eq!(run.sessions, 1);
-    assert!(run.items[0].branch.is_none());
-    assert!(!f.root.join("notes/.git").exists());
-}
-
-#[tokio::test]
-async fn delayed_wake_misses_the_window_without_replay() {
-    let f = Fixture::new();
-    let mut req = f.request("repo", "linked", &[1]);
-    req["start_at"] = json!(NOW + 60);
-    req["last_start"] = json!(NOW + 120);
-    req["stop_at"] = json!(NOW + 1800);
-    let id = f.start(req);
+    let id = f.start(scheduled(f.request("repo", &["draft"])));
     f.controller.tick().unwrap();
     assert_eq!(f.controller.get(&id).unwrap().status, "scheduled");
     f.now.store(NOW + 121, SeqCst);
@@ -397,281 +271,363 @@ async fn delayed_wake_misses_the_window_without_replay() {
     f.now.store(NOW + 61, SeqCst);
     f.controller.tick().unwrap();
     assert_eq!(f.controller.get(&id).unwrap().status, "missed");
-    assert!(f.provider.calls().is_empty());
+    assert!(f.children().is_empty());
 }
 
 #[tokio::test]
-async fn a_changed_check_or_checkout_invalidates_a_preview() {
+async fn one_shot_fires_once_after_wake_and_recovery() {
     let f = Fixture::new();
-    let req = f.request("repo", "linked", &[1]);
-    let mut override_check = f.submission(req.clone());
-    override_check.request.checks.push("different-check".into());
-    assert!(f.controller.start(override_check).is_err());
-    let stale = f.submission(req);
-    git_output(
-        &f.root.join("repo"),
-        &["commit", "--allow-empty", "-qm", "changed base"],
-    );
-    assert!(f.controller.start(stale).is_err());
-    assert!(f.controller.list().unwrap().is_empty());
-    assert!(f.provider.calls().is_empty());
-}
-
-#[tokio::test]
-async fn pause_and_resume_keeps_the_saved_step_without_repeating_a_session() {
-    let f = Fixture::new();
-    f.provider.hold.store(true, SeqCst);
-    let id = f.start(f.request("repo", "linked", &[2]));
-    f.wait_for_calls(1).await;
-    f.controller.action(&id, "pause").unwrap();
-    f.provider.hold.store(false, SeqCst);
-    let paused = f.wait(&id, "paused").await;
-    assert_eq!(paused.items[0].completed, 1);
-    assert_eq!(f.provider.calls(), ["write"]);
-    f.controller.action(&id, "resume").unwrap();
-    let run = f.wait(&id, "completed").await;
-    assert_eq!(f.provider.calls(), ["write", "write", "check", "review"]);
-    assert_eq!(run.sessions, 3);
-    assert_eq!(
-        git_output(
-            &f.root.join("repo"),
-            &[
-                "rev-parse",
-                &format!("{}^", run.items[0].head.as_ref().unwrap())
-            ]
-        ),
-        paused.items[0].head.as_ref().unwrap().as_str()
-    );
-}
-
-#[tokio::test]
-async fn different_projects_can_run_together_but_one_checkout_has_only_one_writer() {
-    let f = Fixture::new();
-    f.provider.hold.store(true, SeqCst);
-    let mut req = f.request("one", "linked", &[1]);
-    let a = f.start(req.clone());
-    f.wait_for_calls(1).await;
-    req["branch_prefix"] = json!("alternate");
-    let competing = f.controller.start(f.submission(req));
-    let b = f.start(f.request("two", "linked", &[1]));
-    f.wait_for_calls(2).await;
-    assert_eq!(f.controller.get(&a).unwrap().status, "running");
-    assert_eq!(f.controller.get(&b).unwrap().status, "running");
-    assert_eq!(f.provider.calls(), ["write", "write"]);
-    if let Ok(queued) = competing {
-        assert_ne!(f.controller.get(&queued.id).unwrap().status, "running");
-        f.controller.action(&queued.id, "stop").unwrap();
-    }
-    f.controller.action(&a, "stop").unwrap();
-    let stopped = f.wait(&a, "stopped").await;
-    assert!(stopped.items[0].head.is_none());
-    assert!(f.controller.action(&a, "resume").is_err());
-    f.provider.hold.store(false, SeqCst);
-    f.wait(&b, "completed").await;
-}
-
-#[tokio::test]
-async fn recovering_an_unanswered_call_never_replays_it() {
-    let f = Fixture::new();
-    f.provider.hold.store(true, SeqCst);
-    let id = f.start(f.request("notes", "read_only", &[1]));
-    f.wait_for_calls(1).await;
-    // Freeze exactly the durable state a restarted daemon would see after a crash.
-    let copy = f.root.join("crash.db");
-    rusqlite::Connection::open(f.root.join("data/state.db"))
-        .unwrap()
-        .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
-        .unwrap();
-    f.controller.action(&id, "stop").unwrap();
-    f.wait(&id, "stopped").await;
-    f.provider.hold.store(false, SeqCst);
-
-    let recovered = Controller::for_test(
-        Arc::new(CockpitDb::open(copy).unwrap()),
-        f.root.join("data"),
-        f.provider.clone(),
-        Arc::new(|| NOW),
-    );
-    recovered.recover().unwrap();
-    recovered.tick().unwrap();
-    let run = recovered.get(&id).unwrap();
-    assert_eq!(run.status, "uncertain");
-    assert!(recovered.action(&id, "resume").is_err());
-    assert_eq!(f.provider.calls(), ["review"]);
-}
-
-#[tokio::test]
-async fn rejected_inputs_and_underfunded_runs_never_reach_a_worker() {
-    let f = Fixture::new();
-    let req = f.request("repo", "linked", &[1, 1]);
-    for (field, invalid) in [
-        ("max_sessions", json!(7)),
-        ("repairs", json!(2)),
-        ("allowed", json!(["../other"])),
-        ("checks", json!([])),
-        ("items", json!([{"title":"Missing", "steps":[]}])),
-    ] {
-        let mut edited = req.clone();
-        edited[field] = invalid;
-        assert!(
-            f.controller
-                .preview(serde_json::from_value(edited).unwrap())
-                .is_err(),
-            "{field}"
-        );
-    }
-    assert!(f.controller.list().unwrap().is_empty());
-    assert!(f.provider.calls().is_empty());
-}
-
-#[tokio::test]
-async fn a_moved_checkpoint_blocks_resume_before_another_session() {
-    let f = Fixture::new();
-    f.provider.hold.store(true, SeqCst);
-    let id = f.start(f.request("repo", "linked", &[2]));
-    f.wait_for_calls(1).await;
-    f.controller.action(&id, "pause").unwrap();
-    f.provider.hold.store(false, SeqCst);
-    let paused = f.wait(&id, "paused").await;
-    let repo = f.root.join("repo");
-    let branch = paused.items[0].branch.as_deref().unwrap();
-    git_output(&repo, &["branch", "-f", branch, "HEAD"]);
-    if f.controller.action(&id, "resume").is_ok() {
-        f.wait(&id, "blocked").await;
-    }
-    assert_eq!(f.provider.calls(), ["write"]);
-    assert_eq!(
-        git::tip(&repo, branch).unwrap(),
-        Some(git::head(&repo).unwrap())
-    );
-}
-
-#[tokio::test]
-async fn scheduled_run_fires_once_even_across_repeated_ticks_and_wakeups() {
-    let f = Fixture::new();
-    let mut req = f.request("repo", "linked", &[1]);
-    req["start_at"] = json!(NOW + 60);
-    req["last_start"] = json!(NOW + 120);
-    req["stop_at"] = json!(NOW + 1800);
-    let id = f.start(req);
-    f.now.store(NOW + 60, SeqCst);
-    f.wait(&id, "completed").await;
-    f.now.store(NOW + 61, SeqCst);
+    let id = f.start(scheduled(f.request("repo", &["draft"])));
     f.controller.tick().unwrap();
+    assert!(f.children().is_empty());
+    f.now.store(NOW + 65, SeqCst);
+    let run = f.wait(&id, "completed").await;
     f.controller.recover().unwrap();
     f.controller.tick().unwrap();
-    assert_eq!(f.controller.get(&id).unwrap().status, "completed");
-    assert_eq!(f.provider.calls(), ["write", "check", "review"]);
+    assert_eq!(f.children().len(), 1);
+    assert_eq!(f.child(&run, 0).unwrap().status, "completed");
+    assert_eq!(run.items[0].completed, 1);
+    assert_eq!(run.items[0].status, "verified");
 }
 
 #[tokio::test]
-async fn pause_between_items_keeps_the_parent_and_rechecks_the_next_window() {
+async fn script_escalation_aborted_by_operator_only_blocks_dependent_items() {
+    for mode in [Mode::Linked, Mode::Independent] {
+        let f = Fixture::new();
+        let mut request = f.request("repo", &["first", "fail", "later"]);
+        request.mode = mode;
+        let id = f.start(request);
+        let failed = f.gate(&id, 1).await;
+        assert!(failed.steps.iter().any(|s| s.is_escalation));
+        assert_eq!(f.children().len(), 2);
+        f.workflows.abort_run(&failed.id, None).unwrap();
+        let run = f.wait(&id, "blocked").await;
+        assert_eq!(run.items[0].status, "verified");
+        assert_eq!(run.items[1].status, "blocked");
+        assert!(run.items[1].head.is_none());
+        if mode == Mode::Linked {
+            assert_eq!(run.items[2].status, "waiting");
+            assert!(run.items[2].workflow_run_id.is_none());
+            assert_eq!(f.children().len(), 2);
+        } else {
+            assert_eq!(run.items[2].status, "verified");
+            assert_eq!(run.items[2].base, run.items[0].base);
+            assert_eq!(f.children().len(), 3);
+        }
+        assert_eq!(
+            git_output(&f.root.join("repo"), &["status", "--porcelain"]),
+            ""
+        );
+    }
+}
+
+#[tokio::test]
+async fn approving_a_failed_check_does_not_publish_its_edits_or_start_the_next_plan() {
     let f = Fixture::new();
-    f.provider.hold_review.store(true, SeqCst);
-    let mut req = f.request("repo", "linked", &[1, 1]);
-    req["start_at"] = json!(NOW);
-    req["last_start"] = json!(NOW + 60);
-    req["stop_at"] = json!(NOW + 1800);
-    let id = f.start(req);
-    f.wait_for_calls(3).await;
+    // The ordinary runner validates gate ownership against the wall clock.
+    f.now.store(crate::store::now_unix_secs(), SeqCst);
+    fs::write(
+        f.root.join("workflows/render.toml"),
+        workflow(SCRIPT)
+            + r#"
+[[steps]]
+kind = "check"
+id = "verify"
+title = "Check edits"
+command = "exit 7"
+max_auto_fix_attempts = 0
+"#,
+    )
+    .unwrap();
+    let id = f.start(f.request("repo", &["draft", "later"]));
+    let failed = f.gate(&id, 0).await;
+    let gate = failed.steps.last().unwrap();
+    assert!(gate.is_escalation);
+    assert_eq!(gate.check_exit_code, Some(7));
+    let child = f
+        .workflows
+        .decide_gate(&failed.id, GateDecision::Approve { note: None })
+        .unwrap();
+    assert_eq!(child.status, "completed");
+    let stack = f.wait(&id, "blocked").await;
+    assert_eq!(stack.items[0].checks_total, 1);
+    assert_eq!(stack.items[0].checks_passed, 0);
+    assert!(stack.items[0].head.is_none());
+    assert!(stack.items[1].workflow_run_id.is_none());
+    assert_eq!(
+        git_output(&f.root.join("repo"), &["branch", "--list", "local/*"]),
+        ""
+    );
+    assert_eq!(f.children().len(), 1);
+}
+
+#[tokio::test]
+async fn empty_or_out_of_scope_changes_never_publish_the_branch() {
+    for goal in ["empty", "outside"] {
+        let f = Fixture::new();
+        let id = f.start(f.request("repo", &[goal, "later"]));
+        let run = f.wait(&id, "blocked").await;
+        assert_eq!(f.children().len(), 1);
+        assert_eq!(f.child(&run, 0).unwrap().status, "completed");
+        assert!(run.items[0].head.is_none());
+        assert!(run.items[1].workflow_run_id.is_none());
+        let repo = f.root.join("repo");
+        assert_eq!(git_output(&repo, &["branch", "--list", "local/*"]), "");
+        assert_eq!(git_output(&repo, &["status", "--porcelain"]), "");
+    }
+}
+
+#[tokio::test]
+async fn a_changed_workflow_invalidates_both_preview_and_scheduled_start() {
+    let f = Fixture::new();
+    let req = f.request("repo", &["draft"]);
+    let old = f.submission(req.clone());
+    let id = f.start(scheduled(req));
+    fs::write(
+        f.root.join("workflows/render.toml"),
+        workflow("echo changed >> page"),
+    )
+    .unwrap();
+    assert!(f.controller.start(old).is_err());
+    f.now.store(NOW + 62, SeqCst);
+    f.wait(&id, "blocked").await;
+    assert!(f.children().is_empty());
+}
+
+#[tokio::test]
+async fn read_only_does_not_accept_a_workflow_with_scripts() {
+    let f = Fixture::new();
+    let mut request = f.request("repo", &["draft"]);
+    request.mode = Mode::ReadOnly;
+    request.allowed.clear();
+    if let Ok(p) = f.controller.preview(request) {
+        assert!(p.readiness.is_some());
+    }
+    assert!(f.children().is_empty());
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn pause_finishes_the_running_item_and_resumes_at_its_verified_tip() {
+    let f = Fixture::new();
+    let id = f.start(f.request("repo", &["hold", "next"]));
+    let release = f.held(&id).await;
     f.controller.action(&id, "pause").unwrap();
-    f.provider.hold_review.store(false, SeqCst);
+    fs::write(release, "go").unwrap();
     let paused = f.wait(&id, "paused").await;
     assert_eq!(paused.items[0].status, "verified");
     assert_eq!(paused.items[1].status, "waiting");
-    f.now.store(NOW + 61, SeqCst);
+    assert_eq!(f.children().len(), 1);
+    f.controller.action(&id, "resume").unwrap();
+    let run = f.wait(&id, "completed").await;
+    assert_eq!(run.items[1].base, paused.items[0].head);
+    assert_eq!(
+        run.items[0].workflow_run_id,
+        paused.items[0].workflow_run_id
+    );
+    assert_eq!(f.children().len(), 2);
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn pause_between_items_rechecks_the_next_start_window() {
+    let f = Fixture::new();
+    let id = f.start(scheduled(f.request("repo", &["hold", "next"])));
+    f.now.store(NOW + 60, SeqCst);
+    let release = f.held(&id).await;
+    f.controller.action(&id, "pause").unwrap();
+    fs::write(release, "go").unwrap();
+    let paused = f.wait(&id, "paused").await;
+    f.now.store(NOW + 121, SeqCst);
     f.controller.action(&id, "resume").unwrap();
     let missed = f.wait(&id, "missed").await;
     assert_eq!(missed.items[0].head, paused.items[0].head);
     assert!(missed.items[1].head.is_none());
-    assert_eq!(f.provider.calls(), ["write", "check", "review"]);
+    assert_eq!(f.children().len(), 1);
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn two_projects_can_run_but_competing_writers_wait_and_stop_cancels_the_child() {
+    let f = Fixture::new();
+    let mut req = f.request("a", &["hold"]);
+    let a = f.start(req.clone());
+    f.held(&a).await;
+    req.branch_prefix = "another".into();
+    let competing = f.start(req);
+    let b = f.start(f.request("b", &["hold"]));
+    let release = f.held(&b).await;
+    assert_eq!(f.controller.get(&competing).unwrap().status, "queued");
+    assert_eq!(f.children().len(), 2);
+    f.controller.action(&competing, "stop").unwrap();
+    f.controller.action(&a, "stop").unwrap();
+    let stopped = f.wait(&a, "stopped").await;
+    assert_eq!(f.child(&stopped, 0).unwrap().status, "aborted");
+    assert!(stopped.items[0].head.is_none());
+    assert!(f.controller.action(&a, "resume").is_err());
+    fs::write(release, "go").unwrap();
+    f.wait(&b, "completed").await;
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn restart_with_an_interrupted_child_never_replays_the_workflow() {
+    let f = Fixture::new();
+    let id = f.start(f.request("repo", &["hold"]));
+    f.held(&id).await;
+    let recovered = f.restart(&id, 1).await;
+    recovered.tick().unwrap();
+    let parent = recovered.get(&id).unwrap();
+    assert_eq!(parent.status, "uncertain");
+    assert!(recovered.action(&id, "resume").is_err());
+    let child_id = parent.items[0].workflow_run_id.as_deref().unwrap();
+    assert!(recovered.workflows.resume_run(child_id, true).is_err());
+    assert_eq!(recovered.db.list_workflow_runs().unwrap().len(), 1);
 }
 
 #[tokio::test]
-async fn restart_on_either_side_of_the_ref_transaction_never_repeats_the_writer() {
-    for already_published in [false, true] {
+async fn stopping_or_expiring_a_recovered_stack_closes_its_gate_before_redispatch() {
+    for expire in [false, true] {
         let f = Fixture::new();
-        let mut req = f.request("work", "linked", &[1]);
-        req["allowed"] = json!(["."]);
-        let id = f.start(req);
-        let repo = f.root.join("work");
-        let db = f.database();
-        let mut j = db.local(&id).unwrap();
-        let parent = j.snapshot.base.clone().unwrap();
-        let exported = f.root.join("export");
-        git::export(&repo, &parent, &exported).unwrap();
-        fs::write(exported.join("page"), "edit\n").unwrap();
-        fs::write(exported.join("related-test"), "example\n").unwrap();
-        let head = git::prepare(
-            &repo,
-            &parent,
-            &exported,
-            &j.snapshot.request.allowed,
-            "Saved step",
+        f.now.store(crate::store::now_unix_secs(), SeqCst);
+        fs::write(
+            f.root.join("workflows/render.toml"),
+            workflow(SCRIPT)
+                + r#"
+[[steps]]
+kind = "gate"
+id = "accept"
+title = "Accept edits"
+"#,
         )
         .unwrap();
-        j.run.status = "running".into();
-        j.run.items[0].status = "running".into();
-        j.run.items[0].base = Some(parent);
-        j.run.sessions = 1;
-        j.candidate = Some(head.clone());
-        db.save_local(&j).unwrap();
-        if already_published {
-            git::publish(
-                &repo,
-                j.run.items[0].branch.as_deref().unwrap(),
-                None,
-                &head,
-                &[],
+        let id = f.start(f.request("repo", &["draft", "next"]));
+        let child = f.gate(&id, 0).await;
+        let gate = child.steps.last().unwrap();
+        let recovered = f.restart(&id, 0).await;
+        let parent = recovered.get(&id).unwrap();
+        assert_eq!(parent.status, "queued");
+        assert_eq!(parent.items[0].workflow_run_id.as_ref(), Some(&child.id));
+        let approve = || {
+            recovered.workflows.decide_gate_checked(
+                &child.id,
+                &gate.id,
+                gate.gate_revision,
+                GateDecision::Approve { note: None },
             )
-            .unwrap();
+        };
+        // Even a matching gate revision cannot restart the child until the
+        // stack has reacquired its repository and capacity slot.
+        assert!(approve().is_err());
+        if expire {
+            f.now.store(parent.stop_at, SeqCst);
+        } else {
+            recovered.action(&id, "stop").unwrap();
         }
-        f.controller.recover().unwrap();
-        assert_eq!(f.controller.get(&id).unwrap().status, "paused");
-        f.controller.action(&id, "resume").unwrap();
-        let run = f.wait(&id, "completed").await;
-        assert_eq!(run.items[0].completed, 1);
-        assert_eq!(run.items[0].head.as_ref(), Some(&head));
-        assert_eq!(f.provider.calls(), ["check", "review"]);
+        recovered.tick().unwrap();
+        assert_eq!(
+            recovered
+                .db
+                .get_workflow_run(&child.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "aborted"
+        );
+        assert!(approve().is_err());
+        assert_eq!(recovered.db.list_workflow_runs().unwrap().len(), 1);
+        assert!(recovered.get(&id).unwrap().items[1]
+            .workflow_run_id
+            .is_none());
     }
 }
 
 #[tokio::test]
-async fn disabled_admission_keeps_an_existing_queue_idle() {
-    let f = Fixture::new();
-    f.now.store(crate::store::now_unix_secs(), SeqCst);
-    let request = f.request("notes", "read_only", &[1]);
-    let id = f.start(request.clone());
-    let mut cfg = crate::config::Config::default();
-    cfg.daemon.local_run_capacity = 0;
-    let controller = Controller::new(
-        Arc::new(f.database()),
-        f.root.join("data"),
-        Arc::new(std::sync::RwLock::new(cfg)),
-    );
-    let preview = controller
-        .preview(serde_json::from_value(request).unwrap())
-        .unwrap();
-    assert!(preview.readiness.unwrap().contains("disabled"));
-    controller.tick().unwrap();
-    assert_eq!(controller.get(&id).unwrap().status, "queued");
-    f.controller.action(&id, "stop").unwrap();
-    assert!(f.provider.calls().is_empty());
+async fn recovery_after_publishing_only_accepts_the_exact_saved_commit() {
+    for moved in [false, true] {
+        let f = Fixture::new();
+        let id = f.start(f.request("repo", &["draft"]));
+        let finished = f.wait(&id, "completed").await;
+        let repo = f.root.join("repo");
+        let branch = finished.items[0].branch.as_deref().unwrap();
+        let saved = finished.items[0].head.as_deref().unwrap();
+        // Recreate the last checkpoint before Git updated the branch. A
+        // crash here loses the acknowledgement, not the actual commit.
+        let mut job = f.db.local(&id).unwrap();
+        job.index = 0;
+        job.run.status = "running".into();
+        job.run.items[0].status = "running".into();
+        job.candidate = job.run.items[0].head.take();
+        f.db.save_local(&job).unwrap();
+        f.controller.recover().unwrap();
+        assert_eq!(f.controller.get(&id).unwrap().status, "paused");
+        if moved {
+            git_output(&repo, &["branch", "-f", branch, "HEAD"]);
+        }
+        let expected = git_output(&repo, &["rev-parse", branch]);
+        assert_eq!(expected != saved, moved);
+        f.controller.action(&id, "resume").unwrap();
+        let status = if moved { "blocked" } else { "completed" };
+        let run = f.wait(&id, status).await;
+        assert_eq!(run.items[0].head.as_deref(), (!moved).then_some(saved));
+        assert_eq!(git_output(&repo, &["rev-parse", branch]), expected);
+        assert_eq!(f.children().len(), 1);
+    }
 }
 
 #[tokio::test]
-async fn an_orphaned_journal_cannot_block_another_project() {
+async fn capacity_zero_stops_admission_even_for_previously_queued_work() {
     let f = Fixture::new();
-    let a = f.request("project-a", "linked", &[1]);
-    let id = f.start(a.clone());
-    let db = f.database();
-    let mut stale = db.local(&id).unwrap();
+    f.now.store(crate::store::now_unix_secs(), SeqCst);
+    let req = f.request("repo", &["draft"]);
+    let id = f.start(req.clone());
+    let mut cfg = Config::default();
+    cfg.daemon.local_run_capacity = 0;
+    let disabled = Controller::new(
+        f.db.clone(),
+        f.workflows.clone(),
+        Arc::new(RwLock::new(cfg)),
+    );
+    assert!(disabled.preview(req).unwrap().readiness.is_some());
+    disabled.tick().unwrap();
+    assert_eq!(disabled.get(&id).unwrap().status, "queued");
+    assert!(f.children().is_empty());
+    disabled.action(&id, "stop").unwrap();
+}
+
+#[tokio::test]
+async fn a_busy_journal_excludes_only_its_own_repository() {
+    let f = Fixture::new();
+    let req = f.request("project-a", &["one"]);
+    let id = f.start(req.clone());
+    let mut stale = f.db.local(&id).unwrap();
     stale.run.status = "running".into();
     stale.in_flight = true;
-    db.save_local(&stale).unwrap();
-    let waiting = f.start(a);
-    let other = f.start(f.request("project-b", "read_only", &[1]));
+    f.db.save_local(&stale).unwrap();
+    let waiting = f.start(req);
+    let other = f.start(f.request("project-b", &["two"]));
     f.wait(&other, "completed").await;
     assert_eq!(f.controller.get(&waiting).unwrap().status, "queued");
-    assert_eq!(f.provider.calls(), ["review"]);
+    assert_eq!(f.children().len(), 1);
+}
+
+#[tokio::test]
+async fn recovery_does_not_infer_workflow_permission_from_an_old_queue_record() {
+    let f = Fixture::new();
+    let id = f.start(f.request("repo", &["first"]));
+    // The earlier run format had a writer instead of a selected workflow.
+    f.db.exec_batch_for_test(
+        "UPDATE local_runs SET journal =
+        json_set(json_remove(journal, '$.run.workflow_id', '$.run.workflow_title'),
+        '$.snapshot.request.writer', json_object('model', 'fixture'))",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        f.controller.recover().unwrap();
+        f.controller.tick().unwrap();
+        let old = f.controller.get(&id).unwrap();
+        assert_eq!(old.status, "blocked");
+        assert_eq!(old.items[0].title, "Item 0");
+        assert!(f.children().is_empty());
+    }
 }
