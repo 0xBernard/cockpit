@@ -1,0 +1,218 @@
+# `cockpitd` Daemon, HTTP/SSE API & Webhooks
+
+`cockpitd` is Cockpit's Rust (Axum) HTTP + Server-Sent Events daemon. It owns `cockpit.db`, provider adapters, Git worktrees, the trigger scheduler, the worktree reaper, and webhook delivery.
+
+---
+
+## 1. Running `cockpitd`
+
+### CLI Options
+```sh
+cockpitd [OPTIONS]
+```
+
+| Flag | Description |
+| --- | --- |
+| `--bind <ADDR>` | Override TCP bind address (default `config.daemon.bind`, i.e., `127.0.0.1:7420`). |
+| `--data-dir <DIR>` | Override data directory (default `COCKPIT_DATA_DIR` or platform app data dir). |
+| `--config <FILE>` | Override config file path (default `~/.config/cockpit/config.toml`). |
+| `--print-token` | Ensure a token exists, print its source description (`configured=true`, never printing the secret), and exit `0`. |
+| `--role-mcp` | Internal stdio MCP relay spawned by `agy_acp` for opt-in `consult_role` calls over `COCKPIT_ROLE_PIPE`. |
+| `-h`, `--help` | Print usage and exit `0`. |
+
+### Lifecycle, Locking & Startup Recovery
+1. Acquires an exclusive OS file lock on `<data_dir>/cockpitd.lock` before opening SQLite.
+2. Runs startup crash recovery:
+   - Streaming sessions reset to `idle` and unfinished assistant messages get `stop_reason = 'interrupted'`.
+   - Running/stopping swarm assignments reset to `interrupted`; running Board plan tasks reset to `review` (preserving existing draft) or `failed`.
+   - In-flight workflow steps mark `interrupted` (or `unknown` if `side_effecting = true`); `awaiting_decision` gates remain untouched.
+3. Binds TCP, writes `<data_dir>/daemon.json` atomically (`{ pid, base_url, version, started_at }`), and starts the background trigger scheduler (15 s poll) and worktree reaper (`worktrees.reaper_interval_mins`, default 15 min).
+4. Removes `daemon.json` and releases `cockpitd.lock` on graceful `Ctrl+C` / `SIGTERM`.
+
+### Authentication & CORS
+- **Bearer Token Precedence**: `daemon.auth_token_env` → `daemon.auth_token_file` → `<data_dir>/daemon.token` (auto-created 32-byte/64-hex CSPRNG secret, `0600` on Unix).
+- **Mandatory Auth**: Every endpoint **except** `GET /api/health` requires `Authorization: Bearer <token>` (constant-time comparison). There is no loopback bypass. Failures return `401 Unauthorized`.
+- **CORS**: Allows Tauri origins (`tauri://localhost`, `http(s)://tauri.localhost`) and loopback (`http://localhost:*`, `http://127.0.0.1:*`), with headers `Authorization`, `Content-Type`, `Idempotency-Key`.
+
+### Desktop Attachment Modes (`cockpit-desktop`)
+`cockpit-desktop` resolves its daemon connection in order:
+1. **`remote`**: Activated by `COCKPIT_REMOTE_URL` (fail-closed; reads `COCKPIT_REMOTE_TOKEN`, optional `COCKPIT_REMOTE_LABEL`) or `[daemon].remote_url` (`remote_token_env` / `remote_token_file`). Origin must be `https://` or loopback `http://127.0.0.1|localhost` with no credentials, path, query, or fragment. See [Linux Remote Dev Box](../deploy/dev-box.md) for SSH tunneling with `scripts/Connect-Cockpit.ps1`.
+2. **`local_attached`**: If `<data_dir>/daemon.json` points to a healthy local daemon, attaches without owning its process lifecycle. See [Windows Background Daemon](../deploy/windows-background.md).
+3. **`local_spawned`**: Spawns sibling `cockpitd` (passing `--data-dir` and `--config`), waits up to 5 s for `/api/health`, and terminates it on window close unless `[daemon].persist_on_close = true`.
+
+---
+
+## 2. HTTP API Endpoints
+
+All routes below require `Authorization: Bearer <token>` except `GET /api/health`.
+
+### Health, Capabilities & Bootstrap
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/api/health` | *(Unauthenticated)* Returns `{ ok, version, pid, uptime_secs }`. |
+| `GET` | `/api/capabilities` | Returns daemon `version` and feature flags (`can_observe`, `can_dispatch`, `can_cancel`, `can_answer_gate`, `streaming_sse`, `webhooks`, `typed_gates`, `triggers`, `worktrees`, `workspace_env`, `workspace_workflows`, `workflow_stacks_v1`). |
+| `GET` | `/api/bootstrap` | Full initial state snapshot (returns cached `quotas` without spawning live probes). |
+
+### Providers, Skills & Global Instructions
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/api/providers/quotas` | Query `?mode=visible\|active\|manual` (default `visible`, 60 s / 300 s / 0 s cache; shares probes across clients and honors HTTP `Retry-After`). |
+| `POST` | `/api/providers/{id}/health` | Runs adapter health check (`BackendHealth`). |
+| `POST` | `/api/providers/{id}/models/refresh` | Refreshes and returns `ModelSpec[]`. |
+| `PATCH` | `/api/providers/{id}` | Updates built-in or creates custom provider in `config.toml` and rebuilds the registry (`204`). |
+| `DELETE` | `/api/providers/{id}` | Removes a custom provider (`400` on built-in providers; `204` on success). |
+| `PUT` | `/api/config/skill-dirs` | Body `{ skill_dirs, workspace_id? }`; saves `skill_dirs` and returns updated `SkillSummary[]`. |
+| `GET` | `/api/skills` | Query `?workspace_id=`; lists discovered skills. |
+| `PUT` | `/api/instructions/{filename}` | Body `{ content, workspace_id? }`; updates `~/.config/cockpit/AGENTS.md` or `CLAUDE.md`. |
+
+### Workspaces & On-Disk Project Wiki
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/api/workspaces` | Lists `WorkspaceRecord[]`. |
+| `POST` | `/api/workspaces` | Body `{ name, root_path, default_provider?, default_model?, env? }` (`422` if `env` contains `COCKPIT_*`). |
+| `PATCH` | `/api/workspaces/{id}` | Updates `name`, `default_provider`, `default_model`, or `env`. |
+| `GET` | `/api/workspaces/{id}/snapshot` | Returns Git branch/status, file index (max 400 files), instructions, and `.cockpit/wiki/*.md`. |
+| `PUT` | `/api/workspaces/{id}/wiki/{slug}` | Body `{ content }`; writes `<repo>/.cockpit/wiki/<slug>.md` and returns updated snapshot. |
+| `DELETE` | `/api/workspaces/{id}/wiki/{slug}` | Deletes a project wiki file and returns updated snapshot. |
+
+### Sessions, Turns, Context & Bindings
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `POST` | `/api/sessions` | Body `{ workspace_id?, mode, title, active_provider?, active_model?, worktree? }` → `201 Created`. |
+| `PATCH` | `/api/sessions/{id}` | Updates `title`, `provider_id`, `model_id`, `mode`, or `workspace_id` (`409` if worktree active on mode/workspace change). |
+| `DELETE` | `/api/sessions/{id}` | Query `?cleanup_worktree=true&force=false&delete_branch=false` (`409 worktree_dirty` if dirty and `!force`). |
+| `POST` | `/api/sessions/{id}/turns` | Body `{ provider_id, model_id, mode, approval_policy?, user_text, reasoning_effort?, attachments? }` (also parses `/swarm [--read-only] <task>`). |
+| `POST` | `/api/sessions/{id}/cancel` | Cancels the active turn (or blocking workflow) on the session (`204`). |
+| `POST` | `/api/sessions/{id}/context` | Dry-run preview returning `{ history, history_truncated, synced, memory, roles, share }`. |
+| `DELETE` | `/api/bindings/{id}` | Invalidates a provider session binding (`204`). |
+
+### Consultations, Shared Wiki, Board & Collaboration
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `POST` | `/api/consult` | Body (`deny_unknown_fields`): `{ driver_id?, thread?, agent?, session_policy?, preview?, reply_only?, provider_id, model_id, user_text }`. Returns routing forecast when `preview: true`, else `{ message_id, session_id, failure, decision, actual, thread, answer \| session }`. |
+| `GET` | `/api/sessions/{id}/wiki` | Returns `{ enabled, advisers, workspace_id, pages }` for the SQLite shared wiki. |
+| `POST` | `/api/sessions/{id}/wiki` | Body (`deny_unknown_fields`) with `action`: `"settings"`, `"save"`, or `"delete"`. |
+| `GET` | `/api/sessions/{id}/board` | Returns `{ roles, cards, tasks, artifacts, acp_roles, status }` for the session's Whiteboard. |
+| `POST` | `/api/sessions/{id}/board` | Body (`deny_unknown_fields`) with `action`: `"role"`, `"remove_role"`, `"note"`, `"remove_note"`, `"acp_roles"`, `"save_artifact"`, or `"remove_artifact"`. |
+| `GET` | `/api/sessions/{id}/board/artifacts/{card}` | Returns latest Markdown body (`String`) for a saved Board artifact. |
+| `GET` | `/api/sessions/{id}/board/artifacts/{card}/{version}` | Returns historical version snapshot `{ body, agent, model, provider, saved_at }`. |
+| `POST` | `/api/sessions/{id}/board/configure` | Send `{"action":"preview","planner":{"provider":"…","model":"…"},"goal":"…"}` to propose driver and role changes in an isolated model call. After review, send `{"action":"apply","preview":…}` with the returned object to save changes together. A busy session, stale roster, changed driver or unavailable model rejects the update. |
+| `POST` | `/api/sessions/{id}/board/plan` | Executes `plan::Change` (`op`: `"save"`, `"delete"`, `"send"`, `"approve"`, `"revise"`); returns updated `Board` or `409 plan_conflict`. |
+| `POST` | `/api/sessions/{id}/collaboration` | Tagged `action`: `"progress"`, `"branch"`, `"background"` (`{ turn, workers: 2..=16, tokens: >0 }`), `"preset"` (`{ name, save }`), `"review"` (`{ call, approval?, undo? }`), `"stop"` (`{ run, name }`), `"wake"` (`{ run, name, instruction }`). |
+
+### Worktrees
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/api/worktrees` | Lists `{ sessions, runs, orphans }`. |
+| `POST` | `/api/worktrees/prune` | Triggers immediate reap of expired terminal run worktrees and >1 h unreferenced orphans. |
+| `POST` | `/api/sessions/{id}/worktree` | Attaches a new worktree to an idle empty Work session. |
+| `POST` | `/api/sessions/{id}/worktree/cleanup` | Body `{ force?, delete_branch? }` (`409 worktree_dirty` if dirty and `!force`). |
+| `POST` | `/api/runs/{id}/worktree/cleanup` | Body `{ force?, delete_branch? }` (terminal runs only). |
+
+### Workflows, Runs, Gates & Triggers
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/api/workflows` | Query `?workspace_id=`; lists resolved workflows. |
+| `POST` | `/api/workflows/validate` | Validates `definition` or `raw_toml`, returning `{ valid, issues, definition?, formatted_toml? }`. |
+| `GET` | `/api/workflows/{id}` | Query `?scope=&workspace_id=`; returns definition, `raw_toml`, and validation `issues`. |
+| `PUT` | `/api/workflows/{id}` | Saves workflow TOML (preserving comments when `source_toml` is supplied; `create_only` returns `409 already_exists`). |
+| `DELETE` | `/api/workflows/{id}` | Query `?scope=&workspace_id=` (`204`). |
+| `POST` | `/api/local-runs/preview` | Preview a [workflow stack](../local-runs.md) and get the pinned request and digest. |
+| `POST` | `/api/local-runs` | Submit `{ request, digest, key }`. Reuse the same key and payload on retry. A conflicting reuse returns `409`. |
+| `GET` | `/api/local-runs` | List stacks and any warnings about unreadable completed records. |
+| `GET` | `/api/local-runs/{id}` | Get progress and results for one stack. |
+| `POST` | `/api/local-runs/{id}/{action}` | Send `pause`, `resume`, or `stop` with an empty body. |
+| `GET` | `/api/runs` | Query `?status=&workspace_id=`; lists workflow runs. |
+| `POST` | `/api/runs` | Starts a workflow run (`201 Created`, or `200 OK` on idempotent replay via `Idempotency-Key` header / `idempotency_key` body; supports `expected_scope` and `expected_definition_sha256`; `409` on mismatch, `422` if header and body keys disagree). |
+| `GET` | `/api/runs/{id}` | Returns `WorkflowRunDetail` (including `open_gate` when awaiting decision). |
+| `GET` | `/api/runs/{id}/artifacts/{*rel_path}` | Streams raw artifact bytes with inferred `Content-Type` (strictly confined to `run_dir`). |
+| `POST` | `/api/runs/{id}/gates/{gate_id}` | Body `{ gate_revision, action, note?, choice?, drafts?, items? }` (`409 gate_conflict`, `422 invalid_gate_answer`). |
+| `POST` | `/api/runs/{id}/abort` | Optional `{ note? }`; cancels active step/run, runs `[on_failure]`, cleans `on_finish` worktree. |
+| `POST` | `/api/runs/{id}/resume` | Optional `{ confirm_unknown?: bool }`; resumes standalone `interrupted` or confirmed `unknown` runs. |
+| `GET` | `/api/gates` | Query `?status=open` (optional); lists all open `OpenGateEnvelope[]`. |
+| `GET` | `/api/triggers` | Lists all inline and standalone `TriggerSummary[]`. |
+| `GET` | `/api/triggers/{trigger_id}` | Returns trigger config, source, `is_inline`, and `raw_toml`. |
+| `PUT` | `/api/triggers/{trigger_id}` | Creates/updates a standalone trigger (`409 inline_trigger` if defined inline in a workflow). |
+| `DELETE` | `/api/triggers/{trigger_id}` | Deletes a standalone trigger (`409 inline_trigger` if inline). |
+| `POST` | `/api/triggers/{trigger_id}/tick` | Immediately runs a trigger tick and returns `TriggerTickOutcome`. |
+
+---
+
+## 3. Server-Sent Events (`GET /api/events`)
+
+Connect with `Authorization: Bearer <token>` and `Accept: text/event-stream`. `cockpitd` maintains a 512-event broadcast buffer and emits `: keepalive` comments every 15 seconds.
+
+| SSE Event Name | Payload |
+| --- | --- |
+| `turn_event` | `{ session_id, message_id, event }` where `event` is `session_bound`, `text_delta`, `reasoning_delta`, `tool_call_start`, `tool_call_result`, `usage_report`, `warning`, `turn_complete`, or `turn_error`. |
+| `workflow_event` | `session_created`, `step_turn_started`, `run_updated`, `gate_awaiting_decision`, or `check_completed`. |
+| `resync_required` | `{ "skipped": <count> }` — emitted when a slow consumer lags past 512 buffered events; clients should re-fetch `GET /api/bootstrap`. |
+
+---
+
+## 4. Webhooks (`[[daemon.webhooks]]`)
+
+Configure one or more webhook endpoints in `config.toml`:
+
+```toml
+[[daemon.webhooks]]
+url = "http://127.0.0.1:8787/hooks/cockpit"
+events = ["gate_waiting", "run_finished"]   # Empty list subscribes to all events
+secret_env = "COCKPIT_WEBHOOK_SECRET"       # Optional
+timeout_secs = 5                            # Default: 5 (min 1)
+```
+
+### Request Headers & Delivery Guarantees
+- `Content-Type: application/json`
+- `X-Cockpit-Event: gate_waiting | run_finished`
+- `X-Cockpit-Webhook-Secret: <value>` (sent only when `secret_env` resolves to a non-empty environment variable; plain shared-secret header, not HMAC).
+- **Retries**: Delivered asynchronously with up to **3 total attempts** (`250 ms` and `750 ms` backoff) on `5xx` or network/timeout errors. `2xx` succeeds immediately; `4xx` responses are logged to stderr and not retried.
+
+### Event Payloads
+
+**`gate_waiting`**
+```json
+{
+  "event": "gate_waiting",
+  "timestamp": "2026-12-15T21:00:00Z",
+  "run_id": "019...",
+  "workflow_id": "plan-build-verify",
+  "workflow_title": "Plan, Build & Verify",
+  "workspace_id": "019...",
+  "gate": {
+    "gate_id": "approve_plan",
+    "gate_revision": 1,
+    "run_id": "019...",
+    "workflow": { "id": "plan-build-verify", "title": "Plan, Build & Verify" },
+    "workspace": { "id": "019...", "name": "cockpit" },
+    "form": "approve",
+    "title": "Approve plan",
+    "summary": "...",
+    "is_escalation": false,
+    "can_revise": true,
+    "answer": { "method": "POST", "path": "/api/runs/019.../gates/approve_plan" }
+  }
+}
+```
+*(Form-specific arrays such as `options`, `drafts`, `choices`, `items`, `links`, and `images` are included when non-empty.)*
+
+**`run_finished`** (emitted once per run on `completed` or `aborted`):
+```json
+{
+  "event": "run_finished",
+  "timestamp": "2026-12-15T21:05:00Z",
+  "run_id": "019...",
+  "workflow_id": "plan-build-verify",
+  "workflow_title": "Plan, Build & Verify",
+  "workspace_id": "019...",
+  "status": "completed",
+  "completed_at": "2026-12-15T21:05:00Z"
+}
+```

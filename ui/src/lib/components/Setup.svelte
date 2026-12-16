@@ -1,4 +1,6 @@
 <script lang="ts">
+  import CloudKey from './CloudKey.svelte';
+  import { isCloudProfile } from './cloudProfiles';
   import { onMount } from 'svelte';
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import type { ProviderProfile } from '$lib/types/cockpit';
@@ -72,6 +74,7 @@
   }
 
   function status(p: ProviderProfile) {
+    if (!p.enabled && isCloudProfile(p)) return 'Connect';
     return cockpit.providerStatus(p);
   }
 
@@ -206,6 +209,10 @@
     <p class="mt-3 text-xs text-[var(--text-muted)]">Reopen this guide from Providers anytime.</p>
   {:else}
     <div class="my-4 rounded-lg border border-[var(--border-subtle)] p-3">
+      {#if isCloudProfile(selected)}
+        {@const profile = selected}
+        <CloudKey provider={profile} onconnected={() => choose(profile)} />
+      {:else}
       <div class="flex justify-between gap-2 font-medium">
         <span aria-live="polite">{cockpit.installingProviderId === selected.id ? 'Installing…' : checking ? 'Checking…' : checkFailed ? 'Unavailable' : status(selected)}</span>
         <button class="text-[var(--accent-blue)]" disabled={!selected.enabled || checking || saving} onclick={() => selected && refresh(selected)}>Check again</button>
@@ -253,6 +260,7 @@
         <button disabled={checking} class="mt-2 font-medium" onclick={() => selected && refresh(selected, 'login')}>Sign in with CLI</button>
       {:else if cockpit.canInstallCli(selected) && !checking}
         <button class="mt-2 font-medium" disabled={!!cockpit.installingProviderId} onclick={() => selected && refresh(selected, 'install')}>Install CLI</button>
+      {/if}
       {/if}
     </div>
     {#if ready && selected.models.length}

@@ -1,3 +1,4 @@
+import { watchUsage, type RefreshMode } from './usageRefresh';
 import { invoke } from '@tauri-apps/api/core';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import {
@@ -237,6 +238,7 @@ class CockpitStore {
   bootstrapped = $state(false);
   setupOpen = $state(false);
   boardRequest = $state('');
+  configureRequest = $state<{ session: string; goal: string }>();
   boardRevision = $state(0);
   private pendingTurns = new Map<string, TurnEventEnvelope[]>();
   liveProviderIds = $state<string[]>([]);
@@ -418,9 +420,9 @@ class CockpitStore {
   providerStatus(p: ProviderProfile) {
     if (!p.enabled) return 'DISABLED';
     if (p.health.message === ANTIGRAVITY_PAUSED) return 'PAUSED';
-    if (this.daemonStatus !== 'connected' || this.syncProblem || !p.health.reachable) return 'OFFLINE';
+    if (this.daemonStatus !== 'connected' || this.syncProblem || !this.liveProviderIds.includes(p.id) || !p.health.reachable) return 'OFFLINE';
     if (p.health.authenticated === false) return 'SIGN IN';
-    if (p.health.authenticated !== true && p.transport !== 'openai_compat') return 'UNVERIFIED';
+    if (p.health.authenticated !== true && p.billing_mode !== 'local') return 'UNVERIFIED';
     if (!p.models.length) return 'NO MODELS';
     return 'READY';
   }
@@ -560,7 +562,7 @@ class CockpitStore {
       usage_source: u.usage_source,
       created_at: u.created_at
     }));
-    this.quotas = data.quotas.filter(q => q.provider_id !== 'chatgpt');
+    if (!this.checkingQuotas) this.quotas = data.quotas.filter(q => q.provider_id !== 'chatgpt');
     if (data.workflows && this.activeView !== 'workflows' && !this.workflowPickerOpen) {
       this.workflows = data.workflows;
     }
@@ -729,8 +731,14 @@ class CockpitStore {
     });
 
     await this.resyncFromDaemon();
+    this.usageWatcher = watchUsage(
+      () => this.usagePopoverOpen || this.activeView === 'usage',
+      mode => void this.refreshQuotas(mode)
+    );
 
     return () => {
+      this.usageWatcher?.stop();
+      this.usageWatcher = undefined;
       this.disposed = true;
       clearTimeout(this.retrySync);
       this.retrySync = undefined;
@@ -795,12 +803,22 @@ class CockpitStore {
     }, 3600);
   }
 
-  async refreshQuotas() {
+  private usageWatcher?: ReturnType<typeof watchUsage>;
+
+  checkUsageAge() {
+    this.usageWatcher?.check();
+  }
+
+  async refreshQuotas(mode: RefreshMode = 'manual') {
     if (this.checkingQuotas) return;
     this.checkingQuotas = true;
     try {
-      this.quotas = (await transport.checkProviderQuotas()).filter(q => q.provider_id !== 'chatgpt');
+      this.quotas = (await transport.checkProviderQuotas(mode)).filter(q => q.provider_id !== 'chatgpt');
+    } catch {
+      this.quotas = [];
+      this.pushToast('Could not refresh account usage.', 'warning');
     } finally {
+      this.usageWatcher?.mark();
       this.checkingQuotas = false;
     }
   }
@@ -956,8 +974,6 @@ class CockpitStore {
     const session = this.activeSession;
     if (!session.id) return;
 
-    const prevProvider = session.active_provider;
-    const prevModel = session.active_model;
     const targetProvider = this.getProvider(providerId);
     if (!targetProvider) return;
     if (this.providerStatus(targetProvider) === 'PAUSED') {
@@ -975,6 +991,16 @@ class CockpitStore {
       this.pushToast(`Could not save model: ${String(error)}`, 'error');
       return false;
     }
+    return this.reflectModel(session.id, providerId, modelId, effort);
+  }
+
+  // Both the model picker and a confirmed team proposal already persisted the selection.
+  reflectModel(sessionId: string, providerId: string, modelId: string, effort?: ReasoningEffort) {
+    const session = this.sessions.find(s => s.id === sessionId);
+    const targetProvider = this.getProvider(providerId);
+    if (!session || !targetProvider) return false;
+    const prevProvider = session.active_provider;
+    const prevModel = session.active_model;
     session.active_provider = providerId;
     session.active_model = modelId;
     if (effort) {
@@ -1038,7 +1064,7 @@ class CockpitStore {
     const usage = reply?.usage;
     if (usage && !this.usageEvents.some((u) => u.id === usage.id)) {
       this.usageEvents.unshift(usage);
-      if (this.quotas.some(q => q.provider_id === usage.provider_id && q.source === 'OpenCode Go')) void this.refreshQuotas();
+      if (this.quotas.some(q => q.provider_id === usage.provider_id && q.provider_id === 'opencode-go')) void this.refreshQuotas('visible');
     }
     if (failure?.includes(ANTIGRAVITY_PAUSED)) this.pauseAntigravity();
     if (failure || !reply) throw new Error(failure || 'No answer returned');
@@ -1293,8 +1319,8 @@ class CockpitStore {
       case 'turn_complete': {
         for (const inv of msg.tool_invocations) if (inv.status === 'running') inv.status = 'error';
         msg.stop_reason = event.stop_reason;
-        if (this.quotas.some(q => q.provider_id === provider.id && q.source === 'OpenCode Go')) {
-          void this.refreshQuotas();
+        if (this.quotas.some(q => q.provider_id === provider.id && q.provider_id === 'opencode-go')) {
+          void this.refreshQuotas('visible');
         }
         this.turnStartTimes.delete(msg.id);
         const isIsolated = this.isolatedTurnMessageIds.delete(msg.id);
@@ -1789,6 +1815,7 @@ class CockpitStore {
     }
 
     this.providers = [...this.providers, newProvider];
+    this.liveProviderIds = [...this.liveProviderIds, slug];
     this.quotas = [
       ...this.quotas,
       {
@@ -1828,6 +1855,7 @@ class CockpitStore {
       return;
     }
     this.providers = this.providers.filter((p) => p.id !== providerId);
+    this.liveProviderIds = this.liveProviderIds.filter(id => id !== providerId);
     this.quotas = this.quotas.filter((q) => q.provider_id !== providerId);
     const fallback = this.preferredProvider();
     for (const s of this.sessions) {
@@ -1872,9 +1900,13 @@ class CockpitStore {
     let inputTokens = 0;
     let outputTokens = 0;
     let cacheReadTokens = 0;
+    let allInput = 0;
+    let allOutput = 0;
 
     for (const ev of this.usageEvents) {
       if (ev.provider_id !== providerId) continue;
+      allInput += ev.input_tokens ?? 0;
+      allOutput += ev.output_tokens ?? 0;
       if (sinceMs !== undefined && new Date(ev.created_at).getTime() < sinceMs) continue;
       turns += 1;
       inputTokens += ev.input_tokens ?? 0;
@@ -1893,7 +1925,7 @@ class CockpitStore {
         : null;
 
     const isLiveCredits =
-      quota?.spend_usd !== null && quota?.spend_usd !== undefined;
+      quota?.spend_usd != null || (quota?.source !== 'payg' && quota?.credits_remaining_usd != null);
     const spendUsd = isLiveCredits ? (quota?.spend_usd ?? null) : estimatedSpendUsd;
     const creditsTotalUsd =
       isLiveCredits
@@ -1902,7 +1934,7 @@ class CockpitStore {
     const creditsRemainingUsd = isLiveCredits
       ? (quota?.credits_remaining_usd ?? null)
       : creditsTotalUsd !== null
-        ? Math.max(0, creditsTotalUsd - (estimatedSpendUsd ?? 0))
+        ? Math.max(0, creditsTotalUsd - (allInput * (inRate ?? 0) + allOutput * (outRate ?? 0)) / 1_000_000)
         : null;
     const remainingPercent =
       creditsTotalUsd !== null && creditsTotalUsd > 0 && creditsRemainingUsd !== null

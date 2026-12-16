@@ -1,404 +1,189 @@
 # Cockpit
 
-Cockpit lets you switch AI providers in one chat and work with them in the same project.
+**[Start here — install Cockpit and send your first message](docs/START-HERE.md)** · [Download for Windows](https://github.com/0xBernard/cockpit/releases/latest)
 
-**[Start here — install Cockpit and send your first message](docs/START-HERE.md)**
-· [Download for Windows x64](https://github.com/miranorthstar/cockpit/releases/latest)
+Both Windows builds include the offline guide `START-HERE.txt`. No repository clone is required.
 
-You need one provider to get started. Both Windows builds include an offline
-copy of the guide named `START-HERE.txt`. No repository clone is required.
+A standalone desktop harness and daemon (`cockpit-desktop` + `cockpitd`) that puts your AI CLIs, cloud subscriptions, and OpenAI-compatible APIs behind one workspace, one session store, shared curated memory, multi-model collaboration, and deterministic skill workflows.
 
-[Development handoff and next steps](docs/tasks/cockpit-handoff.md) · December 11, 2026
+> **Documentation:** **[Docs Hub](docs/README.md)** · **[Getting Started](docs/guide/getting-started.md)** · **[Providers & API Keys](docs/guide/providers.md)** · **[Memory, Board & Swarms](docs/guide/collaboration.md)** · **[Workflows & Triggers](docs/guide/workflows.md)** · **[Configuration](docs/reference/configuration.md)** · **[Daemon API](docs/reference/daemon-api.md)** · **[Linux Dev Box](docs/deploy/dev-box.md)** · **[Changelog](CHANGELOG.md)** · **[Roadmap](docs/ROADMAP.md)**
 
-## Remote development
+---
 
-[Set up a persistent Linux dev box and Windows SSH client](docs/deploy/dev-box.md).
-The desktop can reconnect to an existing run after a network change. The server
-owns the project files and executes provider calls. To exercise the network
-switch fixture after installing UI dependencies, run `node --test ui/remote.test.mjs`.
+## Quick Start & Onboarding
 
-## Windows desktop
+### 1. Install Cockpit
 
-Run the x64 setup EXE for a per-user installation. Setup can download the
-Microsoft Edge WebView2 runtime if missing. For the portable build, extract
-the entire ZIP and run `cockpit-desktop.exe` alongside `cockpitd.exe` and
-any bundled DLLs. Portable builds still use the normal user data directory.
-Local builds are unsigned unless you configure code signing.
+- **Windows x64 Installer (recommended):** Download `Cockpit_<version>_x64-setup.exe` from the [latest GitHub release](https://github.com/0xBernard/cockpit/releases/latest) and run it for a per-user installation. Setup silently downloads the Microsoft Edge WebView2 runtime if missing.
+- **Windows x64 Portable ZIP:** Extract `Cockpit_<version>_x64-portable.zip` completely and run `cockpit-desktop.exe` alongside `cockpitd.exe` and bundled DLLs. Portable builds still use your normal user data directory (`%APPDATA%\com.cockpit.desktop` unless `COCKPIT_DATA_DIR` is set).
+- **From source (Windows / macOS / Linux):** See [Development & Building](#development--testing) or [Building, Testing & Releases](docs/reference/development.md).
+- **Remote Linux dev box:** Run `cockpitd` persistently on Linux and connect from Windows over SSH—see the [Linux Dev Box guide](docs/deploy/dev-box.md).
 
-Follow the [first chat guide](docs/START-HERE.md) for local provider setup.
-Open **Providers → Setup guide → Replay tour** to revisit the six-step tour.
-For a remote connection, install tools and configure credentials on the
-machine running the daemon. Custom binary paths require separate installation.
-The optional Node.js runtime for `consult.mjs` is installed separately.
+*(Windows release builds are currently unsigned unless you configure code signing.)*
 
-To rebuild on Windows x64 with Node.js 22+, npm, and a native Rust toolchain,
-run `./scripts/build-windows.ps1` from PowerShell. The script installs locked
-UI dependencies, checks and builds the UI, builds both Rust executables,
-then produces the portable ZIP, NSIS installer and SHA256SUMS.txt under
-`target/release/bundle`. Packaging uses a separate Tauri config so development
-builds do not require a prebuilt release daemon.
+### 2. First-Launch Tour & CLI Providers
 
-### Windows updates
+On first launch, take the six-step tour (or click **Skip tour**) to open **Provider setup**. You can revisit both anytime via **Providers → Setup guide** (**Replay tour**). Select **Add model** for each model you want to set up, choose a **Starting model**, then select **Next**.
 
-Pushes to `main` build an installer and portable ZIP and publish a GitHub release tagged
-`v0.1.<workflow run number>`. The workflow needs GitHub Actions enabled
-and permission to write repository contents.
+| Provider | How to Connect | Notes |
+| --- | --- | --- |
+| **Antigravity / Gemini** (`agy_acp`) | Click **Install CLI** (Windows local) or install `agy`, then use **Sign in with CLI** or run `agy login` on the daemon host. | Enabled by default; uses official `agy acp`. |
+| **Codex CLI** (`codex_cli`) | Click **Install CLI** (Windows local) or install `codex`, run `codex login` on the daemon host, then click **Check again**. | Uses ChatGPT OAuth; `codex login status` verifies sign-in. |
+| **OpenCode CLI** (`opencode_cli`) | Click **Install CLI** (uses `npm`) or install `opencode` on the daemon host. | Optional. Use **OpenCode Go API** for hosted access. |
+| **Claude Code CLI** (`claude_cli`) | Click **Install CLI** or install `claude`, sign in, and enable **Claude** in **Providers** (or `config.toml`). | Disabled by default (opt-in). |
+| **Ollama** (`openai_compat`) | Choose **Install CLI** on local Windows or run Ollama on `http://localhost:11434/v1`—no API key needed. | Enabled by default. |
 
-Open **Settings → Check for updates → Install and restart** on Windows.
-Cockpit reads the public [latest release](https://github.com/miranorthstar/cockpit/releases/latest)
-without signing in. It reuses an installer from Downloads only if the size
-and SHA-256 digest match the release asset. Otherwise it fetches a new copy.
-The installer runs from the app cache and reopens Cockpit on success.
-These builds are unsigned. Installing from a portable copy starts a per-user
-installation and leaves the portable folder unchanged.
+> Restart `cockpitd` if you updated `PATH` while installing a CLI. Remote daemons and custom binary paths require installing and signing in on the daemon host.
 
-### Cloud providers
+---
 
-OpenCode Go uses the hosted API by default. Set `OPENCODE_API_KEY` on the daemon host
-or select an API key file during setup. Cockpit sends the conversation ID on
-each Go chat request and reads the five-hour, weekly and monthly limits from
-[Go usage](https://opencode.ai/docs/console/go/#usage). No local OpenCode process is required. The CLI transport remains optional.
+### 3. Setting Up API Keys
 
-Ollama Cloud uses [Ollama’s hosted API](https://docs.ollama.com/api/openai-compatibility)
-with `OLLAMA_API_KEY` or a key file. Local Ollama remains a separate provider.
-Key files take precedence over environment variables. Enter the variable name
-or absolute file path in Cockpit. Keep the key itself out of the config file.
+Cockpit **never writes raw API keys into `config.toml` or SQLite**. How you configure an API key depends on whether you are using one of the built-in Windows cloud profiles or a custom OpenAI-compatible provider:
 
-Use Codex for ChatGPT account access. In setup, add models from as many providers
-as you need, choose a starting model, then select **Next**.
+#### A. Built-in Cloud Profiles on Windows (`Ollama Cloud` & `OpenCode Go API`) — Credential Manager
 
-## Swarms and driver changes
+On local Windows desktop installations, **Ollama Cloud** (`https://ollama.com/v1`) and **OpenCode Go API** (`https://opencode.ai/inference/go/v1`) are built-in profiles backed by **Windows Credential Manager**:
 
-Type `/swarm` then Tab, or use the composer button. For example, try
-`/swarm Review onboarding, persistence, cancellation and the installation flow. Give each area its own worker and verify the findings.`
+1. Open **Providers** (or **Setup guide**) and expand **Ollama Cloud** or **OpenCode Go API**.
+2. Paste your API key into **Paste API key** and click **Connect**.
+   - Cockpit verifies account access and loads your model list **before saving** without sending prompts or billable turns (OpenCode Go keys require *Models Read* permission).
+   - The key is saved in Windows Credential Manager under `com.cockpit.desktop/api/ollama-cloud` or `com.cockpit.desktop/api/opencode-go`, strictly bound to that provider's official HTTPS origin.
+   - The UI can replace (**Verify & replace**) or remove (**Forget saved key**) a credential, never read it back.
+3. **Migrating an existing plaintext key file:** If `~/.config/cockpit/keys/ollama-cloud.key` or `~/.config/cockpit/keys/opencode-go.key` exists on Windows, click **Protect existing key file → Verify & move**. Cockpit verifies the key, saves it to Credential Manager, confirms the live connection, and only then removes the plaintext file.
 
-- The current model creates a plan with **2–16 workers and 1–8 verifiers**.
-  It chooses the number and models. Each member defaults to the current
-  driver model. Assigned Board roles make other models available. The same
-  model can run multiple independent members. No MCP setup required.
-- Each swarm starts fresh. The planner gets the task, roster and up to eight
-  recent transcript entries (2,000 characters each). Workers see the shared
-  briefs and their enabled memory. Chat swarms have no project tools.
-  For inspection in Work mode, use `/swarm --read-only Review this project`.
-  Backends without read-only support receive no project tools.
-- For editing, open a clean Git repository root. Each worker starts on a
-  separate branch at the same commit. Untracked and ignored local files
-  are not copied. Corrections reuse the original checkout. Worktrees
-  separate edits but are not security boundaries. Reviewers see the
-  baseline project and reports, not the pending files.
-- Expand each worker on the Board for its path, branch and base commit.
-  Cockpit does not merge, commit or remove worker changes automatically.
-  Run `git worktree list` to recover locations after a stop or interrupted setup.
-  In each retained folder, inspect `git status --short` for new files and
-  `git diff HEAD` for tracked changes. Review any worker commits against
-  the recorded base too. Commit only approved changes before integrating
-  them manually. After review, use `git worktree remove <path>` from the
-  original checkout to release a clean worktree. Avoid forcing removal.
-- Verifiers check up to four assignments each. They receive worker reports
-  and read-only project access where supported. Structured feedback can wake
-  the original workers once for corrections. The coordinator summarizes the
-  results. Original verifiers recheck successful corrections once in read-only mode.
-  Missing or invalid verdicts leave corrections unverified. Expect multiple
-  billable calls or quota usage. Invalid plans stop before dispatch.
-- **Board** or `/swarm board` displays the team, checks, outcomes and timing.
-  Stop cancels outstanding calls. It cannot undo completed edits. The
-  coordinator chat is occupied until completion. Workers do not run a
-  permanent message loop. This design draws on
-  [Antigravity Swarm](https://antigravity.google/docs/swarm/).
-- OpenAI-compatible turns can call
-  `consult_role` for up to three distinct assigned roles. Ordinary CLI
-  turns can use the MCP bridge below. Consultation sessions resume separately.
-- **Context** previews driver history, recall and assignments before sending.
-  Switching to another CLI replays missed messages since its last binding.
-  Stateless adapters get recent history each turn. Both are bounded to 40
-  messages and 100,000 characters, stopping before an oversized message.
-  Context warns when history is omitted, including when the newest message
-  alone exceeds the limit. Earlier messages can cross providers. Use a new chat for sensitive topics.
+#### B. OpenRouter, OpenAI, DeepSeek, Groq, Together, LM Studio & Custom Endpoints
 
-## Shared wiki and whiteboard
+Open **Providers → Add provider** and pick one of the **6 built-in presets** (or enter any OpenAI-compatible `base_url`), then supply your key via **`api_key_file`** (recommended) or **`api_key_env`**:
 
-Open **Memory → New page** to save a Markdown page in the daemon's SQLite
-database. Harness pages can be recalled across chats. Project pages are visible
-to Work sessions attached to that workspace. Pin a preference for frequent use
-or write `[[Page title]]` in a prompt to prioritize a page. The editor shows
-links and backlinks. A stale edit is rejected if someone else updated the page.
+| Preset | Provider ID | Base URL | Default `api_key_env` | Billing Mode |
+| --- | --- | --- | --- | --- |
+| **OpenRouter** | `openrouter` | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` | `payg` *(live `/credits` probe)* |
+| **OpenAI** | `openai` | `https://api.openai.com/v1` | `OPENAI_API_KEY` | `payg` |
+| **DeepSeek** | `deepseek` | `https://api.deepseek.com/v1` | `DEEPSEEK_API_KEY` | `payg` |
+| **Groq** | `groq` | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` | `payg` |
+| **Together** | `together` | `https://api.together.xyz/v1` | `TOGETHER_API_KEY` | `payg` |
+| **LM Studio** | `lmstudio` | `http://localhost:1234/v1` | *(none required)* | `local` |
 
-Cockpit only saves pages you explicitly approve. It doesn't mine conversations,
-install Honcho or read Codex's private memory store. Keep mandatory project
-instructions in version-controlled files. The approach draws on
-[Codex's local memory controls](https://learn.chatgpt.com/docs/customization/memories?surface=app).
+> **Important:** In `api_key_env`, enter the **environment variable name** (for example `OPENROUTER_API_KEY`)—**never** paste the secret value (`sk-...`) itself into `api_key_env` or `config.toml`.
 
-Recall and adviser sharing start enabled for saved pages. Switch either off per
-driver chat. Pinned pages and keyword matches supply up to six excerpts with a
-combined 3,600-byte reference budget. These can accompany driver and workflow
-turns and consultations linked to this driver. Unscoped bridge calls receive no
-wiki excerpts. Never save secrets. Disabling recall or deleting a page cannot
-erase context already sent to a provider. Start a fresh conversation when needed.
+**Recommended: Key file (`api_key_file`)** — GUI-launched apps (Start Menu, Dock) and `systemd` daemons do not inherit interactive shell exports. Using a private key file works reliably everywhere, takes precedence over `api_key_env`, and is re-read on every request so key rotation takes effect immediately without restarting `cockpitd`. **Must be an absolute path** (no `~/`).
 
-Open **Board → Assign role**, choose a model and write its responsibilities.
-The board belongs to the current driver chat. Click a role and ask it a question
-directly or add a note first. The driver also sees the roster and can call
-`consult_models` with a matching target and role. Register matching aliases in
-the bridge first for CLI calls outside swarms. Role mismatches fail without calling a substitute. Changing the
-role instructions or adviser memory access starts a separate adviser context.
+Windows (PowerShell):
+```powershell
+$keyDir = "$env:USERPROFILE\.config\cockpit\keys"
+New-Item -ItemType Directory -Force -Path $keyDir | Out-Null
+Set-Content -Path "$keyDir\openrouter.key" -Value "sk-or-v1-..." -NoNewline
+"$keyDir\openrouter.key"   # Copy this exact absolute path into api_key_file
+```
 
-The board refreshes every two seconds while open and shows the latest 100 cards,
-including consultations from the composer and linked MCP calls. Select
-**Review for wiki** to edit a result with its attribution before saving. This
-task-to-answer flow takes inspiration from [Hermes Whiteboard](https://github.com/Adolanium/hermes-whiteboard).
-No background model chooses advisers or dispatches notes.
+macOS / Linux:
+```sh
+mkdir -p ~/.config/cockpit/keys && chmod 700 ~/.config/cockpit/keys
+printf '%s' 'sk-or-v1-...' > ~/.config/cockpit/keys/openrouter.key
+chmod 600 ~/.config/cockpit/keys/openrouter.key
+echo "$HOME/.config/cockpit/keys/openrouter.key"   # Copy into api_key_file
+```
 
-## Consult multiple models
+**Alternative: Environment variable (`api_key_env`)**
+- **Windows:** Run `setx OPENROUTER_API_KEY "sk-or-v1-..."`, then close and reopen Cockpit (and restart any background `cockpitd.exe`).
+- **Linux dev box:** Put `OPENROUTER_API_KEY=sk-or-v1-...` in `~/.config/cockpit/devbox.env` (`chmod 600`) and run `systemctl --user restart cockpit-devbox.service` between jobs.
 
-In the desktop composer, write a question and choose **Consult**. Select up to three
-advisers, then **Ask in parallel**. Choose the replies to add to your draft, edit
-the draft and send it to the current driver for synthesis. The driver stays selected.
-Each adviser gets the draft text and its own saved Chat context. Cockpit doesn't
-forward driver history, workspace or attachments. CLI permissions and provider charges
-still apply. Each call has a three-minute deadline and counts as subagent usage.
-
-### Follow-ups and cache estimates
-
-Use the same adviser name, model and driver chat to continue a discussion, even
-after a daemon restart. Different names let one model take on independent roles.
-Changing provider settings such as the endpoint can start a new thread. Each
-model has a separate conversation even if the adviser names match.
-
-| Policy | Behavior |
-|---|---|
-| Continue | Reuse the selected adviser or start its first chat. Cache estimates only provide suggestions. |
-| Resume | Request the existing session, even above the routing budget. Missing sessions or bindings return an error. Providers may expire sessions. |
-| Fresh | Start independently and make the successful new chat the active one for that name. |
-| Compact | Start a new chat carrying bounded excerpts from the initial and last four messages. This can omit details. No extra model call. |
-
-The composer previews the next decision through the daemon without invoking a
-model. After dispatch, expand **Routing decision** to compare the forecast for
-that call with the reported cached tokens and time to first text. A resumed
-session may read zero cached tokens. OpenAI-compatible endpoints replay bounded
-history. Other adapters use their native session IDs when available.
-
-Cockpit looks at the latest 256 measured continuations per provider profile and
-model. It groups them by idle time (5 min, 30 min, 2 h, 24 h boundaries) and
-estimated prior context (2,048, 8,192, 32,768 token boundaries). A hit means
-any reported cache read. Expected cached tokens use the mean fraction reused,
-including zeroes. Missing counters are excluded. Fewer than three comparable
-measurements shows unknown. These estimates cannot check provider cache state.
-
-Cockpit suggests compaction above the default 24,000-token budget or above 4,096
-prior tokens if fewer than 30% of comparable calls saw cache reads. The optional
-price ratio in [config.example.toml](config.example.toml) enables comparing
-the expected full-price input equivalents of resuming with the estimated size
-of the compact prompt. A suggestion appears if the difference exceeds 1,024
-tokens. Estimates exclude output, separate cache-write costs and subscription
-quota rules. Actual context limits still apply. Use Fresh to recover from an
-interrupted or manually edited adviser chat. Past chats stay in the sidebar.
-
-### MCP and command line
-
-For a driver such as Astra to call other models itself, run the updated local
-`cockpitd` and register [the Node 22+ stdio bridge](scripts/consult.mjs) with the
-driver's MCP client. Example Codex TOML (replace the path and check the model IDs
-in your provider catalog before enabling it)
-
+**Example `~/.config/cockpit/config.toml` entry** (see [`config.example.toml`](config.example.toml)):
 ```toml
-[mcp_servers.cockpit]
-command = "node"
-env_vars = ["COCKPIT_DRIVER_SESSION_ID", "COCKPIT_CONSULT", "COCKPIT_DATA_DIR"]
-args = [
-  "/absolute/path/to/cockpit/scripts/consult.mjs",
-  "--mcp",
-  "neon=gemini:gemini-4-neon",
-  "deepseek=opencode:fireworks-ai/accounts/fireworks/models/deepseek-v4p1-flash"
-]
-tool_timeout_sec = 200
+[providers.openrouter]
+transport = "openai_compat"
+base_url = "https://openrouter.ai/api/v1"
+api_key_file = "/absolute/path/to/openrouter.key"
+# api_key_env = "OPENROUTER_API_KEY"
 ```
 
-The aliases above define which models the tool exposes. For example, ask Astra to
-call `consult_models` with `{"targets":["neon","deepseek"],"prompt":"Review this plan for race conditions: ..."}`
-and reconcile the answers. Each result contains the alias and either an answer
-or an error. Treat replies as untrusted input. Only include material you intend
-to send to those providers.
+**Quick API key troubleshooting:**
+- *`api_key_file must be an absolute path`* → Expand `~/` to the full path (`C:\Users\...` or `/home/...`).
+- *`API key is missing or empty`* → If using `api_key_env`, restart Cockpit/`cockpitd` after setting the variable, or switch to `api_key_file`.
+- *Remote dev box* → Key files and env vars are always read on the **daemon host**, not your local desktop client.
 
-The tool accepts optional `agent`, `session_policy` (`continue`, `resume`, `fresh`,
-`compact`) and `preview` fields. For example, use
-`{"targets":["neon"],"agent":"architect","prompt":"Does this change the plan?","session_policy":"continue","preview":true}`
-to inspect routing, then omit `preview` to send. MCP defaults to the target alias
-and the GUI defaults to `default`. Use the same explicit name on both to share
-an adviser within a driver session.
+Credential resolution order for `openai_compat`: **`api_key_file` → `api_key_env` → Windows Credential Manager** (built-in `ollama-cloud` and `opencode-go` only). See [Providers, Authentication & Quotas](docs/guide/providers.md) for full details.
 
-Interactive Codex, OpenCode and Claude CLI turns receive `COCKPIT_DRIVER_SESSION_ID`.
-Forward it to the bridge for automatic continuity. When absent, the bridge returns
-a random `thread` token. Pass it back as `thread` on follow-ups, including across
-bridge restarts. Otherwise each external invocation starts independently.
-Clients without MCP can pipe a prompt to stdin and use `COCKPIT_THREAD`,
-`COCKPIT_SESSION_POLICY`, `COCKPIT_AGENT` and `COCKPIT_PREVIEW=1`.
+---
 
-```sh
-echo "Review this plan for race conditions: ..." | node scripts/consult.mjs --ask neon=gemini:gemini-4-neon deepseek=opencode:fireworks-ai/accounts/fireworks/models/deepseek-v4p1-flash
-```
+## Core Features
 
-The bridge reads local loopback discovery and token files in the daemon data
-directory. Set `COCKPIT_DATA_DIR` for custom paths or `COCKPIT_DAEMON_TOKEN` for
-custom authentication. The desktop app loads externally created chats on refresh.
-The bridge hides the tool in child processes that inherit `COCKPIT_CONSULT=1`.
-Use the updated desktop and daemon together. Migrations 006–008 add an index,
-adviser links, cache history, wiki pages and boards. Older builds reject the newer schema.
+### Chat vs. Work Mode & Model Handoffs
+- **Chat mode** runs in a clean scratch context with no workspace tools. **Work mode** attaches to a project root (or isolated Git worktree) with `@` file mentions, Git status, project memory, and **Manual / YOLO** approval controls.
+- Switch models mid-chat (`Ctrl+M`). Stateful CLIs keep persistent bindings for prompt caching and replay missed messages on switch; stateless HTTP adapters replay bounded history (**40 messages / 100,000 chars**). Click **Context** in the composer to inspect history, truncation warnings, recalled memory, and roles before sending.
+- See [Getting Started & Desktop Guide](docs/guide/getting-started.md).
 
-Run `cargo build -p cockpitd` and `node --test scripts/consult.test.mjs` from the
-repository root to exercise the bridge with two local mock models.
+### Shared Wiki, Board Plans, Artifacts & Opt-in AGY Delegation
+- **Shared Wiki (`Wiki & Memory → New page`):** Explicitly approved Markdown pages in SQLite (`Harness` or `Project` scope) with `[[Page title]]` wikilinks, pinning, optimistic concurrency, and a per-chat recall / adviser-sharing toggle (up to 6 excerpts / 3,600-byte budget). Never mines conversations automatically.
+- **Configure your team** with `/configure Set up a Rust developer and an independent QA reviewer using my Go models` or **Board → Auto-configure**. Review assignments, instructions and optional driver changes, then select **Apply changes**. Saved roles work with `/swarm` and Board consultations.
+- **Board Roles & Plans (`Board` / `/swarm board`):** Assign models to named roles (first instruction line acts as routing summary; remaining lines are sent to the selected adviser). Turn notes into editable tasks with up to 8 prerequisites, explicit **Send** confirmation, versioned Markdown **Review** / **Edit** / **Approve**, and **Hand off**. Save named **Board artifacts** separately from wiki recall.
+- **Experimental AGY Role Calls:** Opt in per chat via **Board → Allow AGY to consult assigned roles in this chat (experimental)** to expose a turn-scoped local-pipe MCP relay (`cockpitd --role-mcp`) offering `consult_role` (up to 3 assigned roles/turn).
+- See [Collaboration: Memory, Consult, Board & Swarms](docs/guide/collaboration.md).
 
-## Why
+### Parallel Consultations & MCP Bridge (`scripts/consult.mjs`)
+- Click **Consult** in the composer to query **1–3 advisers** in parallel with `continue`, `resume`, `fresh`, or `compact` policies and empirical cache-reuse forecasting (based on the last 256 continuations).
+- Register the Node 22+ stdio bridge [`scripts/consult.mjs`](scripts/consult.mjs) so CLI drivers (such as Codex) can call `consult_models` directly:
+  ```toml
+  [mcp_servers.cockpit]
+  command = "node"
+  env_vars = ["COCKPIT_DRIVER_SESSION_ID", "COCKPIT_CONSULT", "COCKPIT_DATA_DIR"]
+  args = [
+    "/absolute/path/to/cockpit/scripts/consult.mjs",
+    "--mcp",
+    "neon=gemini:gemini-4-neon",
+    "deepseek=opencode:fireworks-ai/accounts/fireworks/models/deepseek-v4p1-flash"
+  ]
+  tool_timeout_sec = 200
+  ```
+- CLI-only usage: `echo "Review this plan" | node scripts/consult.mjs --ask neon=gemini:gemini-4-neon`. See [Collaboration](docs/guide/collaboration.md#mcp--cli-bridge-scriptsconsultmjs).
 
-- Cockpit uses Codex CLI and Antigravity ACP alongside hosted APIs and local Ollama.
-- Switching models mid-project currently means re-explaining the project. Cockpit gives
-  every backend the same assembled context, memory, and working tree.
-- Long-running driver sessions persist so provider-side prompt caching keeps paying off.
+### Swarms & Reviewed Git Worktrees
+- Run `/swarm <task>` (or `/swarm --read-only <task>`) inline, or launch a **Background swarm** from **Board → Run a background swarm** with worker count (`2–16`) and reported-token limits.
+- Pin exact Board roles with composer checkboxes or `--worker` / `--verifier` flags (e.g., `/swarm --worker "Code Writer" --worker Docs --verifier QA Implement and document search`).
+- Writable Work swarms isolate each worker on its own Git worktree (`cockpit/swarm/<run_id>/worker-<N>`). Cockpit never merges automatically—inspect diffs on the Board, approve explicit checkpointed integration, and **Revert integration** if needed.
+- See [Collaboration](docs/guide/collaboration.md#4-swarms-inline--background) and [efficiency measurements](docs/research/efficiency.md).
 
-## Core requirements (from Nathan, 2026-11-25)
+### Supervised Workflows & Live Runs
+- Define multi-step TOML pipelines (`skill`, `gate`, `check`, `script`, `count`) globally in `~/.config/cockpit/workflows/*.toml` or per-repo in `.cockpit/workflows/*.toml`, and edit them visually in **Workflows** (**Flight Plan**).
+- Launch from **Chain** in Work mode with workflow search, expandable **Review steps** permission previews, optional `trigger.json` inputs, and definition-pinned `plan_approval` verification.
+- Monitor attempts, 256 KiB artifact previews, crash recovery (`interrupted` vs. `unknown`), and scheduled script triggers in **Workflow runs**.
+- Open **Workflow runs → Stack plans** to run an existing workflow on a series of plans. In **Stacked branches** mode, each successful plan gets a local branch and the next plan starts from that commit. Preview the branch order and models before starting. Track progress and approvals in **Stacks**. See the [stack guide](docs/local-runs.md) for Git behavior and recovery.
+- See [Workflows, Skills, Triggers & Live Runs](docs/guide/workflows.md).
 
-1. **Standalone desktop app** — not a Hermes plugin. Replaces multiple open CLI windows.
-2. **Rust if practical** — performance and a single-binary desktop story are preferred;
-   exact stack (Tauri vs other) is a design decision, not yet settled.
-3. **Provider/model selector** like the opencode Go desktop app: providers listed, models
-   under each, switchable per session (and possibly mid-conversation). Gemini first,
-   Codex next, possibly open-source models later.
-4. **Usage stats tracking** per provider/model (counts, tokens where available) — surfaced
-   in the UI.
-5. **Chat vs Work toggle** — Chat = bare model, no worktree, Q&A. Work = full working
-   tree + tools + memory.
-6. **Shared memory + working tree** across models — every backend reads/writes the same
-   project context.
-7. **Driver session persistence** — sessions are first-class, resumable objects so
-   provider prompt caches hit.
-8. **Subagents as tools for the driver** — the main model delegates to other models
-   (e.g. ask GLM, have DeepSeek critique, Codex implement); outputs come back inline to
-   the driver as tool results. Subagent visibility in the UI is desirable but secondary;
-   the driver needs the outputs while it works.
-9. **Google timeline** — Google opens subscription usage to third-party harnesses in
-   early December (Dec 2 is the date we're working from, "first step" per the team).
-   Design Gemini support so that opening is a config/adapter swap, not an architecture
-   change. Do NOT hard-depend on the new terms being live.
-10. **Inspiration** — llama.cpp's `llama-ui` (SvelteKit web UI for llama-server) is the
-    reference for the chat UX: conversation list, model switching, streaming, file
-    handling. Not a fork target, an inspiration.
+### Usage, Live Quotas & Windows Updates
+- **Usage** combines local turn telemetry with shared daemon-cached account probes (`agy usage --json`, `codex app-server`, `opencode`, `ollama-cloud`, `opencode-go`, OpenRouter `/credits`) while honoring HTTP `Retry-After` headers and pausing when idle/hidden.
+- On Windows, select **Update available** above Settings, then **Install and restart**. You can also use **Settings → Check for updates** (reads the public [latest release](https://github.com/0xBernard/cockpit/releases/latest) and verifies SHA-256 before staging).
+- Always run matching `cockpit-desktop` and `cockpitd` versions. Migration **012** adds local run history. Older binaries refuse newer schemas. To keep a rollback option, stop the daemon and back up its data directory before upgrading.
 
-## Backends (initial)
+---
 
-| Backend | Access path | Notes |
-|---|---|---|
-| Gemini | `agy` CLI (Antigravity) now; direct API/harness access expected ~2026-12-02 | Adapter seam so the switch is config-level |
-| Codex | Codex CLI (`/opt/node-v22/bin/codex`, ChatGPT OAuth) | JSON/exec modes available for structured output |
-| OpenCode Go | Hosted API | Chat models and subscription limits |
-| Ollama Cloud | Hosted API | Cloud models |
-| ollama | HTTP API (OpenAI-compatible) | Local models; ollama keyed usage |
-
-## Team split
-
-- **Design pass:** Neon (Gemini, via `agy`) produces the first-pass architecture/design
-  decisions — see `docs/design/`.
-- **Implementation:** Codex CLI does the bulk build once the design is scoped and specced.
-- **Direction/review:** Nathan; Mira orchestrates.
-
-## Status
-
-Architecture ratified 2026-11-25: [design 001](docs/design/001-architecture.md).
-
-Currently implemented:
-- **Core & persistence (`cockpit-core`):** SQLite-backed workspaces, sessions, messages, usage tracking, and `TurnExecutor` with persistent provider session resume.
-- **Live adapters:** Codex CLI (`codex_cli`, default active backend), OpenCode Go and Ollama Cloud (`openai_compat`), optional OpenCode CLI (`opencode_cli`), Antigravity (`agy_acp`, enabled by default), Ollama / OpenAI-compatible HTTP (`openai_compat`), and Claude Code CLI (`claude_cli`, disabled by default; opt in via `config.toml`).
-- **Desktop shell (`cockpit-desktop` + `ui/`):** Tauri v2 + SvelteKit 5 desktop app with workspace/session management, Chat vs Work mode, model switcher, usage/quota panels, and embedded production bundle (`custom-protocol`).
-- **Supervised Skill Chains (`workflow.rs`):** Multi-step `skill`, `check`, and human `gate` workflows persisted in SQLite (`002_workflows.sql`) with crash recovery, per-step sandbox policies (`read_only` / `workspace_write` + opt-in `network = true`), automated test/build checks (`auto` detection for Rust, Node, Python, Go, and .NET, or custom commands), and generic `SKILL.md` discovery.
-
-## Configuration, Skills & Workflows
-
-Copy [`config.example.toml`](config.example.toml) to `~/.config/cockpit/config.toml` to configure providers and extra read-only skill directories:
-
-- **Skills:** Discovered from `<dir>/<skill-name>/SKILL.md` across configured `skill_dirs` and `~/.agents/skills/` (the latter overrides identically named skills).
-- **Workflows:** Defined locally as TOML files in `~/.config/cockpit/workflows/*.toml` (no personal presets are bundled in the repo) and launched from Work mode in the desktop app.
-
-### Finding and starting a workflow
-
-Open **Chain** in a Work session or **Workflows** in the sidebar. Search by
-workflow name, ID, description, step or attached skill. In the launcher, select
-a result and expand **Review steps** to see gates, check and script commands,
-and the file and network access requested by skills. Auto checks resolve their
-commands at launch. Actual sandbox support depends on the provider.
-
-The goal starts with the current chat draft. You can clear or replace it.
-Starting a chain clears the draft text only if it matches the submitted goal.
-Each chat keeps its own unsent text and attachments in memory until you close
-Cockpit or delete the chat. The workflow receives the goal text without chat
-attachments.
-
-For workflows that advertise `plan_approval`, the launcher sends the listed
-definition hash with Start. If the workflow changed on disk, refresh and
-review it again. These workflows keep their configured read-only Codex planner.
-Edit the proposed plan at the approval gate before allowing work to continue.
-
-### Configuring workflow steps
-
-With an attached skill, `prompt` is the fallback if Cockpit cannot load the skill.
-Use `instructions` for directions that should accompany either one on every attempt.
-A pinned model takes priority over the step’s tier. Locking the provider at launch
-uses that provider’s tier mapping and falls back to the launch model.
-
-For human review after a failed check or count, set `max_auto_fix_attempts = 0`
-and omit `fix_step`. A workflow with no AI steps can run without an AI provider.
-If a count has a fix target, **Fix selected** sends the chosen findings and notes
-back to that step and reruns the review. Ordinary triage records choices for
-later steps.
-
-The launcher asks for JSON when a step requires `trigger.json`. **Run trigger now**
-executes the saved command and can start real workflows. Pausing a trigger blocks
-manual and scheduled runs. Cockpit rejects unknown configuration fields, so
-correct any flagged names in the TOML file before saving or running it.
-
-### Following a workflow
-
-Open **Workflow runs** in the sidebar or command palette. **View run** in a
-chat opens that session’s run. Runs waiting for a decision or recovery appear
-first. Search by goal, title or ID, or filter by project and status.
-
-Select a step to inspect its output, tool log, decision or earlier attempts.
-Text, Markdown, log and JSON files declared by the step have a 256 KiB preview.
-**Follow live** returns to the current step. **Review decision** returns to the
-approval form and keeps answers you typed while inspecting other steps.
-
-When a step fails, **Retry** shows where the workflow will restart and asks
-for a note. **Override** continues past the failure. If an interruption left
-the outcome unknown, check for changes before resuming to avoid repeating
-an action.
-
-Token counts include input and output across all skill attempts, including
-retries. A plus sign indicates partial reporting. Cost uses the current
-provider prices and stays blank when usage or rates are missing.
-
-## Development
+## Development & Testing
 
 ```sh
-# Rust core tests (offline suite)
+# Rust core + daemon offline test suite
 cargo test --workspace
 
-# Live Codex skill-chain E2E test (requires authenticated `codex` CLI)
+# Live Codex workflow E2E test (requires authenticated `codex` CLI)
 cargo test -p cockpit-core --test live_codex_workflow -- --ignored --nocapture
 
-# Frontend typecheck & static build (embedded into cockpit-desktop)
+# Frontend typecheck, build, and tests
 cd ui
 npm ci
 npm run check
 npm run build
+npm test
 cd ..
+node --test ui/remote.test.mjs
+
+# Bridge & swarm integration tests
+cargo build -p cockpitd
+node --test scripts/consult.test.mjs
+node --test scripts/swarm.test.mjs
 
 # Build and run the desktop shell
-cargo build --release -p cockpit-desktop
+cargo build --release -p cockpitd -p cockpit-desktop
 ./target/release/cockpit-desktop
 ```
 
-The workspace defaults to `cockpit-core` so `cargo test` does not require desktop WebView
-libraries. Build or check the desktop shell explicitly with `-p cockpit-desktop` (Linux
-requires the Tauri v2 GTK/WebKitGTK development libraries and `pkg-config`).
-
-See [CLI probes](docs/research/phase0-cli-probes.md), the
-[Phase 0 report](docs/research/phase0-report.md), and the
-[Step 0 skill-chains probe](docs/research/step0-skill-chains-probe.md) for captured
-evidence, commands, and verification notes.
+On Windows x64, run `./scripts/build-windows.ps1` to build the portable ZIP, NSIS installer, and `SHA256SUMS.txt` under `target/release/bundle/`. See [Building, Testing & Releases](docs/reference/development.md) for full details.

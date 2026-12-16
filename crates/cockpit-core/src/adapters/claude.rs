@@ -207,16 +207,7 @@ impl Backend for ClaudeCliAdapter {
                 )
             })?;
 
-            let mut prompt = String::new();
-            if let Some(seed) = &req.seed_prefix {
-                prompt.push_str(seed);
-                prompt.push_str("\n\n");
-            }
-            if let Some(delta) = &req.context_delta {
-                prompt.push_str(delta);
-                prompt.push_str("\n\n");
-            }
-            prompt.push_str(&req.user_text);
+            let prompt = req.cli_prompt();
 
             let args = build_claude_args(
                 &req,
@@ -286,6 +277,7 @@ mod tests {
             approval_policy: crate::ApprovalPolicy::Yolo,
             sandbox_policy,
             network_access: false,
+            structured_output: false,
             workspace_root: Some(PathBuf::from("/tmp/repo")),
             seed_prefix: None,
             context_delta: None,

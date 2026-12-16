@@ -31,6 +31,8 @@ pub struct OpenAiCompatAdapter {
 }
 
 enum KeySource {
+    #[cfg(windows)]
+    Windows(super::cloud::Cloud),
     File(PathBuf),
     Env(String),
 }
@@ -38,6 +40,8 @@ enum KeySource {
 impl KeySource {
     async fn read(&self) -> BackendResult<Credential> {
         let (source, key) = match self {
+            #[cfg(windows)]
+            Self::Windows(cloud) => ("Windows Credential Manager".to_owned(), cloud.read()?),
             Self::File(path) => {
                 let source = path.display().to_string();
                 if !path.is_absolute() {
@@ -109,6 +113,12 @@ impl OpenAiCompatAdapter {
             .as_ref()
             .map(|path| KeySource::File(PathBuf::from(path)))
             .or_else(|| cfg.api_key_env.clone().map(KeySource::Env));
+        // Never use a stored secret with a user-edited destination. Existing
+        // file/env profiles stay explicit until the user switches them over.
+        #[cfg(windows)]
+        let key_source = key_source.or_else(|| {
+            super::cloud::Cloud::bound(&provider_id, cfg.base_url.as_deref()).map(KeySource::Windows)
+        });
         Self {
             provider_id: ProviderId(provider_id),
             base_url: cfg
@@ -161,23 +171,6 @@ impl OpenAiCompatAdapter {
         Ok((request, credential))
     }
 
-    pub(crate) async fn go_usage(&self) -> Option<Value> {
-        if !is_go(self.base_url.as_deref()) || self.key_source.is_none() {
-            return None;
-        }
-        let (request, _) = self.request(Method::GET, "usage").await.ok()?;
-        request
-            .timeout(PROBE_TIMEOUT)
-            .send()
-            .await
-            .ok()?
-            .error_for_status()
-            .ok()?
-            .json()
-            .await
-            .ok()
-    }
-
     async fn chat_request(
         &self,
         session: &str,
@@ -190,6 +183,10 @@ impl OpenAiCompatAdapter {
     }
 
     async fn fetch_models(&self) -> BackendResult<Vec<String>> {
+        #[cfg(windows)]
+        if let Some(KeySource::Windows(cloud)) = &self.key_source {
+            return Ok(cloud.catalog(&cloud.read()?).await?);
+        }
         let (request, credential) = self.request(Method::GET, "models").await?;
         let response = request
             .timeout(PROBE_TIMEOUT)
@@ -245,6 +242,18 @@ impl Backend for OpenAiCompatAdapter {
                 version: None,
                 message: Some(message),
             };
+            #[cfg(windows)]
+            if matches!(&self.key_source, Some(KeySource::Windows(_))) {
+                return Ok(match self.fetch_models().await {
+                    Ok(_) => BackendHealth {
+                        reachable: true,
+                        authenticated: Some(true),
+                        version: None,
+                        message: None,
+                    },
+                    Err(error) => unreachable(error.to_string()),
+                });
+            }
             // Go's model listing is public. Only the usage endpoint verifies entitlement.
             let go = is_go(self.base_url.as_deref());
             if go && self.key_source.is_none() {
@@ -451,6 +460,7 @@ async fn stream_turn(
     cancel: &watch::Receiver<bool>,
 ) -> Result<Option<String>, TurnEvent> {
     let mut messages = initial_messages(&req, events).await?;
+    let mut replay = super::ToolReplay::default();
     for _ in 0..MAX_ROUNDS {
         if *cancel.borrow() {
             return Ok(Some("cancelled".into()));
@@ -472,7 +482,7 @@ async fn stream_turn(
         if round.stop_reason.as_deref() != Some("tool_calls") || round.calls.is_empty() {
             return Ok(round.stop_reason.map(|reason| redact(&reason, credential)));
         }
-        dispatch_tools(round, &req, credential, events, &mut messages).await;
+        dispatch_tools(round, &req, credential, events, &mut messages, &mut replay).await;
     }
     let _ = events
         .send(TurnEvent::Warning {
@@ -503,6 +513,7 @@ async fn dispatch_tools(
     credential: Option<&Credential>,
     events: &mpsc::Sender<TurnEvent>,
     messages: &mut Vec<Value>,
+    replay: &mut super::ToolReplay,
 ) {
     let mut assistant_calls = Vec::with_capacity(round.calls.len());
     let mut pending = Vec::with_capacity(round.calls.len());
@@ -540,7 +551,12 @@ async fn dispatch_tools(
     // join_all polls the batch concurrently and yields results in input order.
     for (id, result, duration_ms) in join_all(pending).await {
         let output = redact(&result.output, credential);
-        messages.push(json!({"role": "tool", "tool_call_id": id, "content": output}));
+        replay.push(
+            messages,
+            json!({"role":"tool","tool_call_id":id,"content":output}),
+            "content",
+            result.is_error,
+        );
         let _ = events
             .send(TurnEvent::ToolCallResult {
                 call_id: redact(&id, credential),

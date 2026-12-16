@@ -1,4 +1,6 @@
 <script lang="ts">
+  import SwarmRoles from './SwarmRoles.svelte';
+  import { swarmOptions } from '$lib/utils/swarmRoles';
   import SwarmStatus from './SwarmStatus.svelte';
   import ContextPreview from './ContextPreview.svelte';
   import { cockpit } from '$lib/stores/cockpit.svelte';
@@ -135,6 +137,16 @@
     }
     if (isStreaming || blockingWorkflow || unsupportedAttachmentWarning) return;
     if (!draft.trim() && attachments.length === 0) return;
+    const configure = draft.trim().match(/^\/configure(?:\s+([\s\S]*))?$/);
+    if (configure && cockpit.isDesktop) {
+      if (attachments.length) {
+        cockpit.pushToast('Remove attachments before configuring a team.', 'warning');
+        return;
+      }
+      cockpit.configureRequest = { session: cockpit.activeSession.id, goal: configure[1]?.trim() ?? '' };
+      draft = '';
+      return;
+    }
     if (cockpit.providerStatus(cockpit.activeProvider) === 'PAUSED') {
       cockpit.pushToast(cockpit.activeProvider.health.message!, 'warning');
       cockpit.modelPickerOpen = true;
@@ -150,7 +162,7 @@
       cockpit.modelPickerOpen = true;
       return;
     }
-    if (swarm && !draft.trim().slice(6).trim()) {
+    if (swarm && !swarmOptions(draft).task.trim()) {
       cockpit.pushToast('Describe the task after /swarm, or type /swarm board.', 'warning');
       return;
     }
@@ -244,13 +256,9 @@
           <strong>Swarm · {cockpit.activeModel.display_name} leads</strong>
           <button class="text-[var(--accent-blue)]" onclick={() => cockpit.boardRequest = cockpit.activeSession.id}>Manage roles</button>
         </div>
-        <div class="flex flex-wrap gap-1">
-          <span class="rounded-md bg-[var(--bg-surface)] px-2 py-1">Default · {cockpit.activeModel.display_name}</span>
-          {#if rosterStatus !== 'ready'}<span>{rosterStatus === 'loading' ? 'Loading…' : 'Board unavailable'}</span>{/if}
-          {#each roles as r}
-            <span title={r.instructions} class="rounded-md bg-[var(--bg-surface)] px-2 py-1">{r.name} · {r.model}</span>
-          {/each}
-        </div>
+        {#if rosterStatus === 'ready'}
+          <SwarmRoles {roles} bind:command={draft} driver={cockpit.activeModel.display_name} />
+        {:else}<span>{rosterStatus === 'loading' ? 'Loading…' : 'Board unavailable'}</span>{/if}
       </div>
     {/if}
 

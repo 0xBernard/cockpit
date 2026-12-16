@@ -5,8 +5,8 @@ use sha2::{Digest, Sha256};
 use std::{fs, io::Write, path::Path, process::Command, time::Duration};
 use tauri::Manager;
 
-const LATEST: &str = "https://api.github.com/repos/miranorthstar/cockpit/releases/latest";
-const DOWNLOAD: &str = "https://github.com/miranorthstar/cockpit/releases/download";
+const LATEST: &str = "https://api.github.com/repos/0xBernard/cockpit/releases/latest";
+const DOWNLOAD: &str = "https://github.com/0xBernard/cockpit/releases/download";
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Deserialize)]

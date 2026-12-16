@@ -1,4 +1,6 @@
 <script lang="ts">
+  import CloudKey from './CloudKey.svelte';
+  import { isCloudProfile } from './cloudProfiles';
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import type { BillingMode } from '$lib/types/cockpit';
   import { formatRelativeTime, formatTokens, formatUsd } from '$lib/utils/format';
@@ -626,7 +628,9 @@
                   </div>
                 {/if}
 
-                {#if provider.transport === 'openai_compat' || provider.base_url !== undefined}
+                {#if isCloudProfile(provider)}
+                  <CloudKey {provider} />
+                {:else if provider.transport === 'openai_compat' || provider.base_url !== undefined}
                   <div class="grid min-w-0 grid-cols-2 gap-3">
                     <div class="col-span-2 min-w-0 sm:col-span-1">
                       <label

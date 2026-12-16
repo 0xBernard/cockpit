@@ -1,5 +1,11 @@
+mod cache;
+pub use cache::{QuotaCache, Refresh};
+use std::sync::atomic::AtomicU64;
+mod live;
+#[cfg(windows)]
+pub use live::local_go_usage;
 use crate::{
-    adapters::{build_command, resolve_binary, openai_compat::{is_go, OpenAiCompatAdapter}},
+    adapters::{build_command, resolve_binary},
     config::{Config, ProviderConfig},
 };
 use serde::{Deserialize, Serialize};
@@ -71,6 +77,10 @@ pub struct ProviderQuota {
     pub credits_remaining_usd: Option<f64>,
     #[serde(default)]
     pub credits_total_usd: Option<f64>,
+    #[serde(default)]
+    pub credit_units: Option<String>,
+    #[serde(default)]
+    pub usage_usd_24h: Option<f64>,
     pub checked_at: String,
     pub note: Option<String>,
 }
@@ -92,16 +102,6 @@ impl QuotaWindow {
             resets_in: None,
         }
     }
-}
-
-fn go_windows(data: &Value) -> Vec<QuotaWindow> {
-    let mut windows = default_windows();
-    for (window, name) in windows.iter_mut().zip(["rolling", "weekly", "monthly"]) {
-        let meter = &data["usage"][name];
-        window.used_percent = meter["percent"].as_f64().filter(|v| (0.0..=100.0).contains(v)).map(|v| v as f32);
-        window.resets_at = meter["resetsAt"].as_str().map(str::to_owned);
-    }
-    windows
 }
 
 pub fn default_windows() -> Vec<QuotaWindow> {
@@ -137,6 +137,8 @@ pub fn parse_quota_json(
         }
         let pct = obj
             .get("used_percent")
+            .or_else(|| obj.get("usedPercent"))
+            .or_else(|| obj.get("percent"))
             .or_else(|| obj.get("percent_used"))
             .or_else(|| obj.get("utilization"))
             .and_then(|v| v.as_f64())
@@ -148,6 +150,17 @@ pub fn parse_quota_json(
                 }
             });
 
+        let pct = pct
+            .or_else(|| {
+                obj["remaining_fraction"]
+                    .as_f64()
+                    .map(|v| ((1.0 - v) * 100.0) as f32)
+            })
+            .or_else(|| {
+                obj["remaining_percent"]
+                    .as_f64()
+                    .map(|v| (100.0 - v) as f32)
+            });
         let used_tokens = obj
             .get("total_tokens")
             .or_else(|| obj.get("tokens"))
@@ -165,7 +178,8 @@ pub fn parse_quota_json(
             .get("used_label")
             .and_then(|v| v.as_str())
             .map(String::from)
-            .or_else(|| used_tokens.map(format_compact_count));
+            .or_else(|| used_tokens.map(format_compact_count))
+            .or_else(|| obj["remaining_count"].as_u64().map(|n| format!("{n} left")));
 
         let limit_label = obj
             .get("limit_label")
@@ -176,8 +190,13 @@ pub fn parse_quota_json(
         let resets_at = obj
             .get("resets_at")
             .or_else(|| obj.get("reset_at"))
-            .and_then(|v| v.as_str())
-            .map(String::from);
+            .or_else(|| obj.get("resetsAt"))
+            .or_else(|| obj.get("reset_time"))
+            .and_then(|v| {
+                v.as_str()
+                    .map(String::from)
+                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+            });
 
         let resets_in = obj
             .get("resets_in")
@@ -197,11 +216,17 @@ pub fn parse_quota_json(
         }
     };
 
-    let root = raw.get("rate_limits").or_else(|| raw.get("limits")).unwrap_or(raw);
+    let root = raw
+        .get("rate_limits")
+        .or_else(|| raw.get("rateLimits"))
+        .or_else(|| raw.get("limits"))
+        .unwrap_or(raw);
 
     if let Some(w) = root
         .get("five_hour")
         .or_else(|| root.get("5h"))
+        .or_else(|| root.get("rolling"))
+        .or_else(|| root.get("session"))
         .or_else(|| root.get("primary"))
     {
         if extract_window(w, &mut windows[0]) {
@@ -246,6 +271,8 @@ pub fn parse_quota_json(
         spend_usd: None,
         credits_remaining_usd: None,
         credits_total_usd: None,
+        credit_units: None,
+        usage_usd_24h: None,
         checked_at: now_unix_secs(),
         note: None,
     }
@@ -265,7 +292,8 @@ async fn run_cli_json(binary: &Path, args: &[&str], timeout_secs: u64) -> Option
     let resolved = resolve_binary(binary)?;
     let owned_args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     let mut cmd = build_command(&resolved, &owned_args);
-    cmd.stdout(std::process::Stdio::piped())
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
 
     let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
@@ -323,7 +351,11 @@ pub fn parse_openrouter_credits_json(raw: &Value) -> Option<(f64, f64, f64)> {
     Some((total_usage, remaining, total_credits))
 }
 
-async fn probe_openrouter_credits(base_url: &str, api_key: &str) -> Option<(f64, f64, f64)> {
+async fn probe_openrouter_credits(
+    base_url: &str,
+    api_key: &str,
+    retry: &AtomicU64,
+) -> Option<(f64, f64, f64)> {
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(4))
         .timeout(Duration::from_secs(4))
@@ -337,6 +369,13 @@ async fn probe_openrouter_credits(base_url: &str, api_key: &str) -> Option<(f64,
         .send()
         .await
         .ok()?;
+    cache::retry_after(
+        resp.status(),
+        resp.headers()
+            .get("retry-after")
+            .and_then(|h| h.to_str().ok()),
+        retry,
+    );
     if !resp.status().is_success() {
         return None;
     }
@@ -360,9 +399,9 @@ pub async fn check_all_provider_quotas_with_config(config: Option<&Config>) -> V
 
 /// Probes quota limits (subscriptions) and live credit balances (PAYG API keys) for all providers in `config`.
 pub async fn check_all_provider_quotas_for_config(config: &Config) -> Vec<ProviderQuota> {
-    let checked_at = now_unix_secs();
-    let mut results = Vec::with_capacity(config.providers.len());
-
+    QuotaCache::default().refresh(config, Refresh::Manual).await
+}
+fn ordered_ids(config: &Config) -> Vec<&String> {
     // Keep well-known built-in providers in a stable order first, then any custom providers alphabetically.
     let mut ordered_ids: Vec<&String> = Vec::with_capacity(config.providers.len());
     for builtin in ["gemini", "codex", "opencode", "ollama", "claude"] {
@@ -379,186 +418,66 @@ pub async fn check_all_provider_quotas_for_config(config: &Config) -> Vec<Provid
         }
     }
 
-    for id in ordered_ids {
-        let pcfg = &config.providers[id];
-        let provider_name = pcfg.display_label(id);
-        let billing_mode = BillingMode::from_str_lossy(pcfg.resolved_billing_mode());
+    ordered_ids.retain(|id| config.providers[*id].enabled);
+    ordered_ids
+}
+async fn probe(id: &str, pcfg: &ProviderConfig, retry: &AtomicU64) -> ProviderQuota {
+    let provider_name = pcfg.display_label(id);
+    let billing_mode = BillingMode::from_str_lossy(pcfg.resolved_billing_mode());
+    let mut quota = parse_quota_json(id, &provider_name, &pcfg.transport, &Value::Null);
+    quota.billing_mode = billing_mode;
+    if live::probe(&mut quota, pcfg, retry).await {
+        return quota;
+    }
+    if billing_mode == BillingMode::Payg {
+        // Live-probe OpenRouter credits if base_url points to openrouter.ai and a key is available.
+        let mut spend_usd = None;
+        let mut credits_remaining_usd = pcfg.credits_balance_usd;
+        let mut credits_total_usd = pcfg.credits_balance_usd;
+        let mut status = if pcfg.credits_balance_usd.is_some() {
+            QuotaStatus::Partial
+        } else {
+            QuotaStatus::Unavailable
+        };
+        let mut source = "payg".to_string();
+        let mut note =
+            Some("Spend tracked locally; set credit balance or use live billing API".into());
 
-        if pcfg.transport == "openai_compat" && is_go(pcfg.base_url.as_deref()) {
-            let mut windows = default_windows();
-            if pcfg.enabled {
-                if let Some(data) = OpenAiCompatAdapter::new(id.clone(), pcfg).go_usage().await {
-                    windows = go_windows(&data);
-                }
-            }
-            let status = match windows.iter().filter(|w| w.used_percent.is_some()).count() {
-                3 => QuotaStatus::Available,
-                0 => QuotaStatus::Unavailable,
-                _ => QuotaStatus::Partial,
-            };
-            results.push(ProviderQuota {
-                provider_id: id.clone(), provider_name, billing_mode: BillingMode::Subscription,
-                source: "OpenCode Go".into(), status, windows, spend_usd: None,
-                credits_remaining_usd: None, credits_total_usd: None, checked_at: checked_at.clone(), note: None,
-            });
-            continue;
-        }
-
-        if billing_mode == BillingMode::Payg {
-            // Live-probe OpenRouter credits if base_url points to openrouter.ai and a key is available.
-            let mut spend_usd = None;
-            let mut credits_remaining_usd = pcfg.credits_balance_usd;
-            let mut credits_total_usd = pcfg.credits_balance_usd;
-            let mut status = if pcfg.credits_balance_usd.is_some() {
-                QuotaStatus::Partial
-            } else {
-                QuotaStatus::Unavailable
-            };
-            let mut source = "payg".to_string();
-            let mut note = Some("Spend tracked locally; set credit balance or use live billing API".into());
-
-            if let Some(base_url) = pcfg.base_url.as_deref() {
-                if base_url.to_ascii_lowercase().contains("openrouter.ai") {
-                    if let Some(key) = read_provider_api_key(pcfg) {
-                        if let Some((spent, rem, total)) = probe_openrouter_credits(base_url, &key).await {
-                            spend_usd = Some(spent);
-                            credits_remaining_usd = Some(rem);
-                            credits_total_usd = Some(total);
-                            status = QuotaStatus::Available;
-                            source = "openrouter credits".into();
-                            note = None;
-                        }
+        if let Some(base_url) = pcfg.base_url.as_deref() {
+            if base_url.trim_end_matches('/') == "https://openrouter.ai/api/v1" {
+                if let Some(key) = read_provider_api_key(pcfg) {
+                    if let Some((spent, rem, total)) =
+                        probe_openrouter_credits(base_url, &key, retry).await
+                    {
+                        spend_usd = Some(spent);
+                        credits_remaining_usd = Some(rem);
+                        credits_total_usd = Some(total);
+                        status = QuotaStatus::Available;
+                        source = "openrouter credits".into();
+                        note = None;
                     }
                 }
             }
-
-            results.push(ProviderQuota {
-                provider_id: id.clone(),
-                provider_name,
-                billing_mode,
-                status,
-                source,
-                windows: default_windows(),
-                spend_usd,
-                credits_remaining_usd,
-                credits_total_usd,
-                checked_at: checked_at.clone(),
-                note,
-            });
-            continue;
         }
 
-        if billing_mode == BillingMode::Local {
-            results.push(ProviderQuota {
-                provider_id: id.clone(),
-                provider_name,
-                billing_mode,
-                status: QuotaStatus::Unavailable,
-                source: "local".into(),
-                windows: default_windows(),
-                spend_usd: None,
-                credits_remaining_usd: None,
-                credits_total_usd: None,
-                checked_at: checked_at.clone(),
-                note: Some("Local inference — no API spend or rate limits".into()),
-            });
-            continue;
-        }
-
-        // Subscription / CLI providers
-        if pcfg.transport == "opencode_cli" {
-            let binary = pcfg
-                .binary
-                .as_deref()
-                .unwrap_or_else(|| Path::new("opencode"));
-            let mut windows = default_windows();
-            let mut has_data = false;
-
-            if let Some(day_json) = run_cli_json(binary, &["stats", "--json", "--days", "1"], 3).await {
-                if let Some(tok) = extract_opencode_tokens(&day_json) {
-                    windows[0].used_label = Some(format!("{} tok (24h)", format_compact_count(tok)));
-                    has_data = true;
-                }
-            }
-            if let Some(week_json) = run_cli_json(binary, &["stats", "--json", "--days", "7"], 3).await {
-                if let Some(tok) = extract_opencode_tokens(&week_json) {
-                    windows[1].used_label = Some(format!("{} tok", format_compact_count(tok)));
-                    has_data = true;
-                }
-            }
-            if let Some(month_json) = run_cli_json(binary, &["stats", "--json", "--days", "30"], 3).await {
-                if let Some(tok) = extract_opencode_tokens(&month_json) {
-                    windows[2].used_label = Some(format!("{} tok", format_compact_count(tok)));
-                    has_data = true;
-                }
-            }
-
-            results.push(ProviderQuota {
-                provider_id: id.clone(),
-                provider_name,
-                billing_mode,
-                status: if has_data {
-                    QuotaStatus::Partial
-                } else {
-                    QuotaStatus::Unavailable
-                },
-                source: "opencode stats".into(),
-                windows,
-                spend_usd: None,
-                credits_remaining_usd: None,
-                credits_total_usd: None,
-                checked_at: checked_at.clone(),
-                note: if has_data {
-                    None
-                } else {
-                    Some("No limit header reported".into())
-                },
-            });
-            continue;
-        }
-
-        let note = match pcfg.transport.as_str() {
-            "agy_acp" | "agy_cli" => Some("agy does not report quota headroom".into()),
-            "codex_cli" => Some("Captured from codex rate_limits events".into()),
-            "claude_cli" => Some("Claude CLI does not expose quota windows locally".into()),
-            _ => Some("No limit header reported".into()),
-        };
-
-        results.push(ProviderQuota {
-            provider_id: id.clone(),
-            provider_name,
-            billing_mode,
-            status: QuotaStatus::Unavailable,
-            source: pcfg.transport.clone(),
-            windows: default_windows(),
-            spend_usd: None,
-            credits_remaining_usd: None,
-            credits_total_usd: None,
-            checked_at: checked_at.clone(),
+        return ProviderQuota {
+            status,
+            source,
+            spend_usd,
+            credits_remaining_usd,
+            credits_total_usd,
             note,
-        });
+            ..quota
+        };
     }
-
-    results
-}
-
-fn extract_opencode_tokens(val: &Value) -> Option<u64> {
-    val.get("totalTokens")
-        .or_else(|| val.get("total_tokens"))
-        .or_else(|| val.get("tokens").and_then(|t| t.get("total")))
-        .and_then(|v| v.as_u64())
-        .or_else(|| {
-            let input = val
-                .get("inputTokens")
-                .or_else(|| val.get("input_tokens"))
-                .and_then(|v| v.as_u64())?;
-            let output = val
-                .get("outputTokens")
-                .or_else(|| val.get("output_tokens"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            Some(input + output)
-        })
+    quota.note = Some(
+        match billing_mode {
+            BillingMode::Local => "Local inference has no cloud limits.",
+            _ => "No account limits reported.",
+        }
+        .into(),
+    );
+    quota
 }
 
 #[cfg(test)]
@@ -626,16 +545,4 @@ mod tests {
         assert!((rem - 21.25).abs() < 1e-6);
         assert!((total - 25.0).abs() < 1e-6);
     }
-}
-
-#[test]
-fn go_usage_preserves_resets_and_distinguishes_zero_from_missing() {
-    let windows = go_windows(&serde_json::json!({"usage":{
-        "rolling":{"percent":0, "resetsAt":"2026-12-17T01:00:00Z"},
-        "weekly":{"percent":100}, "monthly":{"percent":101}
-    }}));
-    assert_eq!(windows[0].used_percent, Some(0.0));
-    assert_eq!(windows[0].resets_at.as_deref(), Some("2026-12-17T01:00:00Z"));
-    assert_eq!(windows[1].used_percent, Some(100.0));
-    assert_eq!(windows[2].used_percent, None);
 }

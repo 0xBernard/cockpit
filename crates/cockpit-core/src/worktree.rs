@@ -225,12 +225,21 @@ impl std::error::Error for WorktreeError {}
 /// Thread-safe, per-repository serialized git worktree manager.
 #[derive(Clone, Default)]
 pub struct WorktreeManager {
+    stack_checkout: bool,
     repo_locks: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
 }
 
 impl WorktreeManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Preserve per-repository serialization while isolating stack checkouts.
+    pub(crate) fn for_stack(&self) -> Self {
+        Self {
+            stack_checkout: true,
+            repo_locks: self.repo_locks.clone(),
+        }
     }
 
     fn repo_lock(&self, toplevel: &Path) -> Arc<Mutex<()>> {
@@ -356,7 +365,13 @@ impl WorktreeManager {
 
         let target_str = target_path.to_string_lossy().into_owned();
         let chosen_branch = if detached {
-            run_git(
+            let git = if self.stack_checkout {
+                crate::plan_run::stack_git()
+            } else {
+                Command::new("git")
+            };
+            run_git_command(
+                git,
                 &toplevel,
                 &[
                     "worktree",
@@ -961,7 +976,15 @@ fn short_id_slug(id: &str) -> String {
 }
 
 fn run_git(cwd: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
-    let mut cmd = Command::new("git");
+    run_git_command(Command::new("git"), cwd, args, timeout)
+}
+
+fn run_git_command(
+    mut cmd: Command,
+    cwd: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String, String> {
     cmd.current_dir(cwd)
         .args(args)
         .stdin(Stdio::null())

@@ -1,0 +1,274 @@
+# Workflows, Skills, Triggers & Live Runs
+
+Cockpit's workflow engine (**Flight Plan**) executes deterministic, SQLite-persisted pipelines combining AI skill steps, shell verification checks, arbitrary scripts, JSON count assertions, and human decision gates—with crash recovery, per-run Git worktrees, and scheduled script triggers.
+
+---
+
+## 1. Skills (`SKILL.md` Discovery)
+
+Skills are reusable instruction folders named `<skill-name>/SKILL.md` (hidden folders starting with `.` are skipped).
+
+### Search Order & Precedence (First Match Wins)
+1. **Workspace**: `<workspace_root>/.agents/skills/<skill-name>/SKILL.md`
+2. **User**: `~/.agents/skills/<skill-name>/SKILL.md`
+3. **Configured directories**: Each path in `config.toml`'s `skill_dirs` (checks both `<dir>/<name>/SKILL.md` and `<dir>/skills/<name>/SKILL.md`).
+
+### Optional Frontmatter
+`SKILL.md` may begin with a `---` YAML frontmatter block declaring single-line `name:` and `description:` metadata for UI display (otherwise the folder name is used). At runtime, Cockpit resolves skills by **folder name** and passes the trimmed file contents inside `<cockpit_skill>`.
+
+---
+
+## 2. Workflow Authoring & Scopes
+
+Workflows are stored as TOML files:
+- **Global workflows**: `~/.config/cockpit/workflows/*.toml`
+- **Workspace-local workflows**: `<workspace_root>/.cockpit/workflows/*.toml`
+
+When listing or starting a workflow for a workspace, a workspace-local definition overrides a global definition with the same `id` (even if the workspace override has syntax errors, it does not silently fall back to global). Workspace-local workflows never register background triggers automatically.
+
+### Strict Validation & Flight Plan Editor
+- Every workflow TOML table uses `#[serde(deny_unknown_fields)]`: unknown or misspelled keys are rejected immediately on validate, save, or launch.
+- Open **Workflows** in the sidebar to use the **Flight Plan** editor:
+  - Modes: **SCHEMATIC** (interactive step cards + SVG loop-back rails for `revise_to` and `fix_step`), **SPLIT**, and **TOML** (with **Format**).
+  - Visual saves preserve existing TOML comments and formatting via `toml_edit`.
+  - Four built-in starter templates: **Plan · Gate · Build · Verify** (`plan-build-verify`), **Fetch · Triage · Fix · Draft · Push** (`triage-fix-ship`), **Build · Review · Count Loop** (`review-count-loop`), and **Blank Pipeline** (`blank`).
+  - Reorder steps via drag-and-drop or `Alt+ArrowUp` / `Alt+ArrowDown`; save with `Ctrl/Cmd+S`.
+
+### Top-Level Workflow TOML Schema
+
+```toml
+id = "plan-build-verify"       # Required: <=80 chars, starts ASCII alnum, [A-Za-z0-9_-]
+title = "Plan, Build & Verify" # Required
+description = "Plan changes, approve, implement, and run tests."
+
+[worktree]
+enabled = true
+base_ref = "HEAD"              # Default: "HEAD"
+fetch_before_create = false
+branch_prefix = "cockpit/run"  # Default: "<config.worktrees.branch_prefix>/run"
+detached = false
+cleanup = "on_finish"          # "on_finish" | "ttl" | "keep"
+ttl_hours = 24
+force_cleanup_dirty = false
+delete_branch_on_cleanup = false
+
+[on_failure]
+command = "echo Failed: $COCKPIT_FAILURE_STATUS"
+timeout_secs = 300             # >= 1
+
+[[steps]]
+# ... one or more steps ...
+```
+
+A workflow with no `skill` steps can run without any AI provider configured.
+
+---
+
+## 3. Step Types (`[[steps]]`)
+
+Each step has a unique `id`, `title`, and `kind` (`"skill"`, `"gate"`, `"check"`, `"script"`, or `"count"`).
+
+### `kind = "skill"` (AI Model Step)
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `sandbox` | `"read_only"` \| `"workspace_write"` | *required* | Tool/filesystem policy enforced by the adapter. |
+| `skill` | `string` | — | Folder name of a `SKILL.md` skill. |
+| `prompt` | `string` | `""` | Primary prompt when `skill` is omitted, or fallback if the skill file cannot be loaded. |
+| `instructions` | `string` | `""` | Extra per-step directions **always** appended in `<step_instructions>` on every attempt alongside `skill` or `prompt`. |
+| `provider` | `string` | run provider | Optional step-level provider override. |
+| `model` | `string` | resolved | Explicit pinned model (takes priority over `tier`; ignored when `lock_provider = true`). |
+| `tier` | `"heavy"` \| `"medium"` \| `"light"` | — | Resolved via `[providers.<id>.tiers]`. |
+| `fresh_context` | `bool` | `false` | Disables binding reuse. **Required (`true`)** when switching providers relative to the previous skill step. |
+| `captures_plan` | `bool` | `false` | Saves latest output before an approved gate to `approved_plan_md` and injects it into later non-`captures_plan` steps. |
+| `include_diff` | `bool` | `false` | Injects `git status --short`, `git diff --stat HEAD`, and `git diff HEAD` (8 KiB cap) in `<workspace_git_diff>`. |
+| `network` | `bool` | `false` | Opt-in outbound network access (honored only when `sandbox = "workspace_write"`). |
+| `verify` | `string` | — | Shorthand (e.g., `"auto"` or shell command) that expands on execution into an immediately following `check` step (`<id>_verify`, `max_auto_fix_attempts = 1`, `fix_step = <id>`). |
+| `inputs` | `string[]` | `[]` | Artifact refs (`"trigger.json"`, `"run.json"`, or `"<earlier_step_id>/<file>"`) injected as `<cockpit_step_input>` (64 KiB cap each). |
+| `output` | `{ file, schema }` | — | Extracts and validates structured stdout, writing `$COCKPIT_OUT/<file>`. |
+| `required_artifacts` | `string[]` | `[]` | Relative files under `$COCKPIT_OUT` that must exist and be non-empty after exit. |
+| `timeout_secs` | `u64` | `600` | Step timeout (`>= 1`). |
+| `side_effecting` | `bool` | `false` | Marks crash recovery as `unknown` (requires confirmation) instead of `interrupted`; timeout parks an escalation gate. |
+
+**Model resolution order** (frozen at run start):
+1. If `lock_provider = true` at launch, `selected_provider` is forced to the run's launch provider and `step.model` is ignored; otherwise `step.provider` (or run provider) is used.
+2. Model picks `step.model` (if not locked) → `step.tier` from `[providers.<selected>.tiers]` → run model (only if `selected == run_provider`) → `[providers.<selected>.tiers].medium`.
+
+**Context & binding reuse**:
+- `read_only` steps never modify `session_bindings` (a `captures_plan` or schema-retry attempt resumes its own prior step thread unless `fresh_context = true`).
+- `workspace_write` steps with `fresh_context = false` share a cached write binding across implement → auto-fix → revise cycles.
+- If an automatic retry starts a new thread, Cockpit includes the original goal alongside the latest feedback. A resumed thread keeps its existing context. Edits made at a plan gate remain in effect.
+
+**Structured `output.schema` contracts**:
+- `triage_items` — `{"items": [{"id", "title", "body"?, "default"?, "link"?, "meta"?, "images"?: [{"path", "caption"?, "url"?}]}], "images"?}`
+- `findings` — `{"items": [{"id", "severity": "CRITICAL"|"MAJOR"|"MINOR"|"NIT", "title", "file"?, "line"?, "detail"?}]}`
+- `edit_drafts` — `{"drafts": [{"id", "text", "title"?, "link"?}]}`
+- `pick_options` — `{"options": [{"id", "label", "description"?}], "default"?}`
+- `json_object` — Any valid JSON object `{ ... }`
+- `markdown` — Non-empty Markdown text
+
+For JSON output, return a single object. With the Codex CLI, Cockpit reads only the final answer immediately before the turn completes and waits for a successful CLI exit. The answer can also contain a single JSON code block at the end. Progress messages and earlier examples cannot clear a review. Other providers still accept raw JSON or the last fenced ```` ```json ```` block. Markdown and ordinary chat keep their usual streaming behavior.
+
+**What happens on a retry?**
+
+- If a completed step returns invalid output or omits a required file, Cockpit gives it one correction attempt with feedback. A second failure opens `<id>_output_escalation` or `<id>_artifact_escalation`.
+- A failed or cancelled Codex JSON turn, a lost connection, or an unsuccessful CLI exit stops the step without a format retry. In a stack, the next plan waits.
+- A valid review that reports a bug goes through the workflow's normal findings policy. The `check` and `count` steps each use their own `max_auto_fix_attempts` for repairs. Correcting the review format does not spend a repair attempt.
+
+---
+
+### `kind = "gate"` (Human Decision Gate)
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `form` | `"approve"` \| `"pick_one"` \| `"edit_text"` \| `"triage_list"` | `"approve"` | Gate UI form and answer validation contract. |
+| `description` | `string` | — | Default summary when source JSON omits `summary`. |
+| `items_from` | `string` | — | Required for `pick_one`, `edit_text`, and `triage_list`. Ref: `"trigger.json"`, `"run.json"`, or `"<earlier_step_id>/<file>"`. `triage_list` also accepts `findings` files directly. |
+| `choices` | `string[]` | `[]` | Required non-empty list of per-item choice labels for `triage_list`. |
+| `revise_to` | `string` | — | Earlier `skill` or `script` step ID to rewind to when choosing **Revise**. |
+| `skip_when` | `{ source, field, equals }` | — | Exact JSON match on dot-path `field` inside `source`; when true, auto-skips the gate (`status = "skipped"`, `auto_skipped: true`). |
+
+Gate actions (`approve`, `revise` with required note, `abort`) require a matching optimistic `gate_revision` counter and write `<run_dir>/steps/<gate_id>/latest/decision.json` for downstream steps.
+
+---
+
+### `kind = "check"` (Automated Verification & Auto-Fix)
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `command` | `string` | *required* | `"auto"` or a custom shell command. |
+| `timeout_secs` | `u64` | `300` | Command timeout (`>= 1`). |
+| `max_auto_fix_attempts` | `u32` | `1` | Auto-fix retries before parking an escalation gate. |
+| `fix_step` | `string` | `""` | Earlier `workspace_write` `skill` step (required when `max_auto_fix_attempts > 0`; omit with `max_auto_fix_attempts = 0` for direct human review). |
+| `skipped` | `bool` | `false` | Can also be overridden per-run via `skip_checks` or `check_commands`. |
+
+**`command = "auto"` detection order** (fails launch with `422` if none match and no per-run override/skip is supplied):
+1. `Cargo.toml` → `cargo test`
+2. `package.json` → `npm test`
+3. `pyproject.toml` or `pytest.ini` → `pytest`
+4. `go.mod` → `go test ./...`
+5. `*.sln`, `*.slnx`, `*.csproj`, or `*.fsproj` → `dotnet test`
+
+Shell outputs are captured with a 16 KiB tail-biased cap (2 KiB head + 14 KiB tail), and process trees are killed on timeout or abort.
+
+---
+
+### `kind = "script"` (Deterministic Shell Step)
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `command` | `string` | *required* | Shell command executed via `cmd.exe /D /S /C` (Windows) or `sh -c` (Unix). |
+| `timeout_secs` | `u64` | `300` | Command timeout (`>= 1`). |
+| `side_effecting` | `bool` | `false` | Crash recovery marks `unknown` instead of `interrupted`. |
+| `capture_stdout_as` | `string` | — | Relative path under `$COCKPIT_OUT` where raw untruncated stdout is written atomically on exit `0`. |
+| `output` | `{ file, schema }` | — | Validates an existing file under `$COCKPIT_OUT` against an `OutputSchema`. |
+| `required_artifacts` | `string[]` | `[]` | Relative paths under `$COCKPIT_OUT` that must exist and be non-empty. |
+| `revise_to` | `string` | self `id` | Target step for **Retry / Revise** if the script fails and parks an escalation gate. |
+
+---
+
+### `kind = "count"` (Structured Count & Triage Escalation)
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `source_step` | `string` | *required* | Earlier `skill` or `script` step ID. |
+| `file` | `string` | *required* | Relative JSON file in `<source_step>/latest/`. |
+| `items_field` | `string` | `"items"` | Dot-path to the JSON array to count. |
+| `filter` | `{ field, in?, equals? }` | — | Optional filter (both `in` and `equals` are AND-ed if both set; legacy lowercase severities auto-normalize to `CRITICAL`/`MAJOR`/`MINOR`/`NIT` on declared `findings` files). |
+| `max_count` | `usize` | `0` | Passes when `matched_count <= max_count`. |
+| `max_auto_fix_attempts` | `u32` | `1` | Auto-fix retries before escalating. |
+| `fix_step` | `string` | `""` | Earlier `workspace_write` `skill` step (required when `max_auto_fix_attempts > 0`). |
+
+When `matched_count > max_count` and auto-fix attempts are exhausted:
+- If `fix_step` is set, Cockpit parks a `triage_list` escalation gate (`choices = ["fix", "ignore"]`). Choosing **Fix selected** sends only items marked `"fix"` (with your notes) back to `fix_step` and reruns the review; marking all `"ignore"` continues the workflow.
+- If `fix_step` is empty, Cockpit parks a standard `approve` escalation gate (override or abort).
+
+---
+
+## 4. Triggers & Schedules
+
+Triggers poll a local script on a schedule and automatically launch workflows with deduplication and rate caps.
+
+### Inline vs. Standalone Triggers
+- **Inline**: Add a `[trigger]` table inside `~/.config/cockpit/workflows/<id>.toml` (defaults to launching that workflow).
+- **Standalone**: Create `~/.config/cockpit/workflows/triggers/<id>.toml` with `id`, optional `title`, optional `workflow_id`, and `[trigger]`. A standalone trigger without `workflow_id` must specify a non-empty `trigger.allowed_workflows`.
+
+```toml
+id = "issue-poller"
+title = "Poll open issues"
+workflow_id = "triage-fix-ship"
+
+[trigger]
+kind = "script"                  # Only "script" is supported
+command = "python3 scripts/poll_issues.py"
+every_minutes = 5                # Default: 5 (>= 1)
+timeout_secs = 30                # Default: 30 (>= 1)
+workspace_path = "/path/to/repo" # Either workspace_id or workspace_path is required
+provider = "codex"
+model = "gpt-6.2-astra"
+reasoning_effort = "high"        # Optional
+allowed_workflows = ["triage-fix-ship"]
+max_concurrent_runs = 1          # Default: 1 (enforced globally & per workflow)
+max_runs_per_window = 10         # Optional rolling cap per workflow
+window_hours = 24                # Default: 24 (>= 1)
+enabled = true                   # false pauses both scheduled and manual ticks
+lock_provider = false            # Lock all skill steps to the run's provider
+
+[trigger.on_start_failure]
+command = "echo Start failed: $COCKPIT_FAILURE_REASON"
+timeout_secs = 60
+```
+
+### Scheduler, Preflight & Stdout JSON Contract
+- `cockpitd` checks triggers every 15 seconds and runs each enabled trigger once `every_minutes` has elapsed (or immediately via **Run trigger now** / `POST /api/triggers/{id}/tick`).
+- **Preflight**: Before executing the script, Cockpit checks `enabled`, concurrency/window caps, and workflow/provider readiness so pull-based scripts do not claim external work when Cockpit cannot launch.
+- **Script environment**: Receives workspace env plus `COCKPIT_TRIGGER_ID`, `COCKPIT_WORKFLOW_ID`, `COCKPIT_WORKSPACE_ROOT`, `COCKPIT_BASE_REPO_ROOT`, `COCKPIT_TRIGGER_STATE_FILE` (temporary JSON map of saved `{ "<dedupe_key>": <watermark> }`), `COCKPIT_AVAILABLE_WORKFLOWS`, `COCKPIT_EXHAUSTED_WORKFLOWS`, and optional `COCKPIT_MISSING_WORKFLOWS`.
+- **Stdout JSON shapes**:
+  - No-op: `{"fire": false}` or `{"events": []}`
+  - Single event: `{"fire": true, "dedupe_key": "issue-42", "user_goal": "Fix #42", "watermark": "2026-12-15T20:00Z", "payload": { ... }}`
+  - Batch events: `{"events": [ { "dedupe_key": "...", "user_goal": "...", "workflow_id": "...", "payload": { ... } } ]}`
+- **Deduplication**: Active runs (`running`, `awaiting_decision`, `unknown`) with the same `(workflow_id, dedupe_key)` are skipped, and each `(trigger_id, workflow_id, dedupe_key, watermark)` generates a deterministic idempotency key.
+
+For a pull command that claims external work, configure
+`[trigger.on_start_failure]` to return the claim in `COCKPIT_TRIGGER_JSON`.
+Cockpit checks capacity before polling. If a run takes the last slot while
+the poll is in progress, Cockpit calls that hook in the trigger workspace
+for each new payload blocked by the concurrency or rolling window limit.
+It leaves the watermark unchanged. The hook should be safe to repeat across
+polls and should confirm ownership before releasing a claim. A failed hook
+shows up in the trigger result. Check the claim at its source before retrying.
+Overlapping requests to poll the same configured pull trigger return
+`poll_in_progress`.
+
+---
+
+## 5. Launching, Plan Approval & Following Runs
+
+### Finding & Starting a Workflow (`Chain`)
+Open **Chain** in a Work session (or **Workflows** in the sidebar):
+- **Search**: Multi-term filter across workflow name, ID, description, step ID/title, and attached skill names.
+- **Review steps**: Expand **Review N steps** to inspect gates, check/script commands, and requested skill file/network permissions before starting. (Skill permissions are requests; enforcement depends on the provider.)
+- **Draft handoff**: The goal pre-fills from your current chat draft (cleared on start only if unchanged); chat attachments are not forwarded to workflows.
+- **Definition-pinned `plan_approval` workflows**: Workflows whose step 0 is a read-only `codex_cli` `draft_plan` (`output.schema = "edit_drafts"`, containing a `"plan"` draft) followed by an `approve_plan` (`edit_text`) gate before any write step automatically send `expected_definition_sha256` and `expected_scope` on launch. If the TOML changed on disk, refresh and review again before starting. Pinned runs lock out `lock_provider = true` and per-run check/worktree overrides, and regenerate `approve_plan/decision.json` from committed SQLite state on continuation.
+
+### Stacking Plans on Local Branches
+
+Open **Workflow runs → Stack plans**, put the plans in order, and choose a trusted workflow. Preview the models, commands, and approval steps before starting or scheduling the stack. In **Stacked branches** mode, each successful plan creates a local branch that becomes the starting point for the next plan.
+
+Follow progress in **Stacks**. If a workflow stops, inspect the last attempt and its worktree before continuing. The standalone resume controls below do not apply to workflows owned by a stack. See [Stack plans and recover interrupted work](../local-runs.md).
+
+### Following Runs, Artifacts & Crash Recovery
+
+Open **Workflow runs** in the sidebar (or click **View run** inside a session):
+- Runs waiting on a decision or recovery sort to the top. Filter by search query (goal, title, ID), project, or status (`Needs attention`, `Running`, `Needs review`, `Interrupted`, `Check outcome`, `Completed`, `Aborted`).
+- **Step Inspector**: Switch between attempts, inspect commands/diagnostics/model output/tool logs/decisions, and preview declared text, Markdown, log, or JSON artifacts up to **256 KiB** (full raw files are served at `GET /api/runs/{id}/artifacts/{*rel_path}`).
+- **Follow live / Review decision**: Jump back to the active step or return to an open approval form without losing typed answers.
+- **Tokens & Cost**: Token counts sum input + output across all skill attempts including retries (`+` denotes partial reporting). Estimated cost uses the provider's configured `input_price_per_mtok` / `output_price_per_mtok` and stays blank when rates or usage are unavailable.
+- **Run Artifacts on Disk**: Stored under `<data_dir>/runs/<run_id>/` (`run.json`, optional `trigger.json`, `steps/<step_id>/attempt-<n>/`, `steps/<step_id>/latest/`, `on_failure.log`).
+
+### Crash Recovery Semantics
+When `cockpitd` restarts:
+- Runs in `awaiting_decision` remain parked intact with their open gate.
+- In-flight steps with `side_effecting = false` transition to **`interrupted`** (resume directly via **Resume run**).
+- In-flight steps with `side_effecting = true` transition to **`unknown`** (blocks session until confirmed via **Review & resume** / `confirm_unknown: true` so you can verify external side effects before repeating them).
+- **Abort** stops active turns or kills shell process trees, runs `[on_failure]` at most once (guarded by `on_failure.ran`), and cleans up `on_finish` worktrees.

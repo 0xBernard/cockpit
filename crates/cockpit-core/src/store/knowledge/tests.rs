@@ -137,3 +137,43 @@ fn retrieval_prioritizes_links_and_bounds_unicode_excerpts() {
     assert!(context.contains("Prefer high"));
     assert!(context.len() < 3800);
 }
+
+#[test]
+fn board_artifact_is_a_session_scoped_snapshot() {
+    let db = CockpitDb::open_in_memory().unwrap();
+    let chat = || {
+        db.create_session(None, Mode::Chat, "test", None, None)
+            .unwrap()
+            .id
+    };
+    let id = chat();
+    let other = chat();
+    assert!(!db.acp_roles(&id).unwrap());
+    db.edit_board(&id, BoardEdit::AcpRoles { enabled: true })
+        .unwrap();
+    assert!(!db.acp_roles(&other).unwrap());
+    let b = db
+        .edit_board(
+            &id,
+            BoardEdit::Note {
+                prompt: "Original".into(),
+            },
+        )
+        .unwrap();
+    assert!(b.acp_roles);
+    let card = b.cards[0].id.clone();
+    let save = || BoardEdit::SaveArtifact {
+        id: card.clone(),
+        title: "Deliverable".into(),
+    };
+    assert!(db.edit_board(&other, save()).is_err());
+    db.edit_board(&id, save()).unwrap();
+    assert!(db.edit_board(&id, save()).is_err());
+    db.edit_board(&id, BoardEdit::RemoveNote { id: card.clone() })
+        .unwrap();
+    assert_eq!(db.board_artifact(&id, &card).unwrap(), "Original");
+    assert!(db.board_artifact(&other, &card).is_err());
+    assert!(db.wiki(&id).unwrap().pages.is_empty());
+    db.delete_session(&id).unwrap();
+    assert!(db.board_artifact(&id, &card).is_err());
+}

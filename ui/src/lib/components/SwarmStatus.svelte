@@ -43,7 +43,10 @@
           {@const last = turns.at(-1)}
           <details class="min-w-0 rounded-lg border border-[var(--border-subtle)] p-2">
             <summary class="cursor-pointer">
-              <strong>@{job.name}</strong> · {job.role === '@driver' ? message?.model_id : job.role}
+              <strong>@{job.name}</strong> · {job.role}
+              {#if typeof last?.args_json.model === 'string'}
+                <span class="block break-all text-[var(--text-secondary)]">{last.args_json.provider} / {last.args_json.model}</span>
+              {/if}
               <span class="float-right text-[var(--text-secondary)]">{last?.status ?? (live ? 'queued' : 'skipped')}</span>
               <div class="mt-1 text-[var(--text-muted)]">{job.checks.length ? 'Verifies ' + job.checks.map(n => '@' + n).join(', ') : turns.length > 1 ? 'Correction' : 'Worker'}</div>
             </summary>

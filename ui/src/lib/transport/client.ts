@@ -1,3 +1,5 @@
+import type { LocalRun, LocalRunRequest, LocalRunPreview, RunAction } from '$lib/types/localRuns';
+import type { RefreshMode } from '$lib/stores/usageRefresh';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import type {
   ApprovalPolicy,
@@ -206,11 +208,26 @@ export type RustWorkflowEvent =
 export type ConsultPolicy = 'continue' | 'resume' | 'fresh' | 'compact';
 export type WikiPage = { id: string; project: boolean; title: string; body: string; pinned: boolean; updated_at: string; revision: number };
 export type Wiki = { enabled: boolean; advisers: boolean; workspace_id: string | null; pages: WikiPage[] };
+type TeamModel = { provider: string; model: string };
+export type TeamPreview = {
+  session: string;
+  previous: [string | null, string | null];
+  expected: BoardRole[];
+  changes: { driver: TeamModel | null; roles: BoardRole[]; remove: string[] };
+};
 export type BoardRole = { name: string; provider: string; model: string; instructions: string };
 export type BoardCard = { id: string; prompt: string; agent: string | null; session_id: string | null;
   provider: string | null; model: string | null; status: string; answer: string | null;
   created_at: string; cache_read: number | null; first_text_ms: number | null };
-export type Board = { roles: BoardRole[]; cards: BoardCard[]; status: string };
+export type BoardPin = {id:string; version:number};
+export type PlanTask = {
+  id:string; revision:number; title:string; brief:string; role:string;
+  depends:string[]; input:BoardPin|null; status:'draft'|'running'|'review'|'failed'|'done';
+  approved:number|null; error:string|null;
+};
+export type BoardSnapshot = {body:string; agent:string|null; model:string|null; provider:string|null; saved_at:string};
+export type BoardArtifact = {version?:number; card_id:string; title:string; agent:string|null; provider:string|null; model:string|null; saved_at:string};
+export type Board = { tasks?:PlanTask[]; artifacts?:BoardArtifact[]; acp_roles?:boolean; roles: BoardRole[]; cards: BoardCard[]; status: string };
 export interface ConsultRequest {
   driver_id: string;
   provider_id: string;
@@ -747,6 +764,28 @@ export class CockpitTransport {
     return this.requestJson<T>('POST', '/api/sessions/' + encodeURIComponent(id) + '/collaboration', body);
   }
 
+  changePlan(id: string, edit: object) {
+    return this.requestJson<Board>('POST', '/api/sessions/' + encodeURIComponent(id) + '/board/plan', edit);
+  }
+
+  boardVersion(id: string, pin: BoardPin) {
+    return this.requestJson<BoardSnapshot>('GET', '/api/sessions/' + encodeURIComponent(id) + '/board/artifacts/' + encodeURIComponent(pin.id) + '/' + pin.version);
+  }
+
+  boardArtifact(id: string, card: string) {
+    return this.requestJson<string>('GET', '/api/sessions/' + encodeURIComponent(id) + '/board/artifacts/' + encodeURIComponent(card));
+  }
+
+  previewTeam(id: string, planner: TeamModel, goal: string, signal: AbortSignal) {
+    return this.requestJson<TeamPreview>('POST', '/api/sessions/' + encodeURIComponent(id) + '/board/configure',
+      { action: 'preview', planner, goal }, signal);
+  }
+
+  applyTeam(preview: TeamPreview) {
+    return this.requestJson<void>('POST', '/api/sessions/' + encodeURIComponent(preview.session) + '/board/configure',
+      { action: 'apply', preview });
+  }
+
   board(id: string, edit?: object) {
     return this.requestJson<Board>(edit ? 'POST' : 'GET', '/api/sessions/' + encodeURIComponent(id) + '/board', edit);
   }
@@ -790,15 +829,9 @@ export class CockpitTransport {
     await this.requestJson<void>('POST', `/api/sessions/${encodeURIComponent(sessionId)}/cancel`);
   }
 
-  async checkProviderQuotas(): Promise<ProviderQuota[]> {
-    if (this.isDesktop) {
-      try {
-        return await this.requestJson<ProviderQuota[]>('GET', '/api/providers/quotas');
-      } catch {
-        // Fallback below
-      }
-    }
-    return [];
+  async checkProviderQuotas(mode: RefreshMode = 'visible'): Promise<ProviderQuota[]> {
+    if (!this.isDesktop) return [];
+    return this.requestJson<ProviderQuota[]>('GET', `/api/providers/quotas?mode=${mode}`);
   }
 
   async checkProviderHealth(provider: ProviderProfile): Promise<BackendHealth> {
@@ -998,6 +1031,22 @@ export class CockpitTransport {
       skill_dirs: skillDirs,
       workspace_id: workspaceId ?? null
     });
+  }
+
+  listLocalRuns() {
+    return this.requestJson<LocalRun[]>('GET', '/api/local-runs', undefined, AbortSignal.timeout(15000));
+  }
+
+  previewLocalRun(request: LocalRunRequest) {
+    return this.requestJson<LocalRunPreview>('POST', '/api/local-runs/preview', request, AbortSignal.timeout(30000));
+  }
+
+  startLocalRun({ request, digest }: LocalRunPreview, key: string) {
+    return this.requestJson<LocalRun>('POST', '/api/local-runs', { request, digest, key }, AbortSignal.timeout(30000));
+  }
+
+  controlLocalRun(id: string, action: RunAction) {
+    return this.requestJson<LocalRun>('POST', `/api/local-runs/${encodeURIComponent(id)}/${action}`, undefined, AbortSignal.timeout(15000));
   }
 
   async listWorkflowRuns(): Promise<WorkflowRun[]> {

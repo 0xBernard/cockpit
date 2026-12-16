@@ -2,6 +2,10 @@ pub(crate) mod antigravity;
 pub mod agy;
 pub mod agy_acp;
 pub mod claude;
+#[cfg(any(windows, test))]
+pub mod cloud;
+#[cfg(windows)]
+mod cloud_legacy;
 pub mod codex;
 pub mod openai_compat;
 pub mod opencode;
@@ -22,6 +26,67 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::Command,
 };
+
+// Index only successful tool results appended by Cockpit in this turn. Both HTTP
+// adapters replay this append-only array in full. Never refer to a previous request
+// outside it, a provider-supplied item, or an earlier reference (always < 512 B).
+#[derive(Default)]
+struct ToolReplay {
+    originals: BTreeMap<String, (usize, usize)>,
+    count: usize,
+}
+
+impl ToolReplay {
+    fn push(
+        &mut self,
+        items: &mut Vec<serde_json::Value>,
+        mut item: serde_json::Value,
+        field: &str,
+        failed: bool,
+    ) {
+        self.count += 1;
+        if let Some(text) = item[field].as_str().filter(|s| !failed && s.len() >= 512) {
+            let key = crate::store::sha256_hex(text.as_bytes());
+            if let Some(&(i, n)) = self.originals.get(&key) {
+                // A digest match alone must never suppress a changed result.
+                if items[i][field] == item[field] {
+                    item[field] = format!("[Identical to tool result #{n} in this turn.]").into();
+                }
+            } else {
+                self.originals.insert(key, (items.len(), self.count));
+            }
+        }
+        items.push(item);
+    }
+}
+
+#[test]
+fn replay_keeps_the_original_and_only_references_exact_successful_repeats() {
+    use serde_json::json;
+    let body = "αβ".repeat(12_000);
+    for field in ["content", "output"] {
+        let mut replay = ToolReplay::default();
+        let mut items = vec![json!({(field):body})]; // provider item must not qualify
+        for (id, text) in [&body, &body, &body, &format!("{body}!"), &body, &body]
+            .into_iter()
+            .enumerate()
+        {
+            replay.push(
+                &mut items,
+                json!({"id":id,(field):text}),
+                field,
+                id == 0 || id == 5,
+            );
+            let actual = items.last().unwrap();
+            assert_eq!(actual["id"], id);
+            if id == 2 || id == 4 {
+                assert_eq!(actual[field], "[Identical to tool result #2 in this turn.]");
+            } else {
+                assert_eq!(actual[field], text.as_str());
+            }
+        }
+    }
+}
 
 pub struct BackendRegistry {
     backends: BTreeMap<ProviderId, Arc<dyn Backend>>,
@@ -332,7 +397,20 @@ pub async fn probe_cli_version(configured: &Path, version_args: &[&str]) -> Back
     }
 }
 
-pub(crate) const MAX_WINDOWS_ARGV_PROMPT_BYTES: usize = 7_500;
+#[cfg(windows)]
+async fn argv_limit_error(prompt: &str, target: &str) -> Option<TurnHandle> {
+    const MAX: usize = 7_500;
+    if prompt.len() <= MAX {
+        return None;
+    }
+    let (handle, tx, _cancel_rx) = TurnHandle::channel(2);
+    let _ = tx.send(TurnEvent::TurnError {
+        code: "prompt_too_long_for_argv".into(),
+        message: format!("Prompt ({} bytes) exceeds the safe Windows CLI argument limit ({MAX} bytes) for {target}",prompt.len()),
+        retryable: false,
+    }).await;
+    Some(handle)
+}
 
 pub(crate) async fn kill_process_tree(child: &mut tokio::process::Child, pid: Option<u32>) {
     if let Some(pid) = pid {
@@ -369,6 +447,24 @@ pub fn spawn_streaming_cli(
     stdin_payload: Option<String>,
     envs: BTreeMap<String, String>,
 ) -> TurnHandle {
+    spawn_streaming_cli_with_parser(
+        StreamParser::new(cli),
+        resolved_binary,
+        args,
+        cwd,
+        stdin_payload,
+        envs,
+    )
+}
+
+fn spawn_streaming_cli_with_parser(
+    mut parser: StreamParser,
+    resolved_binary: PathBuf,
+    args: Vec<String>,
+    cwd: PathBuf,
+    stdin_payload: Option<String>,
+    envs: BTreeMap<String, String>,
+) -> TurnHandle {
     let (handle, events_tx, mut cancel_rx) = TurnHandle::channel(128);
 
     tokio::spawn(async move {
@@ -387,7 +483,7 @@ pub fn spawn_streaming_cli(
                 Stdio::null()
             });
 
-        if cli == Cli::Agy && antigravity::LIMIT.check().is_err() {
+        if parser.is_agy() && antigravity::LIMIT.check().is_err() {
             let _ = events_tx.send(antigravity::error(antigravity::PAUSED)).await;
             return;
         }
@@ -435,9 +531,13 @@ pub fn spawn_streaming_cli(
         });
 
         let mut lines = BufReader::new(stdout).lines();
-        let mut parser = StreamParser::new(cli);
         let mut saw_terminal = false;
         let mut rate_diagnostic = false;
+        // A structured review needs both a successful turn and a successful
+        // CLI exit. Hold just the final answer while tools and usage stream.
+        let structured = parser.requires_explicit_completion();
+        let mut answer = None;
+        let mut completed = false;
 
         loop {
             if *cancel_rx.borrow() {
@@ -467,10 +567,19 @@ pub fn spawn_streaming_cli(
                             if trimmed.is_empty() {
                                 continue;
                             }
+                            if completed {
+                                let _ = events_tx.send(TurnEvent::TurnError {
+                                    code: "stream_error".into(),
+                                    message: "Unexpected output after Codex turn completion".into(),
+                                    retryable: false,
+                                }).await;
+                                kill_process_tree(&mut child, child_pid).await;
+                                return;
+                            }
                             match parser.feed_line(trimmed) {
                                 Ok(parsed) => {
                                     for mut ev in parsed {
-                                        if cli == Cli::Agy && !saw_terminal {
+                                        if parser.is_agy() && !saw_terminal {
                                             match &ev {
                                                 TurnEvent::TurnError { code, .. } if code == "agy_http_429" || rate_diagnostic => {
                                                     ev = antigravity::error(antigravity::LIMIT.hit());
@@ -479,17 +588,30 @@ pub fn spawn_streaming_cli(
                                                 _ => {}
                                             }
                                         }
+                                        if structured {
+                                            match &ev {
+                                                TurnEvent::TextDelta { .. } => {
+                                                    answer = Some(ev);
+                                                    continue;
+                                                }
+                                                TurnEvent::TurnComplete { stop_reason } if stop_reason.as_deref() == Some("completed") => {
+                                                    completed = true;
+                                                    continue;
+                                                }
+                                                _ => {}
+                                            }
+                                        }
                                         if matches!(ev, TurnEvent::TurnComplete { .. } | TurnEvent::TurnError { .. }) {
                                             saw_terminal = true;
                                         }
-                                        if events_tx.send(ev).await.is_err() {
+                                        if events_tx.send(ev).await.is_err() || (structured && saw_terminal) {
                                             kill_process_tree(&mut child, child_pid).await;
                                             return;
                                         }
                                     }
                                 }
                                 Err(_) => {
-                                    if cli == Cli::Agy && antigravity::diagnostic(trimmed) {
+                                    if parser.is_agy() && antigravity::diagnostic(trimmed) {
                                         rate_diagnostic = true;
                                     }
                                 }
@@ -510,14 +632,39 @@ pub fn spawn_streaming_cli(
             }
         }
 
-        let status = child.wait().await;
+        let status = tokio::select! {
+            biased;
+            _ = cancel_rx.changed(), if structured => {
+                kill_process_tree(&mut child, child_pid).await;
+                let _ = events_tx.send(TurnEvent::TurnComplete {
+                    stop_reason: Some("cancelled".into()),
+                }).await;
+                return;
+            }
+            status = child.wait() => status,
+        };
+        // A descendant can inherit stderr after the CLI exits. Never hold
+        // a finished JSON step open for an unused diagnostic.
         let stderr_text = match stderr_handle {
+            Some(h) if structured && status.as_ref().is_ok_and(|s| s.success()) => {
+                h.abort();
+                String::new()
+            }
+            Some(mut h) if structured => {
+                match tokio::time::timeout(Duration::from_secs(1), &mut h).await {
+                    Ok(result) => result.unwrap_or_default(),
+                    Err(_) => {
+                        h.abort();
+                        String::new()
+                    }
+                }
+            }
             Some(h) => h.await.unwrap_or_default(),
             None => String::new(),
         };
 
         if !saw_terminal {
-            if cli == Cli::Agy {
+            if parser.is_agy() {
                 if rate_diagnostic || antigravity::diagnostic(&stderr_text)
                     || serde_json::from_str(&stderr_text).is_ok_and(|v| antigravity::is_429(&v))
                 {
@@ -529,7 +676,19 @@ pub fn spawn_streaming_cli(
                 }
             }
             match status {
+                Ok(s) if s.success() && structured && !completed => {
+                    let _ = events_tx
+                        .send(TurnEvent::TurnError {
+                            code: "stream_closed".into(),
+                            message: "Codex exited before reporting turn completion".into(),
+                            retryable: false,
+                        })
+                        .await;
+                }
                 Ok(s) if s.success() => {
+                    if let Some(event) = answer {
+                        let _ = events_tx.send(event).await;
+                    }
                     let _ = events_tx
                         .send(TurnEvent::TurnComplete {
                             stop_reason: Some("completed".into()),
@@ -537,10 +696,13 @@ pub fn spawn_streaming_cli(
                         .await;
                 }
                 Ok(s) => {
-                    let code = s
-                        .code()
-                        .map(|c| format!("process_exit_{c}"))
-                        .unwrap_or_else(|| "process_terminated".into());
+                    let code = s.code().map(|c| format!("process_exit_{c}"));
+                    #[cfg(unix)]
+                    let code = code.or_else(|| {
+                        use std::os::unix::process::ExitStatusExt;
+                        s.signal().map(|n| format!("process_signal_{n}"))
+                    });
+                    let code = code.unwrap_or_else(|| "process_terminated".into());
                     let msg = if stderr_text.trim().is_empty() {
                         format!("{} exited with {s}", resolved_binary.display())
                     } else {
@@ -609,6 +771,67 @@ mod tests {
             TurnEvent::TurnComplete {
                 stop_reason: Some(ref r)
             } if r == "cancelled"
+        ));
+    }
+
+    #[cfg(unix)]
+    async fn structured_cli(after_reply: &str) -> TurnHandle {
+        let reply = r#"
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"{\"items\":[]}"}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1}}'
+"#;
+        let mut handle = spawn_streaming_cli_with_parser(
+            StreamParser::codex(true),
+            PathBuf::from("sh"),
+            vec!["-c".into(), format!("{reply}{after_reply}")],
+            chat_scratch_dir(),
+            None,
+            BTreeMap::new(),
+        );
+        // Synchronize on the actual completion event before testing process exit.
+        assert!(matches!(
+            next_event(&mut handle).await,
+            TurnEvent::UsageReport { .. }
+        ));
+        handle
+    }
+
+    #[cfg(unix)]
+    async fn next_event(handle: &mut TurnHandle) -> TurnEvent {
+        tokio::time::timeout(Duration::from_secs(2), handle.events.recv())
+            .await
+            .expect("timed out waiting for CLI event")
+            .expect("CLI stream closed early")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn structured_cli_finishes_while_grandchild_holds_stderr() {
+        let mut handle = structured_cli("sleep 5 >/dev/null &").await;
+        assert!(matches!(
+            next_event(&mut handle).await,
+            TurnEvent::TextDelta { text } if text == r#"{"items":[]}"#
+        ));
+        assert!(matches!(
+            next_event(&mut handle).await,
+            TurnEvent::TurnComplete { stop_reason } if stop_reason.as_deref() == Some("completed")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn structured_cli_can_cancel_after_stdout_closes() {
+        let mut handle = structured_cli("exec sleep 5 >&-").await;
+        // EOF alone must not release the answer while the process is still alive.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), handle.events.recv())
+                .await
+                .is_err()
+        );
+        handle.cancel();
+        assert!(matches!(
+            next_event(&mut handle).await,
+            TurnEvent::TurnComplete { stop_reason } if stop_reason.as_deref() == Some("cancelled")
         ));
     }
 }

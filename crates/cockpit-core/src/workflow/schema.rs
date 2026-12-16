@@ -615,10 +615,42 @@ impl WorkflowDefinition {
 
     /// Runs full structural validation plus editor-friendly warnings without stopping at the first fault.
     pub fn validate_all(&self, base_provider: Option<&str>) -> Vec<WorkflowValidationIssue> {
+        let mut issues = self.structural_issues(base_provider, true);
+        // Recheck generated IDs and references only if expansion can add steps.
+        if !issues.iter().any(|i| i.severity == "error")
+            && self.steps.iter().any(|step| matches!(step,WorkflowStepDef::Skill { verify: Some(v), .. } if !v.trim().is_empty())) {
+            if let Err(err) = self
+                .clone()
+                .expand_inline_verifications()
+                .validate(base_provider)
+            {
+                issues.push(WorkflowValidationIssue::error(None, None, err, None));
+            }
+        }
+
+        issues
+    }
+
+    // Saved workflows use the editor's filename and command rules. Older runtime
+    // definitions can use other identifiers and an empty automatic check command.
+    fn structural_issues(
+        &self,
+        base_provider: Option<&str>,
+        editor: bool,
+    ) -> Vec<WorkflowValidationIssue> {
         let mut issues = Vec::new();
 
-        if let Err(err) = validate_workflow_id(&self.id) {
-            issues.push(WorkflowValidationIssue::error(None, Some("id"), err, None));
+        if editor {
+            if let Err(err) = validate_workflow_id(&self.id) {
+                issues.push(WorkflowValidationIssue::error(None, Some("id"), err, None));
+            }
+        } else if self.id.trim().is_empty() {
+            issues.push(WorkflowValidationIssue::error(
+                None,
+                Some("id"),
+                "Workflow id must not be empty",
+                None,
+            ));
         }
         if self.title.trim().is_empty() {
             issues.push(WorkflowValidationIssue::warning(
@@ -705,6 +737,25 @@ impl WorkflowDefinition {
         let mut prev_skill_provider: Option<String> = None;
 
         for (idx, step) in self.steps.iter().enumerate() {
+            let error = |field: &str, message: String| {
+                WorkflowValidationIssue::error(Some(step.id()), Some(field), message, None)
+            };
+            let check_source = |issues: &mut Vec<_>, kind: &str, field: &str, target: &str| {
+                let id = step.id();
+                let message = match step_positions.get(target) {
+                    None => format!("{kind} '{id}' references unknown {field} step '{target}'."),
+                    Some((pos, _)) if *pos >= idx => {
+                        format!("{kind} '{id}' {field} '{target}' must point to an earlier step.")
+                    }
+                    Some((_, WorkflowStepDef::Skill { .. } | WorkflowStepDef::Script { .. })) => {
+                        return
+                    }
+                    _ => format!(
+                        "{kind} '{id}' {field} '{target}' must target a skill or script step."
+                    ),
+                };
+                issues.push(error(field, message));
+            };
             match step {
                 WorkflowStepDef::Skill {
                     id,
@@ -729,41 +780,30 @@ impl WorkflowDefinition {
                         ));
                     }
                     if *timeout_secs == 0 {
-                        issues.push(WorkflowValidationIssue::error(
-                            Some(id),
-                            Some("timeout_secs"),
+                        issues.push(error(
+                            "timeout_secs",
                             format!("Step '{id}' timeout_secs must be at least 1."),
-                            None,
                         ));
                     }
                     if let Some(spec) = output {
                         if let Err(e) = validate_safe_rel_path(&spec.file) {
-                            issues.push(WorkflowValidationIssue::error(
-                                Some(id),
-                                Some("output.file"),
+                            issues.push(error(
+                                "output.file",
                                 format!("Step '{id}' output.file: {e}"),
-                                None,
                             ));
                         }
                     }
                     for req_art in required_artifacts {
                         if let Err(e) = validate_safe_rel_path(req_art) {
-                            issues.push(WorkflowValidationIssue::error(
-                                Some(id),
-                                Some("required_artifacts"),
+                            issues.push(error(
+                                "required_artifacts",
                                 format!("Step '{id}' required_artifacts: {e}"),
-                                None,
                             ));
                         }
                     }
                     for inp in inputs {
                         if let Err(e) = validate_input_ref_order(id, idx, inp, &step_positions) {
-                            issues.push(WorkflowValidationIssue::error(
-                                Some(id),
-                                Some("inputs"),
-                                e,
-                                None,
-                            ));
+                            issues.push(error("inputs", e));
                         }
                     }
 
@@ -804,38 +844,7 @@ impl WorkflowDefinition {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        match step_positions.get(rev) {
-                            None => issues.push(WorkflowValidationIssue::error(
-                                Some(id),
-                                Some("revise_to"),
-                                format!("Gate '{id}' references unknown revise_to step '{rev}'."),
-                                None,
-                            )),
-                            Some(&(target_idx, target_step)) => {
-                                if target_idx >= idx {
-                                    issues.push(WorkflowValidationIssue::error(
-                                        Some(id),
-                                        Some("revise_to"),
-                                        format!(
-                                            "Gate '{id}' revise_to '{rev}' must point to an earlier step."
-                                        ),
-                                        None,
-                                    ));
-                                } else if !matches!(
-                                    target_step,
-                                    WorkflowStepDef::Skill { .. } | WorkflowStepDef::Script { .. }
-                                ) {
-                                    issues.push(WorkflowValidationIssue::error(
-                                        Some(id),
-                                        Some("revise_to"),
-                                        format!(
-                                            "Gate '{id}' revise_to '{rev}' must target a skill or script step."
-                                        ),
-                                        None,
-                                    ));
-                                }
-                            }
-                        }
+                        check_source(&mut issues, "Gate", "revise_to", rev);
                     }
                     if let Some(src) = items_from
                         .as_deref()
@@ -843,12 +852,7 @@ impl WorkflowDefinition {
                         .filter(|s| !s.is_empty())
                     {
                         if let Err(e) = validate_input_ref_order(id, idx, src, &step_positions) {
-                            issues.push(WorkflowValidationIssue::error(
-                                Some(id),
-                                Some("items_from"),
-                                e,
-                                None,
-                            ));
+                            issues.push(error("items_from", e));
                         } else {
                             let normalized = src.replace('\\', "/");
                             if let Some(&actual_schema) = step_outputs.get(&normalized) {
@@ -881,38 +885,32 @@ impl WorkflowDefinition {
                         form,
                         GateForm::PickOne | GateForm::EditText | GateForm::TriageList
                     ) {
-                        issues.push(WorkflowValidationIssue::error(
-                            Some(id),
-                            Some("items_from"),
-                            format!("Gate '{id}' with form '{}' requires `items_from`.", form.as_str()),
-                            None,
+                        issues.push(error(
+                            "items_from",
+                            format!(
+                                "Gate '{id}' with form '{}' requires `items_from`.",
+                                form.as_str()
+                            ),
                         ));
                     }
                     if *form == GateForm::TriageList && choices.is_empty() {
-                        issues.push(WorkflowValidationIssue::error(
-                            Some(id),
-                            Some("choices"),
-                            format!("Gate '{id}' with form 'triage_list' requires non-empty `choices`."),
-                            None,
+                        issues.push(error(
+                            "choices",
+                            format!(
+                                "Gate '{id}' with form 'triage_list' requires non-empty `choices`."
+                            ),
                         ));
                     }
                     if let Some(cond) = skip_when {
                         if let Err(e) =
                             validate_input_ref_order(id, idx, &cond.source, &step_positions)
                         {
-                            issues.push(WorkflowValidationIssue::error(
-                                Some(id),
-                                Some("skip_when.source"),
-                                e,
-                                None,
-                            ));
+                            issues.push(error("skip_when.source", e));
                         }
                         if cond.field.trim().is_empty() {
-                            issues.push(WorkflowValidationIssue::error(
-                                Some(id),
-                                Some("skip_when.field"),
+                            issues.push(error(
+                                "skip_when.field",
                                 format!("Gate '{id}' skip_when.field must not be empty."),
-                                None,
                             ));
                         }
                     }
@@ -925,20 +923,13 @@ impl WorkflowDefinition {
                     timeout_secs,
                     ..
                 } => {
-                    if command.trim().is_empty() {
-                        issues.push(WorkflowValidationIssue::error(
-                            Some(id),
-                            Some("command"),
-                            format!("Check '{id}' command must not be empty (use 'auto' or a shell command)."),
-                            None,
-                        ));
+                    if editor && command.trim().is_empty() {
+                        issues.push(error("command",format!("Check '{id}' command must not be empty (use 'auto' or a shell command).")));
                     }
                     if *timeout_secs == 0 {
-                        issues.push(WorkflowValidationIssue::error(
-                            Some(id),
-                            Some("timeout_secs"),
+                        issues.push(error(
+                            "timeout_secs",
                             format!("Check '{id}' timeout_secs must be at least 1."),
-                            None,
                         ));
                     }
                     if let Err(e) = validate_workspace_write_fix_step(
@@ -949,12 +940,7 @@ impl WorkflowDefinition {
                         *max_auto_fix_attempts,
                         &step_positions,
                     ) {
-                        issues.push(WorkflowValidationIssue::error(
-                            Some(id),
-                            Some("fix_step"),
-                            e,
-                            None,
-                        ));
+                        issues.push(error("fix_step", e));
                     }
                 }
                 WorkflowStepDef::Script {
@@ -968,19 +954,15 @@ impl WorkflowDefinition {
                     ..
                 } => {
                     if command.trim().is_empty() {
-                        issues.push(WorkflowValidationIssue::error(
-                            Some(id),
-                            Some("command"),
+                        issues.push(error(
+                            "command",
                             format!("Script '{id}' command must not be empty."),
-                            None,
                         ));
                     }
                     if *timeout_secs == 0 {
-                        issues.push(WorkflowValidationIssue::error(
-                            Some(id),
-                            Some("timeout_secs"),
+                        issues.push(error(
+                            "timeout_secs",
                             format!("Script '{id}' timeout_secs must be at least 1."),
-                            None,
                         ));
                     }
                     if let Some(cap) = capture_stdout_as
@@ -989,31 +971,25 @@ impl WorkflowDefinition {
                         .filter(|s| !s.is_empty())
                     {
                         if let Err(e) = validate_safe_rel_path(cap) {
-                            issues.push(WorkflowValidationIssue::error(
-                                Some(id),
-                                Some("capture_stdout_as"),
+                            issues.push(error(
+                                "capture_stdout_as",
                                 format!("Script '{id}' capture_stdout_as: {e}"),
-                                None,
                             ));
                         }
                     }
                     if let Some(spec) = output {
                         if let Err(e) = validate_safe_rel_path(&spec.file) {
-                            issues.push(WorkflowValidationIssue::error(
-                                Some(id),
-                                Some("output.file"),
+                            issues.push(error(
+                                "output.file",
                                 format!("Script '{id}' output.file: {e}"),
-                                None,
                             ));
                         }
                     }
                     for req_art in required_artifacts {
                         if let Err(e) = validate_safe_rel_path(req_art) {
-                            issues.push(WorkflowValidationIssue::error(
-                                Some(id),
-                                Some("required_artifacts"),
+                            issues.push(error(
+                                "required_artifacts",
                                 format!("Script '{id}' required_artifacts: {e}"),
-                                None,
                             ));
                         }
                     }
@@ -1022,38 +998,7 @@ impl WorkflowDefinition {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        match step_positions.get(rev) {
-                            None => issues.push(WorkflowValidationIssue::error(
-                                Some(id),
-                                Some("revise_to"),
-                                format!("Script '{id}' references unknown revise_to step '{rev}'."),
-                                None,
-                            )),
-                            Some(&(target_idx, target_step)) => {
-                                if target_idx >= idx {
-                                    issues.push(WorkflowValidationIssue::error(
-                                        Some(id),
-                                        Some("revise_to"),
-                                        format!(
-                                            "Script '{id}' revise_to '{rev}' must point to an earlier step."
-                                        ),
-                                        None,
-                                    ));
-                                } else if !matches!(
-                                    target_step,
-                                    WorkflowStepDef::Skill { .. } | WorkflowStepDef::Script { .. }
-                                ) {
-                                    issues.push(WorkflowValidationIssue::error(
-                                        Some(id),
-                                        Some("revise_to"),
-                                        format!(
-                                            "Script '{id}' revise_to '{rev}' must target a skill or script step."
-                                        ),
-                                        None,
-                                    ));
-                                }
-                            }
-                        }
+                        check_source(&mut issues, "Script", "revise_to", rev);
                     }
                 }
                 WorkflowStepDef::Count {
@@ -1065,52 +1010,14 @@ impl WorkflowDefinition {
                     max_auto_fix_attempts,
                     ..
                 } => {
-                    match step_positions.get(source_step.as_str()) {
-                        None => issues.push(WorkflowValidationIssue::error(
-                            Some(id),
-                            Some("source_step"),
-                            format!("Count '{id}' references unknown source_step '{source_step}'."),
-                            None,
-                        )),
-                        Some(&(src_idx, src_step)) => {
-                            if src_idx >= idx {
-                                issues.push(WorkflowValidationIssue::error(
-                                    Some(id),
-                                    Some("source_step"),
-                                    format!(
-                                        "Count '{id}' source_step '{source_step}' must point to an earlier step."
-                                    ),
-                                    None,
-                                ));
-                            } else if !matches!(
-                                src_step,
-                                WorkflowStepDef::Skill { .. } | WorkflowStepDef::Script { .. }
-                            ) {
-                                issues.push(WorkflowValidationIssue::error(
-                                    Some(id),
-                                    Some("source_step"),
-                                    format!(
-                                        "Count '{id}' source_step '{source_step}' must target a skill or script step."
-                                    ),
-                                    None,
-                                ));
-                            }
-                        }
-                    }
+                    check_source(&mut issues, "Count", "source_step", source_step);
                     if let Err(e) = validate_safe_rel_path(file) {
-                        issues.push(WorkflowValidationIssue::error(
-                            Some(id),
-                            Some("file"),
-                            format!("Count '{id}' file: {e}"),
-                            None,
-                        ));
+                        issues.push(error("file", format!("Count '{id}' file: {e}")));
                     }
                     if items_field.trim().is_empty() {
-                        issues.push(WorkflowValidationIssue::error(
-                            Some(id),
-                            Some("items_field"),
+                        issues.push(error(
+                            "items_field",
                             format!("Count '{id}' items_field must not be empty."),
-                            None,
                         ));
                     }
                     if let Err(e) = validate_workspace_write_fix_step(
@@ -1121,25 +1028,9 @@ impl WorkflowDefinition {
                         *max_auto_fix_attempts,
                         &step_positions,
                     ) {
-                        issues.push(WorkflowValidationIssue::error(
-                            Some(id),
-                            Some("fix_step"),
-                            e,
-                            None,
-                        ));
+                        issues.push(error("fix_step", e));
                     }
                 }
-            }
-        }
-
-        // Ground-truth check against expanded runtime validation (catches expanded verify conflicts, etc.).
-        if !issues.iter().any(|i| i.severity == "error") {
-            if let Err(err) = self
-                .clone()
-                .expand_inline_verifications()
-                .validate(base_provider)
-            {
-                issues.push(WorkflowValidationIssue::error(None, None, err, None));
             }
         }
 
@@ -1152,7 +1043,11 @@ impl WorkflowDefinition {
         let _ = writeln!(out, "id = {}", toml_str(&self.id));
         let _ = writeln!(out, "title = {}", toml_str(&self.title));
         if !self.description.trim().is_empty() {
-            let _ = writeln!(out, "description = {}", toml_multiline_str(&self.description));
+            let _ = writeln!(
+                out,
+                "description = {}",
+                toml_multiline_str(&self.description)
+            );
         }
 
         if let Some(ref wt) = self.worktree {
@@ -1381,7 +1276,9 @@ impl WorkflowDefinition {
                     if *side_effecting {
                         out.push_str("side_effecting = true\n");
                     }
-                    if let Some(cap) = capture_stdout_as.as_deref().filter(|v| !v.trim().is_empty())
+                    if let Some(cap) = capture_stdout_as
+                        .as_deref()
+                        .filter(|v| !v.trim().is_empty())
                     {
                         let _ = writeln!(out, "capture_stdout_as = {}", toml_str(cap));
                     }
@@ -1637,278 +1534,14 @@ impl WorkflowDefinition {
 
     /// Validates structural step references, artifact paths, and provider-switch context isolation rules.
     pub fn validate(&self, base_provider: Option<&str>) -> Result<(), String> {
-        if self.id.trim().is_empty() {
-            return Err("Workflow id must not be empty".into());
+        match self
+            .structural_issues(base_provider, false)
+            .into_iter()
+            .find(|i| i.severity == "error")
+        {
+            Some(issue) => Err(issue.message),
+            None => Ok(()),
         }
-        if self.steps.is_empty() {
-            return Err(format!("Workflow '{}' has zero steps", self.id));
-        }
-        if let Some(ref trig) = self.trigger {
-            trig.validate(&self.id, Some(&self.id))?;
-        }
-        if let Some(ref hook) = self.on_failure {
-            if hook.command.trim().is_empty() {
-                return Err(format!(
-                    "Workflow '{}' on_failure.command must not be empty",
-                    self.id
-                ));
-            }
-            if hook.timeout_secs == 0 {
-                return Err(format!(
-                    "Workflow '{}' on_failure.timeout_secs must be at least 1",
-                    self.id
-                ));
-            }
-        }
-
-        let mut seen_ids = HashSet::new();
-        let mut step_positions: HashMap<&str, (usize, &WorkflowStepDef)> = HashMap::new();
-
-        for (idx, step) in self.steps.iter().enumerate() {
-            let sid = step.id().trim();
-            if sid.is_empty() {
-                return Err(format!("Step at index {idx} has an empty id"));
-            }
-            if !seen_ids.insert(sid) {
-                return Err(format!(
-                    "Duplicate step id '{sid}' in workflow '{}'",
-                    self.id
-                ));
-            }
-            step_positions.insert(sid, (idx, step));
-        }
-
-        // Step 1 starts a fresh workflow skill sequence and may override `base_provider`
-        // without `fresh_context = true`; subsequent steps switching away from the prior
-        // skill step's provider must explicitly opt into `fresh_context = true`.
-        let mut prev_skill_provider: Option<String> = None;
-
-        for (idx, step) in self.steps.iter().enumerate() {
-            match step {
-                WorkflowStepDef::Skill {
-                    id,
-                    provider,
-                    fresh_context,
-                    inputs,
-                    output,
-                    required_artifacts,
-                    timeout_secs,
-                    ..
-                } => {
-                    if *timeout_secs == 0 {
-                        return Err(format!("Step '{id}' timeout_secs must be at least 1"));
-                    }
-                    if let Some(spec) = output {
-                        validate_safe_rel_path(&spec.file)
-                            .map_err(|e| format!("Step '{id}' output.file: {e}"))?;
-                    }
-                    for req_art in required_artifacts {
-                        validate_safe_rel_path(req_art)
-                            .map_err(|e| format!("Step '{id}' required_artifacts: {e}"))?;
-                    }
-                    for inp in inputs {
-                        validate_input_ref_order(id, idx, inp, &step_positions)?;
-                    }
-
-                    let effective_provider = provider
-                        .as_deref()
-                        .or(base_provider)
-                        .map(str::trim)
-                        .filter(|p| !p.is_empty())
-                        .map(String::from);
-
-                    if let (Some(prev), Some(curr)) = (&prev_skill_provider, &effective_provider) {
-                        if prev != curr && !fresh_context {
-                            return Err(format!(
-                                "Step '{id}' switches provider from '{prev}' to '{curr}' without `fresh_context = true`"
-                            ));
-                        }
-                    }
-                    if effective_provider.is_some() {
-                        prev_skill_provider = effective_provider;
-                    }
-                }
-                WorkflowStepDef::Gate {
-                    id,
-                    form,
-                    items_from,
-                    choices,
-                    revise_to,
-                    skip_when,
-                    ..
-                } => {
-                    if let Some(rev) = revise_to
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        let Some(&(target_idx, target_step)) = step_positions.get(rev) else {
-                            return Err(format!(
-                                "Gate '{id}' references unknown revise_to step '{rev}'"
-                            ));
-                        };
-                        if target_idx >= idx {
-                            return Err(format!(
-                                "Gate '{id}' revise_to '{rev}' must point to an earlier step"
-                            ));
-                        }
-                        if !matches!(
-                            target_step,
-                            WorkflowStepDef::Skill { .. } | WorkflowStepDef::Script { .. }
-                        ) {
-                            return Err(format!(
-                                "Gate '{id}' revise_to '{rev}' must target a skill or script step"
-                            ));
-                        }
-                    }
-                    if let Some(src) = items_from
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        validate_input_ref_order(id, idx, src, &step_positions)?;
-                    } else if matches!(
-                        form,
-                        GateForm::PickOne | GateForm::EditText | GateForm::TriageList
-                    ) {
-                        return Err(format!(
-                            "Gate '{id}' with form '{}' requires `items_from`",
-                            form.as_str()
-                        ));
-                    }
-                    if *form == GateForm::TriageList && choices.is_empty() {
-                        return Err(format!(
-                            "Gate '{id}' with form 'triage_list' requires non-empty `choices`"
-                        ));
-                    }
-                    if let Some(cond) = skip_when {
-                        validate_input_ref_order(id, idx, &cond.source, &step_positions)?;
-                        if cond.field.trim().is_empty() {
-                            return Err(format!("Gate '{id}' skip_when.field must not be empty"));
-                        }
-                    }
-                }
-                WorkflowStepDef::Check {
-                    id,
-                    fix_step,
-                    max_auto_fix_attempts,
-                    timeout_secs,
-                    ..
-                } => {
-                    if *timeout_secs == 0 {
-                        return Err(format!("Check '{id}' timeout_secs must be at least 1"));
-                    }
-                    validate_workspace_write_fix_step(
-                        "Check",
-                        id,
-                        idx,
-                        fix_step,
-                        *max_auto_fix_attempts,
-                        &step_positions,
-                    )?;
-                }
-                WorkflowStepDef::Script {
-                    id,
-                    command,
-                    timeout_secs,
-                    capture_stdout_as,
-                    output,
-                    required_artifacts,
-                    revise_to,
-                    ..
-                } => {
-                    if command.trim().is_empty() {
-                        return Err(format!("Script '{id}' command must not be empty"));
-                    }
-                    if *timeout_secs == 0 {
-                        return Err(format!("Script '{id}' timeout_secs must be at least 1"));
-                    }
-                    if let Some(cap) = capture_stdout_as
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        validate_safe_rel_path(cap)
-                            .map_err(|e| format!("Script '{id}' capture_stdout_as: {e}"))?;
-                    }
-                    if let Some(spec) = output {
-                        validate_safe_rel_path(&spec.file)
-                            .map_err(|e| format!("Script '{id}' output.file: {e}"))?;
-                    }
-                    for req_art in required_artifacts {
-                        validate_safe_rel_path(req_art)
-                            .map_err(|e| format!("Script '{id}' required_artifacts: {e}"))?;
-                    }
-                    if let Some(rev) = revise_to
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        let Some(&(target_idx, target_step)) = step_positions.get(rev) else {
-                            return Err(format!(
-                                "Script '{id}' references unknown revise_to step '{rev}'"
-                            ));
-                        };
-                        if target_idx >= idx {
-                            return Err(format!(
-                                "Script '{id}' revise_to '{rev}' must point to an earlier step"
-                            ));
-                        }
-                        if !matches!(
-                            target_step,
-                            WorkflowStepDef::Skill { .. } | WorkflowStepDef::Script { .. }
-                        ) {
-                            return Err(format!(
-                                "Script '{id}' revise_to '{rev}' must target a skill or script step"
-                            ));
-                        }
-                    }
-                }
-                WorkflowStepDef::Count {
-                    id,
-                    source_step,
-                    file,
-                    items_field,
-                    fix_step,
-                    max_auto_fix_attempts,
-                    ..
-                } => {
-                    let Some(&(src_idx, src_step)) = step_positions.get(source_step.as_str())
-                    else {
-                        return Err(format!(
-                            "Count '{id}' references unknown source_step '{source_step}'"
-                        ));
-                    };
-                    if src_idx >= idx {
-                        return Err(format!(
-                            "Count '{id}' source_step '{source_step}' must point to an earlier step"
-                        ));
-                    }
-                    if !matches!(
-                        src_step,
-                        WorkflowStepDef::Skill { .. } | WorkflowStepDef::Script { .. }
-                    ) {
-                        return Err(format!(
-                            "Count '{id}' source_step '{source_step}' must target a skill or script step"
-                        ));
-                    }
-                    validate_safe_rel_path(file).map_err(|e| format!("Count '{id}' file: {e}"))?;
-                    if items_field.trim().is_empty() {
-                        return Err(format!("Count '{id}' items_field must not be empty"));
-                    }
-                    validate_workspace_write_fix_step(
-                        "Count",
-                        id,
-                        idx,
-                        fix_step,
-                        *max_auto_fix_attempts,
-                        &step_positions,
-                    )?;
-                }
-            }
-        }
-
-        Ok(())
     }
 }
 
@@ -2210,11 +1843,17 @@ fn format_json_value_as_toml(val: &Value) -> Result<String, String> {
         Value::Object(map) => {
             let mut parts = Vec::with_capacity(map.len());
             for (k, v) in map {
-                parts.push(format!("{} = {}", toml_str(k), format_json_value_as_toml(v)?));
+                parts.push(format!(
+                    "{} = {}",
+                    toml_str(k),
+                    format_json_value_as_toml(v)?
+                ));
             }
             Ok(format!("{{ {} }}", parts.join(", ")))
         }
-        Value::Null => Err("TOML does not support null values in filter/skip_when conditions.".into()),
+        Value::Null => {
+            Err("TOML does not support null values in filter/skip_when conditions.".into())
+        }
     }
 }
 

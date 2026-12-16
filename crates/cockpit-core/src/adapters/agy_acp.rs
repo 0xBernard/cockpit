@@ -831,13 +831,34 @@ impl Backend for AgyAcpAdapter {
                     .display()
                     .to_string();
 
+                // Only an opted-in driver gets a turn-scoped tool. Model discovery,
+                // consultations and swarm workers never receive this capability.
+                let bridge = match req
+                    .team
+                    .as_ref()
+                    .filter(|t| t.swarm.is_none() && !req.env.contains_key("COCKPIT_CONSULT"))
+                {
+                    Some(team) => match crate::role_bridge::Bridge::start(team.clone()) {
+                        Ok(bridge) => Some(bridge),
+                        Err(_) => {
+                            let _ = events_tx.send(TurnEvent::Warning {
+                                code: "board_bridge_unavailable".into(),
+                                message: "Could not open the Board tool. Ask a role from Board instead.".into(),
+                            }).await;
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                let servers: Vec<_> = bridge.iter().map(|b| &b.server).collect();
+
                 // 1. Resume existing ACP session or create a new one
                 let mut active_sid: Option<String> = None;
                 if let Some(existing_sid) = req.provider_session_id.as_deref() {
                     let resumed = client
                         .request(
                             "session/resume",
-                            json!({ "sessionId": existing_sid, "cwd": cwd, "mcpServers": [] }),
+                            json!({ "sessionId": existing_sid, "cwd": cwd, "mcpServers": servers }),
                             Duration::from_secs(15),
                         )
                         .await;
@@ -850,7 +871,7 @@ impl Backend for AgyAcpAdapter {
                         let loaded = client
                             .request(
                                 "session/load",
-                                json!({ "sessionId": existing_sid, "cwd": cwd, "mcpServers": [] }),
+                                json!({ "sessionId": existing_sid, "cwd": cwd, "mcpServers": servers }),
                                 Duration::from_secs(15),
                             )
                             .await;
@@ -877,7 +898,7 @@ impl Backend for AgyAcpAdapter {
                     None => match client
                         .request(
                             "session/new",
-                            json!({ "cwd": cwd, "mcpServers": [] }),
+                            json!({ "cwd": cwd, "mcpServers": servers }),
                             Duration::from_secs(15),
                         )
                         .await
@@ -973,16 +994,7 @@ impl Backend for AgyAcpAdapter {
                 );
 
                 // 4. Build prompt content (preserving Antigravity's native prompt & tools)
-                let mut prompt_text = String::new();
-                if let Some(seed) = &req.seed_prefix {
-                    prompt_text.push_str(seed);
-                    prompt_text.push_str("\n\n");
-                }
-                if let Some(delta) = &req.context_delta {
-                    prompt_text.push_str(delta);
-                    prompt_text.push_str("\n\n");
-                }
-                prompt_text.push_str(&req.user_text);
+                let prompt_text = req.cli_prompt();
 
                 let prompt_future = client.request(
                     "session/prompt",
@@ -1006,6 +1018,13 @@ impl Backend for AgyAcpAdapter {
                     }
                 };
 
+                if outcome.is_some() && bridge.as_ref().is_some_and(|b| !b.ready()) {
+                    let _ = events_tx.send(TurnEvent::Warning {
+                        code: "board_tool_unconfirmed".into(),
+                        message: "AGY did not list the Board tool this turn. You can still ask a role directly on Board.".into(),
+                    }).await;
+                }
+                drop(bridge);
                 let saw_usage = client
                     .active_turns
                     .lock()

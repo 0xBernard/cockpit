@@ -205,6 +205,7 @@ kind="skill"
 id="draft"
 title="Draft"
 sandbox="workspace_write"
+fresh_context=true
 prompt="Write a draft"
 [[steps]]
 kind="skill"
@@ -309,6 +310,12 @@ fix_step="draft"
     assert_eq!(done.status, "completed");
     let calls = seen.lock().unwrap();
     assert_eq!(calls.len(), 6);
+    // Both the automatic repair and the later human revision start fresh.
+    for call in [&calls[2], &calls[4]] {
+        assert!(call.provider_session_id.is_none());
+        assert_eq!(call.cli_prompt().matches("Prepare an update").count(), 1);
+    }
+    assert!(calls[2].cli_prompt().contains("Try first"));
     let feedback = calls[4].context_delta.as_ref().unwrap();
     assert!(feedback.contains("Critical typo") && feedback.contains("Use UK spelling."));
     assert!(!feedback.contains("Major typo"));
@@ -509,4 +516,289 @@ max_auto_fix_attempts=0
     );
     assert!(seen.lock().unwrap().is_empty());
     let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
+
+#[tokio::test]
+async fn post_poll_caps_return_only_new_claims_and_surface_callback_failures() {
+    for (capacity, cap, fail) in [(1, "cap_concurrent", false), (2, "cap_window", true)] {
+        let (backend, calls) = recording_backend(&[]);
+        let (db, _, runner, _, ws, sid) = setup_harness(backend);
+        let root = ws.parent().unwrap();
+        let definitions = root.join("workflows");
+        let triggers = definitions.join("triggers");
+        std::fs::create_dir_all(&triggers).unwrap();
+        let workspace = db.list_workspaces().unwrap().pop().unwrap();
+        let claimed = |key: &str| {
+            serde_json::json!({
+                "workflow_id": "quick-change", "dedupe_key": key,
+                "user_goal": "synthetic", "payload": {"claim": key}
+            })
+        };
+        let mut events = serde_json::json!({"events": [
+            claimed("existing"), claimed(" existing "), claimed("new"), claimed(" new "),
+            {"workflow_id":"quick-change", "dedupe_key":"notification", "user_goal":"notify"}
+        ]});
+        if capacity == 1 {
+            let mut active = claimed(" existing ");
+            active["watermark"] = serde_json::json!("later");
+            events["events"].as_array_mut().unwrap().push(active);
+        }
+        std::fs::write(ws.join("events"), events.to_string()).unwrap();
+        #[cfg(unix)]
+        let callback = if fail {
+            "echo private-output; exit 9"
+        } else {
+            "exit 0"
+        };
+        #[cfg(unix)]
+        let poll = "echo tick >> polled; until test -f release; do sleep 0.02; done; cat events";
+        #[cfg(unix)]
+        let handback = format!(r#"cat "$COCKPIT_TRIGGER_JSON" >> receipts; {callback}"#);
+        #[cfg(windows)]
+        let poll = write_test_script(
+            &ws,
+            "poll",
+            "echo tick>>polled\r\n:wait\r\nif not exist release goto wait\r\ntype events",
+            "",
+        );
+        #[cfg(windows)]
+        let handback = write_test_script(
+            &ws,
+            "handback",
+            &format!(
+                "type \"%COCKPIT_TRIGGER_JSON%\" >> receipts\r\necho private-output\r\nexit /b {}",
+                if fail { 9 } else { 0 }
+            ),
+            "",
+        );
+        std::fs::write(
+            triggers.join("pull.toml"),
+            format!(
+                r#"
+id = "pull"
+title = "Test pull"
+[trigger]
+kind = "script"
+command = '{poll}'
+timeout_secs = 8
+every_minutes = 30
+workspace_id = "{}"
+provider = "codex"
+model = "unused"
+allowed_workflows = ["quick-change"]
+max_concurrent_runs = {capacity}
+max_runs_per_window = 1
+window_hours = 4
+[trigger.on_start_failure]
+command = '{handback}'
+timeout_secs = 5
+"#,
+                workspace.id
+            ),
+        )
+        .unwrap();
+        // Deterministically occupy the last slot after preflight but before
+        // the trigger returns its payload. A previously admitted key is replayed.
+        let occupy = async {
+            while !ws.join("polled").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let old_key = format!(
+                "trigger:pull:quick-change:existing:{}",
+                crate::store::sha256_hex(b"")
+            );
+            let overlap = runner.tick_trigger("pull").await.unwrap();
+            assert_eq!(overlap.skipped_reasons, ["poll_in_progress"]);
+            let existing = db
+                .create_workflow_run_with_meta(
+                    None,
+                    &sid,
+                    &workspace.id,
+                    "quick-change",
+                    "Test",
+                    "{}",
+                    "sha",
+                    "Existing",
+                    None,
+                    Some(&old_key),
+                    None,
+                    None,
+                    Some("existing"),
+                    None,
+                )
+                .unwrap();
+            if capacity == 2 {
+                // A completed replay still counts in the window, but is no
+                // longer protected by active-run deduplication.
+                db.set_workflow_run_state(&existing.id, "completed", 1, None, None)
+                    .unwrap();
+            }
+            std::fs::write(ws.join("release"), "go").unwrap();
+        };
+        let (tick, occupied) = tokio::join!(
+            runner.tick_trigger("pull"),
+            tokio::time::timeout(Duration::from_secs(5), occupy)
+        );
+        occupied.unwrap();
+        let tick = tick.unwrap();
+        assert!(tick.fired_run_ids.is_empty());
+        assert!(
+            tick.skipped_reasons.iter().any(|s| s.starts_with(cap)),
+            "{tick:?}"
+        );
+        assert_eq!(tick.error.is_some(), fail);
+        assert!(!format!("{tick:?}").contains("private-output"));
+        let receipt = std::fs::read_to_string(ws.join("receipts")).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&receipt).unwrap(),
+            serde_json::json!({"claim":"new"})
+        );
+        assert!(db
+            .list_trigger_states(Some("pull"))
+            .unwrap()
+            .iter()
+            .all(|row| row.watermark_json.is_none() && row.dedupe_key != "new"));
+        assert_eq!(
+            runner
+                .list_trigger_summaries()
+                .into_iter()
+                .find(|t| t.trigger_id == "pull")
+                .unwrap()
+                .last_error,
+            tick.error
+        );
+        // Already full at preflight: no new poll, failure notification or turn.
+        let next = runner.tick_trigger("pull").await.unwrap();
+        assert!(next.fired_run_ids.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(ws.join("polled"))
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            ["tick"]
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join("receipts")).unwrap(),
+            receipt
+        );
+        assert!(calls.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[tokio::test]
+async fn fresh_output_retry_still_reviews_the_original_goal() {
+    let (backend, seen) = recording_backend(&[
+        "I'll read both files.",
+        "```json\n{\"items\":[{\"id\":\"a\",\"severity\":\"MAJOR\",\"title\":\"Missing test\"}]}\n```",
+    ]);
+    let (db, _, runner, sink, ws, sid) = setup_harness(backend);
+    let def = WorkflowDefinition::parse_toml(
+        r#"
+id="independent"
+title="Independent review"
+[[steps]]
+kind="skill"
+id="review"
+title="Review"
+sandbox="read_only"
+fresh_context=true
+prompt="Review the code and tests against the goal."
+output={file="findings.json",schema="findings"}
+[[steps]]
+kind="count"
+id="clean"
+title="No remaining issues"
+source_step="review"
+file="findings.json"
+max_count=0
+max_auto_fix_attempts=0
+"#,
+    )
+    .unwrap();
+    let mut req = request(&sid, "independent");
+    req.user_goal = "Handle multi-digit checked items".into();
+    let run = runner.start_custom_definition(def, req).unwrap();
+    let held = wait_for_run_status(&db, &sink, &run.id, "awaiting_decision").await;
+    assert_eq!(held.steps[0].status, "failed");
+    assert_eq!(held.steps[1].status, "completed");
+    assert_eq!(held.steps[2].step_id, "clean");
+    assert_eq!(held.steps[2].check_exit_code, Some(1));
+    assert_eq!(held.steps[3].step_id, "clean_escalation");
+    let calls = seen.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1]
+        .cli_prompt()
+        .contains("output_schema_validation_failed"));
+    for call in calls.iter() {
+        assert!(call.provider_session_id.is_none());
+        assert_eq!(call.sandbox_policy, Some(SandboxPolicy::ReadOnly));
+        let prompt = call.cli_prompt();
+        assert!(call.structured_output);
+        assert_eq!(
+            prompt.matches("Handle multi-digit checked items").count(),
+            1
+        );
+        assert!(prompt.contains("Do not send progress messages"));
+    }
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
+
+#[tokio::test]
+async fn check_and_artifact_retries_restore_the_goal_only_for_a_new_thread() {
+    let check = r#"
+[[steps]]
+kind="check"
+id="verify"
+title="Verify"
+command="echo missing-section && exit 1"
+fix_step="write"
+max_auto_fix_attempts=1
+"#;
+    for (requirement, marker) in [
+        (check, "verification_check_failed"),
+        (
+            r#"required_artifacts=["report.md"]"#,
+            "required_artifacts_missing",
+        ),
+    ] {
+        for fresh in [true, false] {
+            let (backend, seen) = recording_backend(&[]);
+            let (db, _turns, runner, sink, ws, sid) = setup_harness(backend);
+            let def = WorkflowDefinition::parse_toml(&format!(
+                r#"
+id="report"
+title="Report"
+[[steps]]
+kind="skill"
+id="write"
+title="Write"
+sandbox="workspace_write"
+prompt="Follow the approved plan."
+fresh_context={fresh}
+{requirement}
+"#
+            ))
+            .unwrap();
+            let mut req = request(&sid, "report");
+            req.approved_plan_md = Some("Include a change log".into());
+            let run = runner.start_custom_definition(def, req).unwrap();
+            wait_for_run_status(&db, &sink, &run.id, "awaiting_decision").await;
+
+            let calls = seen.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(
+                calls[1].provider_session_id.as_deref(),
+                (!fresh).then_some("thread-0")
+            );
+            let retry = calls[1].cli_prompt();
+            assert!(retry.contains(marker));
+            assert!(retry.contains("Include a change log"));
+            assert_eq!(
+                retry.matches("Prepare an update").count(),
+                usize::from(fresh)
+            );
+            let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+        }
+    }
 }

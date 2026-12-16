@@ -1,5 +1,40 @@
 # Cockpit changelog
 
+## Context efficiency and verification · 2026-12-15
+
+- Send scoped assignments to swarm workers and verifiers. Use exact repeat references for large successful tool outputs within a single direct HTTP turn. Preserve the original result in the replay and full outputs in Cockpit events.
+- Reject stale Board roles before claiming a task. Require available patch evidence before accepting a verifier's confirmation of a Work correction.
+- Consolidate workflow validation, editor fields, CLI prompt assembly and daemon assignment handling. Include each declared workflow input once per attempt.
+- Document the background usage threshold and add reproducible [measurements and invariant checks](docs/research/efficiency.md).
+
+## Swarm role selection · 2026-12-15
+
+- Pick Board roles for workers and verifiers from the `/swarm` composer or background swarm form. Repeat `--worker` and `--verifier` to select multiple roles. Unselected columns stay automatic.
+- Reject unknown roles before planning and reject plans that substitute or omit selected roles before dispatch. Show the actual provider and model for each dispatched assignment on the Board.
+
+## Board plans and handoffs · 2026-12-15
+
+- Turn notes into editable tasks, assign roles and link prerequisites. Approving an output unlocks downstream work. Each new consultation requires a user action.
+- Review Markdown drafts, request revisions, save edits and hand off specific versions. The Board records authorship and keeps earlier versions available for export.
+- Reject dependency cycles, duplicate dispatches and stale approvals. Preserve the previous draft if a revision is interrupted.
+- Database version 11 imports existing artifacts as version 1. Update the desktop and daemon together. Older builds cannot open the upgraded database.
+
+## Whiteboard roles and artifacts · 2026-12-15
+
+- Assign models to roles on the Board. The first instruction line describes when the driver should ask each adviser. Direct drivers use the short roster and the selected adviser gets full instructions.
+- Opt in to experimental AGY delegation per chat. A turn-scoped MCP relay offers only `consult_role` over a local pipe. The driver can ask up to three assigned roles. It cannot select an arbitrary model through this tool.
+- Save Board notes or completed replies as named Markdown snapshots with attribution. Preview or export them even after the source card leaves the recent list. Saving does not publish to the wiki.
+- The Board pauses polling when hidden and checks less frequently when idle.
+- Database version 10 requires an updated daemon. Older builds refuse to open the upgraded database.
+
+## Provider setup and usage · 2026-12-15
+
+- Set up Ollama Cloud and OpenCode Go in Providers. Local Windows users can save keys in Credential Manager or verify and move an existing key file. The migration removes the matching plaintext file only after confirming the connection.
+- See subscription windows, reset times, purchased balances and credit units separately. Usage filters apply to local activity. Missing account data no longer produces sample balances.
+- While active, Cockpit checks account usage every minute in Usage and every five minutes elsewhere. Automatic checks pause when hidden, offline or idle for five minutes. The daemon shares results across clients and honors HTTP retry delays, including for manual requests.
+- The chat status now reflects provider health and model availability. Type `/swarm` in the composer to run the command.
+- Install this release from **Settings → Check for updates → Install and restart** after the Windows release workflow publishes the setup executable.
+
 ## Unreleased · 2026-12-12
 
 This update adds remote development, background teams and reviewed Git integration. It covers the changes since `763eaf1` on `feat/remote-dev-box`.

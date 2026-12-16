@@ -13,8 +13,13 @@ import { setTimeout as wait } from 'node:timers/promises';
 test('driver fans out to eight concurrent workers and two independent verifiers', { timeout: 30000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'cockpit-swarm-'));
   const exe = process.env.COCKPIT_TEST_DAEMON || resolve('target/release', process.platform === 'win32' ? 'cockpitd.exe' : 'cockpitd');
-  const workers = Array.from({length: 8}, (_, n) => ({name:'worker-' + n, role:'@driver', task:'Investigate component ' + n}));
+  // Optional local benchmark. Capture only synthetic fixture traffic, never user sessions.
+  const benchmark = process.env.COCKPIT_SWARM_BENCH;
+  const requests = [];
+  if (benchmark) t.after(() => writeFile(benchmark, JSON.stringify(requests)));
+  const workers = Array.from({length: 8}, (_, n) => ({name:'worker-' + n, role:'@driver', task:'Investigate component ' + n + (benchmark ? '. Check error handling, persistence and concurrency. Preserve data and document limitations.'.repeat(10) : '')}));
   const checks = [0, 4].map(i => ({name:'verify-' + i, role:'review', task:'Validate reports', checks:workers.slice(i, i+4).map(w=>w.name)}));
+  let pinned = false, routed = 0;
   let corrections = 0, rechecks = 0;
   let running = 0, peak = 0, synthesized = false, consulted = false;
   const fixture = createServer(async (req, res) => {
@@ -22,12 +27,18 @@ test('driver fans out to eight concurrent workers and two independent verifiers'
     let data = '';
     for await (const chunk of req) data += chunk;
     const body = JSON.parse(data);
+    if (benchmark) requests.push(body.messages);
     const last = body.messages.at(-1);
     const prompt = last.content;
     let content = 'Worker evidence';
     let tool;
     if (prompt.startsWith('COCKPIT SWARM PLAN')) {
-      content = JSON.stringify([...workers, ...checks]);
+      if (pinned) {
+        assert.ok(prompt.includes('Required worker roles: ["Code Writer"]'));
+        assert.ok(prompt.includes('Required verifier roles: ["review"]'));
+        assert.ok(prompt.endsWith('Task: check routing'));
+      }
+      content = JSON.stringify([...workers.map(w=>pinned?{...w,role:'Code Writer'}:w), ...checks]);
     } else if (prompt.includes('Swarm delegation is complete')) {
       synthesized = prompt.includes('Independent check') && prompt.includes('Worker evidence');
       assert.ok(prompt.includes('"verified":true'));
@@ -41,7 +52,7 @@ test('driver fans out to eight concurrent workers and two independent verifiers'
       content = JSON.stringify({summary:'Only the first fix passed',verified:['worker-0']});
     } else if (prompt.includes('Correct confirmed issues')) {
       corrections++;
-      assert.equal(body.model, 'model');
+      assert.equal(body.model, pinned ? 'writer-model' : 'model');
       content = 'Corrected evidence';
     } else if (prompt.includes('Independently verify the following')) {
       assert.equal(body.model, 'review-model');
@@ -57,6 +68,11 @@ test('driver fans out to eight concurrent workers and two independent verifiers'
       assert.ok(body.tools.some(t=>t.function.name === 'consult_role'));
       tool = [{index:0, id:'ask-1', type:'function', function:{name:'consult_role', arguments:JSON.stringify({role:'review',task:'Is it sound?'})}}];
     } else {
+      if (pinned) {
+        assert.equal(body.model, 'writer-model');
+        assert.ok(prompt.includes('Use our writing guidelines.'));
+        routed++;
+      }
       running++;
       peak = Math.max(peak,running);
       await wait(200);
@@ -119,4 +135,24 @@ test('driver fans out to eight concurrent workers and two independent verifiers'
   assert.ok(synthesized);
   assert.equal((await turn('native consultation')).cards.length,14);
   assert.ok(consulted);
+  await api(base+'/board',{action:'role',role:{name:'Code Writer',model:'writer-model',provider:'fixture',instructions:'Use our writing guidelines.'}});
+  await assert.rejects(turn('/swarm --worker missing check routing'), /HTTP status 400/);
+  pinned = true;
+  await turn('/swarm --read-only --worker "Code Writer" --verifier review check routing');
+  assert.equal(routed,8);
+  assert.equal(corrections,4);
+  assert.equal(rechecks,2);
+  const branch = await api(base+'/collaboration',{
+    action:'background',workers:8,tokens:100000,
+    turn:{provider_id:'fixture',model_id:'model',mode:'chat',
+      user_text:'/swarm --verifier review --worker "Code Writer" --read-only -- check routing'}
+  });
+  const background = await until(async()=>{
+    const b=await api('/'+branch.id+'/board');
+    return b.status!=='streaming' && b;
+  });
+  assert.equal(background.status,'idle');
+  assert.equal(routed,16);
+  assert.equal(corrections,6);
+  assert.equal(rechecks,3);
 });

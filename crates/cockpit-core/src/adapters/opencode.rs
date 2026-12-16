@@ -1,5 +1,3 @@
-#[cfg(windows)]
-use crate::{adapters::MAX_WINDOWS_ARGV_PROMPT_BYTES, TurnEvent};
 use crate::{
     adapters::{build_command, probe_cli_version, resolve_binary, select_cwd, spawn_streaming_cli},
     parsers::Cli,
@@ -87,30 +85,10 @@ impl Backend for OpenCodeCliAdapter {
                 )
             })?;
 
-            let mut prompt = String::new();
-            if let Some(seed) = &req.seed_prefix {
-                prompt.push_str(seed);
-                prompt.push_str("\n\n");
-            }
-            if let Some(delta) = &req.context_delta {
-                prompt.push_str(delta);
-                prompt.push_str("\n\n");
-            }
-            prompt.push_str(&req.user_text);
+            let prompt = req.cli_prompt();
 
             #[cfg(windows)]
-            if prompt.len() > MAX_WINDOWS_ARGV_PROMPT_BYTES {
-                let (handle, tx, _cancel_rx) = TurnHandle::channel(2);
-                let _ = tx
-                    .send(TurnEvent::TurnError {
-                        code: "prompt_too_long_for_argv".into(),
-                        message: format!(
-                            "Prompt ({} bytes) exceeds the safe Windows CLI argument limit ({MAX_WINDOWS_ARGV_PROMPT_BYTES} bytes) for opencode_cli.",
-                            prompt.len()
-                        ),
-                        retryable: false,
-                    })
-                    .await;
+            if let Some(handle) = super::argv_limit_error(&prompt, "opencode_cli.").await {
                 return Ok(handle);
             }
 

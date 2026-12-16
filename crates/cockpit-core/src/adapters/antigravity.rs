@@ -4,15 +4,15 @@ use serde_json::Value;
 use std::sync::{Mutex, OnceLock};
 
 // Both transports share one account. Rebuilding the registry must not reset it.
-pub(super) static LIMIT: Limit = Limit(Mutex::new(0));
+pub(crate) static LIMIT: Limit = Limit(Mutex::new(0));
 pub(super) const PAUSED: &str =
     "Antigravity is issuing 429's, please switch to a different provider or take a break.";
 const FIRST: &str = "Antigravity returned HTTP 429 (Too Many Requests).";
 
-pub(super) struct Limit(Mutex<u8>);
+pub(crate) struct Limit(Mutex<u8>);
 
 impl Limit {
-    pub(super) fn check(&self) -> Result<(), &'static str> {
+    pub(crate) fn check(&self) -> Result<(), &'static str> {
         if *self.0.lock().unwrap() >= 2 {
             Err(PAUSED)
         } else {
@@ -67,7 +67,7 @@ pub(super) fn error(message: &str) -> TurnEvent {
 }
 
 // Only inspect provider diagnostics, never assistant output, prompts or usage counts.
-pub(crate) fn diagnostic(text: &str) -> bool {
+pub(super) fn diagnostic(text: &str) -> bool {
     static HTTP_429: OnceLock<Regex> = OnceLock::new();
     HTTP_429.get_or_init(|| Regex::new(
         r"(?im)(?:^\s*429\b|\b(?:http(?:/\d(?:\.\d)?)?|status(?:\s*code)?|code|error|response)[\s:=]+\b429\b|\b429\D{1,8}(?:too many requests|resource_exhausted)\b)"

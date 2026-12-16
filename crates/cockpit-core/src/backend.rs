@@ -110,6 +110,9 @@ pub struct TurnRequest {
     pub sandbox_policy: Option<SandboxPolicy>,
     #[serde(default)]
     pub network_access: bool,
+    /// Workflow expects a single JSON artifact in the final assistant message.
+    #[serde(skip)]
+    pub structured_output: bool,
     pub workspace_root: Option<PathBuf>,
     pub seed_prefix: Option<String>,
     pub context_delta: Option<String>,
@@ -125,6 +128,18 @@ pub struct TurnRequest {
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+}
+
+impl TurnRequest {
+    pub(crate) fn cli_prompt(&self) -> String {
+        let mut prompt = String::new();
+        for part in [&self.seed_prefix, &self.context_delta].into_iter().flatten() {
+            prompt.push_str(part);
+            prompt.push_str("\n\n");
+        }
+        prompt.push_str(&self.user_text);
+        prompt
+    }
 }
 
 /// IPC and persistence vocabulary, independent of any provider's wire schema.

@@ -249,7 +249,137 @@
       fn(def.trigger);
     });
   }
+
+  const skillFlags = [
+    ['fresh_context', 'Fresh context'],
+    ['include_diff', 'Include git diff'],
+    ['captures_plan', 'Captures plan'],
+    ['network', 'Network access'],
+    ['side_effecting', 'Side-effecting']
+  ] as const;
+  const worktreeFlags = [
+    ['fetch_before_create', 'Fetch first'],
+    ['detached', 'Detached'],
+    ['delete_branch_on_cleanup', 'Delete branch']
+  ] as const;
+
+  function patchStep<K extends WorkflowStepDef['kind']>(
+    kind: K,
+    patch: Partial<Omit<Extract<WorkflowStepDef, { kind: K }>, 'kind'>>
+  ) {
+    updateStep((s) => {
+      if (s.kind === kind) Object.assign(s, patch);
+    });
+  }
+
+  type OutputStep = Extract<WorkflowStepDef, { kind: 'skill' | 'script' }>;
+  type FixStep = Extract<WorkflowStepDef, { kind: 'check' | 'count' }>;
+
+  function patchOutput(kind: OutputStep['kind'], values: Partial<NonNullable<OutputStep['output']>>) {
+    updateStep((s) => {
+      if (s.kind === kind && s.output) Object.assign(s.output, values);
+    });
+  }
+
+  const smallLabel =
+    'mc-label mb-1 block text-[9.5px] text-[var(--text-muted)]';
+  const fieldLabel =
+    'mc-label mb-1 block text-[10px] text-[var(--text-muted)]';
+  const fieldFocused =
+    'mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]';
+  const fieldPlain =
+    'mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)]';
+  const compactField =
+    'mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1.5 text-[11.5px] text-[var(--text-primary)]';
+  const shortField =
+    'mc-mono w-28 rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]';
+  const smallFocused =
+    'mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]';
+  const smallPlain =
+    'mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)]';
 </script>
+
+{#snippet outputEditor(step: OutputStep)}
+  {@const skill = step.kind === 'skill'}
+  {@const fileId = step.kind + '-out-file'}
+  {@const schemaId = step.kind + '-out-schema'}
+  {@const style = skill ? smallFocused : smallPlain}
+  <div class="border-t border-[var(--line)] pt-3">
+    <label class="flex cursor-pointer items-center justify-between gap-2">
+      <span class="mc-label text-[10px] text-[var(--text-secondary)]">
+        {skill ? 'STRUCTURED OUTPUT CONTRACT' : 'VALIDATE STDOUT AS OUTPUT'}
+      </span>
+      <input
+        type="checkbox"
+        checked={Boolean(step.output)}
+        onchange={(e) => patchStep(step.kind, {
+          output: e.currentTarget.checked
+            ? { file: skill ? 'output.json' : 'result.json', schema: 'json_object' }
+            : null
+        })}
+      />
+    </label>
+    {#if step.output}
+      <div class="mt-2 grid grid-cols-2 gap-2 rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-surface)] p-2.5">
+        <div>
+          <label for={fileId} class={smallLabel}>FILE</label>
+          <input id={fileId} type="text" value={step.output.file}
+            placeholder={skill ? 'verdicts.json' : undefined} class={style}
+            oninput={(e) => patchOutput(step.kind, { file: e.currentTarget.value })} />
+        </div>
+        <div>
+          <label for={schemaId} class={smallLabel}>SCHEMA</label>
+          <select id={schemaId} class={style} value={step.output.schema}
+            onchange={(e) => patchOutput(step.kind, { schema: e.currentTarget.value as OutputSchema })}>
+            {#each OUTPUT_SCHEMAS as opt (opt.value)}
+              <option value={opt.value}>{opt.label}</option>
+            {/each}
+          </select>
+        </div>
+      </div>
+    {/if}
+  </div>
+{/snippet}
+
+{#snippet fixTarget(step: FixStep)}
+  {@const id = step.kind + '-fix'}
+  <div>
+    <label for={id} class={fieldLabel}>
+      {step.kind === 'check' ? 'AUTO-FIX' : 'FIX'} TARGET (EARLIER RW SKILL)
+    </label>
+    <select {id} value={step.fix_step} class={step.kind === 'check' ? fieldFocused : fieldPlain}
+      onchange={(e) => {
+        const fix_step = e.currentTarget.value;
+        patchStep(step.kind, fix_step ? { fix_step } : { fix_step, max_auto_fix_attempts: 0 });
+      }}>
+      <option value="">— Human review only —</option>
+      {#each earlierWritableSkills as st (st.id)}
+        <option value={st.id}>{st.id} · {st.title}</option>
+      {/each}
+      {#if step.kind === 'check' && step.fix_step && !earlierWritableSkills.some((s) => s.id === step.fix_step)}
+        <option value={step.fix_step}>{step.fix_step} (invalid/out-of-order)</option>
+      {/if}
+    </select>
+  </div>
+{/snippet}
+
+{#snippet numberField(id: string, label: string, value: number, min: number, fallback: number,
+  style: string, set: (n: number) => void, disabled = false, labelClass = fieldLabel)}
+  <div>
+    <label for={id} class={labelClass}>{label}</label>
+    <input {id} {disabled} type="number" {min} {value} class={style}
+      oninput={(e) => set(Math.max(min, Number(e.currentTarget.value) || fallback))} />
+  </div>
+{/snippet}
+
+{#snippet retries(step: FixStep)}
+  {@const check = step.kind === 'check'}
+  {@render numberField(step.kind + '-retries', check ? 'MAX AUTO-FIXES' : 'MAX FIXES',
+    step.max_auto_fix_attempts, 0, 0, check ? fieldFocused : compactField,
+    (n) => patchStep(step.kind, { max_auto_fix_attempts: n }),
+    !step.fix_step && step.max_auto_fix_attempts === 0)}
+{/snippet}
+
 
 <aside
   class="flex h-full w-[380px] shrink-0 flex-col border-l border-[var(--border-strong)] bg-[var(--bg-sidebar)]"
@@ -299,7 +429,7 @@
       <!-- ==================== WORKFLOW SETTINGS INSPECTOR ==================== -->
       <div class="space-y-3">
         <div>
-          <label for="wf-id" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
+          <label for="wf-id" class={fieldLabel}>
             WORKFLOW ID (FILENAME)
           </label>
           <input
@@ -323,7 +453,7 @@
         </div>
 
         <div>
-          <label for="wf-title" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
+          <label for="wf-title" class={fieldLabel}>
             TITLE
           </label>
           <input
@@ -341,7 +471,7 @@
         </div>
 
         <div>
-          <label for="wf-desc" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
+          <label for="wf-desc" class={fieldLabel}>
             DESCRIPTION
           </label>
           <textarea
@@ -417,7 +547,7 @@
             <div class="mt-2.5 space-y-2 rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-surface)] p-2.5">
               <div class="grid grid-cols-2 gap-2">
                 <div>
-                  <label for="wt-base" class="mc-label mb-1 block text-[9.5px] text-[var(--text-muted)]">
+                  <label for="wt-base" class={smallLabel}>
                     BASE REF
                   </label>
                   <input
@@ -430,11 +560,11 @@
                         if (d.worktree) d.worktree.base_ref = val || null;
                       });
                     }}
-                    class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                    class={smallFocused}
                   />
                 </div>
                 <div>
-                  <label for="wt-cleanup" class="mc-label mb-1 block text-[9.5px] text-[var(--text-muted)]">
+                  <label for="wt-cleanup" class={smallLabel}>
                     CLEANUP
                   </label>
                   <select
@@ -446,7 +576,7 @@
                         if (d.worktree) d.worktree.cleanup = val;
                       });
                     }}
-                    class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                    class={smallFocused}
                   >
                     <option value="on_finish">on_finish</option>
                     <option value="ttl">ttl</option>
@@ -455,7 +585,7 @@
                 </div>
               </div>
               <div>
-                <label for="wt-prefix" class="mc-label mb-1 block text-[9.5px] text-[var(--text-muted)]">
+                <label for="wt-prefix" class={smallLabel}>
                   BRANCH PREFIX
                 </label>
                 <input
@@ -468,49 +598,22 @@
                       if (d.worktree) d.worktree.branch_prefix = val || null;
                     });
                   }}
-                  class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                  class={smallFocused}
                 />
               </div>
               <div class="flex flex-wrap gap-x-4 gap-y-1.5 pt-1 text-[11.5px] text-[var(--text-secondary)]">
-                <label class="flex items-center gap-1.5">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(definition.worktree.fetch_before_create)}
-                    onchange={(e) => {
-                      const checked = (e.currentTarget as HTMLInputElement).checked;
-                      onMutateDefinition((d) => {
-                        if (d.worktree) d.worktree.fetch_before_create = checked;
-                      });
-                    }}
-                  />
-                  <span>Fetch first</span>
-                </label>
-                <label class="flex items-center gap-1.5">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(definition.worktree.detached)}
-                    onchange={(e) => {
-                      const checked = (e.currentTarget as HTMLInputElement).checked;
-                      onMutateDefinition((d) => {
-                        if (d.worktree) d.worktree.detached = checked;
-                      });
-                    }}
-                  />
-                  <span>Detached</span>
-                </label>
-                <label class="flex items-center gap-1.5">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(definition.worktree.delete_branch_on_cleanup)}
-                    onchange={(e) => {
-                      const checked = (e.currentTarget as HTMLInputElement).checked;
-                      onMutateDefinition((d) => {
-                        if (d.worktree) d.worktree.delete_branch_on_cleanup = checked;
-                      });
-                    }}
-                  />
-                  <span>Delete branch</span>
-                </label>
+                {#each worktreeFlags as [key, label]}
+                  <label class="flex items-center gap-1.5">
+                    <input type="checkbox" checked={Boolean(definition.worktree[key])}
+                      onchange={(e) => {
+                        const checked = e.currentTarget.checked;
+                        onMutateDefinition((d) => {
+                          if (d.worktree) d.worktree[key] = checked;
+                        });
+                      }} />
+                    <span>{label}</span>
+                  </label>
+                {/each}
               </div>
             </div>
           {/if}
@@ -529,7 +632,7 @@
           {#if definition.on_failure}
             <div class="mt-2 space-y-2 rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-surface)] p-2.5">
               <div>
-                <label for="fail-cmd" class="mc-label mb-1 block text-[9.5px] text-[var(--text-muted)]">
+                <label for="fail-cmd" class={smallLabel}>
                   COMMAND
                 </label>
                 <input
@@ -542,11 +645,11 @@
                       if (d.on_failure) d.on_failure.command = val;
                     });
                   }}
-                  class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                  class={smallFocused}
                 />
               </div>
               <div>
-                <label for="fail-timeout" class="mc-label mb-1 block text-[9.5px] text-[var(--text-muted)]">
+                <label for="fail-timeout" class={smallLabel}>
                   TIMEOUT (SECS)
                 </label>
                 <input
@@ -560,7 +663,7 @@
                       if (d.on_failure) d.on_failure.timeout_secs = n;
                     });
                   }}
-                  class="mc-mono w-28 rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                  class={shortField}
                 />
               </div>
             </div>
@@ -592,7 +695,7 @@
                   />
                 </label>
                 <div>
-                  <label for="itrig-cmd" class="mc-label mb-1 block text-[9.5px] text-[var(--text-muted)]">
+                  <label for="itrig-cmd" class={smallLabel}>
                     SCRIPT COMMAND
                   </label>
                   <input
@@ -605,12 +708,12 @@
                         t.command = val;
                       });
                     }}
-                    class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                    class={smallFocused}
                   />
                 </div>
                 <div class="grid grid-cols-2 gap-2">
                   <div>
-                    <label for="itrig-every" class="mc-label mb-1 block text-[9.5px] text-[var(--text-muted)]">
+                    <label for="itrig-every" class={smallLabel}>
                       EVERY (MIN)
                     </label>
                     <input
@@ -624,11 +727,11 @@
                           t.every_minutes = n;
                         });
                       }}
-                      class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                      class={smallFocused}
                     />
                   </div>
                   <div>
-                    <label for="itrig-prov" class="mc-label mb-1 block text-[9.5px] text-[var(--text-muted)]">
+                    <label for="itrig-prov" class={smallLabel}>
                       PROVIDER
                     </label>
                     <select
@@ -642,7 +745,7 @@
                           if (firstModel) t.model = firstModel;
                         });
                       }}
-                      class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                      class={smallFocused}
                     >
                       {#each cockpit.providers as p (p.id)}
                         <option value={p.id}>{p.id}</option>
@@ -651,7 +754,7 @@
                   </div>
                 </div>
                 <div>
-                  <label for="itrig-model" class="mc-label mb-1 block text-[9.5px] text-[var(--text-muted)]">
+                  <label for="itrig-model" class={smallLabel}>
                     MODEL
                   </label>
                   <input
@@ -664,11 +767,11 @@
                         t.model = val;
                       });
                     }}
-                    class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                    class={smallFocused}
                   />
                 </div>
                 <div>
-                  <label for="itrig-ws" class="mc-label mb-1 block text-[9.5px] text-[var(--text-muted)]">
+                  <label for="itrig-ws" class={smallLabel}>
                     WORKSPACE PATH
                   </label>
                   <input
@@ -682,7 +785,7 @@
                         t.workspace_path = val || null;
                       });
                     }}
-                    class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                    class={smallFocused}
                   />
                 </div>
                 <div class="grid grid-cols-2 gap-2 text-[12px] text-[var(--text-secondary)]">
@@ -711,7 +814,7 @@
       <!-- Common ID + Title -->
       <div class="grid grid-cols-12 gap-2.5">
         <div class="col-span-5">
-          <label for="step-id" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
+          <label for="step-id" class={fieldLabel}>
             STEP ID
           </label>
           <input
@@ -727,7 +830,7 @@
           />
         </div>
         <div class="col-span-7">
-          <label for="step-title" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
+          <label for="step-title" class={fieldLabel}>
             TITLE
           </label>
           <input
@@ -750,7 +853,7 @@
         {@const skillStep = selectedStep}
         <!-- Sandbox mode -->
         <div>
-          <span class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">SANDBOX POLICY</span>
+          <span class={fieldLabel}>SANDBOX POLICY</span>
           <div class="grid grid-cols-2 gap-1.5">
             {#each ['read_only', 'workspace_write'] as SandboxPolicy[] as sb (sb)}
               <button
@@ -771,19 +874,14 @@
 
         <!-- Skill Picker -->
         <div>
-          <label for="skill-select" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
+          <label for="skill-select" class={fieldLabel}>
             ATTACHED SKILL (OPTIONAL)
           </label>
           <select
             id="skill-select"
             value={skillStep.skill ?? ''}
-            onchange={(e) => {
-              const val = (e.currentTarget as HTMLSelectElement).value;
-              updateStep((s) => {
-                if (s.kind === 'skill') s.skill = val || null;
-              });
-            }}
-            class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+            onchange={(e) => patchStep('skill', { skill: e.currentTarget.value || null })}
+            class={fieldFocused}
           >
             <option value="">— Prompt only (no skill) —</option>
             {#each cockpit.skills as sk (sk.name)}
@@ -805,20 +903,15 @@
 
         {#if skillStep.skill || skillStep.instructions}
           <div>
-            <label for="skill-instructions" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
+            <label for="skill-instructions" class={fieldLabel}>
               EXTRA INSTRUCTIONS
             </label>
             <textarea
               id="skill-instructions"
               rows="3"
               value={skillStep.instructions ?? ''}
-              oninput={(e) => {
-                const text = e.currentTarget.value;
-                updateStep((s) => {
-                  if (s.kind === 'skill') s.instructions = text;
-                });
-              }}
-              class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+              oninput={(e) => patchStep('skill', { instructions: e.currentTarget.value })}
+              class={fieldFocused}
             ></textarea>
           </div>
         {/if}
@@ -842,12 +935,7 @@
             id="skill-prompt"
             rows="6"
             value={skillStep.prompt}
-            oninput={(e) => {
-              const val = (e.currentTarget as HTMLTextAreaElement).value;
-              updateStep((s) => {
-                if (s.kind === 'skill') s.prompt = val;
-              });
-            }}
+            oninput={(e) => patchStep('skill', { prompt: e.currentTarget.value })}
             class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-2 text-[11.5px] leading-relaxed text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
           ></textarea>
           {#if upstreamArtifacts.length > 0}
@@ -921,64 +1009,7 @@
           </div>
         </div>
 
-        <!-- Structured Output -->
-        <div class="border-t border-[var(--line)] pt-3">
-          <label class="flex cursor-pointer items-center justify-between gap-2">
-            <span class="mc-label text-[10px] text-[var(--text-secondary)]">STRUCTURED OUTPUT CONTRACT</span>
-            <input
-              type="checkbox"
-              checked={Boolean(skillStep.output)}
-              onchange={(e) => {
-                const checked = (e.currentTarget as HTMLInputElement).checked;
-                updateStep((s) => {
-                  if (s.kind !== 'skill') return;
-                  s.output = checked ? { file: 'output.json', schema: 'json_object' } : null;
-                });
-              }}
-            />
-          </label>
-          {#if skillStep.output}
-            <div class="mt-2 grid grid-cols-2 gap-2 rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-surface)] p-2.5">
-              <div>
-                <label for="skill-out-file" class="mc-label mb-1 block text-[9.5px] text-[var(--text-muted)]">
-                  FILE
-                </label>
-                <input
-                  id="skill-out-file"
-                  type="text"
-                  value={skillStep.output.file}
-                  oninput={(e) => {
-                    const val = (e.currentTarget as HTMLInputElement).value;
-                    updateStep((s) => {
-                      if (s.kind === 'skill' && s.output) s.output.file = val;
-                    });
-                  }}
-                  class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
-                />
-              </div>
-              <div>
-                <label for="skill-out-schema" class="mc-label mb-1 block text-[9.5px] text-[var(--text-muted)]">
-                  SCHEMA
-                </label>
-                <select
-                  id="skill-out-schema"
-                  value={skillStep.output.schema}
-                  onchange={(e) => {
-                    const val = (e.currentTarget as HTMLSelectElement).value as OutputSchema;
-                    updateStep((s) => {
-                      if (s.kind === 'skill' && s.output) s.output.schema = val;
-                    });
-                  }}
-                  class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
-                >
-                  {#each OUTPUT_SCHEMAS as opt (opt.value)}
-                    <option value={opt.value}>{opt.label}</option>
-                  {/each}
-                </select>
-              </div>
-            </div>
-          {/if}
-        </div>
+        {@render outputEditor(skillStep)}
 
         <!-- Inline Verify Shorthand (Workspace Write) -->
         {#if skillStep.sandbox === 'workspace_write'}
@@ -1002,13 +1033,8 @@
               id="skill-verify"
               type="text"
               value={skillStep.verify ?? ''}
-              oninput={(e) => {
-                const val = (e.currentTarget as HTMLInputElement).value;
-                updateStep((s) => {
-                  if (s.kind === 'skill') s.verify = val || null;
-                });
-              }}
-              class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+              oninput={(e) => patchStep('skill', { verify: e.currentTarget.value || null })}
+              class={fieldFocused}
             />
           </div>
         {/if}
@@ -1016,7 +1042,7 @@
         <!-- Provider & Model Override -->
         <div class="grid grid-cols-2 gap-2 border-t border-[var(--line)] pt-3">
           <div>
-            <label for="skill-provider" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
+            <label for="skill-provider" class={fieldLabel}>
               PROVIDER OVERRIDE
             </label>
             <select
@@ -1039,19 +1065,14 @@
             </select>
           </div>
           <div>
-            <label for="skill-model" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
+            <label for="skill-model" class={fieldLabel}>
               MODEL OVERRIDE
             </label>
             {#if skillStep.provider && modelsForProvider(skillStep.provider).length > 0}
               <select
                 id="skill-model"
                 value={skillStep.model ?? ''}
-                onchange={(e) => {
-                  const val = (e.currentTarget as HTMLSelectElement).value;
-                  updateStep((s) => {
-                    if (s.kind === 'skill') s.model = val || null;
-                  });
-                }}
+                onchange={(e) => patchStep('skill', { model: e.currentTarget.value || null })}
                 class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1.5 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
               >
                 <option value="">(Default)</option>
@@ -1064,12 +1085,7 @@
                 id="skill-model"
                 type="text"
                 value={skillStep.model ?? ''}
-                oninput={(e) => {
-                  const val = (e.currentTarget as HTMLInputElement).value;
-                  updateStep((s) => {
-                    if (s.kind === 'skill') s.model = val || null;
-                  });
-                }}
+                oninput={(e) => patchStep('skill', { model: e.currentTarget.value || null })}
                 class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1.5 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
               />
             {/if}
@@ -1077,7 +1093,7 @@
         </div>
 
         <div>
-          <label for="skill-tier" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
+          <label for="skill-tier" class={fieldLabel}>
             MODEL TIER
           </label>
           <select id="skill-tier" value={skillStep.tier ?? ''}
@@ -1118,94 +1134,20 @@
           {#if showAdvanced}
             <div class="mt-2.5 space-y-2.5 rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-surface)] p-2.5">
               <div class="grid grid-cols-2 gap-y-2 text-[11.5px] text-[var(--text-secondary)]">
-                <label class="flex items-center gap-1.5">
-                  <input
-                    type="checkbox"
-                    checked={skillStep.fresh_context}
-                    onchange={(e) => {
-                      const c = (e.currentTarget as HTMLInputElement).checked;
-                      updateStep((s) => {
-                        if (s.kind === 'skill') s.fresh_context = c;
-                      });
-                    }}
-                  />
-                  <span>Fresh context</span>
-                </label>
-                <label class="flex items-center gap-1.5">
-                  <input
-                    type="checkbox"
-                    checked={skillStep.include_diff}
-                    onchange={(e) => {
-                      const c = (e.currentTarget as HTMLInputElement).checked;
-                      updateStep((s) => {
-                        if (s.kind === 'skill') s.include_diff = c;
-                      });
-                    }}
-                  />
-                  <span>Include git diff</span>
-                </label>
-                <label class="flex items-center gap-1.5">
-                  <input
-                    type="checkbox"
-                    checked={skillStep.captures_plan}
-                    onchange={(e) => {
-                      const c = (e.currentTarget as HTMLInputElement).checked;
-                      updateStep((s) => {
-                        if (s.kind === 'skill') s.captures_plan = c;
-                      });
-                    }}
-                  />
-                  <span>Captures plan</span>
-                </label>
-                <label class="flex items-center gap-1.5">
-                  <input
-                    type="checkbox"
-                    checked={skillStep.network}
-                    onchange={(e) => {
-                      const c = (e.currentTarget as HTMLInputElement).checked;
-                      updateStep((s) => {
-                        if (s.kind === 'skill') s.network = c;
-                      });
-                    }}
-                  />
-                  <span>Network access</span>
-                </label>
-                <label class="flex items-center gap-1.5">
-                  <input
-                    type="checkbox"
-                    checked={skillStep.side_effecting}
-                    onchange={(e) => {
-                      const c = (e.currentTarget as HTMLInputElement).checked;
-                      updateStep((s) => {
-                        if (s.kind === 'skill') s.side_effecting = c;
-                      });
-                    }}
-                  />
-                  <span>Side-effecting</span>
-                </label>
+                {#each skillFlags as [key, label]}
+                  <label class="flex items-center gap-1.5">
+                    <input type="checkbox" checked={skillStep[key]}
+                      onchange={(e) => patchStep('skill', { [key]: e.currentTarget.checked })} />
+                    <span>{label}</span>
+                  </label>
+                {/each}
               </div>
 
-              <div>
-                <label for="skill-timeout" class="mc-label mb-1 block text-[9.5px] text-[var(--text-muted)]">
-                  TIMEOUT (SECS)
-                </label>
-                <input
-                  id="skill-timeout"
-                  type="number"
-                  min="1"
-                  value={skillStep.timeout_secs}
-                  oninput={(e) => {
-                    const n = Math.max(1, Number((e.currentTarget as HTMLInputElement).value) || 600);
-                    updateStep((s) => {
-                      if (s.kind === 'skill') s.timeout_secs = n;
-                    });
-                  }}
-                  class="mc-mono w-28 rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
-                />
-              </div>
+              {@render numberField('skill-timeout', 'TIMEOUT (SECS)', skillStep.timeout_secs, 1, 600, shortField,
+                (n) => patchStep('skill', { timeout_secs: n }), false, smallLabel)}
 
               <div>
-                <span class="mc-label mb-1 block text-[9.5px] text-[var(--text-muted)]">
+                <span class={smallLabel}>
                   REQUIRED ARTIFACTS
                 </span>
                 <div class="flex flex-wrap gap-1">
@@ -1276,38 +1218,28 @@
         </div>
 
         <div>
-          <label for="gate-desc" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
+          <label for="gate-desc" class={fieldLabel}>
             DESCRIPTION (OPTIONAL)
           </label>
           <textarea
             id="gate-desc"
             rows="2"
             value={gateStep.description ?? ''}
-            oninput={(e) => {
-              const val = (e.currentTarget as HTMLTextAreaElement).value;
-              updateStep((s) => {
-                if (s.kind === 'gate') s.description = val || null;
-              });
-            }}
+            oninput={(e) => patchStep('gate', { description: e.currentTarget.value || null })}
             class="w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
           ></textarea>
         </div>
 
         <!-- items_from picker -->
         <div>
-          <label for="gate-items-from" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
+          <label for="gate-items-from" class={fieldLabel}>
             ITEMS FROM {gateStep.form === 'approve' ? '(OPTIONAL)' : '(REQUIRED)'}
           </label>
           <select
             id="gate-items-from"
             value={gateStep.items_from ?? ''}
-            onchange={(e) => {
-              const val = (e.currentTarget as HTMLSelectElement).value;
-              updateStep((s) => {
-                if (s.kind === 'gate') s.items_from = val || null;
-              });
-            }}
-            class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+            onchange={(e) => patchStep('gate', { items_from: e.currentTarget.value || null })}
+            class={fieldFocused}
           >
             <option value="">— None —</option>
             {#each upstreamArtifacts as art (art.ref)}
@@ -1325,7 +1257,7 @@
 
         {#if gateStep.form === 'triage_list'}
           <div>
-            <span class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
+            <span class={fieldLabel}>
               TRIAGE CHOICES
             </span>
             <div class="flex flex-wrap gap-1.5">
@@ -1370,19 +1302,14 @@
 
         <!-- revise_to loop target -->
         <div>
-          <label for="gate-revise" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
+          <label for="gate-revise" class={fieldLabel}>
             REVISE LOOP TARGET (OPTIONAL)
           </label>
           <select
             id="gate-revise"
             value={gateStep.revise_to ?? ''}
-            onchange={(e) => {
-              const val = (e.currentTarget as HTMLSelectElement).value;
-              updateStep((s) => {
-                if (s.kind === 'gate') s.revise_to = val || null;
-              });
-            }}
-            class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+            onchange={(e) => patchStep('gate', { revise_to: e.currentTarget.value || null })}
+            class={fieldFocused}
           >
             <option value="">— No revision loop —</option>
             {#each earlierRunnableSteps as st (st.id)}
@@ -1535,94 +1462,24 @@
             id="check-cmd"
             type="text"
             value={checkStep.command}
-            oninput={(e) => {
-              const val = (e.currentTarget as HTMLInputElement).value;
-              updateStep((s) => {
-                if (s.kind === 'check') s.command = val;
-              });
-            }}
-            class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+            oninput={(e) => patchStep('check', { command: e.currentTarget.value })}
+            class={fieldFocused}
           />
         </div>
 
-        <div>
-          <label for="check-fix" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
-            AUTO-FIX TARGET (EARLIER RW SKILL)
-          </label>
-          <select
-            id="check-fix"
-            value={checkStep.fix_step}
-            onchange={(e) => {
-              const val = (e.currentTarget as HTMLSelectElement).value;
-              updateStep((s) => {
-                if (s.kind === 'check') {
-                  s.fix_step = val;
-                  if (!val) s.max_auto_fix_attempts = 0;
-                }
-              });
-            }}
-            class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
-          >
-            <option value="">— Human review only —</option>
-            {#each earlierWritableSkills as st (st.id)}
-              <option value={st.id}>{st.id} · {st.title}</option>
-            {/each}
-            {#if checkStep.fix_step && !earlierWritableSkills.some((s) => s.id === checkStep.fix_step)}
-              <option value={checkStep.fix_step}>{checkStep.fix_step} (invalid/out-of-order)</option>
-            {/if}
-          </select>
-        </div>
+        {@render fixTarget(checkStep)}
 
         <div class="grid grid-cols-2 gap-2.5">
-          <div>
-            <label for="check-retries" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
-              MAX AUTO-FIXES
-            </label>
-            <input
-              id="check-retries"
-              disabled={!checkStep.fix_step && checkStep.max_auto_fix_attempts === 0}
-              type="number"
-              min="0"
-              value={checkStep.max_auto_fix_attempts}
-              oninput={(e) => {
-                const n = Math.max(0, Number((e.currentTarget as HTMLInputElement).value) || 0);
-                updateStep((s) => {
-                  if (s.kind === 'check') s.max_auto_fix_attempts = n;
-                });
-              }}
-              class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
-            />
-          </div>
-          <div>
-            <label for="check-timeout" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
-              TIMEOUT (SECS)
-            </label>
-            <input
-              id="check-timeout"
-              type="number"
-              min="1"
-              value={checkStep.timeout_secs}
-              oninput={(e) => {
-                const n = Math.max(1, Number((e.currentTarget as HTMLInputElement).value) || 300);
-                updateStep((s) => {
-                  if (s.kind === 'check') s.timeout_secs = n;
-                });
-              }}
-              class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
-            />
-          </div>
+          {@render retries(checkStep)}
+          {@render numberField('check-timeout', 'TIMEOUT (SECS)', checkStep.timeout_secs, 1, 300, fieldFocused,
+            (n) => patchStep('check', { timeout_secs: n }))}
         </div>
 
         <label class="flex items-center gap-2 text-[12px] text-[var(--text-secondary)]">
           <input
             type="checkbox"
             checked={checkStep.skipped}
-            onchange={(e) => {
-              const c = (e.currentTarget as HTMLInputElement).checked;
-              updateStep((s) => {
-                if (s.kind === 'check') s.skipped = c;
-              });
-            }}
+            onchange={(e) => patchStep('check', { skipped: e.currentTarget.checked })}
           />
           <span>Skip by default</span>
         </label>
@@ -1631,134 +1488,46 @@
       {:else if selectedStep.kind === 'script'}
         {@const scriptStep = selectedStep}
         <div>
-          <label for="script-cmd" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
+          <label for="script-cmd" class={fieldLabel}>
             COMMAND
           </label>
           <textarea
             id="script-cmd"
             rows="3"
             value={scriptStep.command}
-            oninput={(e) => {
-              const val = (e.currentTarget as HTMLTextAreaElement).value;
-              updateStep((s) => {
-                if (s.kind === 'script') s.command = val;
-              });
-            }}
-            class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+            oninput={(e) => patchStep('script', { command: e.currentTarget.value })}
+            class={fieldFocused}
           ></textarea>
         </div>
 
-        <!-- Structured Output -->
-        <div class="border-t border-[var(--line)] pt-3">
-          <label class="flex cursor-pointer items-center justify-between gap-2">
-            <span class="mc-label text-[10px] text-[var(--text-secondary)]">VALIDATE STDOUT AS OUTPUT</span>
-            <input
-              type="checkbox"
-              checked={Boolean(scriptStep.output)}
-              onchange={(e) => {
-                const checked = (e.currentTarget as HTMLInputElement).checked;
-                updateStep((s) => {
-                  if (s.kind !== 'script') return;
-                  s.output = checked ? { file: 'result.json', schema: 'json_object' } : null;
-                });
-              }}
-            />
-          </label>
-          {#if scriptStep.output}
-            <div class="mt-2 grid grid-cols-2 gap-2 rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-surface)] p-2.5">
-              <div>
-                <label for="script-out-file" class="mc-label mb-1 block text-[9.5px] text-[var(--text-muted)]">
-                  FILE
-                </label>
-                <input
-                  id="script-out-file"
-                  type="text"
-                  value={scriptStep.output.file}
-                  oninput={(e) => {
-                    const val = (e.currentTarget as HTMLInputElement).value;
-                    updateStep((s) => {
-                      if (s.kind === 'script' && s.output) s.output.file = val;
-                    });
-                  }}
-                  class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)]"
-                />
-              </div>
-              <div>
-                <label for="script-out-schema" class="mc-label mb-1 block text-[9.5px] text-[var(--text-muted)]">
-                  SCHEMA
-                </label>
-                <select
-                  id="script-out-schema"
-                  value={scriptStep.output.schema}
-                  onchange={(e) => {
-                    const val = (e.currentTarget as HTMLSelectElement).value as OutputSchema;
-                    updateStep((s) => {
-                      if (s.kind === 'script' && s.output) s.output.schema = val;
-                    });
-                  }}
-                  class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)]"
-                >
-                  {#each OUTPUT_SCHEMAS as opt (opt.value)}
-                    <option value={opt.value}>{opt.label}</option>
-                  {/each}
-                </select>
-              </div>
-            </div>
-          {/if}
-        </div>
+        {@render outputEditor(scriptStep)}
 
         <div class="grid grid-cols-2 gap-2.5">
           <div>
-            <label for="script-stdout" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
+            <label for="script-stdout" class={fieldLabel}>
               CAPTURE STDOUT AS
             </label>
             <input
               id="script-stdout"
               type="text"
               value={scriptStep.capture_stdout_as ?? ''}
-              oninput={(e) => {
-                const val = (e.currentTarget as HTMLInputElement).value;
-                updateStep((s) => {
-                  if (s.kind === 'script') s.capture_stdout_as = val || null;
-                });
-              }}
-              class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1.5 text-[11.5px] text-[var(--text-primary)]"
+              oninput={(e) => patchStep('script', { capture_stdout_as: e.currentTarget.value || null })}
+              class={compactField}
             />
           </div>
-          <div>
-            <label for="script-timeout" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
-              TIMEOUT (SECS)
-            </label>
-            <input
-              id="script-timeout"
-              type="number"
-              min="1"
-              value={scriptStep.timeout_secs}
-              oninput={(e) => {
-                const n = Math.max(1, Number((e.currentTarget as HTMLInputElement).value) || 120);
-                updateStep((s) => {
-                  if (s.kind === 'script') s.timeout_secs = n;
-                });
-              }}
-              class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1.5 text-[11.5px] text-[var(--text-primary)]"
-            />
-          </div>
+          {@render numberField('script-timeout', 'TIMEOUT (SECS)', scriptStep.timeout_secs, 1, 120, compactField,
+            (n) => patchStep('script', { timeout_secs: n }))}
         </div>
 
         <div>
-          <label for="script-revise" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
+          <label for="script-revise" class={fieldLabel}>
             REVISE TO ON FAILURE (OPTIONAL)
           </label>
           <select
             id="script-revise"
             value={scriptStep.revise_to ?? ''}
-            onchange={(e) => {
-              const val = (e.currentTarget as HTMLSelectElement).value;
-              updateStep((s) => {
-                if (s.kind === 'script') s.revise_to = val || null;
-              });
-            }}
-            class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)]"
+            onchange={(e) => patchStep('script', { revise_to: e.currentTarget.value || null })}
+            class={fieldPlain}
           >
             <option value="">— None —</option>
             {#each earlierRunnableSteps as st (st.id)}
@@ -1771,12 +1540,7 @@
           <input
             type="checkbox"
             checked={scriptStep.side_effecting}
-            onchange={(e) => {
-              const c = (e.currentTarget as HTMLInputElement).checked;
-              updateStep((s) => {
-                if (s.kind === 'script') s.side_effecting = c;
-              });
-            }}
+            onchange={(e) => patchStep('script', { side_effecting: e.currentTarget.checked })}
           />
           <span>Side-effecting (marks run unknown on crash)</span>
         </label>
@@ -1786,7 +1550,7 @@
         {@const countStep = selectedStep}
         <div class="grid grid-cols-2 gap-2.5">
           <div>
-            <label for="count-src" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
+            <label for="count-src" class={fieldLabel}>
               SOURCE STEP
             </label>
             <select
@@ -1803,7 +1567,7 @@
                   }
                 });
               }}
-              class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1.5 text-[11.5px] text-[var(--text-primary)]"
+              class={compactField}
             >
               <option value="">— Select step —</option>
               {#each earlierRunnableSteps as st (st.id)}
@@ -1812,105 +1576,38 @@
             </select>
           </div>
           <div>
-            <label for="count-file" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
+            <label for="count-file" class={fieldLabel}>
               JSON FILE
             </label>
             <input
               id="count-file"
               type="text"
               value={countStep.file}
-              oninput={(e) => {
-                const val = (e.currentTarget as HTMLInputElement).value;
-                updateStep((s) => {
-                  if (s.kind === 'count') s.file = val;
-                });
-              }}
-              class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1.5 text-[11.5px] text-[var(--text-primary)]"
+              oninput={(e) => patchStep('count', { file: e.currentTarget.value })}
+              class={compactField}
             />
           </div>
         </div>
 
         <div class="grid grid-cols-3 gap-2">
           <div>
-            <label for="count-field" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
+            <label for="count-field" class={fieldLabel}>
               ARRAY FIELD
             </label>
             <input
               id="count-field"
               type="text"
               value={countStep.items_field}
-              oninput={(e) => {
-                const val = (e.currentTarget as HTMLInputElement).value;
-                updateStep((s) => {
-                  if (s.kind === 'count') s.items_field = val;
-                });
-              }}
-              class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1.5 text-[11.5px] text-[var(--text-primary)]"
+              oninput={(e) => patchStep('count', { items_field: e.currentTarget.value })}
+              class={compactField}
             />
           </div>
-          <div>
-            <label for="count-max" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
-              MAX COUNT
-            </label>
-            <input
-              id="count-max"
-              type="number"
-              min="0"
-              value={countStep.max_count}
-              oninput={(e) => {
-                const n = Math.max(0, Number((e.currentTarget as HTMLInputElement).value) || 0);
-                updateStep((s) => {
-                  if (s.kind === 'count') s.max_count = n;
-                });
-              }}
-              class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1.5 text-[11.5px] text-[var(--text-primary)]"
-            />
-          </div>
-          <div>
-            <label for="count-retries" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
-              MAX FIXES
-            </label>
-            <input
-              id="count-retries"
-              disabled={!countStep.fix_step && countStep.max_auto_fix_attempts === 0}
-              type="number"
-              min="0"
-              value={countStep.max_auto_fix_attempts}
-              oninput={(e) => {
-                const n = Math.max(0, Number((e.currentTarget as HTMLInputElement).value) || 0);
-                updateStep((s) => {
-                  if (s.kind === 'count') s.max_auto_fix_attempts = n;
-                });
-              }}
-              class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1.5 text-[11.5px] text-[var(--text-primary)]"
-            />
-          </div>
+          {@render numberField('count-max', 'MAX COUNT', countStep.max_count, 0, 0, compactField,
+            (n) => patchStep('count', { max_count: n }))}
+          {@render retries(countStep)}
         </div>
 
-        <div>
-          <label for="count-fix" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
-            FIX TARGET (EARLIER RW SKILL)
-          </label>
-          <select
-            id="count-fix"
-            value={countStep.fix_step}
-            onchange={(e) => {
-              const val = (e.currentTarget as HTMLSelectElement).value;
-              updateStep((s) => {
-                if (s.kind === 'count') {
-                  s.fix_step = val;
-                  if (!val) s.max_auto_fix_attempts = 0;
-                }
-              });
-            }}
-            class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)]"
-          >
-            <option value="">— Human review only —</option>
-            {#each earlierWritableSkills as st (st.id)}
-              <option value={st.id}>{st.id} · {st.title}</option>
-            {/each}
-          </select>
-        </div>
+        {@render fixTarget(countStep)}
 
         <!-- Optional Filter -->
         <div class="border-t border-[var(--line)] pt-2.5">
@@ -1932,7 +1629,7 @@
           {#if countStep.filter}
             <div class="mt-2 space-y-2 rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-surface)] p-2.5">
               <div>
-                <label for="flt-field" class="mc-label mb-1 block text-[9.5px] text-[var(--text-muted)]">
+                <label for="flt-field" class={smallLabel}>
                   FIELD NAME
                 </label>
                 <input
@@ -1949,7 +1646,7 @@
                 />
               </div>
               <div>
-                <label for="flt-in" class="mc-label mb-1 block text-[9.5px] text-[var(--text-muted)]">
+                <label for="flt-in" class={smallLabel}>
                   MATCH VALUES (COMMA SEPARATED)
                 </label>
                 <input

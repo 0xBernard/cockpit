@@ -88,6 +88,13 @@ async fn wait_for_shutdown_signal() {
 
 #[tokio::main]
 async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--role-mcp") {
+        std::process::exit(if cockpit_core::role_bridge::relay().await.is_ok() {
+            0
+        } else {
+            1
+        });
+    }
     let cli = match parse_args() {
         Ok(c) => c,
         Err(e) => {

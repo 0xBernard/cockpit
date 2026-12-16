@@ -3,6 +3,7 @@
   import CornerTicks from './CornerTicks.svelte';
   import DecisionGateCard from './DecisionGateCard.svelte';
   import Icon from './Icon.svelte';
+  import { canResumeRun } from './workflows/runTimeline';
   import MessageItem from './MessageItem.svelte';
 
   let scroller = $state<HTMLDivElement | null>(null);
@@ -166,7 +167,7 @@
             <Icon name="activity" size={12} />
             View run
           </button>
-          {#if activeRun.status === 'unknown'}
+          {#if canResumeRun(activeRun) && activeRun.status === 'unknown'}
             <button
               type="button"
               class="mc-label flex items-center gap-1 rounded-[var(--radius-ctrl)] border border-[var(--accent-amber-border)] bg-[var(--accent-amber-soft)] px-2.5 py-1 text-[10px] text-[var(--accent-amber-badge)] transition-colors duration-100 ease-out hover:border-[var(--accent-amber)]"
@@ -176,15 +177,7 @@
               <Icon name="refresh" size={11} />
               <span>CONFIRM RESUME</span>
             </button>
-            <button
-              type="button"
-              class="mc-label rounded-[var(--radius-ctrl)] border border-[var(--accent-red-border)] bg-[var(--bg-elevated)] px-2 py-1 text-[10px] text-[var(--accent-red)] transition-colors duration-100 ease-out hover:bg-[var(--accent-red-soft)]"
-              disabled={pending}
-              onclick={() => cockpit.abortWorkflow(activeRun.id)}
-            >
-              ABORT
-            </button>
-          {:else if activeRun.status === 'interrupted'}
+          {:else if canResumeRun(activeRun)}
             <button
               type="button"
               class="mc-label flex items-center gap-1 rounded-[var(--radius-ctrl)] bg-[var(--btn-primary-bg)] px-2.5 py-1 text-[10px] text-[var(--btn-primary-text)] transition-colors duration-100 ease-out hover:bg-[var(--btn-primary-hover)]"
@@ -194,6 +187,8 @@
               <Icon name="refresh" size={11} />
               <span>RESUME</span>
             </button>
+          {/if}
+          {#if activeRun.status === 'interrupted' || activeRun.status === 'unknown'}
             <button
               type="button"
               class="mc-label rounded-[var(--radius-ctrl)] border border-[var(--accent-red-border)] bg-[var(--bg-elevated)] px-2 py-1 text-[10px] text-[var(--accent-red)] transition-colors duration-100 ease-out hover:bg-[var(--accent-red-soft)]"

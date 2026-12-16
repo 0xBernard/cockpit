@@ -5,7 +5,7 @@ You can start without Git, a project folder, or a repository clone.
 
 ## 1. Open Cockpit
 
-Download from https://github.com/miranorthstar/cockpit/releases/latest
+Download from https://github.com/0xBernard/cockpit/releases/latest
 
 - **Installer** — Under Assets, run the file ending in `x64-setup.exe`.
 - **Portable** — Extract the whole `x64-portable.zip` and open
@@ -22,12 +22,12 @@ Select the provider. If PowerShell opens, let the installer finish.
 Select **Sign in with CLI** if shown, complete sign-in, then **Check again**.
 For a ChatGPT account, choose Codex.
 
-**OpenCode Go** or **Ollama Cloud**
+**OpenCode Go API** or **Ollama Cloud**
 
-Save just the API key in a private text file outside your project.
-Enter its full path under **API key file** and select **Save and check**.
-Already using an environment variable? Enter its name (`OPENCODE_API_KEY`
-or `OLLAMA_API_KEY`) and leave the file field empty. Never paste a key into chat.
+On your Windows PC, enter the provider key in the **API key** field
+and select **Connect**. Cockpit verifies the key and saves it in Windows
+Credential Manager. Never paste a key into chat. OpenCode Go needs no local
+OpenCode process.
 
 **Local Ollama**
 

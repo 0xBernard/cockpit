@@ -19,6 +19,7 @@ const startWorkflowRun = transport.startWorkflowRun;
 beforeEach(() => {
   cockpit.isDesktop = true;
   cockpit.pushToast = () => {};
+  cockpit.liveProviderIds = ['codex'];
   cockpit.providers = [{
     id: 'codex', transport: 'codex_cli', enabled: true, health: { reachable: true, authenticated: true },
     models: [{ model_id: 'test', display_name: 'Test' }]

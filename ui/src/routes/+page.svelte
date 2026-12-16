@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { cockpit } from '$lib/stores/cockpit.svelte';
+  import { updates } from '$lib/stores/updates.svelte';
+  import UpdateButton from '$lib/components/UpdateButton.svelte';
   import Sidebar from '$lib/components/Sidebar.svelte';
   import ChatHeader from '$lib/components/ChatHeader.svelte';
   import MessageStream from '$lib/components/MessageStream.svelte';
@@ -16,6 +18,8 @@
 
   onMount(() => {
     cockpit.initTheme();
+    const stopUpdates = cockpit.isDesktop && /Windows/i.test(navigator.userAgent)
+      ? updates.watch() : undefined;
     const systemTheme = window.matchMedia('(prefers-color-scheme: light)');
     const syncSystemTheme = () => {
       if (cockpit.theme === 'system') cockpit.applyTheme();
@@ -84,6 +88,7 @@
     return () => {
       window.removeEventListener('keydown', onKeydown);
       systemTheme.removeEventListener('change', syncSystemTheme);
+      stopUpdates?.();
       cleanupDesktop?.();
     };
   });
@@ -115,6 +120,7 @@
     {/if}
 
     <main class="flex min-w-0 flex-1 flex-col overflow-hidden">
+      {#if cockpit.sidebarCollapsed}<UpdateButton />{/if}
       {#if cockpit.isDesktop && (cockpit.daemonStatus !== 'connected' || cockpit.syncProblem)}
         <div
           role="status"

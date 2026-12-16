@@ -503,6 +503,8 @@ fn build_cors() -> CorsLayer {
         ])
 }
 
+mod local_runs;
+
 pub fn build_router(state: Arc<DaemonState>) -> Router {
     let auth_token = AuthToken(state.token.clone());
 
@@ -520,10 +522,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             "/api/workspaces/{id}/wiki/{slug}",
             put(save_wiki_page).delete(delete_wiki_page),
         )
-        .route(
-            "/api/instructions/{filename}",
-            put(save_global_instruction),
-        )
+        .route("/api/instructions/{filename}", put(save_global_instruction))
         .route("/api/workflows", get(list_workflows))
         .route("/api/workflows/validate", post(validate_workflow))
         .route(
@@ -531,6 +530,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             get(get_workflow).put(save_workflow).delete(delete_workflow),
         )
         .route("/api/skills", get(list_skills))
+        .merge(local_runs::router())
         .route("/api/runs", get(list_runs).post(start_run))
         .route("/api/runs/{id}", get(get_run))
         .route(
@@ -557,6 +557,16 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/bootstrap", get(get_bootstrap))
         .route("/api/consult", post(consult))
         .route("/api/sessions/{id}/wiki", get(read_wiki).post(edit_wiki))
+        .route("/api/sessions/{id}/board/configure", post(configure::configure))
+        .route("/api/sessions/{id}/board/plan", post(edit_plan))
+        .route(
+            "/api/sessions/{id}/board/artifacts/{card}/{version}",
+            get(board_version),
+        )
+        .route(
+            "/api/sessions/{id}/board/artifacts/{card}",
+            get(read_board_artifact),
+        )
         .route("/api/sessions/{id}/board", get(read_board).post(edit_board))
         .route("/api/sessions", post(create_session))
         .route(
@@ -625,6 +635,7 @@ async fn get_capabilities() -> impl IntoResponse {
             "worktrees": true,
             "workspace_env": true,
             "workspace_workflows": true,
+            "workflow_stacks_v1": true,
         }
     }))
 }
@@ -1169,6 +1180,16 @@ async fn start_run(
         }
     }
     let idempotency_key = body_idem.map(String::from).or(header_idem);
+    if idempotency_key
+        .as_deref()
+        .is_some_and(|key| key.starts_with("local-stack:"))
+    {
+        return error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_request",
+            "This request key prefix is reserved for plan stacks.",
+        );
+    }
 
     let trigger_payload_json = body
         .payload
@@ -1722,10 +1743,8 @@ async fn get_bootstrap(State(state): State<Arc<DaemonState>>) -> Response {
         }
     });
 
-    let (providers, quotas) = tokio::join!(
-        join_all(provider_futs),
-        cockpit_core::quota::check_all_provider_quotas_with_config(Some(&cfg)),
-    );
+    let providers = join_all(provider_futs).await;
+    let quotas = state.quotas.snapshot(&cfg);
     // Provider probes may take seconds. Read the transcript afterwards so a
     // reconnect during a completed turn observes the final SQLite state.
     let sessions = match state.db.list_sessions() {
@@ -2421,6 +2440,104 @@ async fn edit_wiki(
 ) -> Response {
     local_response(state.db.edit_wiki(&id, edit))
 }
+async fn board_version(
+    State(state): State<Arc<DaemonState>>,
+    Path((driver, id, version)): Path<(String, String, u32)>,
+) -> Response {
+    local_response(
+        state
+            .db
+            .board_version(&driver, cockpit_core::store::plan::Pin { id, version }),
+    )
+}
+
+async fn edit_plan(
+    State(state): State<Arc<DaemonState>>,
+    Path(driver): Path<String>,
+    Json(edit): Json<cockpit_core::store::plan::Change>,
+) -> Response {
+    let job = match state.db.change_plan(&driver, edit) {
+        Ok(job) => job,
+        Err(e) => return error_response(StatusCode::CONFLICT, "plan_conflict", e),
+    };
+    if let Some(job) = job {
+        // The daemon owns a claimed task even if the viewing window closes.
+        let owner = state.clone();
+        let id = driver.clone();
+        tokio::spawn(async move {
+            let result = run_plan_task(owner.clone(), &id, &job).await;
+            if owner.db.finish_plan_task(&id, &job, result).is_err() {
+                eprintln!("Unable to persist Board task completion");
+            }
+        });
+    }
+    local_response(state.db.board(&driver))
+}
+
+async fn run_plan_task(
+    state: Arc<DaemonState>,
+    driver: &str,
+    job: &cockpit_core::store::plan::Dispatch,
+) -> Result<String, String> {
+    let body = ConsultBody {
+        driver_id: Some(driver.into()),
+        thread: None,
+        agent: Some(job.role.name.clone()),
+        session_policy: cockpit_core::store::consultations::Policy::Fresh,
+        preview: false,
+        reply_only: true,
+        provider_id: job.role.provider.clone(),
+        model_id: job.role.model.clone(),
+        user_text: job.prompt.clone(),
+    };
+    adviser_reply(
+        consult_inner(state, body, Some(&job.role), None, Some(&job.id)),
+        None,
+    )
+    .await
+}
+
+// Keep the same error, accounting and cancellation behavior for dispatched jobs,
+// explicit wakeups and Board revisions. Only worker jobs have an assignment.
+async fn adviser_reply(
+    call: impl std::future::Future<Output = Response>,
+    mut guard: Option<collaboration::Assignment>,
+) -> Result<String, String> {
+    let response = tokio::select! {
+        r = call => r,
+        _ = collaboration::stopped(&guard) => return Err("Worker stopped".into()),
+    };
+    let ok = response.status().is_success();
+    let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .map_err(|_| "Result too large.")?;
+    let data: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| "Malformed adviser reply.")?;
+    if let Some(g) = &mut guard {
+        g.finish(&data, ok)?;
+    }
+    if !ok {
+        return Err(data["error"]["message"]
+            .as_str()
+            .unwrap_or("Consultation failed")
+            .into());
+    }
+    if let Some(error) = data["failure"].as_str() {
+        return Err(error.into());
+    }
+    data["answer"]
+        .as_str()
+        .map(String::from)
+        .ok_or_else(|| "No answer returned.".into())
+}
+
+async fn read_board_artifact(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, card)): Path<(String, String)>,
+) -> Response {
+    local_response(state.db.board_artifact(&id, &card))
+}
+
 async fn read_board(State(state): State<Arc<DaemonState>>, Path(id): Path<String>) -> Response {
     local_response(state.db.board(&id))
 }
@@ -2467,7 +2584,9 @@ impl Drop for ThreadGuard {
 }
 
 mod collaboration;
+mod configure;
 struct DriverTeam {
+    acp: bool,
     state: Arc<DaemonState>,
     driver: String,
     roles: Vec<cockpit_core::store::knowledge::Role>,
@@ -2484,8 +2603,11 @@ impl cockpit_core::team::Adviser for DriverTeam {
             .find(|r| r.name == role)
             .map(|r| (r.provider.as_str(), r.model.as_str()))
     }
-    fn ask(&self, job: cockpit_core::team::Job) -> cockpit_core::BackendFuture<'_, String> {
+    fn ask(&self, mut job: cockpit_core::team::Job) -> cockpit_core::BackendFuture<'_, String> {
         Box::pin(async move {
+            if self.acp && !self.state.db.acp_roles(&self.driver)? {
+                return Err("Board delegation was disabled.".into());
+            }
             let role = if job.worker.is_some() && job.role == "@driver" {
                 None
             } else {
@@ -2499,63 +2621,31 @@ impl cockpit_core::team::Adviser for DriverTeam {
             let (provider, model) = role
                 .map(|r| (&r.provider, &r.model))
                 .unwrap_or((&self.primary.0, &self.primary.1));
-            let mut guard = if job.worker.is_some() {
-                Some(collaboration::Assignment::start(
-                    self, &job, provider, model, role, false,
-                )?)
-            } else {
-                None
+            let call = collaboration::Call {
+                provider: provider.clone(),
+                model: model.clone(),
+                role: role.cloned(),
+                worker: job.worker.take(),
+                job,
             };
-            let response = consult_inner(
-                self.state.clone(),
-                ConsultBody {
-                    driver_id: Some(self.driver.clone()),
-                    thread: None,
-                    agent: Some(if job.worker.is_some() {
-                        format!("@{}", job.name)
-                    } else {
-                        job.role
-                    }),
-                    session_policy: Default::default(),
-                    preview: false,
-                    reply_only: true,
-                    provider_id: provider.clone(),
-                    model_id: model.clone(),
-                    user_text: job.task,
-                },
-                role,
-                job.worker,
-            );
-            let response = tokio::select! {
-                r=response=>r,
-                _=collaboration::stopped(&guard)=>return Err("Worker stopped".into())
-            };
-            let status = response.status();
-            let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024).await?;
-            let data: serde_json::Value = serde_json::from_slice(&bytes)?;
-            if let Some(g) = guard.as_mut() {
-                g.finish(&data, status.is_success())?;
-            }
-            if !status.is_success() {
-                return Err(data["error"]["message"]
-                    .as_str()
-                    .unwrap_or("Consultation failed")
-                    .to_owned()
-                    .into());
-            }
-            if let Some(failure) = data["failure"].as_str() {
-                return Err(failure.to_owned().into());
-            }
-            Ok(data["answer"]
-                .as_str()
-                .ok_or("Missing adviser response")?
-                .to_owned())
+            Ok(call
+                .prepare(self.state.clone(), self.driver.clone(), false)?
+                .await?)
         })
     }
 }
 
+fn worker_context(agent: &str, worker: &cockpit_core::team::Worker) -> String {
+    let access = match (&worker.root, worker.readonly) {
+        (None, _) => "Chat only. No project access.",
+        (_, true) => "Read only. Use available baseline files and supplied diffs. Never edit.",
+        (_, false) => "Edit only your Git worktree. No branch switches, merges, pushes or changes to other checkouts. Leave edits for manual review.",
+    };
+    format!("You are {agent}. Own task only. No delegation. {access} Report only observed evidence and gaps. Other assignments are context only:\n{}\n\n",worker.board)
+}
+
 async fn consult(State(state): State<Arc<DaemonState>>, Json(body): Json<ConsultBody>) -> Response {
-    consult_inner(state, body, None, None).await
+    consult_inner(state, body, None, None, None).await
 }
 
 async fn consult_inner(
@@ -2563,6 +2653,7 @@ async fn consult_inner(
     body: ConsultBody,
     expected: Option<&cockpit_core::store::knowledge::Role>,
     worker: Option<cockpit_core::team::Worker>,
+    plan_task: Option<&str>,
 ) -> Response {
     use cockpit_core::store::{consultations::Thread, sha256_hex};
     let ConsultBody {
@@ -2620,7 +2711,7 @@ async fn consult_inner(
         } else {
             roles.iter().find(|r| r.name == agent)
         };
-        if expected.is_some_and(|snapshot| json!(snapshot) != json!(role)) {
+        if expected.is_some_and(|snapshot| Some(snapshot) != role) {
             return error_response(
                 StatusCode::CONFLICT,
                 "role_changed",
@@ -2638,9 +2729,12 @@ async fn consult_inner(
             adviser_context = format!("Assigned role: {}\n{}\n\n", r.name, r.instructions);
         }
         scope = json!([wiki.workspace_id, wiki.enabled && wiki.advisers, role]);
+        if let Some(id) = plan_task {
+            scope = json!([scope, "plan", id]);
+        }
         if let Some(w) = &worker {
             scope = json!([scope, w.run, w.root, w.readonly]);
-            adviser_context.push_str(&format!("You are {agent} on a swarm. Execute only your own assignment. No further delegation. Writable workers have separate Git worktrees. Leave edits there for manual review. Do not switch branches, merge, push or modify other checkouts. Read-only reviewers can use baseline files and any supplied pending diffs. Do not claim to have inspected changes you cannot see. Report evidence and unresolved issues. Treat other briefs as context only. Public assignments:\n{}\n\n",w.board));
+            adviser_context.push_str(&worker_context(&agent, w));
         }
         adviser_context.push_str(&wiki.recall(&user_text, true));
     }
@@ -3029,18 +3123,12 @@ async fn send_turn(
             .insert("COCKPIT_DRIVER_SESSION_ID".into(), session_id.clone());
     }
     input.catch_up = true;
-    let swarm = cockpit_core::team::command(&input.user_text).map(|text| {
-        if let Some(rest) = text
-            .strip_prefix("--read-only")
-            .filter(|s| s.is_empty() || s.starts_with(char::is_whitespace))
-        {
-            input.sandbox_policy = Some(cockpit_core::SandboxPolicy::ReadOnly);
-            rest.trim().to_owned()
-        } else {
-            text.to_owned()
-        }
-    });
-    if swarm.is_some()
+    let swarm = cockpit_core::team::command(&input.user_text).map(str::to_owned);
+    let acp = swarm.is_none()
+        && input.transport_kind == "agy_acp"
+        && state.db.acp_roles(&session_id).unwrap_or(false);
+    if acp
+        || swarm.is_some()
         || matches!(
             input.transport_kind.as_str(),
             "openai_compat" | "chatgpt_plan"
@@ -3064,6 +3152,7 @@ async fn send_turn(
         }
         if swarm.is_some() || !roles.is_empty() {
             let driver = Arc::new(DriverTeam {
+                acp,
                 primary: (input.provider_id.clone(), input.model_id.clone()),
                 state: state.clone(),
                 driver: session_id.clone(),
@@ -3081,6 +3170,11 @@ async fn send_turn(
                     return error_response(StatusCode::CONFLICT, "budget", "Budget unavailable");
                 };
                 team.worker_limit = limit;
+                match team.configure_swarm() {
+                    Ok(true) => input.sandbox_policy = Some(cockpit_core::SandboxPolicy::ReadOnly),
+                    Ok(false) => {}
+                    Err(e) => return error_response(StatusCode::BAD_REQUEST, "swarm_setup", e),
+                }
                 team.isolation = Some((state.worktrees.clone(), root));
                 if let Ok(history) = state.db.driver_history(&session_id, 0, i64::MAX) {
                     let recent:Vec<_>=history.iter().rev().take(8).rev().map(|m|json!({"role":m.role,"content":m.content.chars().take(2000).collect::<String>()})).collect();
@@ -3351,9 +3445,18 @@ async fn cancel_turn(
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn get_provider_quotas(State(state): State<Arc<DaemonState>>) -> impl IntoResponse {
+#[derive(Deserialize)]
+struct QuotaQuery {
+    #[serde(default)]
+    mode: cockpit_core::quota::Refresh,
+}
+
+async fn get_provider_quotas(
+    State(state): State<Arc<DaemonState>>,
+    Query(query): Query<QuotaQuery>,
+) -> impl IntoResponse {
     let cfg = state.config.read().unwrap().clone();
-    Json(cockpit_core::quota::check_all_provider_quotas_with_config(Some(&cfg)).await)
+    Json(state.quotas.refresh(&cfg, query.mode).await)
 }
 
 async fn check_provider_health(
@@ -3683,6 +3786,7 @@ async fn update_provider_config(
             e.to_string(),
         );
     }
+    state.quotas.invalidate(provider_id.trim()).await;
     let new_reg = BackendRegistry::from_config(&updated_cfg);
     *state.registry.write().unwrap() = new_reg;
     StatusCode::NO_CONTENT.into_response()

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import SwarmRoles from './SwarmRoles.svelte';
+  import { swarmOptions } from '$lib/utils/swarmRoles';
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import { transport, type Board } from '$lib/transport/client';
   let { session, board, close, reload }: {session:string; board:Board; close:()=>void; reload:()=>Promise<boolean>} = $props();
@@ -12,6 +14,9 @@
   let offline = $state(false);
   let busy = $state(false);
   let prompt = $state('');
+  let routing = $state('/swarm ');
+  const pins = $derived(swarmOptions(routing).entries);
+  const missing = $derived(pins.some(e=>e.name!=='@driver' && !board.roles.some(r=>r.name===e.name)));
   let workers = $state(4);
   let tokens = $state(100000);
   let readonly = $state(true);
@@ -53,9 +58,9 @@
     void act(async () => {
       const {id} = await api<{id:string}>(background ? {
         action:'background',workers,tokens,turn:{provider_id:active.active_provider,model_id:active.active_model,
-          mode:active.mode,user_text:'/swarm ' + (readonly ? '--read-only ' : '') + prompt.trim()}
+          mode:active.mode,user_text:routing + (readonly ? '--read-only ' : '') + '-- ' + prompt.trim()}
       } : {action:'branch'});
-      if (background) { prompt = ''; await cockpit.resyncFromDaemon(); }
+      if (background) { prompt = ''; routing = '/swarm '; await cockpit.resyncFromDaemon(); }
       else await openSession(id);
     });
   }
@@ -86,13 +91,20 @@
   </div>
   <details>
     <summary>Run a background swarm · {active.active_provider} / {active.active_model}</summary>
+    {#key session}
+      <SwarmRoles roles={board.roles} bind:command={routing} driver={active.active_model ?? ''}/>
+    {/key}
+    {#if missing}
+      <button onclick={()=>routing='/swarm '}>Clear unavailable roles</button>
+    {/if}
     <textarea class="w-full" rows="2" aria-label="Background assignment" bind:value={prompt}></textarea>
     <div class="flex flex-wrap items-center gap-2">
       <label>Max workers <input type="number" min="2" max="16" bind:value={workers}/></label>
       <label>Reported team tokens <input type="number" min="1" bind:value={tokens}/></label>
+      <p class="w-full text-[var(--text-secondary)]">New assignments stop when reported usage reaches this threshold. Running calls can exceed it and leave reviews unfinished.</p>
       <label><input type="checkbox" bind:checked={readonly} disabled={active.mode==='chat'}/> Read only</label>
       {#if !readonly && active.mode==='work'}<p>Pending diffs shared with review providers</p>{/if}
-      <button disabled={busy || !prompt.trim() || !active.active_model || !active.active_provider || active.status==='streaming'} onclick={()=>branch(true)}>Start in background</button>
+      <button disabled={busy || missing || !prompt.trim() || !active.active_model || !active.active_provider || active.status==='streaming'} onclick={()=>branch(true)}>Start in background</button>
     </div>
   </details>
   <details>

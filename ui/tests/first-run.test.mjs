@@ -108,3 +108,22 @@ test('the Antigravity pause warns once and blocks both transports while Codex st
   assert.equal(cockpit.providerStatus(cockpit.getProvider('codex_cli')), 'READY');
   assert.equal(cockpit.toasts.filter(t => t.message === warning && t.tone === 'warning').length, 1);
 });
+
+test('new providers join the live registry on save and leave it on removal', async t => {
+  t.mock.method(transport, 'updateProviderConfig', async () => {});
+  t.mock.method(transport, 'removeProvider', async () => {});
+  t.mock.method(cockpit, 'pushToast', () => {});
+  t.mock.method(cockpit, 'refreshQuotas', async () => {});
+  t.mock.method(cockpit, 'checkProviderHealth', async () => {});
+  const id = 'custom-api';
+  assert.equal(await cockpit.addProvider({ id, name: 'Custom', transport: 'openai_compat',
+    billing_mode: 'payg', model_catalog: ['one'] }), true);
+  const provider = cockpit.getProvider(id);
+  Object.assign(provider.health, { reachable: true, authenticated: null });
+  assert.equal(cockpit.providerStatus(provider), 'UNVERIFIED');
+  provider.health.authenticated = true;
+  assert.equal(cockpit.providerStatus(provider), 'READY');
+  await cockpit.removeProvider(id);
+  assert.equal(cockpit.liveProviderIds.includes(id), false);
+  assert.equal(cockpit.providerStatus(provider), 'OFFLINE');
+});

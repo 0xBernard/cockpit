@@ -9,6 +9,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -57,6 +58,9 @@ pub struct TriggerSummary {
     pub max_concurrent_runs: usize,
     pub max_runs_per_window: Option<usize>,
     pub window_hours: u64,
+    /// Live counts at query time. None in a capped entry means the count is unavailable.
+    #[serde(default)]
+    pub window_counts: BTreeMap<String, Option<usize>>,
     pub last_checked_at: Option<String>,
     pub last_fired_at: Option<String>,
     pub last_error: Option<String>,
@@ -203,7 +207,21 @@ pub fn build_trigger_summaries(
                 }
             }
 
+            let mut window_counts = BTreeMap::new();
+            if def.trigger.max_runs_per_window.is_some() {
+                let since = iso_hours_ago(def.trigger.window_hours);
+                for wf in def
+                    .default_workflow_id
+                    .iter()
+                    .chain(&def.trigger.allowed_workflows)
+                {
+                    window_counts
+                        .entry(wf.clone())
+                        .or_insert_with(|| db.count_workflow_runs_since(Some(wf), &since).ok());
+                }
+            }
             TriggerSummary {
+                window_counts,
                 trigger_id: def.trigger_id.clone(),
                 title: def.title.clone(),
                 workflow_id: def.default_workflow_id.clone(),
@@ -411,7 +429,13 @@ pub async fn evaluate_trigger_tick(
 
     // Check concurrency cap before spawning the trigger script so pull-style scripts
     // (which claim/lease external work) do not claim a job that cannot be launched.
-    let preflight_running = db.count_running_workflow_runs(None).unwrap_or(0);
+    let preflight_running = match db.count_running_workflow_runs(None) {
+        Ok(n) => n,
+        Err(err) => {
+            outcome.error = Some(format!("Cannot check active runs: {err}"));
+            return outcome;
+        }
+    };
     if preflight_running >= def.trigger.max_concurrent_runs {
         let _ = db.upsert_trigger_state(
             &def.trigger_id,
@@ -444,7 +468,13 @@ pub async fn evaluate_trigger_tick(
             let since = iso_hours_ago(def.trigger.window_hours);
             let mut first_exhausted: Option<(&str, usize)> = None;
             for wf in &candidates {
-                let count = db.count_workflow_runs_since(Some(wf), &since).unwrap_or(0);
+                let count = match db.count_workflow_runs_since(Some(wf), &since) {
+                    Ok(n) => n,
+                    Err(err) => {
+                        outcome.error = Some(format!("Cannot check run window for {wf}: {err}"));
+                        return outcome;
+                    }
+                };
                 if count >= max_window {
                     exhausted_workflows.push(*wf);
                     if first_exhausted.is_none() {
@@ -620,7 +650,10 @@ pub async fn evaluate_trigger_tick(
         None,
     );
 
-    for event in events {
+    let mut returned = std::collections::HashSet::new();
+    for mut event in events {
+        // Match the claim stored by the runner for replay, handback and watermark keys.
+        event.dedupe_key = event.dedupe_key.trim().to_owned();
         let payload_json = event
             .payload
             .as_ref()
@@ -671,6 +704,7 @@ pub async fn evaluate_trigger_tick(
         };
 
         // 1. Check active trigger dedupe before admission caps or launching.
+        // Match the normalization applied when a workflow records its claim.
         match db.has_active_trigger_run(&target_workflow_id, &event.dedupe_key) {
             Ok(true) => {
                 outcome.skipped_reasons.push(format!(
@@ -687,40 +721,89 @@ pub async fn evaluate_trigger_tick(
         }
 
         // 2. Enforce deterministic admission caps without advancing watermark_json.
-        let running_count = db
-            .count_running_workflow_runs(Some(&target_workflow_id))
-            .unwrap_or(0);
-        let global_running = db.count_running_workflow_runs(None).unwrap_or(0);
-        if running_count >= def.trigger.max_concurrent_runs
-            || global_running >= def.trigger.max_concurrent_runs
-        {
-            let active = running_count.max(global_running);
-            outcome.skipped_reasons.push(format!(
-                "cap_concurrent:{target_workflow_id}:running={active}/{}",
-                def.trigger.max_concurrent_runs
-            ));
-            continue;
-        }
-
-        if let Some(max_window) = def.trigger.max_runs_per_window {
-            let since = iso_hours_ago(def.trigger.window_hours);
-            let window_count = db
-                .count_workflow_runs_since(Some(&target_workflow_id), &since)
-                .unwrap_or(0);
-            if window_count >= max_window {
-                outcome.skipped_reasons.push(format!(
-                    "cap_window:{target_workflow_id}:{window_count}/{max_window} in {}h",
-                    def.trigger.window_hours
-                ));
-                continue;
+        // The global count already includes every run of the target workflow.
+        let global_running = match db.count_running_workflow_runs(None) {
+            Ok(n) => n,
+            Err(err) => {
+                outcome.error = Some(format!("Cannot check active runs: {err}"));
+                break;
             }
-        }
+        };
+        let cap = if global_running >= def.trigger.max_concurrent_runs {
+            Some(format!(
+                "cap_concurrent:{target_workflow_id}:running={global_running}/{}",
+                def.trigger.max_concurrent_runs
+            ))
+        } else if let Some(max_window) = def.trigger.max_runs_per_window {
+            let since = iso_hours_ago(def.trigger.window_hours);
+            match db.count_workflow_runs_since(Some(&target_workflow_id), &since) {
+                Ok(n) if n >= max_window => Some(format!(
+                    "cap_window:{target_workflow_id}:{n}/{max_window} in {}h",
+                    def.trigger.window_hours
+                )),
+                Ok(_) => None,
+                Err(err) => {
+                    outcome.error = Some(format!(
+                        "Cannot check run window for {target_workflow_id}: {err}"
+                    ));
+                    break;
+                }
+            }
+        } else {
+            None
+        };
 
         let wm_hash = sha256_hex(watermark_json.as_deref().unwrap_or("").as_bytes());
         let idempotency_key = format!(
             "trigger:{}:{}:{}:{}",
             def.trigger_id, target_workflow_id, event.dedupe_key, wm_hash
         );
+
+        // Another stack may have taken the slot while a pull was claiming work.
+        // Hand back only a fresh payload, once per poll. Never advance the
+        // watermark, release a replay, or start a duplicate after a handback.
+        let claim = (
+            target_workflow_id.clone(),
+            event.dedupe_key.clone(),
+            wm_hash,
+        );
+        if returned.contains(&claim) {
+            outcome
+                .skipped_reasons
+                .push(format!("duplicate_event:{target_workflow_id}"));
+            continue;
+        }
+        if let Some(reason) = cap {
+            if let (Some(hook), Some(payload)) = (&def.trigger.on_start_failure, &payload_json) {
+                match db.get_workflow_run_by_idempotency_key(&idempotency_key) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        returned.insert(claim);
+                        if !runner
+                            .notify_start_failure(
+                                &target_workflow_id,
+                                &workspace,
+                                Some(payload),
+                                &reason,
+                                hook,
+                            )
+                            .await
+                        {
+                            outcome.error = Some(format!(
+                                "Could not return the {target_workflow_id} claim after {reason}. Check the start failure hook."
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        outcome.error = Some(format!(
+                            "Cannot check previous launch for {target_workflow_id}: {err}"
+                        ))
+                    }
+                }
+            }
+            outcome.skipped_reasons.push(reason);
+            continue;
+        }
 
         let event_workspace_id = match resolve_event_workspace_id(db, def, &event, &workspace_id) {
             Ok(id) => id,
@@ -857,5 +940,16 @@ pub async fn evaluate_trigger_tick(
         }
     }
 
+    if let Some(error) = &outcome.error {
+        let _ = db.upsert_trigger_state(
+            &def.trigger_id,
+            TRIGGER_META_KEY,
+            None,
+            &checked_at,
+            None,
+            None,
+            Some(error),
+        );
+    }
     outcome
 }

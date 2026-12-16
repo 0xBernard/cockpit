@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
 import { cockpit, GateConflictError, server, transport } from './workflow-test-env.mjs';
 
-const { activeGate, elapsed, runEnd, runOrder, timeline, totals } =
+const { activeGate, canResumeRun, elapsed, runEnd, runOrder, timeline, totals } =
   await server.ssrLoadModule('/src/lib/components/workflows/runTimeline.ts');
 
 const plan = { id: 'plan', kind: 'skill', title: 'Draft' };
@@ -273,4 +273,15 @@ test('live trigger events attach output to the new session without switching cha
   await cockpit.openRunSession(run);
   assert.equal(cockpit.activeSessionId, session.id);
   assert.equal(cockpit.activeView, 'chat');
+});
+
+test('only standalone interrupted and uncertain workflows offer resume', () => {
+  for (const status of ['interrupted', 'unknown']) {
+    assert.equal(canResumeRun({ status }), true);
+    assert.equal(canResumeRun({ status, idempotency_key: 'import:1' }), true);
+    assert.equal(canResumeRun({ status, idempotency_key: 'local-stack:1' }), false);
+  }
+  for (const status of ['aborted', 'running', 'awaiting_decision', 'completed']) {
+    assert.equal(canResumeRun({ status }), false);
+  }
 });

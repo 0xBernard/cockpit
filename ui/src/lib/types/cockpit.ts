@@ -296,6 +296,8 @@ export interface ProviderQuota {
   status: QuotaStatus;
   source: string;
   windows: QuotaWindow[];
+  credit_units?: string | null;
+  usage_usd_24h?: number | null;
   spend_usd?: number | null;
   credits_remaining_usd?: number | null;
   credits_total_usd?: number | null;
