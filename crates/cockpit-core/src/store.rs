@@ -2,6 +2,7 @@ use crate::{migrations, Mode};
 pub mod consultations;
 pub mod knowledge;
 pub mod plan;
+pub(crate) mod local_runs;
 use rusqlite::{params, Connection, OptionalExtension, Result as SqlResult};
 use serde::{Deserialize, Serialize};
 use std::{

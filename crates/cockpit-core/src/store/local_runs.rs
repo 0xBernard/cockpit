@@ -1,0 +1,96 @@
+//! The daemon is the sole writer. Each checkpoint includes the public result and
+//! its private replay information so they cannot disagree after a crash.
+use super::CockpitDb;
+use crate::plan_run::Journal;
+use rusqlite::{params, OptionalExtension};
+
+fn storage(_: impl std::fmt::Display) -> String {
+    "Local run journal unavailable".into()
+}
+
+fn decode(text: String) -> Result<Journal, String> {
+    serde_json::from_str(&text).map_err(storage)
+}
+
+impl CockpitDb {
+    pub(crate) fn local_by_key(
+        &self,
+        key: &str,
+        fingerprint: &str,
+    ) -> Result<Option<Journal>, String> {
+        let db = self.conn.lock().map_err(storage)?;
+        let row = db
+            .query_row(
+                "SELECT fingerprint, journal FROM local_runs WHERE request_key=?1",
+                [key],
+                |r| Ok((r.get::<_, String>(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(storage)?;
+        match row {
+            Some((stored, _)) if stored != fingerprint => {
+                Err("Request key was already used for different work".into())
+            }
+            Some((_, json)) => decode(json).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn insert_local(
+        &self,
+        job: &Journal,
+        key: &str,
+        fingerprint: &str,
+    ) -> Result<(), String> {
+        let json = serde_json::to_string(job).map_err(storage)?;
+        self.conn.lock().map_err(storage)?.execute(
+            "INSERT INTO local_runs(id,request_key,fingerprint,repository,status,due,journal) VALUES(?,?,?,?,?,?,?)",
+            params![job.run.id, key, fingerprint, job.repository, job.run.status, job.run.start_at, json]
+        ).map_err(storage)?;
+        Ok(())
+    }
+
+    pub(crate) fn local(&self, id: &str) -> Result<Journal, String> {
+        let json = self
+            .conn
+            .lock()
+            .map_err(storage)?
+            .query_row("SELECT journal FROM local_runs WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(storage)?
+            .ok_or("Local run not found")?;
+        decode(json)
+    }
+
+    pub(crate) fn local_rows(&self, due: Option<u64>) -> Result<Vec<Journal>, String> {
+        let db = self.conn.lock().map_err(storage)?;
+        let sql = match due {
+            Some(_) => "SELECT journal FROM local_runs q WHERE status IN ('scheduled','queued') AND due <= ?1
+                AND NOT EXISTS (SELECT 1 FROM local_runs r WHERE r.status='running' AND r.repository=q.repository)
+                ORDER BY due, rowid",
+            None => "SELECT journal FROM local_runs WHERE ?1 IS NULL ORDER BY rowid DESC",
+        };
+        let mut stmt = db.prepare(sql).map_err(storage)?;
+        let rows = stmt.query_map([due], |r| r.get(0)).map_err(storage)?;
+        rows.map(|row| decode(row.map_err(storage)?)).collect()
+    }
+
+    pub(crate) fn save_local(&self, job: &Journal) -> Result<(), String> {
+        let json = serde_json::to_string(job).map_err(storage)?;
+        let n = self
+            .conn
+            .lock()
+            .map_err(storage)?
+            .execute(
+                "UPDATE local_runs SET status=?1, journal=?2 WHERE id=?3",
+                params![job.run.status, json, job.run.id],
+            )
+            .map_err(storage)?;
+        if n != 1 {
+            return Err("Local run not found".into());
+        }
+        Ok(())
+    }
+}

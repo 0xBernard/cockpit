@@ -503,6 +503,8 @@ fn build_cors() -> CorsLayer {
         ])
 }
 
+mod local_runs;
+
 pub fn build_router(state: Arc<DaemonState>) -> Router {
     let auth_token = AuthToken(state.token.clone());
 
@@ -528,6 +530,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             get(get_workflow).put(save_workflow).delete(delete_workflow),
         )
         .route("/api/skills", get(list_skills))
+        .merge(local_runs::router())
         .route("/api/runs", get(list_runs).post(start_run))
         .route("/api/runs/{id}", get(get_run))
         .route(
@@ -631,6 +634,7 @@ async fn get_capabilities() -> impl IntoResponse {
             "worktrees": true,
             "workspace_env": true,
             "workspace_workflows": true,
+            "local_runs_v1": true,
         }
     }))
 }

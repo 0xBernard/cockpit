@@ -388,6 +388,18 @@ Copy [`config.example.toml`](config.example.toml) to `~/.config/cockpit/config.t
 - **Skills:** Discovered from `<dir>/<skill-name>/SKILL.md` across configured `skill_dirs` and `~/.agents/skills/` (the latter overrides identically named skills).
 - **Workflows:** Defined locally as TOML files in `~/.config/cockpit/workflows/*.toml` (no personal presets are bundled in the repo) and launched from Work mode in the desktop app.
 
+### Run a task or a list locally
+
+Open **Workflow runs → New run**. Type a task, import text, or copy a Board
+item. Save a personal preset for the settings you reuse. Preview the items,
+project, checks, model choices and session limit before starting. Use **Local
+runs** to pause, resume, stop or see what to test.
+
+The [local run guide](docs/local-runs.md) covers scheduling, linked branches,
+supported tools and recovery. This version adds database migration 12. Use
+a separate data directory for a trial or back up the stopped daemon's data
+before upgrading. Older builds cannot read a migrated database.
+
 ### Finding and starting a workflow
 
 Open **Chain** in a Work session or **Workflows** in the sidebar. Search by
