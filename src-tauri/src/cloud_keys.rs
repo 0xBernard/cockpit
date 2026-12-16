@@ -48,3 +48,32 @@ pub async fn cloud_key(
         Err("Windows Credential Manager is required.".into())
     }
 }
+
+#[tauri::command]
+pub async fn go_usage(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, DaemonRuntime>,
+) -> Result<cockpit_core::ProviderQuota, String> {
+    if !matches!(
+        state.connection.mode.as_str(),
+        "local_attached" | "local_spawned"
+    ) {
+        return Err("Check Go usage on the daemon host.".into());
+    }
+    #[cfg(windows)]
+    {
+        use tauri::Manager;
+        let home = app
+            .path()
+            .home_dir()
+            .map_err(|_| "Windows home folder unavailable.")?;
+        cockpit_core::quota::local_go_usage(&home)
+            .await
+            .map_err(String::from)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        Err("Configure Go on the daemon host.".into())
+    }
+}

@@ -65,6 +65,18 @@ impl Cloud {
         Ok((file, contents))
     }
 
+    pub(crate) fn legacy_go_key(self, home: &Path) -> Result<String, &'static str> {
+        if self != Self::Go {
+            return Err("Expected a Go profile.");
+        }
+        let (_, raw) = self.open_legacy(home, false)?;
+        let key = raw.trim_start_matches('\u{feff}').trim();
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("Invalid Go key file.");
+        }
+        Ok(key.into())
+    }
+
     pub async fn import(self, home: &Path) -> Result<(), &'static str> {
         let (_, contents) = self.open_legacy(home, false)?;
         self.connect(contents.trim_start_matches('\u{feff}')).await

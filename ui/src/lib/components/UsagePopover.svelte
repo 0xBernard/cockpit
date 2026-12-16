@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { cockpit } from '$lib/stores/cockpit.svelte';
+  import GoUsage from './GoUsage.svelte';
   import AccountUsage from './AccountUsage.svelte';
   import { formatTokens, formatUsd } from '$lib/utils/format';
   import Icon from './Icon.svelte';
@@ -150,6 +151,7 @@
   <p class="border-b border-[var(--line)] px-3.5 py-1.5 text-[10.5px] text-[var(--text-muted)]">Dates filter Cockpit activity. Account limits and balances are current.</p>
   <!-- Per-provider breakdown -->
   <div class="max-h-[320px] divide-y divide-[var(--line-muted)] overflow-y-auto">
+    <GoUsage />
     {#each cockpit.providers.filter(p => p.enabled) as provider (provider.id)}
       {@const summary = cockpit.getProviderUsageSummary(provider.id, sinceMs)}
       {@const quota = summary.quota}

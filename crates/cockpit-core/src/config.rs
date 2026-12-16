@@ -495,13 +495,16 @@ impl ProviderConfig {
     }
 
     pub fn display_label(&self, id: &str) -> String {
+        if id == "opencode" && self.transport == "opencode_cli" && self.display_name.as_deref() == Some("opencode Go") {
+            return "OpenCode CLI".into();
+        }
         if let Some(name) = self.display_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             return name.to_string();
         }
         match id {
             "gemini" => "Gemini".into(),
             "codex" => "Codex".into(),
-            "opencode" => "opencode Go".into(),
+            "opencode" => "OpenCode CLI".into(),
             "ollama" => "Ollama".into(),
             "claude" => "Claude".into(),
             other => other
@@ -594,7 +597,7 @@ impl Config {
             ProviderConfig {
                 enabled: true,
                 transport: "opencode_cli".into(),
-                display_name: Some("opencode Go".into()),
+                display_name: Some("OpenCode CLI".into()),
                 binary: Some(PathBuf::from("opencode")),
                 default_effort: Some("medium".into()),
                 billing_mode: Some("subscription".into()),

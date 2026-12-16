@@ -190,7 +190,7 @@ Each provider has a resolved `billing_mode`:
   - `codex_cli` → short-lived `codex app-server` (`account/rateLimits/read` for 5h/Daily/Weekly windows and credits).
   - `opencode_cli` → `opencode api experimental.usage.limits` (rolling window, monthly budgets, prepaid balance).
   - `ollama-cloud` → `GET https://ollama.com/api/balance` + `GET https://ollama.com/api/usage?range=24h` (session/monthly included limits, purchased balance, 24 h USD usage).
-  - `opencode-go` → `GET https://opencode.ai/zen/go/v1/usage` + `GET https://opencode.ai/console/api/billing/status`.
+  - **OpenCode Go API** uses the Go key as a bearer token for `GET https://opencode.ai/inference/go/v1/usage`. It displays the five-hour, weekly and monthly percentages and reset times. No Console billing permission is needed. The **OpenCode CLI** has separate limits. On local Windows desktops with a saved Go key and the API profile disabled, **Check Go usage** reads the meters once without enabling the profile or moving the key.
   - OpenRouter (`openrouter.ai`) → `GET /credits` (spend and remaining balance).
 
 Open **Usage** in the sidebar for the quick flyout popover, or **Full dashboard** to filter local Cockpit activity by time window (`Today` / `7D` / `30D` / `All`), project, and role (`driver` / `subagent`), inspect current account limits/balances separately, and export usage tables to **CSV** or **JSON**.

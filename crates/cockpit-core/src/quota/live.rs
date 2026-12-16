@@ -132,9 +132,7 @@ fn opencode(q: &mut ProviderQuota, raw: &Value, billing: &Value) {
     let raw = raw.get("data").unwrap_or(raw);
     let report = raw.get("go").or_else(|| raw.get("usage")).unwrap_or(raw);
     q.windows = windows(report);
-    if report.get("rolling").is_some() {
-        q.windows[0].label = "Rolling".into();
-    }
+
     for (idx, budget) in raw["budgets"].as_array().into_iter().flatten().enumerate() {
         if let (Some(spent), Some(limit)) = (number(&budget["spent"]), number(&budget["limit"])) {
             let mut row = default_windows().remove(2);
@@ -201,10 +199,18 @@ async fn codex_read(binary: &Path) -> Option<Value> {
     None
 }
 
-async fn get(client: &reqwest::Client, url: &'static str, key: &str, retry: &AtomicU64) -> Value {
-    let Ok(resp) = client.get(url).bearer_auth(key).send().await else {
-        return Value::Null;
-    };
+async fn request_json(
+    client: &reqwest::Client,
+    url: &'static str,
+    key: &str,
+    retry: &AtomicU64,
+) -> Result<Value, u16> {
+    let resp = client
+        .get(url)
+        .bearer_auth(key)
+        .send()
+        .await
+        .map_err(|_| 0u16)?;
     cache::retry_after(
         resp.status(),
         resp.headers()
@@ -213,9 +219,49 @@ async fn get(client: &reqwest::Client, url: &'static str, key: &str, retry: &Ato
         retry,
     );
     if !resp.status().is_success() {
-        return Value::Null;
+        return Err(resp.status().as_u16());
     }
-    resp.json().await.unwrap_or(Value::Null)
+    resp.json().await.map_err(|_| 200)
+}
+
+async fn get(client: &reqwest::Client, url: &'static str, key: &str, retry: &AtomicU64) -> Value {
+    request_json(client, url, key, retry)
+        .await
+        .unwrap_or_default()
+}
+
+fn go_report(q: &mut ProviderQuota, response: Result<Value, u16>) {
+    q.source = "OpenCode Go API".into();
+    let note = match response {
+        Ok(raw) => {
+            opencode(q, &raw, &Value::Null);
+            if q.windows.iter().any(populated) {
+                return;
+            }
+            "OpenCode returned no Go usage meters."
+        }
+        Err(401) => "OpenCode rejected the key. Reconnect OpenCode Go API in Providers.",
+        Err(403) => "This key has no Go access. Check its workspace and Go subscription.",
+        Err(429) => "OpenCode rate limited the usage request. Retry later.",
+        Err(0) => "Could not reach OpenCode. Check the connection and retry.",
+        Err(200) => "OpenCode returned an invalid usage response.",
+        Err(_) => "OpenCode usage is temporarily unavailable. Retry later.",
+    };
+    q.note = Some(note.into());
+}
+
+async fn go_usage(client: &reqwest::Client, key: &str, retry: &AtomicU64, q: &mut ProviderQuota) {
+    // Subscription meters need only the Go key. Console billing is separately permissioned.
+    go_report(
+        q,
+        request_json(
+            client,
+            "https://opencode.ai/inference/go/v1/usage",
+            key,
+            retry,
+        )
+        .await,
+    );
 }
 
 async fn cloud_read(q: &mut ProviderQuota, config: &ProviderConfig, retry: &AtomicU64) {
@@ -228,7 +274,12 @@ async fn cloud_read(q: &mut ProviderQuota, config: &ProviderConfig, retry: &Atom
     } else {
         key
     };
-    let Some(key) = key else { return };
+    let Some(key) = key else {
+        if id == "opencode-go" {
+            q.note = Some("Connect your Go key in Providers → OpenCode Go API.".into());
+        }
+        return;
+    };
     let Ok(client) = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
@@ -251,17 +302,7 @@ async fn cloud_read(q: &mut ProviderQuota, config: &ProviderConfig, retry: &Atom
             ollama(q, &balance, &usage);
         }
         ("opencode-go", Some("https://opencode.ai/inference/go/v1")) => {
-            let (usage, billing) = tokio::join!(
-                get(&client, "https://opencode.ai/zen/go/v1/usage", &key, retry),
-                get(
-                    &client,
-                    "https://opencode.ai/console/api/billing/status",
-                    &key,
-                    retry
-                )
-            );
-            q.source = "OpenCode Go".into();
-            opencode(q, &usage, &billing);
+            go_usage(&client, &key, retry, q).await;
         }
         _ => (),
     }
@@ -295,12 +336,23 @@ pub(super) async fn probe(
             {
                 opencode(q, &raw, &raw["billing"]);
             }
+            if !q.windows.iter().any(populated) && q.credits_remaining_usd.is_none() {
+                q.note = Some(
+                    "No CLI limits reported. Go API keys use the separate OpenCode Go API profile."
+                        .into(),
+                );
+            }
         }
         "openai_compat" if matches!(q.provider_id.as_str(), "ollama-cloud" | "opencode-go") => {
             cloud_read(q, config, retry).await
         }
         _ => return false,
     }
+    finish(q);
+    true
+}
+
+fn finish(q: &mut ProviderQuota) {
     let count = q.windows.iter().filter(|w| populated(w)).count();
     q.status = if count >= 2 {
         QuotaStatus::Available
@@ -316,7 +368,22 @@ pub(super) async fn probe(
         });
         QuotaStatus::Unavailable
     };
-    true
+}
+
+// Explicit local desktop lookup without activating a provider or migrating its key.
+#[cfg(windows)]
+pub async fn local_go_usage(home: &Path) -> Result<ProviderQuota, &'static str> {
+    let cloud = crate::adapters::cloud::Cloud::Go;
+    let key = cloud.read().or_else(|_| cloud.legacy_go_key(home))?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(8))
+        .build()
+        .map_err(|_| "Could not start the usage check.")?;
+    let mut q = parse_quota_json(cloud.id(), cloud.label(), "openai_compat", &Value::Null);
+    go_usage(&client, &key, &AtomicU64::new(0), &mut q).await;
+    finish(&mut q);
+    Ok(q)
 }
 
 #[cfg(test)]
@@ -396,6 +463,57 @@ case "$ack $req" in *initialized*account/rateLimits/read*) echo '{"id":2,"result
         assert_eq!(q.windows[2].used_label.as_deref(), Some("$5.00"));
         assert_eq!(q.credits_remaining_usd, Some(0.));
         assert_eq!(q.usage_usd_24h, Some(0.42));
+    }
+
+    #[test]
+    fn go_usage_includes_zero_exhaustion_and_iso_resets() {
+        let mut q = empty();
+        go_report(
+            &mut q,
+            Ok(json!({"usage":{
+                "rolling":{"status":"ok","percent":0,"resetsAt":"2026-12-17T02:00:00Z"},
+                "weekly":{"status":"rate-limited","percent":100},
+                "monthly":{"status":"ok","percent":1}
+            }})),
+        );
+        finish(&mut q);
+        assert!(matches!(q.status, QuotaStatus::Available));
+        assert_eq!(q.windows[0].label, "5h");
+        assert_eq!(
+            q.windows[0].resets_at.as_deref(),
+            Some("2026-12-17T02:00:00Z")
+        );
+        assert_eq!(
+            q.windows.iter().map(|w| w.used_percent).collect::<Vec<_>>(),
+            [Some(0.), Some(100.), Some(1.)]
+        );
+        for (code, hint) in [
+            (401, "key"),
+            (403, "subscription"),
+            (429, "rate"),
+            (0, "connection"),
+        ] {
+            let mut err = empty();
+            go_report(&mut err, Err(code));
+            finish(&mut err);
+            assert!(err.note.unwrap().contains(hint));
+            assert!(matches!(err.status, QuotaStatus::Unavailable));
+        }
+    }
+
+    #[cfg(windows)]
+    #[ignore = "Requires a local Cockpit Go key and contacts the official usage endpoint"]
+    #[tokio::test]
+    async fn live_go_key_reports_all_three_meters() {
+        let home = std::env::var_os("USERPROFILE").unwrap();
+        let q = local_go_usage(Path::new(&home)).await.unwrap();
+        assert!(
+            q.windows
+                .iter()
+                .all(|w| w.used_percent.is_some() && w.resets_at.is_some()),
+            "{:?}",
+            q.note
+        );
     }
 
     #[test]

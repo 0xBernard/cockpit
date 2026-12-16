@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   onMount(() => cockpit.checkUsageAge());
   import { cockpit } from '$lib/stores/cockpit.svelte';
+  import GoUsage from './GoUsage.svelte';
   import AccountUsage from './AccountUsage.svelte';
   import {
     computeCacheHitRate,
@@ -271,6 +272,7 @@
           />
 
           <div class="grid min-w-0 grid-cols-12 gap-6">
+            <GoUsage />
             {#each cockpit.providers.filter(p => p.enabled) as prov (prov.id)}
               {@const summary = cockpit.getProviderUsageSummary(prov.id)}
               {@const quota = summary.quota}

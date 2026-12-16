@@ -406,6 +406,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             cloud_keys::cloud_key,
+            cloud_keys::go_usage,
             updates::check_update,
             provider_install::install_cli,
             provider_install::login_cli,

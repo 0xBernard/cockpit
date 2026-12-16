@@ -2,6 +2,8 @@ mod cache;
 pub use cache::{QuotaCache, Refresh};
 use std::sync::atomic::AtomicU64;
 mod live;
+#[cfg(windows)]
+pub use live::local_go_usage;
 use crate::{
     adapters::{build_command, resolve_binary},
     config::{Config, ProviderConfig},
