@@ -518,6 +518,150 @@ max_auto_fix_attempts=0
     let _ = std::fs::remove_dir_all(ws.parent().unwrap());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn post_poll_caps_return_only_new_claims_and_surface_callback_failures() {
+    for (capacity, cap, fail) in [(1, "cap_concurrent", false), (2, "cap_window", true)] {
+        let (backend, calls) = recording_backend(&[]);
+        let (db, _, runner, _, ws, sid) = setup_harness(backend);
+        let root = ws.parent().unwrap();
+        let definitions = root.join("workflows");
+        let triggers = definitions.join("triggers");
+        std::fs::create_dir_all(&triggers).unwrap();
+        let workspace = db.list_workspaces().unwrap().pop().unwrap();
+        let claimed = |key: &str| {
+            serde_json::json!({
+                "workflow_id": "quick-change", "dedupe_key": key,
+                "user_goal": "synthetic", "payload": {"claim": key}
+            })
+        };
+        let mut events = serde_json::json!({"events": [
+            claimed("existing"), claimed("new"), claimed(" new "),
+            {"workflow_id":"quick-change", "dedupe_key":"notification", "user_goal":"notify"}
+        ]});
+        if capacity == 1 {
+            let mut active = claimed(" existing ");
+            active["watermark"] = serde_json::json!("later");
+            events["events"].as_array_mut().unwrap().push(active);
+        }
+        std::fs::write(ws.join("events"), events.to_string()).unwrap();
+        let callback = if fail {
+            "echo private-output; exit 9"
+        } else {
+            "exit 0"
+        };
+        std::fs::write(
+            triggers.join("pull.toml"),
+            format!(
+                r#"
+id = "pull"
+title = "Test pull"
+[trigger]
+kind = "script"
+command = "echo tick >> polled; until test -f release; do sleep 0.02; done; cat events"
+timeout_secs = 8
+every_minutes = 30
+workspace_id = "{}"
+provider = "codex"
+model = "unused"
+allowed_workflows = ["quick-change"]
+max_concurrent_runs = {capacity}
+max_runs_per_window = 1
+window_hours = 4
+[trigger.on_start_failure]
+command = 'cat "$COCKPIT_TRIGGER_JSON" >> receipts; {callback}'
+timeout_secs = 5
+"#,
+                workspace.id
+            ),
+        )
+        .unwrap();
+        // Deterministically occupy the last slot after preflight but before
+        // the trigger returns its payload. A previously admitted key is replayed.
+        let occupy = async {
+            while !ws.join("polled").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let old_key = format!(
+                "trigger:pull:quick-change:existing:{}",
+                crate::store::sha256_hex(b"")
+            );
+            let overlap = runner.tick_trigger("pull").await.unwrap();
+            assert_eq!(overlap.skipped_reasons, ["poll_in_progress"]);
+            let existing = db
+                .create_workflow_run_with_meta(
+                    None,
+                    &sid,
+                    &workspace.id,
+                    "quick-change",
+                    "Test",
+                    "{}",
+                    "sha",
+                    "Existing",
+                    None,
+                    Some(&old_key),
+                    None,
+                    None,
+                    Some("existing"),
+                    None,
+                )
+                .unwrap();
+            if capacity == 2 {
+                // A completed replay still counts in the window, but is no
+                // longer protected by active-run deduplication.
+                db.set_workflow_run_state(&existing.id, "completed", 1, None, None)
+                    .unwrap();
+            }
+            std::fs::write(ws.join("release"), "go").unwrap();
+        };
+        let (tick, occupied) = tokio::join!(
+            runner.tick_trigger("pull"),
+            tokio::time::timeout(Duration::from_secs(5), occupy)
+        );
+        occupied.unwrap();
+        let tick = tick.unwrap();
+        assert!(tick.fired_run_ids.is_empty());
+        assert!(
+            tick.skipped_reasons.iter().any(|s| s.starts_with(cap)),
+            "{tick:?}"
+        );
+        assert_eq!(tick.error.is_some(), fail);
+        assert!(!format!("{tick:?}").contains("private-output"));
+        let receipt = std::fs::read_to_string(ws.join("receipts")).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&receipt).unwrap(),
+            serde_json::json!({"claim":"new"})
+        );
+        assert!(db
+            .list_trigger_states(Some("pull"))
+            .unwrap()
+            .iter()
+            .all(|row| row.watermark_json.is_none() && row.dedupe_key != "new"));
+        assert_eq!(
+            runner
+                .list_trigger_summaries()
+                .into_iter()
+                .find(|t| t.trigger_id == "pull")
+                .unwrap()
+                .last_error,
+            tick.error
+        );
+        // Already full at preflight: no new poll, failure notification or turn.
+        let next = runner.tick_trigger("pull").await.unwrap();
+        assert!(next.fired_run_ids.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(ws.join("polled")).unwrap(),
+            "tick\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join("receipts")).unwrap(),
+            receipt
+        );
+        assert!(calls.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
 #[tokio::test]
 async fn fresh_output_retry_still_reviews_the_original_goal() {
     let (backend, seen) = recording_backend(&[
