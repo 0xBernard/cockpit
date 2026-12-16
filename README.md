@@ -113,6 +113,7 @@ Credential resolution order for `openai_compat`: **`api_key_file` → `api_key_e
 
 ### Shared Wiki, Board Plans, Artifacts & Opt-in AGY Delegation
 - **Shared Wiki (`Wiki & Memory → New page`):** Explicitly approved Markdown pages in SQLite (`Harness` or `Project` scope) with `[[Page title]]` wikilinks, pinning, optimistic concurrency, and a per-chat recall / adviser-sharing toggle (up to 6 excerpts / 3,600-byte budget). Never mines conversations automatically.
+- **Configure your team** with `/configure Set up a Rust developer and an independent QA reviewer using my Go models` or **Board → Auto-configure**. Review assignments, instructions and optional driver changes, then select **Apply changes**. Saved roles work with `/swarm` and Board consultations.
 - **Board Roles & Plans (`Board` / `/swarm board`):** Assign models to named roles (first instruction line acts as routing summary; remaining lines are sent to the selected adviser). Turn notes into editable tasks with up to 8 prerequisites, explicit **Send** confirmation, versioned Markdown **Review** / **Edit** / **Approve**, and **Hand off**. Save named **Board artifacts** separately from wiki recall.
 - **Experimental AGY Role Calls:** Opt in per chat via **Board → Allow AGY to consult assigned roles in this chat (experimental)** to expose a turn-scoped local-pipe MCP relay (`cockpitd --role-mcp`) offering `consult_role` (up to 3 assigned roles/turn).
 - See [Collaboration: Memory, Consult, Board & Swarms](docs/guide/collaboration.md).

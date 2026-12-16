@@ -237,6 +237,7 @@ class CockpitStore {
   bootstrapped = $state(false);
   setupOpen = $state(false);
   boardRequest = $state('');
+  configureRequest = $state<{ session: string; goal: string }>();
   boardRevision = $state(0);
   private pendingTurns = new Map<string, TurnEventEnvelope[]>();
   liveProviderIds = $state<string[]>([]);
@@ -951,8 +952,6 @@ class CockpitStore {
     const session = this.activeSession;
     if (!session.id) return;
 
-    const prevProvider = session.active_provider;
-    const prevModel = session.active_model;
     const targetProvider = this.getProvider(providerId);
     if (!targetProvider) return;
     if (!targetProvider.enabled) {
@@ -966,6 +965,16 @@ class CockpitStore {
       this.pushToast(`Could not save model: ${String(error)}`, 'error');
       return false;
     }
+    return this.reflectModel(session.id, providerId, modelId, effort);
+  }
+
+  // Both the model picker and a confirmed team proposal already persisted the selection.
+  reflectModel(sessionId: string, providerId: string, modelId: string, effort?: ReasoningEffort) {
+    const session = this.sessions.find(s => s.id === sessionId);
+    const targetProvider = this.getProvider(providerId);
+    if (!session || !targetProvider) return false;
+    const prevProvider = session.active_provider;
+    const prevModel = session.active_model;
     session.active_provider = providerId;
     session.active_model = modelId;
     if (effort) {

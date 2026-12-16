@@ -208,6 +208,13 @@ export type RustWorkflowEvent =
 export type ConsultPolicy = 'continue' | 'resume' | 'fresh' | 'compact';
 export type WikiPage = { id: string; project: boolean; title: string; body: string; pinned: boolean; updated_at: string; revision: number };
 export type Wiki = { enabled: boolean; advisers: boolean; workspace_id: string | null; pages: WikiPage[] };
+type TeamModel = { provider: string; model: string };
+export type TeamPreview = {
+  session: string;
+  previous: [string | null, string | null];
+  expected: BoardRole[];
+  changes: { driver: TeamModel | null; roles: BoardRole[]; remove: string[] };
+};
 export type BoardRole = { name: string; provider: string; model: string; instructions: string };
 export type BoardCard = { id: string; prompt: string; agent: string | null; session_id: string | null;
   provider: string | null; model: string | null; status: string; answer: string | null;
@@ -767,6 +774,16 @@ export class CockpitTransport {
 
   boardArtifact(id: string, card: string) {
     return this.requestJson<string>('GET', '/api/sessions/' + encodeURIComponent(id) + '/board/artifacts/' + encodeURIComponent(card));
+  }
+
+  previewTeam(id: string, planner: TeamModel, goal: string, signal: AbortSignal) {
+    return this.requestJson<TeamPreview>('POST', '/api/sessions/' + encodeURIComponent(id) + '/board/configure',
+      { action: 'preview', planner, goal }, signal);
+  }
+
+  applyTeam(preview: TeamPreview) {
+    return this.requestJson<void>('POST', '/api/sessions/' + encodeURIComponent(preview.session) + '/board/configure',
+      { action: 'apply', preview });
   }
 
   board(id: string, edit?: object) {

@@ -147,9 +147,20 @@ impl Backend for StubBackend {
                     .await;
                 let _ = tx
                     .send(TurnEvent::TextDelta {
-                        text: if req.user_text.starts_with("COCKPIT SWARM PLAN") {
+                        text: if req.user_text.starts_with("COCKPIT TEAM CONFIGURATION") {
+                            assert!(req.tools.is_empty() && req.team.is_none() && req.history.is_empty());
+                            assert!(req.structured_output && req.workspace_root.is_none() && req.provider_session_id.is_none());
+                            assert!(!req.network_access && !req.user_text.contains("private advice"));
+                            assert!(req.user_text.contains(r#""stub":["stub-model"]"#));
+                            r#"{"driver":{"provider":"stub","model":"stub-model"},"roles":[{"name":"QA","provider":"stub","model":"stub-model","instructions":"Verify changes."}],"remove":[]}"#.into()
+                        } else if req.user_text.starts_with("COCKPIT SWARM PLAN") {
+                            if req.user_text.ends_with("configured roles") {
+                                assert!(req.user_text.contains("Verify changes."));
+                            }
                             assert!(req.tools.is_empty() && req.team.is_none() && req.provider_session_id.is_none());
-                            if req.user_text.ends_with("test checkout routing") || req.user_text.ends_with("test background") {
+                            if req.user_text.ends_with("configured roles") {
+                                r#"[{"role":"@driver","name":"a","task":"check reasoning"},{"role":"@driver","name":"b","task":"check language"},{"role":"QA","name":"verify","task":"validate","checks":["a","b"]}]"#.into()
+                            } else if req.user_text.ends_with("test checkout routing") || req.user_text.ends_with("test background") {
                                 r#"[{"role":"@driver","name":"a","task":"test checkout routing"},{"role":"@driver","name":"b","task":"test checkout routing"},{"role":"@driver","name":"verify","task":"check","checks":["a","b"]}]"#.into()
                             } else if req.user_text.ends_with("cancel me") {
                                 r#"[{"role":"@driver","name":"a","task":"hold until cancelled"},{"role":"@driver","name":"b","task":"hold until cancelled"},{"role":"@driver","name":"verify","task":"check","checks":["a","b"]}]"#.into()
@@ -294,6 +305,44 @@ async fn wait_for_run_status(
         );
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
+}
+
+#[tokio::test]
+async fn team_setup_previews_then_applies_atomically_and_routes_swarm() {
+    let dir = TempDir::new("setup");
+    let daemon = spawn_test_daemon(dir.path(), vec![]).await;
+    let db = &daemon.state.db;
+    let id = db.create_session(None, cockpit_core::Mode::Chat, "team", None, None).unwrap().id;
+    let client = reqwest::Client::new();
+    let url = format!("{}/api/sessions/{id}", daemon.base_url);
+    let post = |path: &str, body: serde_json::Value| {
+        client.post(format!("{url}/{path}")).bearer_auth(&daemon.token).json(&body).send()
+    };
+    let plan = json!({"action":"preview","planner":{"provider":"stub","model":"stub-model"},"goal":"Add QA"});
+    let preview: serde_json::Value = post("board/configure", plan.clone()).await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert!(db.roles(&id).unwrap().is_empty());
+    assert!(db.get_session_meta(&id).unwrap().unwrap().active_model.is_none());
+    let apply = |p: &serde_json::Value| post("board/configure", json!({"action":"apply","preview":p}));
+    let mut invalid = preview.clone();
+    invalid["changes"]["roles"][0]["model"] = json!("invented");
+    assert_eq!(apply(&invalid).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    assert!(db.get_session_meta(&id).unwrap().unwrap().active_model.is_none());
+    post("board",json!({"action":"role","role":{"name":"Writer","provider":"stub","model":"stub-model","instructions":"private advice"}})).await.unwrap().error_for_status().unwrap();
+    assert_eq!(apply(&preview).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    let preview = post("board/configure", plan).await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    apply(&preview).await.unwrap().error_for_status().unwrap();
+    assert_eq!(db.roles(&id).unwrap().len(), 2);
+    assert_eq!(db.get_session_meta(&id).unwrap().unwrap().active_model.as_deref(),Some("stub-model"));
+    assert!(db.get_session(&id).unwrap().unwrap().messages.is_empty());
+    post("turns",json!({"provider_id":"stub","model_id":"stub-model","mode":"chat","user_text":"/swarm --verifier QA configured roles"})).await.unwrap().error_for_status().unwrap();
+    tokio::time::timeout(Duration::from_secs(5),async {
+        while db.board(&id).unwrap().status=="streaming" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(db.get_session(&id).unwrap().unwrap().messages.last().unwrap().content_md,"Synthesis");
+    assert!(db.board(&id).unwrap().cards.iter().any(|c|c.agent.as_deref()==Some("@verify")));
+    daemon.shutdown().await.unwrap();
 }
 
 #[tokio::test]

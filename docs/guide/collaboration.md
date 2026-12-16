@@ -101,6 +101,20 @@ tool_timeout_sec = 200
 
 Open **Board** from the chat header (or run `/swarm board`). While visible, the modal polls every **2 seconds** during active work and every **10 seconds** when idle (pausing when hidden), showing the latest 100 cards across **Notes**, **In progress**, and **Results**.
 
+### Configure a team from a request
+
+Open **Board → Auto-configure** to choose a planner and describe the work. You can also send a command in the composer to generate a preview with the current model.
+
+```text
+/configure Assign a Rust developer and a UI developer to my Go models. Use Codex for independent QA. Keep the current driver.
+```
+
+The planner receives the request, available provider and model IDs, the current driver and role assignments. Cockpit omits the chat transcript, workspace, API keys and existing adviser instructions from the prompt. The planning call can incur usage. It uses a fresh chat with no Cockpit tools.
+
+Review additions, replacements, removals and any driver switch before selecting **Apply changes**. Cockpit checks that the models are still available and the board and driver have not changed. It saves the team for this chat in one transaction. Other chats, provider credentials, permission settings and workspaces stay unchanged. To reuse the lineup elsewhere, save a team preset.
+
+Send `/swarm --verifier QA Review the pending changes` to use the new reviewer, or select roles in the composer. Applying a team starts no workers.
+
 ### Roles & Delegation
 - **Assign Roles**: Click **+ Assign role**, pick a provider/model, and write instructions. Put the short routing summary on the **first line** (direct drivers and swarm planners see the first 160 characters of line 1; the selected adviser receives the full instructions). Changing role instructions or adviser memory sharing starts a separate adviser context.
 - **Direct Questions & Notes**: Add manual notes or click **Ask `<role>`** to dispatch a consultation directly from the Board.

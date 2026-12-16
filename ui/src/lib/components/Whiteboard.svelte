@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick } from 'svelte';
+  import ConfigureTeam from './ConfigureTeam.svelte';
   import BoardPlan from './BoardPlan.svelte';
   import RunDesk from './RunDesk.svelte';
   import SwarmStatus from './SwarmStatus.svelte';
@@ -27,6 +28,16 @@
   let task = $state('');
   let assigned = $state('');
   let editor = $state(false);
+  let configure = $state<string>();
+  $effect(() => {
+    const request = cockpit.configureRequest;
+    if (request && request.session === session) {
+      cockpit.configureRequest = undefined;
+      configure = request.goal;
+      open = true;
+      panel.showModal();
+    }
+  });
   let name = $state('');
   let target = $state('');
   let instructions = $state('');
@@ -119,7 +130,7 @@
 </script>
 
 <button class="rounded-lg px-2 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]" onclick={() => {open=true;panel.showModal();}}>Board</button>
-<dialog bind:this={panel} aria-label="Whiteboard" onclose={() => open = false}
+<dialog bind:this={panel} aria-label="Whiteboard" onclose={() => { open = false; configure = undefined; }}
   class="m-auto max-h-[92vh] w-[min(95vw,1180px)] rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] text-[var(--text-primary)] shadow-xl backdrop:bg-black/50">
   <header class="flex items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-5 py-4">
     <div class="min-w-0">
@@ -138,8 +149,13 @@
         <button class:active={role.name===assigned} title={role.instructions} onclick={() => assigned=role.name}>{role.name} · {role.model}</button>
       {/each}
       <button disabled={!cockpit.isDesktop} onclick={() => editRole()}>+ Assign role</button>
+      <button disabled={!cockpit.isDesktop || saving || configure !== undefined || board?.status === 'streaming'} onclick={() => configure = ''}>Auto-configure</button>
       {#if selected}<button onclick={() => editRole(selected)}>Edit role</button>{/if}
     </div>
+    {#if configure !== undefined && open}
+      <ConfigureTeam {session} initial={configure} close={() => configure = undefined}
+        applied={() => { configure = undefined; assigned = ''; editor = false; void refresh(); }} />
+    {/if}
     {#if board && board.acp_roles !== undefined}
       <label class="flex items-center gap-2">
         <input type="checkbox" disabled={saving || (!board.acp_roles && !board.roles.length)} checked={board.acp_roles}

@@ -74,6 +74,57 @@ impl Role {
         serde_json::json!({"name": self.name,"description":description})
     }
 }
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DriverModel {
+    pub provider: String,
+    pub model: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TeamChanges {
+    pub driver: Option<DriverModel>,
+    pub roles: Vec<Role>,
+    #[serde(default)]
+    pub remove: Vec<String>,
+}
+
+impl TeamChanges {
+    pub fn validate(&self, current: &[Role]) -> Result<()> {
+        let mut names = HashSet::new();
+        if self.roles.len() + self.remove.len() > 24
+            || (self.roles.is_empty() && self.remove.is_empty() && self.driver.is_none())
+        {
+            return Err("Choose a driver or change 1–24 roles.".into());
+        }
+        for role in &self.roles {
+            if !names.insert(&role.name)
+                || role.name == "@driver"
+                || role.name.chars().any(char::is_control)
+            {
+                return Err("Invalid or repeated role name.".into());
+            }
+            for (s, limit) in [
+                (&role.name, 80),
+                (&role.provider, 120),
+                (&role.model, 512),
+                (&role.instructions, 1200),
+            ] {
+                if required(s, limit)? != s {
+                    return Err("Remove leading or trailing whitespace from role fields.".into());
+                }
+            }
+        }
+        for name in &self.remove {
+            if !names.insert(name) || !current.iter().any(|r| &r.name == name) {
+                return Err("Cannot remove an unknown or repeated role.".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize)]
 pub struct Artifact {
     pub version: u32,
@@ -226,10 +277,56 @@ impl CockpitDb {
     }
     pub fn roles(&self, id: &str) -> Result<Vec<Role>> {
         let conn = self.conn.lock().unwrap();
+        Self::board_roles(&conn, id)
+    }
+
+    fn board_roles(conn: &rusqlite::Connection, id: &str) -> Result<Vec<Role>> {
         let mut stmt=conn.prepare_cached("SELECT name,provider,model,instructions FROM board_roles WHERE driver_id=?1 ORDER BY name").map_err(db_error)?;
         let rows = stmt.query_map([id], Role::from_row).map_err(db_error)?;
         rows.collect::<rusqlite::Result<_>>().map_err(db_error)
     }
+    // A slow model response must never overwrite a newer manual edit or a running turn.
+    pub fn apply_team(
+        &self,
+        id: &str,
+        expected: &[Role],
+        previous: &(Option<String>, Option<String>),
+        changes: &TeamChanges,
+    ) -> Result<()> {
+        changes.validate(expected)?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(db_error)?;
+        let current = tx.query_row(
+            "SELECT active_provider,active_model FROM sessions WHERE id=?1 AND status IN ('idle','error')",
+            [id], |r| Ok((r.get(0)?,r.get(1)?)),
+        ).optional().map_err(db_error)?;
+        if current.as_ref() != Some(previous) || Self::board_roles(&tx, id)? != expected {
+            return Err("Chat is busy or the team changed. Generate a new preview.".into());
+        }
+        if let Some(d) = &changes.driver {
+            tx.execute(
+                "UPDATE sessions SET active_provider=?1,active_model=?2,updated_at=?3 WHERE id=?4",
+                params![d.provider, d.model, now_iso(), id],
+            )
+            .map_err(db_error)?;
+        }
+        for name in &changes.remove {
+            tx.execute(
+                "DELETE FROM board_roles WHERE driver_id=?1 AND name=?2",
+                params![id, name],
+            )
+            .map_err(db_error)?;
+        }
+        for r in &changes.roles {
+            tx.execute(
+                "INSERT OR REPLACE INTO board_roles VALUES (?1,?2,?3,?4,?5)",
+                params![id, r.name, r.provider, r.model, r.instructions],
+            )
+            .map_err(db_error)?;
+        }
+        tx.commit().map_err(db_error)
+    }
+
     pub fn acp_roles(&self, id: &str) -> Result<bool> {
         self.conn
             .lock()

@@ -101,6 +101,7 @@ All routes below require `Authorization: Bearer <token>` except `GET /api/health
 | `POST` | `/api/sessions/{id}/board` | Body (`deny_unknown_fields`) with `action`: `"role"`, `"remove_role"`, `"note"`, `"remove_note"`, `"acp_roles"`, `"save_artifact"`, or `"remove_artifact"`. |
 | `GET` | `/api/sessions/{id}/board/artifacts/{card}` | Returns latest Markdown body (`String`) for a saved Board artifact. |
 | `GET` | `/api/sessions/{id}/board/artifacts/{card}/{version}` | Returns historical version snapshot `{ body, agent, model, provider, saved_at }`. |
+| `POST` | `/api/sessions/{id}/board/configure` | Send `{"action":"preview","planner":{"provider":"…","model":"…"},"goal":"…"}` to propose driver and role changes in an isolated model call. After review, send `{"action":"apply","preview":…}` with the returned object to save changes together. A busy session, stale roster, changed driver or unavailable model rejects the update. |
 | `POST` | `/api/sessions/{id}/board/plan` | Executes `plan::Change` (`op`: `"save"`, `"delete"`, `"send"`, `"approve"`, `"revise"`); returns updated `Board` or `409 plan_conflict`. |
 | `POST` | `/api/sessions/{id}/collaboration` | Tagged `action`: `"progress"`, `"branch"`, `"background"` (`{ turn, workers: 2..=16, tokens: >0 }`), `"preset"` (`{ name, save }`), `"review"` (`{ call, approval?, undo? }`), `"stop"` (`{ run, name }`), `"wake"` (`{ run, name, instruction }`). |
 

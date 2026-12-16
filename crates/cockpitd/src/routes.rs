@@ -557,6 +557,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/bootstrap", get(get_bootstrap))
         .route("/api/consult", post(consult))
         .route("/api/sessions/{id}/wiki", get(read_wiki).post(edit_wiki))
+        .route("/api/sessions/{id}/board/configure", post(configure::configure))
         .route("/api/sessions/{id}/board/plan", post(edit_plan))
         .route(
             "/api/sessions/{id}/board/artifacts/{card}/{version}",
@@ -2583,6 +2584,7 @@ impl Drop for ThreadGuard {
 }
 
 mod collaboration;
+mod configure;
 struct DriverTeam {
     acp: bool,
     state: Arc<DaemonState>,

@@ -136,6 +136,16 @@
     }
     if (isStreaming || blockingWorkflow || unsupportedAttachmentWarning) return;
     if (!draft.trim() && attachments.length === 0) return;
+    const configure = draft.trim().match(/^\/configure(?:\s+([\s\S]*))?$/);
+    if (configure && cockpit.isDesktop) {
+      if (attachments.length) {
+        cockpit.pushToast('Remove attachments before configuring a team.', 'warning');
+        return;
+      }
+      cockpit.configureRequest = { session: cockpit.activeSession.id, goal: configure[1]?.trim() ?? '' };
+      draft = '';
+      return;
+    }
     if (!cockpit.getModel(cockpit.activeProvider.id, cockpit.activeSession.active_model) ||
         !['READY', 'UNVERIFIED'].includes(cockpit.providerStatus(cockpit.activeProvider))) {
       if (!cockpit.healthyProviderCount) {
