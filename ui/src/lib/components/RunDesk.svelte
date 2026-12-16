@@ -101,6 +101,7 @@
     <div class="flex flex-wrap items-center gap-2">
       <label>Max workers <input type="number" min="2" max="16" bind:value={workers}/></label>
       <label>Reported team tokens <input type="number" min="1" bind:value={tokens}/></label>
+      <p class="w-full text-[var(--text-secondary)]">New assignments stop when reported usage reaches this threshold. Running calls can exceed it and leave reviews unfinished.</p>
       <label><input type="checkbox" bind:checked={readonly} disabled={active.mode==='chat'}/> Read only</label>
       {#if !readonly && active.mode==='work'}<p>Pending diffs shared with review providers</p>{/if}
       <button disabled={busy || missing || !prompt.trim() || !active.active_model || !active.active_provider || active.status==='streaming'} onclick={()=>branch(true)}>Start in background</button>

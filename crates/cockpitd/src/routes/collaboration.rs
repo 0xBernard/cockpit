@@ -16,33 +16,69 @@ pub(super) struct Assignment {
     name: String,
     active: bool,
 }
-impl Assignment {
-    pub(super) fn start(
-        team: &DriverTeam,
-        j: &Job,
-        provider: &str,
-        model: &str,
-        role: Option<&Role>,
+// This is also the on-disk payload for resuming one assignment. Job.worker
+// is skipped by serde and must travel separately in both directions.
+#[derive(Deserialize, Serialize)]
+pub(super) struct Call {
+    pub job: Job,
+    pub worker: Option<Worker>,
+    pub provider: String,
+    pub model: String,
+    pub role: Option<Role>,
+}
+
+impl Call {
+    // Claim synchronously so a rejected wake never looks like a successful launch.
+    pub(super) fn prepare(
+        self,
+        state: Arc<DaemonState>,
+        driver: String,
         wake: bool,
-    ) -> Outcome<Self> {
-        let w = j.worker.as_ref().ok_or("Worker context required")?;
-        let payload = json!({"job":j,"worker":w,"provider":provider,"model":model,"role":role});
-        if !team
-            .state
-            .db
-            .begin_assignment(&team.driver, &w.run, &j.name, &payload.to_string(), wake)
-            .map_err(err)?
-        {
-            return Err("Budget consumed or assignment unavailable".into());
-        }
-        Ok(Self {
-            state: team.state.clone(),
-            driver: team.driver.clone(),
-            run: w.run.clone(),
-            name: j.name.clone(),
-            active: true,
+    ) -> Outcome<impl std::future::Future<Output = Outcome<String>>> {
+        let guard = if let Some(w) = &self.worker {
+            let payload = serde_json::to_string(&self).map_err(err)?;
+            if !state
+                .db
+                .begin_assignment(&driver, &w.run, &self.job.name, &payload, wake)
+                .map_err(err)?
+            {
+                return Err("Budget consumed or assignment unavailable".into());
+            }
+            Some(Assignment {
+                state: state.clone(),
+                driver: driver.clone(),
+                run: w.run.clone(),
+                name: self.job.name.clone(),
+                active: true,
+            })
+        } else {
+            None
+        };
+        Ok(async move {
+            let body = ConsultBody {
+                driver_id: Some(driver),
+                thread: None,
+                agent: Some(if self.worker.is_some() {
+                    format!("@{}", self.job.name)
+                } else {
+                    self.job.role
+                }),
+                session_policy: Default::default(),
+                preview: false,
+                reply_only: true,
+                provider_id: self.provider,
+                model_id: self.model,
+                user_text: self.job.task,
+            };
+            adviser_reply(
+                consult_inner(state, body, self.role.as_ref(), self.worker, None),
+                guard,
+            )
+            .await
         })
     }
+}
+impl Assignment {
     pub(super) fn finish(&mut self, data: &Value, ok: bool) -> Outcome<()> {
         let failure = data["failure"]
             .as_str()
@@ -220,61 +256,47 @@ async fn execute(state: Arc<DaemonState>, id: String, action: Action) -> Outcome
                 return Err("Provide a short new instruction".into());
             }
             let (_, raw) = db.assignment(&id, &run, &name).map_err(err)?;
-            #[derive(Deserialize)]
-            struct Saved {
-                job: Job,
-                worker: Worker,
-                provider: String,
-                model: String,
-                role: Option<Role>,
+            let mut call: Call = serde_json::from_str(&raw).map_err(err)?;
+            if call.job.name != name || call.worker.as_ref().map(|w| &w.run) != Some(&run) {
+                return Err("Saved assignment does not match this worker".into());
             }
-            let mut s: Saved = serde_json::from_str(&raw).map_err(err)?;
-            s.job.task = instruction.clone();
-            s.job.worker = Some(s.worker.clone());
-            let team = DriverTeam {
-                acp: false,
-                state: state.clone(),
-                driver: id.clone(),
-                roles: vec![],
-                primary: (s.provider.clone(), s.model.clone()),
-            };
-            let guard = Some(Assignment::start(
-                &team,
-                &s.job,
-                &s.provider,
-                &s.model,
-                s.role.as_ref(),
-                true,
-            )?);
-            tokio::spawn(async move {
-                let mut guard = guard;
-                let future = consult_inner(
-                    state,
-                    ConsultBody {
-                        driver_id: Some(id),
-                        thread: None,
-                        agent: Some(format!("@{name}")),
-                        session_policy: Default::default(),
-                        preview: false,
-                        reply_only: true,
-                        provider_id: s.provider,
-                        model_id: s.model,
-                        user_text: instruction,
-                    },
-                    s.role.as_ref(),
-                    Some(s.worker),
-                    None,
-                );
-                let response = tokio::select! {r=future=>r,_=stopped(&guard)=>return};
-                let ok = response.status().is_success();
-                if let Ok(bytes) = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024).await
-                {
-                    if let Ok(data) = serde_json::from_slice(&bytes) {
-                        let _ = guard.as_mut().unwrap().finish(&data, ok);
-                    }
-                }
-            });
+            call.job.task = instruction;
+            tokio::spawn(call.prepare(state, id, true)?);
         }
     }
     Ok(json!({}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_assignment_roundtrips_the_worker_outside_job() {
+        let payload = json!({
+            "job":{"role":"@driver","name":"writer","task":"write","checks":[]},
+            "worker":{"run":"r","root":null,"readonly":false,"board":"[]"},
+            "provider":"fixture","model":"mock","role":null
+        });
+        let call: Call = serde_json::from_value(payload.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&call).unwrap(), payload);
+        let mut worker = call.worker.unwrap();
+        for (root, readonly, required) in [
+            (None, false, "No project access"),
+            (Some("project"), true, "Never edit"),
+            (Some("tree"), false, "manual review"),
+        ] {
+            worker.root = root.map(PathBuf::from);
+            worker.readonly = readonly;
+            let text = worker_context("@writer", &worker);
+            assert!(text.contains(required) && text.contains("No delegation"));
+            assert!(text.ends_with("[]\n\n"));
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_consult_never_returns_partial_text_as_success() {
+        let reply = async { Json(json!({"answer":"partial","failure":"quota"})).into_response() };
+        assert_eq!(adviser_reply(reply, None).await.unwrap_err(), "quota");
+    }
 }

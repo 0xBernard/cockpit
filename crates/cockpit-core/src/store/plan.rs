@@ -1,4 +1,4 @@
-//! Each dispatch is a user decision. Only approved upstream versions cross role boundaries.
+//! Dependency edges carry the approved version. An explicit pin can select a historical version.
 use super::{knowledge::Role, new_id, now_iso, CockpitDb};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -116,6 +116,15 @@ fn draft(t: &Task) -> Result<()> {
     }
     Ok(())
 }
+fn assigned(c: &Connection, d: &str, name: &str) -> Result<Option<Role>> {
+    c.query_row(
+        "SELECT name,provider,model,instructions FROM board_roles WHERE driver_id=? AND name=?",
+        params![d, name],
+        Role::from_row,
+    )
+    .optional()
+    .map_err(err)
+}
 fn latest(c: &Connection, d: &str, id: &str) -> Result<u32> {
     Ok(c.query_row(
         "SELECT version FROM board_artifacts WHERE driver_id=? AND card_id=?",
@@ -199,14 +208,7 @@ impl CockpitDb {
                 {
                     return Err("Enter a task title and a brief of up to 8,000 characters.".into());
                 }
-                let assigned: bool = c
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM board_roles WHERE driver_id=? AND name=?)",
-                        params![d, role],
-                        |r| r.get(0),
-                    )
-                    .map_err(err)?;
-                if !assigned {
+                if assigned(&c, d, &role)?.is_none() {
                     return Err("Assign this role on the board first.".into());
                 }
                 if let Some(pin) = &input {
@@ -278,7 +280,11 @@ impl CockpitDb {
                 version: base,
             } => {
                 let mut t = current(&all, &id, revision)?;
-                if t.role != expected.name || latest(&c, d, &id)? != base {
+                // Validate the complete role in the claim transaction. The adviser
+                // checks again at dispatch in case a later edit wins the race.
+                if assigned(&c, d, &t.role)?.as_ref() != Some(&expected)
+                    || latest(&c, d, &id)? != base
+                {
                     return Err("Assignment or artifact changed. Refresh before sending.".into());
                 }
                 let mut inputs = vec![];
@@ -399,16 +405,12 @@ mod tests {
     use super::*;
     use crate::store::knowledge::BoardEdit;
 
-    #[test]
-    fn restart_rejects_late_results_and_preserves_the_last_draft() {
+    fn fixture() -> (CockpitDb, String, Role) {
         let db = CockpitDb::open_in_memory().unwrap();
-        let session = || {
-            db.create_session(None, super::super::Mode::Chat, "Plan", None, None)
-                .unwrap()
-                .id
-        };
-        let d = session();
-        let other = session();
+        let d = db
+            .create_session(None, super::super::Mode::Chat, "Plan", None, None)
+            .unwrap()
+            .id;
         let role = Role {
             name: "writer".into(),
             provider: "mock".into(),
@@ -417,6 +419,16 @@ mod tests {
         };
         db.edit_board(&d, BoardEdit::Role { role: role.clone() })
             .unwrap();
+        (db, d, role)
+    }
+
+    #[test]
+    fn restart_rejects_late_results_and_preserves_the_last_draft() {
+        let (db, d, role) = fixture();
+        let other = db
+            .create_session(None, super::super::Mode::Chat, "Other", None, None)
+            .unwrap()
+            .id;
         db.change_plan(
             &d,
             Change::Save {
@@ -463,5 +475,155 @@ mod tests {
         assert_eq!(db.board_version(&d, pin.clone()).unwrap().body, "draft");
         assert!(db.board_version(&other, pin).is_err());
         assert!(db.board(&other).unwrap().tasks.is_empty());
+    }
+
+    fn task(id: &str) -> Task {
+        Task {
+            id: id.into(),
+            revision: 1,
+            title: "Task".into(),
+            brief: "Check".into(),
+            role: "writer".into(),
+            status: "draft".into(),
+            input: None,
+            approved: None,
+            error: None,
+            depends: vec![],
+        }
+    }
+
+    // Exhaust all labelled four-task DAGs and all one-row replacements. The
+    // oracle repeatedly removes sinks, independently of validate's path search.
+    #[test]
+    fn dependency_edits_preserve_exactly_the_dags() {
+        fn dag(rows: [u8; 4]) -> bool {
+            let mut remaining = 15;
+            while remaining != 0 {
+                let Some(sink) =
+                    (0..4).find(|&i| remaining & (1 << i) != 0 && rows[i] & remaining == 0)
+                else {
+                    return false;
+                };
+                remaining &= !(1 << sink);
+            }
+            true
+        }
+        let row = |i: usize, mask: u8| Task {
+            depends: (0..4)
+                .filter(|n| mask & (1 << n) != 0)
+                .map(|n| n.to_string())
+                .collect(),
+            ..task(&i.to_string())
+        };
+        let mut checked = 0;
+        for graph in 0..=u16::MAX {
+            let mut rows = std::array::from_fn(|i| ((graph >> (4 * i)) & 15) as u8);
+            if !dag(rows) {
+                continue;
+            }
+            let all: Vec<_> = (0..4).map(|i| row(i, rows[i])).collect();
+            for i in 0..4 {
+                let old = rows[i];
+                for mask in 0..16 {
+                    rows[i] = mask;
+                    assert_eq!(validate(&all, &row(i, mask)).is_ok(), dag(rows), "{rows:?}");
+                    checked += 1;
+                }
+                rows[i] = old;
+            }
+        }
+        assert_eq!(checked, 543 * 4 * 16);
+    }
+
+    // Each case uses the real migrated SQLite schema. Only a pending task with
+    // a matching assignment, valid revision and approved dependency can run.
+    #[test]
+    fn handoff_requires_current_claim_and_approved_dependencies() {
+        let (db, d, role) = fixture();
+        let pin = Pin {
+            id: "note".into(),
+            version: 1,
+        };
+        let mut parent = task("parent");
+        let mut child = Task {
+            id: "child".into(),
+            depends: vec![parent.id.clone()],
+            input: Some(pin.clone()),
+            ..parent.clone()
+        };
+        {
+            let c = db.conn.lock().unwrap();
+            for id in ["note", "parent"] {
+                c.execute("INSERT INTO board_artifacts(driver_id,card_id,title,body,saved_at) VALUES (?1,?2,?2,?2||'-first','now')",params![d,id]).unwrap();
+            }
+            c.execute(
+                "UPDATE board_artifacts SET body=card_id||'-second',version=2",
+                [],
+            )
+            .unwrap();
+        }
+        for approved in [true, false] {
+            parent.approved = approved.then_some(2);
+            parent.status = if approved { "done" } else { "review" }.into();
+            put(&db.conn.lock().unwrap(), &d, &parent).unwrap();
+            for status in ["draft", "failed", "running"] {
+                child.status = status.into();
+                for stale in [
+                    "none",
+                    "version",
+                    "revision",
+                    "name",
+                    "provider",
+                    "model",
+                    "instructions",
+                ] {
+                    put(&db.conn.lock().unwrap(), &d, &child).unwrap();
+                    let mut expected = role.clone();
+                    match stale {
+                        "provider" => expected.provider.push('X'),
+                        "name" => expected.name.push('X'),
+                        "model" => expected.model.push('X'),
+                        "instructions" => expected.instructions.push('X'),
+                        _ => {}
+                    }
+                    let send = || {
+                        db.change_plan(
+                            &d,
+                            Change::Send {
+                                id: child.id.clone(),
+                                revision: child.revision - u32::from(stale == "revision"),
+                                expected: expected.clone(),
+                                feedback: None,
+                                version: u32::from(stale == "version"),
+                            },
+                        )
+                    };
+                    let claim = send();
+                    let allowed = approved && status != "running" && stale == "none";
+                    assert_eq!(claim.is_ok(), allowed, "{approved} {status} {stale}");
+                    if allowed {
+                        let job = claim.unwrap().unwrap();
+                        assert!(send().is_err());
+                        for value in ["parent-second", "note-first"] {
+                            assert!(job.prompt.contains(value));
+                        }
+                        for value in ["parent-first", "note-second"] {
+                            assert!(!job.prompt.contains(value));
+                        }
+                    } else {
+                        let c = db.conn.lock().unwrap();
+                        let all = tasks(&c, &d).unwrap();
+                        assert_eq!(
+                            current(&all, &child.id, child.revision).unwrap().status,
+                            status
+                        );
+                    }
+                }
+            }
+        }
+        assert!(db
+            .edit_board(&d, BoardEdit::RemoveArtifact { id: pin.id.clone() })
+            .is_err());
+        assert_eq!(db.board_version(&d, pin).unwrap().body, "note-first");
     }
 }

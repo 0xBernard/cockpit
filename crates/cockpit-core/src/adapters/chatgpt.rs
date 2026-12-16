@@ -220,6 +220,7 @@ async fn run(req: TurnRequest, tx: &Sender<TurnEvent>) -> BackendResult<()> {
     }
     let mut input:Vec<_>=req.history.iter().map(|m|json!({"role":match m.role{HistoryRole::User=>"user",HistoryRole::Assistant=>"assistant"},"content":m.content})).collect();
     input.push(json!({"role":"user","content":req.user_text}));
+    let mut replay = super::ToolReplay::default();
     for _ in 0..16 {
         let response = check(
             request(reqwest::Method::POST, "responses")
@@ -263,14 +264,16 @@ async fn run(req: TurnRequest, tx: &Sender<TurnEvent>) -> BackendResult<()> {
                     duration_ms: Some(began.elapsed().as_millis() as u64),
                 })
                 .await;
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
                 json!({"type":"function_call_output","call_id":id,"output":result.output}),
-            )
+                result.is_error,
+            ))
         });
         let results = join_all(pending).await;
         input.extend(output);
         for result in results {
-            input.push(result?)
+            let (item, failed) = result?;
+            replay.push(&mut input, item, "output", failed);
         }
     }
     Err("ChatGPT tool round limit reached".into())

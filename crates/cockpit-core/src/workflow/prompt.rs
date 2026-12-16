@@ -138,16 +138,23 @@ pub(crate) async fn build_skill_turn_input(
         let dir = run_dir.ok_or_else(|| {
             format!("Step '{step_id}' declares inputs, but run has no artifact directory.")
         })?;
+        // A reference names one immutable input for this attempt. Preserve the
+        // first label and order, and share the resolver's path normalization.
+        let mut seen = std::collections::HashSet::new();
         for inp in inputs {
-            let mut raw =
-                if after_plan_gate && inp.trim().replace('\\', "/") == super::approval::DECISION {
-                    super::approval::approved_decision(run)?
-                } else {
-                    let path = resolve_input_ref(dir, inp)?;
-                    std::fs::read_to_string(&path).map_err(|e| {
-                        format!("Step '{step_id}' required input '{inp}' could not be read: {e}")
-                    })?
-                };
+            let key = inp.trim().replace('\\', "/");
+            let decision = after_plan_gate && key == super::approval::DECISION;
+            if !seen.insert(key) {
+                continue;
+            }
+            let mut raw = if decision {
+                super::approval::approved_decision(run)?
+            } else {
+                let path = resolve_input_ref(dir, inp)?;
+                std::fs::read_to_string(&path).map_err(|e| {
+                    format!("Step '{step_id}' required input '{inp}' could not be read: {e}")
+                })?
+            };
             if after_plan_gate && inp.trim() == "run.json" {
                 // Keep the original run metadata for replay, but exclude the
                 // superseded source plan from the model's copy.

@@ -97,8 +97,10 @@ Type `/swarm` in the composer (or type `/s` then Tab). For example, try
   Unknown roles fail before planning. A plan that ignores your selections stops
   before workers launch, though the planning call may count toward usage.
 - Each swarm starts fresh. The planner gets the task, roster and up to eight
-  recent transcript entries (2,000 characters each). Workers see the shared
-  briefs and their enabled memory. Chat swarms have no project tools.
+  recent transcript entries (2,000 characters each). Workers receive their own brief and
+  enabled memory. Chat workers see peer names. Project workers also see up
+  to 80 characters of each peer's first line. Verifiers see full briefs for
+  their assigned workers. Chat swarms have no project tools.
   For inspection in Work mode, use `/swarm --read-only Review this project`.
   Backends without read-only support receive no project tools.
 - For editing, open a clean Git repository root. Each worker starts on a
@@ -120,6 +122,9 @@ Type `/swarm` in the composer (or type `/s` then Tab). For example, try
   results. Original verifiers recheck successful corrections once in read-only mode.
   Missing or invalid verdicts leave corrections unverified. Expect multiple
   billable calls or quota usage. Invalid plans stop before dispatch.
+- In background runs, the reported token threshold stops new assignments.
+  Calls already running can exceed the threshold and leave verification
+  incomplete. See the [measurements and invariant checks](docs/research/efficiency.md).
 - **Board** or `/swarm board` displays the team, checks, outcomes and timing.
   Stop cancels outstanding calls. It cannot undo completed edits. The
   coordinator chat is occupied until completion. Workers do not run a

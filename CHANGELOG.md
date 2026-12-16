@@ -1,5 +1,12 @@
 # Cockpit changelog
 
+## Context efficiency and verification · 2026-12-15
+
+- Send scoped assignments to swarm workers and verifiers. Use exact repeat references for large successful tool outputs within a single direct HTTP turn. Preserve the original result in the replay and full outputs in Cockpit events.
+- Reject stale Board roles before claiming a task. Require available patch evidence before accepting a verifier's confirmation of a Work correction.
+- Consolidate workflow validation, editor fields, CLI prompt assembly and daemon assignment handling. Include each declared workflow input once per attempt.
+- Document the background usage threshold and add reproducible [measurements and invariant checks](docs/research/efficiency.md).
+
 ## Swarm role selection · 2026-12-15
 
 - Pick Board roles for workers and verifiers from the `/swarm` composer or background swarm form. Repeat `--worker` and `--verifier` to select multiple roles. Unselected columns stay automatic.

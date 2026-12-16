@@ -3984,7 +3984,7 @@ async fn manual_run_writes_run_json_and_exports_run_meta_and_user_goal() {
                 tier: None,
                 verify: None,
                 network: false,
-                inputs: vec!["run.json".into()],
+                inputs: vec!["run.json".into(); 128],
                 output: None,
                 required_artifacts: Vec::new(),
                 timeout_secs: 60,
@@ -4026,6 +4026,7 @@ async fn manual_run_writes_run_json_and_exports_run_meta_and_user_goal() {
     assert_eq!(deltas.len(), 1);
     assert!(deltas[0].contains("<cockpit_step_input path=\"run.json\">"));
     assert!(deltas[0].contains("4501"));
+    assert_eq!(deltas[0].matches("<cockpit_step_input ").count(), 1);
 
     let _ = std::fs::remove_dir_all(&tmp_ws);
 }

@@ -985,16 +985,7 @@ impl Backend for AgyAcpAdapter {
                 );
 
                 // 4. Build prompt content (preserving Antigravity's native prompt & tools)
-                let mut prompt_text = String::new();
-                if let Some(seed) = &req.seed_prefix {
-                    prompt_text.push_str(seed);
-                    prompt_text.push_str("\n\n");
-                }
-                if let Some(delta) = &req.context_delta {
-                    prompt_text.push_str(delta);
-                    prompt_text.push_str("\n\n");
-                }
-                prompt_text.push_str(&req.user_text);
+                let prompt_text = req.cli_prompt();
 
                 let prompt_future = client.request(
                     "session/prompt",

@@ -407,6 +407,7 @@ async fn stream_turn(
     cancel: &watch::Receiver<bool>,
 ) -> Result<Option<String>, TurnEvent> {
     let mut messages = initial_messages(&req, events).await?;
+    let mut replay = super::ToolReplay::default();
     for _ in 0..MAX_ROUNDS {
         if *cancel.borrow() {
             return Ok(Some("cancelled".into()));
@@ -428,7 +429,7 @@ async fn stream_turn(
         if round.stop_reason.as_deref() != Some("tool_calls") || round.calls.is_empty() {
             return Ok(round.stop_reason.map(|reason| redact(&reason, credential)));
         }
-        dispatch_tools(round, &req, credential, events, &mut messages).await;
+        dispatch_tools(round, &req, credential, events, &mut messages, &mut replay).await;
     }
     let _ = events
         .send(TurnEvent::Warning {
@@ -459,6 +460,7 @@ async fn dispatch_tools(
     credential: Option<&Credential>,
     events: &mpsc::Sender<TurnEvent>,
     messages: &mut Vec<Value>,
+    replay: &mut super::ToolReplay,
 ) {
     let mut assistant_calls = Vec::with_capacity(round.calls.len());
     let mut pending = Vec::with_capacity(round.calls.len());
@@ -496,7 +498,12 @@ async fn dispatch_tools(
     // join_all polls the batch concurrently and yields results in input order.
     for (id, result, duration_ms) in join_all(pending).await {
         let output = redact(&result.output, credential);
-        messages.push(json!({"role": "tool", "tool_call_id": id, "content": output}));
+        replay.push(
+            messages,
+            json!({"role":"tool","tool_call_id":id,"content":output}),
+            "content",
+            result.is_error,
+        );
         let _ = events
             .send(TurnEvent::ToolCallResult {
                 call_id: redact(&id, credential),

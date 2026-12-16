@@ -13,7 +13,11 @@ import { setTimeout as wait } from 'node:timers/promises';
 test('driver fans out to eight concurrent workers and two independent verifiers', { timeout: 30000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'cockpit-swarm-'));
   const exe = process.env.COCKPIT_TEST_DAEMON || resolve('target/release', process.platform === 'win32' ? 'cockpitd.exe' : 'cockpitd');
-  const workers = Array.from({length: 8}, (_, n) => ({name:'worker-' + n, role:'@driver', task:'Investigate component ' + n}));
+  // Optional local benchmark. Capture only synthetic fixture traffic, never user sessions.
+  const benchmark = process.env.COCKPIT_SWARM_BENCH;
+  const requests = [];
+  if (benchmark) t.after(() => writeFile(benchmark, JSON.stringify(requests)));
+  const workers = Array.from({length: 8}, (_, n) => ({name:'worker-' + n, role:'@driver', task:'Investigate component ' + n + (benchmark ? '. Check error handling, persistence and concurrency. Preserve data and document limitations.'.repeat(10) : '')}));
   const checks = [0, 4].map(i => ({name:'verify-' + i, role:'review', task:'Validate reports', checks:workers.slice(i, i+4).map(w=>w.name)}));
   let pinned = false, routed = 0;
   let corrections = 0, rechecks = 0;
@@ -23,6 +27,7 @@ test('driver fans out to eight concurrent workers and two independent verifiers'
     let data = '';
     for await (const chunk of req) data += chunk;
     const body = JSON.parse(data);
+    if (benchmark) requests.push(body.messages);
     const last = body.messages.at(-1);
     const prompt = last.content;
     let content = 'Worker evidence';

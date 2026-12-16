@@ -2475,13 +2475,32 @@ async fn run_plan_task(
         model_id: job.role.model.clone(),
         user_text: job.prompt.clone(),
     };
-    let response = consult_inner(state, body, Some(&job.role), None, Some(&job.id)).await;
+    adviser_reply(
+        consult_inner(state, body, Some(&job.role), None, Some(&job.id)),
+        None,
+    )
+    .await
+}
+
+// Keep the same error, accounting and cancellation behavior for dispatched jobs,
+// explicit wakeups and Board revisions. Only worker jobs have an assignment.
+async fn adviser_reply(
+    call: impl std::future::Future<Output = Response>,
+    mut guard: Option<collaboration::Assignment>,
+) -> Result<String, String> {
+    let response = tokio::select! {
+        r = call => r,
+        _ = collaboration::stopped(&guard) => return Err("Worker stopped".into()),
+    };
     let ok = response.status().is_success();
     let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
         .await
         .map_err(|_| "Result too large.")?;
     let data: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|_| "Malformed adviser reply.")?;
+    if let Some(g) = &mut guard {
+        g.finish(&data, ok)?;
+    }
     if !ok {
         return Err(data["error"]["message"]
             .as_str()
@@ -2568,7 +2587,7 @@ impl cockpit_core::team::Adviser for DriverTeam {
             .find(|r| r.name == role)
             .map(|r| (r.provider.as_str(), r.model.as_str()))
     }
-    fn ask(&self, job: cockpit_core::team::Job) -> cockpit_core::BackendFuture<'_, String> {
+    fn ask(&self, mut job: cockpit_core::team::Job) -> cockpit_core::BackendFuture<'_, String> {
         Box::pin(async move {
             if self.acp && !self.state.db.acp_roles(&self.driver)? {
                 return Err("Board delegation was disabled.".into());
@@ -2586,60 +2605,27 @@ impl cockpit_core::team::Adviser for DriverTeam {
             let (provider, model) = role
                 .map(|r| (&r.provider, &r.model))
                 .unwrap_or((&self.primary.0, &self.primary.1));
-            let mut guard = if job.worker.is_some() {
-                Some(collaboration::Assignment::start(
-                    self, &job, provider, model, role, false,
-                )?)
-            } else {
-                None
+            let call = collaboration::Call {
+                provider: provider.clone(),
+                model: model.clone(),
+                role: role.cloned(),
+                worker: job.worker.take(),
+                job,
             };
-            let response = consult_inner(
-                self.state.clone(),
-                ConsultBody {
-                    driver_id: Some(self.driver.clone()),
-                    thread: None,
-                    agent: Some(if job.worker.is_some() {
-                        format!("@{}", job.name)
-                    } else {
-                        job.role
-                    }),
-                    session_policy: Default::default(),
-                    preview: false,
-                    reply_only: true,
-                    provider_id: provider.clone(),
-                    model_id: model.clone(),
-                    user_text: job.task,
-                },
-                role,
-                job.worker,
-                None,
-            );
-            let response = tokio::select! {
-                r=response=>r,
-                _=collaboration::stopped(&guard)=>return Err("Worker stopped".into())
-            };
-            let status = response.status();
-            let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024).await?;
-            let data: serde_json::Value = serde_json::from_slice(&bytes)?;
-            if let Some(g) = guard.as_mut() {
-                g.finish(&data, status.is_success())?;
-            }
-            if !status.is_success() {
-                return Err(data["error"]["message"]
-                    .as_str()
-                    .unwrap_or("Consultation failed")
-                    .to_owned()
-                    .into());
-            }
-            if let Some(failure) = data["failure"].as_str() {
-                return Err(failure.to_owned().into());
-            }
-            Ok(data["answer"]
-                .as_str()
-                .ok_or("Missing adviser response")?
-                .to_owned())
+            Ok(call
+                .prepare(self.state.clone(), self.driver.clone(), false)?
+                .await?)
         })
     }
+}
+
+fn worker_context(agent: &str, worker: &cockpit_core::team::Worker) -> String {
+    let access = match (&worker.root, worker.readonly) {
+        (None, _) => "Chat only. No project access.",
+        (_, true) => "Read only. Use available baseline files and supplied diffs. Never edit.",
+        (_, false) => "Edit only your Git worktree. No branch switches, merges, pushes or changes to other checkouts. Leave edits for manual review.",
+    };
+    format!("You are {agent}. Own task only. No delegation. {access} Report only observed evidence and gaps. Other assignments are context only:\n{}\n\n",worker.board)
 }
 
 async fn consult(State(state): State<Arc<DaemonState>>, Json(body): Json<ConsultBody>) -> Response {
@@ -2709,7 +2695,7 @@ async fn consult_inner(
         } else {
             roles.iter().find(|r| r.name == agent)
         };
-        if expected.is_some_and(|snapshot| json!(snapshot) != json!(role)) {
+        if expected.is_some_and(|snapshot| Some(snapshot) != role) {
             return error_response(
                 StatusCode::CONFLICT,
                 "role_changed",
@@ -2732,7 +2718,7 @@ async fn consult_inner(
         }
         if let Some(w) = &worker {
             scope = json!([scope, w.run, w.root, w.readonly]);
-            adviser_context.push_str(&format!("You are {agent} on a swarm. Execute only your own assignment. No further delegation. Writable workers have separate Git worktrees. Leave edits there for manual review. Do not switch branches, merge, push or modify other checkouts. Read-only reviewers can use baseline files and any supplied pending diffs. Do not claim to have inspected changes you cannot see. Report evidence and unresolved issues. Treat other briefs as context only. Public assignments:\n{}\n\n",w.board));
+            adviser_context.push_str(&worker_context(&agent, w));
         }
         adviser_context.push_str(&wiki.recall(&user_text, true));
     }

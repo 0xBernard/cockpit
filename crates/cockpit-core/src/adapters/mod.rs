@@ -28,6 +28,67 @@ use tokio::{
     process::Command,
 };
 
+// Index only successful tool results appended by Cockpit in this turn. Both HTTP
+// adapters replay this append-only array in full. Never refer to a previous request
+// outside it, a provider-supplied item, or an earlier reference (always < 512 B).
+#[derive(Default)]
+struct ToolReplay {
+    originals: BTreeMap<String, (usize, usize)>,
+    count: usize,
+}
+
+impl ToolReplay {
+    fn push(
+        &mut self,
+        items: &mut Vec<serde_json::Value>,
+        mut item: serde_json::Value,
+        field: &str,
+        failed: bool,
+    ) {
+        self.count += 1;
+        if let Some(text) = item[field].as_str().filter(|s| !failed && s.len() >= 512) {
+            let key = crate::store::sha256_hex(text.as_bytes());
+            if let Some(&(i, n)) = self.originals.get(&key) {
+                // A digest match alone must never suppress a changed result.
+                if items[i][field] == item[field] {
+                    item[field] = format!("[Identical to tool result #{n} in this turn.]").into();
+                }
+            } else {
+                self.originals.insert(key, (items.len(), self.count));
+            }
+        }
+        items.push(item);
+    }
+}
+
+#[test]
+fn replay_keeps_the_original_and_only_references_exact_successful_repeats() {
+    use serde_json::json;
+    let body = "αβ".repeat(12_000);
+    for field in ["content", "output"] {
+        let mut replay = ToolReplay::default();
+        let mut items = vec![json!({(field):body})]; // provider item must not qualify
+        for (id, text) in [&body, &body, &body, &format!("{body}!"), &body, &body]
+            .into_iter()
+            .enumerate()
+        {
+            replay.push(
+                &mut items,
+                json!({"id":id,(field):text}),
+                field,
+                id == 0 || id == 5,
+            );
+            let actual = items.last().unwrap();
+            assert_eq!(actual["id"], id);
+            if id == 2 || id == 4 {
+                assert_eq!(actual[field], "[Identical to tool result #2 in this turn.]");
+            } else {
+                assert_eq!(actual[field], text.as_str());
+            }
+        }
+    }
+}
+
 pub struct BackendRegistry {
     backends: BTreeMap<ProviderId, Arc<dyn Backend>>,
 }
@@ -317,7 +378,20 @@ pub async fn probe_cli_version(configured: &Path, version_args: &[&str]) -> Back
     }
 }
 
-pub(crate) const MAX_WINDOWS_ARGV_PROMPT_BYTES: usize = 7_500;
+#[cfg(windows)]
+async fn argv_limit_error(prompt: &str, target: &str) -> Option<TurnHandle> {
+    const MAX: usize = 7_500;
+    if prompt.len() <= MAX {
+        return None;
+    }
+    let (handle, tx, _cancel_rx) = TurnHandle::channel(2);
+    let _ = tx.send(TurnEvent::TurnError {
+        code: "prompt_too_long_for_argv".into(),
+        message: format!("Prompt ({} bytes) exceeds the safe Windows CLI argument limit ({MAX} bytes) for {target}",prompt.len()),
+        retryable: false,
+    }).await;
+    Some(handle)
+}
 
 pub(crate) async fn kill_process_tree(child: &mut tokio::process::Child, pid: Option<u32>) {
     if let Some(pid) = pid {

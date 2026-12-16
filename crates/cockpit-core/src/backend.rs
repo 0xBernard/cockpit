@@ -127,6 +127,18 @@ pub struct TurnRequest {
     pub env: BTreeMap<String, String>,
 }
 
+impl TurnRequest {
+    pub(crate) fn cli_prompt(&self) -> String {
+        let mut prompt = String::new();
+        for part in [&self.seed_prefix, &self.context_delta].into_iter().flatten() {
+            prompt.push_str(part);
+            prompt.push_str("\n\n");
+        }
+        prompt.push_str(&self.user_text);
+        prompt
+    }
+}
+
 /// IPC and persistence vocabulary, independent of any provider's wire schema.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

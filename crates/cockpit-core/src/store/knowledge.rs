@@ -44,7 +44,7 @@ pub enum WikiEdit {
         revision: i64,
     },
 }
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Role {
     pub name: String,
@@ -53,6 +53,15 @@ pub struct Role {
     pub instructions: String,
 }
 impl Role {
+    pub(super) fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            name: r.get(0)?,
+            provider: r.get(1)?,
+            model: r.get(2)?,
+            instructions: r.get(3)?,
+        })
+    }
+
     pub fn summary(&self) -> serde_json::Value {
         let description: String = self
             .instructions
@@ -218,16 +227,7 @@ impl CockpitDb {
     pub fn roles(&self, id: &str) -> Result<Vec<Role>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt=conn.prepare_cached("SELECT name,provider,model,instructions FROM board_roles WHERE driver_id=?1 ORDER BY name").map_err(db_error)?;
-        let rows = stmt
-            .query_map([id], |r| {
-                Ok(Role {
-                    name: r.get(0)?,
-                    provider: r.get(1)?,
-                    model: r.get(2)?,
-                    instructions: r.get(3)?,
-                })
-            })
-            .map_err(db_error)?;
+        let rows = stmt.query_map([id], Role::from_row).map_err(db_error)?;
         rows.collect::<rusqlite::Result<_>>().map_err(db_error)
     }
     pub fn acp_roles(&self, id: &str) -> Result<bool> {
