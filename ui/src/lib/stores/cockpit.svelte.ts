@@ -7,6 +7,8 @@ import {
   type BootstrapPayload,
   type ConsultRequest,
   type TurnEventEnvelope,
+  type ToolApproval,
+  type ToolDecision,
   type DaemonConnectionStatus,
   type RustMessageRecord,
   type RustSessionRecord,
@@ -240,6 +242,9 @@ class CockpitStore {
   boardRequest = $state('');
   configureRequest = $state<{ session: string; goal: string }>();
   boardRevision = $state(0);
+  toolApprovals = $state<ToolApproval[]>([]);
+  private approvalRevision = 0;
+  private loadingApprovals = false;
   private pendingTurns = new Map<string, TurnEventEnvelope[]>();
   liveProviderIds = $state<string[]>([]);
   checkingProviderId = $state<string | null>(null);
@@ -656,6 +661,9 @@ class CockpitStore {
       }
       // Streaming text is finalized in SQLite at turn completion. Replace
       // partial deltas with the authoritative transcript after reattachment.
+      if (data.sessions.some(s => s.status === 'streaming') || this.toolApprovals.length) {
+        void this.refreshApprovals();
+      }
       this.reattached = new Set(data.sessions.filter(s => s.status === 'streaming').map(s => s.id));
       this.syncProblem = '';
       this.bootstrapped = true;
@@ -704,10 +712,15 @@ class CockpitStore {
     });
 
     this.unlistenTurns = await transport.subscribeTurnEvents((env) => {
+      if (env.event.type === 'tool_approvals_changed') {
+        void this.refreshApprovals();
+        return;
+      }
       if (env.event.type === 'turn_error' && env.event.message.includes(ANTIGRAVITY_PAUSED)) {
         this.pauseAntigravity();
       }
       const terminal = env.event.type === 'turn_complete' || env.event.type === 'turn_error';
+      if (terminal) this.dismissApprovals(env.session_id);
       if (terminal && (this.reattached.delete(env.session_id) || this.resyncInFlight)) {
         this.scheduleSync();
       }
@@ -1158,6 +1171,46 @@ class CockpitStore {
     }
   }
 
+  private dismissApprovals(sessionId: string) {
+    if (!this.loadingApprovals && !this.toolApprovals.some(p => p.session_id === sessionId)) return;
+    this.toolApprovals = this.toolApprovals.filter(p => p.session_id !== sessionId);
+    // A GET started before cancellation may still include this turn.
+    void this.refreshApprovals();
+  }
+
+  private async refreshApprovals() {
+    const revision = ++this.approvalRevision;
+    this.loadingApprovals = true;
+    try {
+      const pending = await transport.pendingApprovals();
+      if (revision === this.approvalRevision) this.toolApprovals = pending;
+    } catch {
+      if (revision === this.approvalRevision && !this.disposed) this.scheduleSync(3000);
+    } finally {
+      if (revision === this.approvalRevision) this.loadingApprovals = false;
+    }
+  }
+
+  async answerApproval(request: ToolApproval, decision: ToolDecision) {
+    try {
+      await transport.answerApproval(request, decision);
+      this.toolApprovals = this.toolApprovals.filter(p => p.id !== request.id);
+    } catch (error) {
+      this.pushToast(String(error), 'error');
+    } finally {
+      void this.refreshApprovals();
+    }
+  }
+
+  async clearApprovals() {
+    try {
+      await transport.clearApprovals(this.activeSession.id);
+      this.pushToast('Cleared saved approvals for this chat.', 'success');
+    } catch (error) {
+      this.pushToast(String(error), 'error');
+    }
+  }
+
   stopActiveTurn() {
     const run = this.getSessionBlockingWorkflowRun(this.activeSessionId);
     if (run) return this.abortWorkflow(run.id);
@@ -1171,7 +1224,9 @@ class CockpitStore {
       this.activeControllers.delete(sessionId);
     }
     if (this.isDesktop) {
-      void transport.cancelDesktopTurn(sessionId);
+      void transport.cancelDesktopTurn(sessionId)
+        .then(() => this.dismissApprovals(sessionId))
+        .catch(() => this.scheduleSync());
     }
     const session = this.sessions.find((s) => s.id === sessionId);
     if (session && session.status === 'streaming') {

@@ -124,6 +124,8 @@ pub struct TurnRequest {
     /// Process-local capability, never part of the provider payload.
     #[serde(skip)]
     pub team: Option<crate::team::Team>,
+    #[serde(skip)]
+    pub approvals: Option<crate::store::approvals::ApprovalQueue>,
     pub tools: Vec<ToolSpec>,
     pub reasoning_effort: Option<String>,
     #[serde(default)]
@@ -175,6 +177,7 @@ pub enum TurnEvent {
         reasoning: Option<u64>,
         raw_json: Option<serde_json::Value>,
     },
+    ToolApprovalsChanged,
     Warning {
         code: String,
         message: String,

@@ -49,7 +49,8 @@ pub struct TurnInput {
     pub transport_kind: String,
     pub model_id: String,
     pub mode: Mode,
-    /// Work-mode permission policy (`Manual` keeps interactive turns read-only / denies unapproved writes; `Yolo` allows workspace writes).
+    /// Only interactive drivers can ask the user to approve an action.
+    pub interactive: bool,
     pub approval_policy: ApprovalPolicy,
     /// Optional per-turn sandbox override (e.g. `ReadOnly` plan/review steps in `Mode::Work`).
     pub sandbox_policy: Option<SandboxPolicy>,
@@ -88,6 +89,7 @@ impl TurnInput {
         Self {
             team: None,
             catch_up: false,
+            interactive: false,
             is_subagent: false,
             adviser_context: String::new(),
             session_id: session_id.into(),
@@ -162,6 +164,7 @@ impl fmt::Display for TurnStartError {
 impl std::error::Error for TurnStartError {}
 
 struct ActiveTurn {
+    approvals: Option<crate::store::approvals::ApprovalQueue>,
     turn_id: String,
     cancel_tx: watch::Sender<bool>,
     backend_cancel: Arc<Mutex<Option<CancelToken>>>,
@@ -226,6 +229,15 @@ impl TurnExecutor {
         input: TurnInput,
     ) -> Result<StartedTurn, TurnStartError> {
         let reservation_id = new_id();
+        let approvals = (input.interactive
+            && !input.is_subagent
+            && input.mode == Mode::Work
+            && input.approval_policy == ApprovalPolicy::Manual
+            && input.sandbox_policy.is_none()
+            && input.team.as_ref().is_none_or(|t| t.swarm.is_none()))
+        .then(|| {
+            crate::store::approvals::ApprovalQueue::new(self.db.clone(), input.session_id.clone())
+        });
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let backend_cancel: Arc<Mutex<Option<CancelToken>>> = Arc::new(Mutex::new(None));
 
@@ -238,6 +250,7 @@ impl TurnExecutor {
                 input.session_id.clone(),
                 ActiveTurn {
                     turn_id: reservation_id.clone(),
+                    approvals: approvals.clone(),
                     cancel_tx,
                     backend_cancel: backend_cancel.clone(),
                 },
@@ -461,6 +474,7 @@ impl TurnExecutor {
             attachments: input.attachments.clone(),
             mcp_binding: None,
             team: input.team,
+            approvals,
             tools,
             reasoning_effort: input.reasoning_effort.clone(),
             env: input.env.clone(),
@@ -686,7 +700,7 @@ impl TurnExecutor {
                                     }
                                     break;
                                 }
-                                TurnEvent::Warning { .. } => {}
+                                TurnEvent::ToolApprovalsChanged | TurnEvent::Warning { .. } => {}
                             }
 
                             let _ = events_tx
@@ -820,6 +834,34 @@ impl TurnExecutor {
             events: events_rx,
             completion: completion_rx,
         })
+    }
+
+    pub fn pending_approvals(&self) -> Vec<crate::store::approvals::ToolApproval> {
+        self.active_turns
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|turn| !*turn.cancel_tx.borrow())
+            .filter_map(|turn| turn.approvals.as_ref())
+            .flat_map(|queue| queue.pending())
+            .collect()
+    }
+
+    pub fn answer_approval(
+        &self,
+        session: &str,
+        id: &str,
+        decision: crate::store::approvals::Decision,
+    ) -> Result<bool, String> {
+        let active = self.active_turns.lock().unwrap();
+        let Some(queue) = active
+            .get(session)
+            .filter(|turn| !*turn.cancel_tx.borrow())
+            .and_then(|turn| turn.approvals.as_ref())
+        else {
+            return Ok(false);
+        };
+        queue.answer(id, decision)
     }
 
     /// Cancels whichever turn is currently active on `session_id`, if any.

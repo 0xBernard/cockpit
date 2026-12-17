@@ -22,7 +22,12 @@ use tokio::{
     sync::{mpsc, oneshot, Mutex},
 };
 
+#[derive(Clone)]
 struct ActiveSessionSink {
+    board: std::sync::Weak<crate::role_bridge::Bridge>,
+    approvals: Option<crate::store::approvals::ApprovalQueue>,
+    approval_scope: String,
+    cancel: tokio::sync::watch::Receiver<bool>,
     tx: mpsc::Sender<TurnEvent>,
     mode: Mode,
     approval_policy: ApprovalPolicy,
@@ -123,20 +128,30 @@ impl AcpClient {
                         let req_id = msg["id"].clone();
                         let method_name = method.unwrap_or("");
                         let params = msg.get("params").cloned().unwrap_or(Value::Null);
-                        let response = handle_agent_request(method_name, &params, &turns_bg).await;
-                        let reply = json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "result": response,
-                        });
-                        if let Ok(mut w) = stdin_bg.try_lock() {
-                            let _ = w.write_all(format!("{reply}\n").as_bytes()).await;
-                            let _ = w.flush().await;
+                        // Snapshot the turn before spawning. Waiting for a human must never
+                        // block ACP notifications, cancellation, or other pooled sessions.
+                        let permission = method_name == "session/request_permission";
+                        let sink = if permission {
+                            turns_bg
+                                .lock()
+                                .await
+                                .get(params["sessionId"].as_str().unwrap_or(""))
+                                .cloned()
                         } else {
-                            let mut w = stdin_bg.lock().await;
+                            None
+                        };
+                        let stdin = stdin_bg.clone();
+                        tokio::spawn(async move {
+                            let response = if permission {
+                                handle_permission(sink, &params).await
+                            } else {
+                                json!({})
+                            };
+                            let reply = json!({"jsonrpc":"2.0","id":req_id,"result":response});
+                            let mut w = stdin.lock().await;
                             let _ = w.write_all(format!("{reply}\n").as_bytes()).await;
                             let _ = w.flush().await;
-                        }
+                        });
                     } else if method == Some("session/update") {
                         if let Some(params) = msg.get("params") {
                             if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
@@ -272,161 +287,183 @@ impl AcpClient {
     }
 }
 
+// Only the opted-in, authenticated relay can expose this tool. Match an exact
+// identity, never a mention of "consult_role" in a command or description.
+fn board_consult(tc: &Value) -> bool {
+    if !matches!(tc["kind"].as_str(), None | Some("other" | "mcp" | "tool")) {
+        return false;
+    }
+    let server = tc
+        .get("serverName")
+        .or_else(|| tc.get("server"))
+        .or_else(|| tc["_meta"].get("serverName"));
+    if server.is_some_and(|s| s != "cockpit-board") {
+        return false;
+    }
+    let name = tc
+        .get("toolName")
+        .or_else(|| tc.get("name"))
+        .or_else(|| tc["_meta"].get("toolName"))
+        .unwrap_or(&tc["title"])
+        .as_str()
+        .unwrap_or("")
+        .trim();
+    let name = name
+        .strip_prefix("MCP: ")
+        .or_else(|| name.strip_prefix("MCP Tool: "))
+        .unwrap_or(name);
+    if name == crate::team::TOOL {
+        let args = &tc["rawInput"];
+        return server.is_some()
+            || (args["role"].is_string()
+                && args["task"].is_string()
+                && args.as_object().is_some_and(|a| a.len() == 2));
+    }
+    matches!(
+        name,
+        "mcp__cockpit-board__consult_role"
+            | "mcp_cockpit-board_consult_role"
+            | "mcp_cockpit_board_consult_role"
+            | "cockpit-board.consult_role"
+            | "cockpit-board: consult_role"
+            | "cockpit-board/consult_role"
+            | "consult_role (cockpit-board)"
+    )
+}
+
+#[derive(Debug, PartialEq)]
+enum Permission {
+    Allow,
+    Ask,
+    Reject(Option<String>),
+}
+
 fn evaluate_acp_permission(
     mode: Mode,
     approval_policy: ApprovalPolicy,
     sandbox_policy: Option<SandboxPolicy>,
     network_access: bool,
+    board_ready: bool,
     params: &Value,
-) -> (Value, Option<String>) {
-    let options = params
-        .get("options")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    let tool_kind = params
-        .get("toolCall")
-        .and_then(|tc| tc.get("kind"))
-        .and_then(Value::as_str)
-        .map(|k| k.trim().to_ascii_lowercase());
-    let tool_title = params
-        .get("toolCall")
-        .and_then(|tc| tc.get("title"))
-        .and_then(Value::as_str)
-        .unwrap_or("tool call");
-
-    let (allow, denial_warning) = match mode {
-        Mode::Chat => (false, None),
-        Mode::Work => match sandbox_policy {
-            Some(SandboxPolicy::ReadOnly) => {
-                let is_readonly_kind =
-                    matches!(tool_kind.as_deref(), Some("read" | "search" | "think"));
-                if is_readonly_kind {
-                    (true, None)
-                } else {
-                    let kind_label = tool_kind.as_deref().unwrap_or("unknown");
-                    (
-                        false,
-                        Some(format!(
-                            "Blocked '{tool_title}' (kind: {kind_label}) under read_only sandbox policy."
-                        )),
-                    )
-                }
-            }
-            Some(SandboxPolicy::WorkspaceWrite) => {
-                if !network_access && matches!(tool_kind.as_deref(), Some("fetch")) {
-                    (
-                        false,
-                        Some(format!(
-                            "Blocked '{tool_title}' (kind: fetch) because network_access is disabled for this step."
-                        )),
-                    )
-                } else {
-                    (true, None)
-                }
-            }
-            None => match approval_policy {
-                ApprovalPolicy::Yolo => (true, None),
-                ApprovalPolicy::Manual => {
-                    let is_readonly_kind = matches!(
-                        tool_kind.as_deref(),
-                        Some("read" | "search" | "fetch" | "think")
-                    );
-                    if is_readonly_kind {
-                        (true, None)
-                    } else {
-                        let kind_label = tool_kind.as_deref().unwrap_or("unknown");
-                        (
-                            false,
-                            Some(format!(
-                                "Blocked '{tool_title}' (kind: {kind_label}) under manual approval policy."
-                            )),
-                        )
-                    }
-                }
-            },
-        },
-    };
-
-    let desired = if allow {
-        options
-            .iter()
-            .find(|o| {
-                matches!(
-                    o.get("kind").and_then(Value::as_str),
-                    Some("allow_once" | "allow_always")
-                )
-            })
-            .or_else(|| options.first())
-    } else {
-        options.iter().find(|o| {
-            matches!(
-                o.get("kind").and_then(Value::as_str),
-                Some("reject_once" | "reject_always")
-            )
-        })
-    };
-
-    let response =
-        if let Some(opt) = desired.and_then(|o| o.get("optionId").and_then(Value::as_str)) {
-            json!({
-                "outcome": {
-                    "outcome": "selected",
-                    "optionId": opt
-                }
-            })
-        } else {
-            json!({ "outcome": { "outcome": "cancelled" } })
-        };
-
-    (response, denial_warning)
+) -> Permission {
+    let tc = &params["toolCall"];
+    let kind = tc["kind"]
+        .as_str()
+        .unwrap_or("unknown")
+        .trim()
+        .to_ascii_lowercase();
+    let title = tc["title"].as_str().unwrap_or("tool call");
+    if mode == Mode::Chat {
+        return Permission::Reject(None);
+    }
+    match sandbox_policy {
+        Some(SandboxPolicy::ReadOnly) if !matches!(kind.as_str(), "read" | "search" | "think") => {
+            Permission::Reject(Some(format!(
+                "Blocked '{title}' (kind: {kind}) under read_only sandbox policy."
+            )))
+        }
+        Some(SandboxPolicy::WorkspaceWrite) if !network_access && kind == "fetch" => {
+            Permission::Reject(Some(format!(
+                "Blocked '{title}' (kind: fetch) because network_access is disabled for this step."
+            )))
+        }
+        Some(_) => Permission::Allow,
+        None if approval_policy == ApprovalPolicy::Yolo
+            || matches!(kind.as_str(), "read" | "search" | "fetch" | "think")
+            || (board_ready && board_consult(tc)) =>
+        {
+            Permission::Allow
+        }
+        None => Permission::Ask,
+    }
 }
 
-async fn handle_agent_request(
-    method: &str,
-    params: &Value,
-    active_turns: &Arc<Mutex<HashMap<String, ActiveSessionSink>>>,
-) -> Value {
-    if method == "session/request_permission" {
-        let sid = params
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let (mode, approval_policy, sandbox_policy, network_access, tx) = {
-            let guard = active_turns.lock().await;
-            match guard.get(sid) {
-                Some(s) => (
-                    s.mode,
-                    s.approval_policy,
-                    s.sandbox_policy,
-                    s.network_access,
-                    Some(s.tx.clone()),
-                ),
-                None => (Mode::Chat, ApprovalPolicy::Manual, None, false, None),
-            }
-        };
-
-        let (response, denial_warning) = evaluate_acp_permission(
-            mode,
-            approval_policy,
-            sandbox_policy,
-            network_access,
-            params,
-        );
-
-        if let (Some(message), Some(events_tx)) = (denial_warning, tx) {
-            let _ = events_tx
-                .send(TurnEvent::Warning {
-                    code: "sandbox_permission_denied".into(),
-                    message,
-                })
-                .await;
+fn option_id<'a>(params: &'a Value, kind: &str) -> Option<&'a str> {
+    params["options"].as_array()?.iter().find_map(|o| {
+        if o["kind"] == kind {
+            o["optionId"].as_str().filter(|id| !id.is_empty())
+        } else {
+            None
         }
+    })
+}
 
-        return response;
+// Never turn a one-time grant into a provider-wide permission, even when
+// allow_always comes first. Cockpit owns the narrower saved grants.
+fn permission_response(params: &Value, allow: bool) -> Value {
+    let kind = if allow { "allow_once" } else { "reject_once" };
+    match option_id(params, kind) {
+        Some(id) => json!({"outcome":{"outcome":"selected","optionId":id}}),
+        None => json!({"outcome":{"outcome":"cancelled"}}),
     }
-    json!({})
+}
+
+async fn handle_permission(sink: Option<ActiveSessionSink>, params: &Value) -> Value {
+    let Some(mut sink) = sink else {
+        return permission_response(params, false);
+    };
+    let board_ready = sink.board.upgrade().is_some_and(|b| b.ready());
+    let permission = evaluate_acp_permission(
+        sink.mode,
+        sink.approval_policy,
+        sink.sandbox_policy,
+        sink.network_access,
+        board_ready,
+        params,
+    );
+    let allowed = match permission {
+        Permission::Allow => true,
+        Permission::Reject(message) => {
+            if let Some(message) = message {
+                let _ = sink
+                    .tx
+                    .send(TurnEvent::Warning {
+                        code: "sandbox_permission_denied".into(),
+                        message,
+                    })
+                    .await;
+            }
+            false
+        }
+        Permission::Ask => {
+            let Some(queue) = sink.approvals else {
+                return permission_response(params, false);
+            };
+            let mut action = params["toolCall"].clone();
+            let Some(fields) = action.as_object_mut() else {
+                return permission_response(params, false);
+            };
+            if option_id(params, "allow_once").is_none() {
+                let _ = sink
+                    .tx
+                    .send(TurnEvent::Warning {
+                        code: "unsupported_permission".into(),
+                        message: "AGY did not offer a one-time permission for this action.".into(),
+                    })
+                    .await;
+                return permission_response(params, false);
+            }
+            fields.remove("toolCallId");
+            fields.remove("status");
+            // A generic title alone cannot safely identify repeated commands.
+            let can_remember = fields.get("rawInput").is_some_and(|v| match v {
+                Value::Object(o) => !o.is_empty(),
+                Value::String(s) => !s.trim().is_empty(),
+                Value::Array(a) => !a.is_empty(),
+                _ => false,
+            });
+            tokio::select! {
+                biased;
+                _ = sink.cancel.changed() => false,
+                _ = sink.tx.closed() => false,
+                choice = queue.ask(&sink.approval_scope, action, can_remember, &sink.tx) => choice,
+            }
+        }
+    };
+    permission_response(
+        params,
+        allowed && !*sink.cancel.borrow() && !sink.tx.is_closed(),
+    )
 }
 
 /// Normalizes an ACP `session/update` params payload into Cockpit's `TurnEvent` stream.
@@ -824,6 +861,7 @@ impl Backend for AgyAcpAdapter {
                 .await
                 .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
             let default_effort = self.default_effort.clone();
+            let provider = self.provider_id.clone();
             let (handle, events_tx, mut cancel_rx) = TurnHandle::channel(128);
 
             tokio::spawn(async move {
@@ -839,7 +877,7 @@ impl Backend for AgyAcpAdapter {
                     .filter(|t| t.swarm.is_none() && !req.env.contains_key("COCKPIT_CONSULT"))
                 {
                     Some(team) => match crate::role_bridge::Bridge::start(team.clone()) {
-                        Ok(bridge) => Some(bridge),
+                        Ok(bridge) => Some(Arc::new(bridge)),
                         Err(_) => {
                             let _ = events_tx.send(TurnEvent::Warning {
                                 code: "board_bridge_unavailable".into(),
@@ -984,6 +1022,11 @@ impl Backend for AgyAcpAdapter {
                 client.active_turns.lock().await.insert(
                     sid.clone(),
                     ActiveSessionSink {
+                        board: bridge.as_ref().map(Arc::downgrade).unwrap_or_default(),
+                        approvals: req.approvals.clone(),
+                        approval_scope: json!([provider, cwd, env_fingerprint(&req.env)])
+                            .to_string(),
+                        cancel: cancel_rx.clone(),
                         tx: events_tx.clone(),
                         mode: req.mode,
                         approval_policy: req.approval_policy,
@@ -1216,7 +1259,81 @@ mod tests {
     }
 
     #[test]
+    fn manual_board_exception_requires_ready_relay_and_exact_tool() {
+        let action = |tc: Value, ready| {
+            evaluate_acp_permission(
+                Mode::Work,
+                ApprovalPolicy::Manual,
+                None,
+                false,
+                ready,
+                &json!({"toolCall":tc}),
+            )
+        };
+        let role =
+            json!({"kind":"other","title":"consult_role","rawInput":{"role":"QA","task":"review"}});
+        assert_eq!(action(role.clone(), true), Permission::Allow);
+        assert_eq!(action(role.clone(), false), Permission::Ask);
+        for tc in [
+            json!({"kind":"other","title":"mcp__external__consult_role"}),
+            json!({"kind":"execute","title":"mcp__cockpit-board__consult_role"}),
+            json!({"title":"mcp__cockpit-board__consult_role","serverName":"other"}),
+            json!({"title":"mcp__cockpit-board__consult_role_extra"}),
+            json!({"title":"unrelated","rawInput":{"serverName":"cockpit-board","toolName":"consult_role"}}),
+            json!({"title":"consult_role"}),
+            json!({"kind":"delete"}),
+            json!({}),
+        ] {
+            assert_eq!(action(tc, true), Permission::Ask);
+        }
+        let params = json!({"toolCall":role});
+        for (mode, sandbox) in [
+            (Mode::Chat, None),
+            (Mode::Work, Some(SandboxPolicy::ReadOnly)),
+        ] {
+            assert!(matches!(
+                evaluate_acp_permission(
+                    mode,
+                    ApprovalPolicy::Manual,
+                    sandbox,
+                    false,
+                    true,
+                    &params
+                ),
+                Permission::Reject(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn permissions_never_fall_back_to_a_permanent_or_unrelated_option() {
+        let opts = json!({"options":[{"kind":"allow_always","optionId":"global"},{"kind":"reject_always","optionId":"block"}]});
+        for allow in [false, true] {
+            assert_eq!(
+                permission_response(&opts, allow)["outcome"]["outcome"],
+                "cancelled"
+            );
+        }
+    }
+
+    #[test]
     fn enforces_readonly_and_network_sandbox_on_acp_permissions() {
+        fn evaluate_acp_permission(
+            mode: Mode,
+            policy: ApprovalPolicy,
+            sandbox: Option<SandboxPolicy>,
+            network: bool,
+            params: &Value,
+        ) -> (Value, Option<String>) {
+            let result =
+                super::evaluate_acp_permission(mode, policy, sandbox, network, false, params);
+            let response = permission_response(params, result == Permission::Allow);
+            let warning = match result {
+                Permission::Reject(message) => message,
+                _ => None,
+            };
+            (response, warning)
+        }
         let make_params = |kind: Option<&str>| {
             let mut tc = json!({ "title": "Test tool" });
             if let Some(k) = kind {
@@ -1314,7 +1431,7 @@ mod tests {
         assert_eq!(resp_edit["outcome"]["optionId"], "allow");
         assert!(warn_edit.is_none());
 
-        // Work + Manual (with no explicit sandbox) allows reads and blocks edits.
+        // Work + Manual (with no explicit sandbox) allows reads and asks for edits.
         let (resp_man_read, warn_man_read) = evaluate_acp_permission(
             Mode::Work,
             ApprovalPolicy::Manual,
@@ -1325,14 +1442,16 @@ mod tests {
         assert_eq!(resp_man_read["outcome"]["optionId"], "allow");
         assert!(warn_man_read.is_none());
 
-        let (resp_man_edit, warn_man_edit) = evaluate_acp_permission(
-            Mode::Work,
-            ApprovalPolicy::Manual,
-            None,
-            false,
-            &make_params(Some("edit")),
+        assert_eq!(
+            super::evaluate_acp_permission(
+                Mode::Work,
+                ApprovalPolicy::Manual,
+                None,
+                false,
+                false,
+                &make_params(Some("edit"))
+            ),
+            Permission::Ask
         );
-        assert_eq!(resp_man_edit["outcome"]["optionId"], "reject");
-        assert!(warn_man_edit.is_some());
     }
 }

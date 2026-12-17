@@ -557,7 +557,10 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/bootstrap", get(get_bootstrap))
         .route("/api/consult", post(consult))
         .route("/api/sessions/{id}/wiki", get(read_wiki).post(edit_wiki))
-        .route("/api/sessions/{id}/board/configure", post(configure::configure))
+        .route(
+            "/api/sessions/{id}/board/configure",
+            post(configure::configure),
+        )
         .route("/api/sessions/{id}/board/plan", post(edit_plan))
         .route(
             "/api/sessions/{id}/board/artifacts/{card}/{version}",
@@ -585,6 +588,15 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/sessions/{id}/context", post(preview_context))
         .route("/api/sessions/{id}/turns", post(send_turn))
         .route("/api/sessions/{id}/cancel", post(cancel_turn))
+        .route("/api/tool-approvals", get(list_tool_approvals))
+        .route(
+            "/api/sessions/{id}/tool-approvals/{request}",
+            post(answer_tool_approval),
+        )
+        .route(
+            "/api/sessions/{id}/tool-approvals",
+            delete(clear_tool_approvals),
+        )
         .route("/api/bindings/{id}", delete(invalidate_binding))
         .route("/api/providers/quotas", get(get_provider_quotas))
         .route("/api/providers/{id}/health", post(check_provider_health))
@@ -3123,6 +3135,7 @@ async fn send_turn(
             .insert("COCKPIT_DRIVER_SESSION_ID".into(), session_id.clone());
     }
     input.catch_up = true;
+    input.interactive = true;
     let swarm = cockpit_core::team::command(&input.user_text).map(str::to_owned);
     let acp = swarm.is_none()
         && input.transport_kind == "agy_acp"
@@ -3433,6 +3446,40 @@ async fn prune_worktrees(State(state): State<Arc<DaemonState>>) -> Response {
         .reap_expired_worktrees(state.db.clone(), wt_root, default_ttl)
         .await;
     Json(summary).into_response()
+}
+
+async fn list_tool_approvals(State(state): State<Arc<DaemonState>>) -> Response {
+    Json(state.turns.pending_approvals()).into_response()
+}
+
+async fn answer_tool_approval(
+    State(state): State<Arc<DaemonState>>,
+    Path((session, request)): Path<(String, String)>,
+    Json(decision): Json<cockpit_core::store::approvals::Decision>,
+) -> Response {
+    match state.turns.answer_approval(&session, &request, decision) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => error_response(
+            StatusCode::CONFLICT,
+            "approval_expired",
+            "This approval is no longer pending.",
+        ),
+        Err(message) => error_response(StatusCode::BAD_REQUEST, "approval_failed", message),
+    }
+}
+
+async fn clear_tool_approvals(
+    State(state): State<Arc<DaemonState>>,
+    Path(session): Path<String>,
+) -> Response {
+    match state.db.clear_tool_approvals(&session) {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(_) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "approval_failed",
+            "Could not clear saved approvals.",
+        ),
+    }
 }
 
 async fn cancel_turn(

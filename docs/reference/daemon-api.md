@@ -87,6 +87,9 @@ All routes below require `Authorization: Bearer <token>` except `GET /api/health
 | `DELETE` | `/api/sessions/{id}` | Query `?cleanup_worktree=true&force=false&delete_branch=false` (`409 worktree_dirty` if dirty and `!force`). |
 | `POST` | `/api/sessions/{id}/turns` | Body `{ provider_id, model_id, mode, approval_policy?, user_text, reasoning_effort?, attachments? }` (also parses `/swarm [--read-only] <task>`). |
 | `POST` | `/api/sessions/{id}/cancel` | Cancels the active turn (or blocking workflow) on the session (`204`). |
+| `GET` | `/api/tool-approvals` | Lists live requests across chats. Refresh on the `tool_approvals_changed` turn event and after reconnecting. |
+| `POST` | `/api/sessions/{id}/tool-approvals/{request}` | JSON string `"once"`, `"always"` (when `can_remember`), or `"deny"`. Returns 204 on success and 409 for stale or mismatched requests. |
+| `DELETE` | `/api/sessions/{id}/tool-approvals` | Clears saved grants for this chat. |
 | `POST` | `/api/sessions/{id}/context` | Dry-run preview returning `{ history, history_truncated, synced, memory, roles, share }`. |
 | `DELETE` | `/api/bindings/{id}` | Invalidates a provider session binding (`204`). |
 

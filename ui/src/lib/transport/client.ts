@@ -47,6 +47,15 @@ export class GateConflictError extends Error {
   }
 }
 
+export interface ToolApproval {
+  id: string;
+  session_id: string;
+  action: Record<string, unknown>;
+  can_remember: boolean;
+}
+
+export type ToolDecision = 'once' | 'always' | 'deny';
+
 export interface TurnEventEnvelope {
   session_id: string;
   message_id: string;
@@ -822,6 +831,19 @@ export class CockpitTransport {
       },
       AbortSignal.timeout(30000)
     );
+  }
+
+  pendingApprovals() {
+    return this.requestJson<ToolApproval[]>('GET', '/api/tool-approvals');
+  }
+
+  answerApproval(request: ToolApproval, decision: ToolDecision) {
+    const path = '/api/sessions/' + encodeURIComponent(request.session_id) + '/tool-approvals/';
+    return this.requestJson<void>('POST', path + encodeURIComponent(request.id), decision);
+  }
+
+  clearApprovals(session: string) {
+    return this.requestJson<void>('DELETE', '/api/sessions/' + encodeURIComponent(session) + '/tool-approvals');
   }
 
   async cancelDesktopTurn(sessionId: string): Promise<void> {

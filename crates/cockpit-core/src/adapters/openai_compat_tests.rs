@@ -138,6 +138,7 @@ fn request() -> TurnRequest {
         attachments: Vec::new(),
         mcp_binding: None,
         team: None,
+        approvals: None,
         tools: Vec::new(),
         reasoning_effort: None,
         env: std::collections::BTreeMap::new(),

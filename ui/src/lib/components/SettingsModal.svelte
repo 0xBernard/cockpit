@@ -161,6 +161,10 @@
             {/each}
           </div>
         </div>
+        {#if cockpit.isDesktop && cockpit.activeSession.id}
+          <button type="button" class="mt-3 text-xs text-[var(--accent-blue)] hover:underline"
+            onclick={() => cockpit.clearApprovals()}>Clear saved tool approvals for this chat</button>
+        {/if}
       </section>
 
       <!-- Skill Directories -->

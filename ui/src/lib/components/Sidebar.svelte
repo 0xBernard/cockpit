@@ -306,7 +306,9 @@
                           </span>
                         </div>
                         <div class="flex shrink-0 items-center gap-1.5">
-                          {#if wfRun?.status === 'awaiting_decision'}
+                          {#if cockpit.toolApprovals.some(p => p.session_id === session.id)}
+                            <span class="mc-mono text-[10px] text-[var(--accent-amber-badge)]">APPROVE</span>
+                          {:else if wfRun?.status === 'awaiting_decision'}
                             <span
                               class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--accent-amber-border)] bg-[var(--accent-amber-soft)] px-1 py-0 text-[9.5px] font-semibold uppercase tracking-[0.06em] text-[var(--accent-amber-badge)]"
                               title="Awaiting human gate decision"

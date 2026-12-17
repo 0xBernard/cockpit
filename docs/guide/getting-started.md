@@ -70,7 +70,7 @@ Switching an existing Chat session to **Work** attaches it to your first configu
 ### Execution Gate Policy (`Manual` vs. `YOLO`)
 
 In Work mode, the composer toggle sets the per-turn approval policy (default configurable in **Settings**):
-- **Manual** — Read-only / review-first behavior where supported (`agy_acp` allows `read`/`search`/`fetch`/`think` and denies writes; `codex_cli` runs in `read-only` sandbox).
+- **Manual** — In interactive AGY Work turns, reads, searches, fetches, thinking and enabled Board role consultations run automatically. Other permission requests appear above the composer. Choose **Allow once**, **Always allow in this chat**, or **Deny**. Cockpit offers Always when AGY supplies the action inputs. The saved approval covers the exact action and inputs for this chat, provider, working directory and workspace environment. Clear it under **Settings → Work approval**. Codex CLI keeps its read-only sandbox.
 - **YOLO** — Grants `workspace_write` tool execution automatically without interactive confirmation prompts.
 
 ### Switching Models & Context Handoff

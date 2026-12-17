@@ -70,6 +70,7 @@ export interface ProviderProfile {
 }
 
 export type TurnEvent =
+  | { type: 'tool_approvals_changed' }
   | { type: 'session_bound'; provider_session_id: string }
   | { type: 'text_delta'; text: string }
   | { type: 'reasoning_delta'; text: string }

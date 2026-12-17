@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ToolApprovalPanel from './ToolApprovalPanel.svelte';
   import SwarmRoles from './SwarmRoles.svelte';
   import { swarmOptions } from '$lib/utils/swarmRoles';
   import SwarmStatus from './SwarmStatus.svelte';
@@ -250,6 +251,7 @@
     {/if}
 
     <SwarmStatus />
+    <ToolApprovalPanel />
     {#if swarm}
       <div class="mb-2 rounded-xl border border-[var(--accent-blue)]/40 bg-[var(--accent-blue-soft)] px-3 py-2 text-xs">
         <div class="flex items-center justify-between gap-2">
@@ -436,7 +438,7 @@
                 )}
               title={cockpit.activeSession.approval_policy === 'yolo'
                 ? 'Permissions: YOLO (auto-approve tool actions)'
-                : 'Permissions: Manual (ask before tool actions)'}
+                : 'Permissions: Manual (AGY asks before changes and external tools)'}
             >
               <Icon name={cockpit.activeSession.approval_policy === 'yolo' ? 'zap' : 'shield'} size={12} />
               <span>{cockpit.activeSession.approval_policy === 'yolo' ? 'YOLO' : 'Manual'}</span>

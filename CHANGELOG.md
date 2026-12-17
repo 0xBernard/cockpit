@@ -1,5 +1,10 @@
 # Cockpit changelog
 
+## Manual approvals in AGY Work mode — 2026-12-16
+
+- Let AGY consult assigned Board roles when enabled for the chat. Other actions requiring permission now wait for a decision above the composer.
+- Allow an action once, remember the exact inputs in this chat, or deny it. Clear saved approvals under Settings → Work approval. Pending requests survive a desktop reconnect and expire with the turn.
+
 ## Context efficiency and verification · 2026-12-15
 
 - Send scoped assignments to swarm workers and verifiers. Use exact repeat references for large successful tool outputs within a single direct HTTP turn. Preserve the original result in the replay and full outputs in Cockpit events.
