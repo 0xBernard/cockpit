@@ -152,15 +152,14 @@
   <!-- Per-provider breakdown -->
   <div class="max-h-[320px] divide-y divide-[var(--line-muted)] overflow-y-auto">
     <GoUsage />
-    {#each cockpit.providers.filter(p => p.enabled) as provider (provider.id)}
-      {@const summary = cockpit.getProviderUsageSummary(provider.id, sinceMs)}
+    {#each cockpit.limitSummaries(sinceMs) as { provider, summary, name, showChatGptUsage } (provider.id)}
       {@const quota = summary.quota}
       <div class="space-y-1.5 px-3.5 py-2.5">
         <div class="flex items-center justify-between gap-2">
           <div class="flex min-w-0 items-center gap-2">
             <span class="mc-lamp prov-dot-{provider.accent}"></span>
             <span class="truncate text-[12.5px] font-medium text-[var(--text-primary)]">
-              {provider.name}
+              {name}
             </span>
             <span class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-input)] px-1 py-0 text-[9px] uppercase text-[var(--text-muted)]">
               {summary.billingMode === 'payg'
@@ -212,7 +211,7 @@
             {/if}
           </div>
         {:else if summary.billingMode === 'subscription'}
-          <AccountUsage {quota} directChatGpt={provider.transport === 'chatgpt_plan'} />
+          <AccountUsage {quota} {showChatGptUsage} />
         {:else if summary.billingMode === 'local'}
           <div class="mc-mono text-[10.5px] text-[var(--text-muted)]">
             Local inference · no API spend

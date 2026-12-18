@@ -129,12 +129,31 @@ test('direct ChatGPT login refreshes its catalog and keeps Codex limits separate
   await cockpit.refreshQuotas();
   assert.deepEqual(cockpit.getProviderUsageSummary('chatgpt').quota.windows, []);
   assert.equal(cockpit.getProviderUsageSummary('codex').quota.windows[0].used_percent, 37);
+  const codex = cockpit.getProvider('codex');
+  assert.equal(cockpit.limitSummaries().length, 2);
+  codex.health.authenticated = true;
+  cockpit.usageEvents = ['codex', 'chatgpt'].map(provider_id => ({
+    provider_id, input_tokens: 10, output_tokens: 2, created_at: new Date().toISOString()
+  }));
+  const limits = cockpit.limitSummaries();
+  assert.deepEqual(limits.map(row => row.provider.id), ['codex']);
+  assert.equal(limits[0].summary.totalTokens, 24);
+  assert.equal(limits[0].summary.turns, 2);
+  assert.equal(cockpit.getProviderUsageSummary('codex').totalTokens, 12);
+  assert.equal(cockpit.getProviderUsageSummary('chatgpt').totalTokens, 12);
   const html = render(Usage).body;
+  assert.match(html, /Codex \+ ChatGPT/);
+  assert.doesNotMatch(html, /View plan and app limits/);
   assert.match(html, /Manage usage/);
   assert.match(html, /Weekly/);
   assert.match(html, /Resets/);
   assert.equal(html.match(/37% used/g)?.length, 1);
+  codex.enabled = false;
+  assert.deepEqual(cockpit.limitSummaries().map(row => row.provider.id), ['chatgpt']);
+  assert.match(render(Usage).body, /Manage usage/);
+  codex.enabled = true;
   await cockpit.chatGptAccount('logout');
+  assert.equal(cockpit.limitSummaries().length, 2);
   assert.equal(cockpit.providerStatus(p), 'SIGN IN');
   assert.deepEqual(p.models, []);
   assert.equal(models.mock.callCount(), 1);

@@ -25,7 +25,7 @@ Cockpit wraps official AI CLIs and OpenAI-compatible HTTP endpoints behind a uni
 
 ### Direct ChatGPT (`chatgpt_plan`)
 - On local Windows, choose **Providers → ChatGPT → Continue with ChatGPT**. Approve plan use in your browser. Cockpit protects the session with Windows DPAPI. **Sign out** disconnects Cockpit independently of Codex.
-- Cockpit records the token counts returned by ChatGPT. **Manage usage** opens [ChatGPT usage settings](https://chatgpt.com/settings/usage) for plan and app limits. [Some limits are shared](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions#tracking-usage). The Codex meter reflects its own signed-in account and workspace.
+- With both providers signed in, **Codex + ChatGPT** shows one set of limits from the Codex account and workspace. Cockpit totals their turns and tokens on that card and keeps individual records in the activity history. **Manage usage** opens [ChatGPT usage settings](https://chatgpt.com/settings/usage) for plan and app limits.
 
 ### Codex CLI (`codex_cli`)
 - Run `codex login` on the daemon host and click **Check again** in Cockpit.

@@ -3,7 +3,7 @@
   import type { ProviderQuota, QuotaWindow } from '$lib/types/cockpit';
   import { formatUsd } from '$lib/utils/format';
 
-  let { quota, directChatGpt = false }: { quota?: ProviderQuota; directChatGpt?: boolean } = $props();
+  let { quota, showChatGptUsage = false }: { quota?: ProviderQuota; showChatGptUsage?: boolean } = $props();
   const rows = $derived(quota?.windows.filter(w => w.used_percent != null || w.used_label) ?? []);
   function reset(w: QuotaWindow) {
     if (!w.resets_at) return w.resets_in;
@@ -47,8 +47,9 @@
       {#if when}<div class="text-[10px] text-[var(--text-muted)]">Resets {when}</div>{/if}
     </div>
   {/each}
-  {#if directChatGpt}
-    <p>View plan and app limits in ChatGPT settings. <ChatGptUsage /></p>
+  {#if showChatGptUsage}
+    {#if quota?.provider_id === 'codex' && quota.note}<p>{quota.note}</p>{/if}
+    <p>{#if !rows.length}View plan and app limits in ChatGPT settings. {/if}<ChatGptUsage /></p>
   {:else if quota?.note}<p>{quota.note}</p>
   {:else if !rows.length && quota?.credits_remaining_usd == null && quota?.credit_units == null && quota?.usage_usd_24h == null}
     <p>Account usage unavailable</p>

@@ -1949,6 +1949,30 @@ class CockpitStore {
     this.pushToast(`Removed provider ${provider.name}.`, 'info');
   }
 
+  // Combine only the limits display. Keep the two logins, catalogs and usage
+  // events independent, and never add percentages or copy quota data.
+  limitSummaries(sinceMs?: number) {
+    const chat = this.getProvider('chatgpt');
+    const codex = this.getProvider('codex');
+    const combined = chat?.transport === 'chatgpt_plan' && chat.enabled && chat.health.authenticated
+      && codex?.transport === 'codex_cli' && codex.enabled && codex.health.authenticated
+      && codex.billing_mode === 'subscription' && chat.billing_mode === 'subscription';
+    return this.providers.filter(p => p.enabled && !(combined && p.id === 'chatgpt')).map(provider => {
+      const summary = this.getProviderUsageSummary(provider.id, sinceMs);
+      const includeChat = !!combined && provider.id === 'codex';
+      if (includeChat) {
+        const direct = this.getProviderUsageSummary('chatgpt', sinceMs);
+        summary.turns += direct.turns;
+        summary.totalTokens += direct.totalTokens;
+      }
+      return {
+        provider, summary,
+        name: includeChat ? 'Codex + ChatGPT' : provider.name,
+        showChatGptUsage: includeChat || provider.transport === 'chatgpt_plan'
+      };
+    });
+  }
+
   /**
    * Computes live turn/token usage plus PAYG spend & remaining credits for a provider.
    * For PAYG API-key providers: prefers live billing API data (e.g. OpenRouter /credits),

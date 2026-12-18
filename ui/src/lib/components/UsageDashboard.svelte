@@ -273,8 +273,7 @@
 
           <div class="grid min-w-0 grid-cols-12 gap-6">
             <GoUsage />
-            {#each cockpit.providers.filter(p => p.enabled) as prov (prov.id)}
-              {@const summary = cockpit.getProviderUsageSummary(prov.id)}
+            {#each cockpit.limitSummaries() as { provider: prov, summary, name, showChatGptUsage } (prov.id)}
               {@const quota = summary.quota}
               <div
                 class="col-span-12 min-w-0 rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-4 sm:col-span-6 xl:col-span-3"
@@ -283,7 +282,7 @@
                   <div class="flex min-w-0 items-center gap-2">
                     <span class="mc-lamp prov-dot-{prov.accent}"></span>
                     <span class="nasa-title truncate text-[14px] text-[var(--text-primary)]">
-                      {prov.name}
+                      {name}
                     </span>
                   </div>
                   <span class="mc-mono shrink-0 text-[10px] uppercase text-[var(--text-muted)]">
@@ -349,7 +348,7 @@
                   </div>
                 {:else}
                   <div class="space-y-3">
-                    <AccountUsage {quota} directChatGpt={prov.transport === 'chatgpt_plan'} />
+                    <AccountUsage {quota} {showChatGptUsage} />
                     <div class="mc-mono flex items-center justify-between border-t border-[var(--line-muted)] pt-1.5 text-[10.5px] text-[var(--text-muted)]">
                       <span>Cockpit usage</span>
                       <span>{summary.turns}T · {formatTokens(summary.totalTokens)}</span>
