@@ -142,7 +142,8 @@ test('direct ChatGPT login refreshes its catalog and keeps Codex limits separate
   assert.equal(cockpit.getProviderUsageSummary('codex').totalTokens, 12);
   assert.equal(cockpit.getProviderUsageSummary('chatgpt').totalTokens, 12);
   const html = render(Usage).body;
-  assert.match(html, /Codex \+ ChatGPT/);
+  assert.match(html, />\s*Codex\s*</);
+  assert.doesNotMatch(html, /Codex \+|>\s*ChatGPT\s*</);
   assert.doesNotMatch(html, /View plan and app limits/);
   assert.match(html, /Manage usage/);
   assert.match(html, /Weekly/);

@@ -152,14 +152,14 @@
   <!-- Per-provider breakdown -->
   <div class="max-h-[320px] divide-y divide-[var(--line-muted)] overflow-y-auto">
     <GoUsage />
-    {#each cockpit.limitSummaries(sinceMs) as { provider, summary, name, showChatGptUsage } (provider.id)}
+    {#each cockpit.limitSummaries(sinceMs) as { provider, summary, showChatGptUsage } (provider.id)}
       {@const quota = summary.quota}
       <div class="space-y-1.5 px-3.5 py-2.5">
         <div class="flex items-center justify-between gap-2">
           <div class="flex min-w-0 items-center gap-2">
             <span class="mc-lamp prov-dot-{provider.accent}"></span>
             <span class="truncate text-[12.5px] font-medium text-[var(--text-primary)]">
-              {name}
+              {provider.name}
             </span>
             <span class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-input)] px-1 py-0 text-[9px] uppercase text-[var(--text-muted)]">
               {summary.billingMode === 'payg'

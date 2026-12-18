@@ -1967,7 +1967,6 @@ class CockpitStore {
       }
       return {
         provider, summary,
-        name: includeChat ? 'Codex + ChatGPT' : provider.name,
         showChatGptUsage: includeChat || provider.transport === 'chatgpt_plan'
       };
     });

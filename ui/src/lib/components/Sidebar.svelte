@@ -513,7 +513,7 @@
           {/if}
         </div>
 
-        {#each cockpit.limitSummaries() as { provider: prov, summary, name } (prov.id)}
+        {#each cockpit.limitSummaries() as { provider: prov, summary } (prov.id)}
           {@const quota = summary.quota}
           {@const hasSubLimits = Boolean(
             quota?.windows.some((w) => w.used_percent !== null || w.used_label || w.limit_label)
@@ -522,7 +522,7 @@
             <div class="flex items-center justify-between gap-2 text-[12px]">
               <span class="flex min-w-0 items-center gap-2 font-medium text-[var(--text-secondary)]">
                 <span class="mc-lamp prov-dot-{prov.accent}"></span>
-                <span class="truncate">{name}</span>
+                <span class="truncate">{prov.name}</span>
               </span>
 
               {#if summary.billingMode === 'payg'}

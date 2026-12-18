@@ -49,7 +49,7 @@
   {/each}
   {#if showChatGptUsage}
     {#if quota?.provider_id === 'codex' && quota.note}<p>{quota.note}</p>{/if}
-    <p>{#if !rows.length}View plan and app limits in ChatGPT settings. {/if}<ChatGptUsage /></p>
+    <p>{#if quota?.provider_id === 'chatgpt'}View plan and app limits in ChatGPT settings. {/if}<ChatGptUsage /></p>
   {:else if quota?.note}<p>{quota.note}</p>
   {:else if !rows.length && quota?.credits_remaining_usd == null && quota?.credit_units == null && quota?.usage_usd_24h == null}
     <p>Account usage unavailable</p>
