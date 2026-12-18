@@ -1,5 +1,9 @@
 # Cockpit changelog
 
+## Streaming Markdown · 2026-12-17
+
+- Fix a freeze when a heading arrives before its text or a code fence includes extra backticks, punctuation or file metadata. Longer fences now preserve nested code examples.
+
 ## Manual approvals in AGY Work mode — 2026-12-16
 
 - Let AGY consult assigned Board roles when enabled for the chat. Other actions requiring permission now wait for a decision above the composer.

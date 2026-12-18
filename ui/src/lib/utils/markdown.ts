@@ -64,7 +64,7 @@ function highlightCode(code: string, rawLang: string): string {
       .join('\n');
   }
 
-  const kwSet = KEYWORDS[lang];
+  const kwSet = Object.hasOwn(KEYWORDS, lang) ? KEYWORDS[lang] : undefined;
   const tokenRegex =
     /(\/\/[^\n]*|--[^\n]*|#[^\n]*|&quot;(?:\\.|[^&])*?&quot;|&#39;(?:\\.|[^&])*?&#39;|`[^`]*`|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
 
@@ -142,6 +142,9 @@ export function renderUserText(raw: string): string {
   return text;
 }
 
+const FENCE_START = /^`{3,}/;
+const HEADING_START = /^(#{1,4})\s+/;
+
 export function renderMarkdown(source: string): string {
   if (!source) return '';
 
@@ -153,16 +156,18 @@ export function renderMarkdown(source: string): string {
     const line = lines[i];
 
     // Fenced code blocks (handles unclosed fences cleanly during live streaming)
-    const fenceMatch = line.match(/^```([a-zA-Z0-9_+-]*)\s*$/);
+    const fenceMatch = line.match(FENCE_START);
     if (fenceMatch) {
-      const lang = fenceMatch[1] ?? '';
+      const fence = fenceMatch[0];
+      const lang = line.slice(fence.length).trim().split(/\s+/, 1)[0];
       const codeLines: string[] = [];
       i++;
-      while (i < lines.length && !/^```\s*$/.test(lines[i])) {
-        codeLines.push(lines[i]);
-        i++;
+      while (i < lines.length) {
+        const next = lines[i++];
+        // A shorter fence inside a Markdown example is literal code.
+        if (next.startsWith(fence) && /^`+\s*$/.test(next)) break;
+        codeLines.push(next);
       }
-      if (i < lines.length) i++; // consume closing fence if present
       out.push(renderCodeBlock(lang, codeLines.join('\n')));
       continue;
     }
@@ -181,10 +186,11 @@ export function renderMarkdown(source: string): string {
     }
 
     // Headings
-    const headingMatch = line.match(/^(#{1,4})\s+(.+)$/);
+    const headingMatch = line.match(HEADING_START);
     if (headingMatch) {
       const level = headingMatch[1].length;
-      out.push(`<h${level}>${renderInline(headingMatch[2])}</h${level}>`);
+      const text = line.slice(headingMatch[0].length);
+      if (text) out.push(`<h${level}>${renderInline(text)}</h${level}>`);
       i++;
       continue;
     }
@@ -250,13 +256,14 @@ export function renderMarkdown(source: string): string {
       continue;
     }
 
-    // Paragraph
-    const paraLines: string[] = [];
+    // Always consume the fallback line before checking where the paragraph ends.
+    const paraLines = [line];
+    i++;
     while (
       i < lines.length &&
       lines[i].trim() !== '' &&
-      !/^```/.test(lines[i]) &&
-      !/^(#{1,4})\s+/.test(lines[i]) &&
+      !FENCE_START.test(lines[i]) &&
+      !HEADING_START.test(lines[i]) &&
       !lines[i].startsWith('>') &&
       !/^\s*[-*+]\s+/.test(lines[i]) &&
       !/^\s*\d+\.\s+/.test(lines[i])
