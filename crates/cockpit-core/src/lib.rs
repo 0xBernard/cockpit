@@ -1,8 +1,11 @@
 //! Cockpit core engine: typed backend contracts, CLI adapters, SQLite persistence,
 //! turn execution, wire-format parsers, configuration loader, and provider quota normalization.
+pub mod accounting;
 pub mod adapters;
 pub mod backend;
+pub mod budget;
 pub mod config;
+pub mod delegation;
 pub mod memory;
 pub mod migrations;
 pub mod parsers;
@@ -62,3 +65,18 @@ pub use worktree::{
 };
 
 pub mod review;
+
+pub use accounting::{
+    export_milestone_usage_csv, export_milestone_usage_json, AttemptStatus, MilestoneBillingMode,
+    MilestoneRecord, MilestoneStatus, MilestoneUsageEntryRecord, MilestoneUsageFilter,
+    MilestoneUsageReport, MilestoneUsageTotals, NewMilestoneUsageEntry, RoleModelBreakdownRow,
+    UsageBucketRow,
+};
+pub use budget::{
+    BudgetExtensionRecord, BudgetExtensionStatus, BudgetReservationOutcome, BudgetSummary,
+    MilestoneBudgetInput, MilestoneBudgetRecord, UnavailableTelemetryPolicy,
+};
+pub use delegation::{
+    ContinuationDecision, ContinuationPolicyInput, ContinuationPolicyRecord, DelegationCompletion,
+    DelegationFilter, DelegationKind, DelegationRecord, DelegationStatus, NewDelegation,
+};
