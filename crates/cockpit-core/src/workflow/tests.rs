@@ -69,6 +69,7 @@ impl Backend for ScriptedBackend {
             supports_tool_disable: true,
             supports_readonly_sandbox: self.supports_readonly_sandbox,
             usage_granularity: UsageGranularity::ExactTokens,
+            sandbox: Default::default(),
         }
     }
 

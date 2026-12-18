@@ -35,6 +35,7 @@ impl Backend for OpenCodeCliAdapter {
             supports_tool_disable: true,
             supports_readonly_sandbox: false,
             usage_granularity: UsageGranularity::ExactTokens,
+            sandbox: Default::default(),
         }
     }
 

@@ -478,6 +478,12 @@ impl TurnExecutor {
             tools,
             reasoning_effort: input.reasoning_effort.clone(),
             env: input.env.clone(),
+            timeouts: None,
+            permission_profile: None,
+            permission_overrides: None,
+            milestone_id: None,
+            delegation_id: None,
+            delegation_depth: 0,
         };
 
         let usage_role = if input.is_subagent {
@@ -968,6 +974,7 @@ mod tests {
                 supports_tool_disable: true,
                 supports_readonly_sandbox: true,
                 usage_granularity: UsageGranularity::ExactTokens,
+                sandbox: Default::default(),
             }
         }
 

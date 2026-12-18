@@ -1,4 +1,8 @@
-use crate::store::WorkspaceRecord;
+use crate::{
+    permissions::PermissionProfile,
+    store::WorkspaceRecord,
+    timeouts::{DeadlineConfig, TimeoutsConfig},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -107,6 +111,8 @@ pub struct WorkspaceOverrideConfig {
     pub root_path: Option<PathBuf>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub permission_profile: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -163,6 +169,61 @@ impl Default for DaemonConfig {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContinuationDefaultsConfig {
+    pub enabled: bool,
+    pub max_iterations: u32,
+    pub max_duration_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_usd: Option<f64>,
+    pub max_consecutive_failures: u32,
+    pub pause_on_human_decision: bool,
+}
+
+impl Default for ContinuationDefaultsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_iterations: 5,
+            max_duration_secs: 3600,
+            max_tokens: None,
+            max_cost_usd: None,
+            max_consecutive_failures: 2,
+            pause_on_human_decision: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BudgetDefaultsConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_elapsed_secs: Option<u64>,
+    pub warning_threshold_pct: u32,
+    pub stop_threshold_pct: u32,
+    pub unavailable_telemetry_policy: String,
+}
+
+impl Default for BudgetDefaultsConfig {
+    fn default() -> Self {
+        Self {
+            max_tokens: None,
+            max_cost_usd: None,
+            max_elapsed_secs: None,
+            warning_threshold_pct: 80,
+            stop_threshold_pct: 100,
+            unavailable_telemetry_policy: "allow_with_warning".into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -182,6 +243,16 @@ pub struct Config {
     /// Operator-owned commands keyed by workflow ID. Applies to already parked triggers too.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub trigger_resume_checks: BTreeMap<String, String>,
+    #[serde(default)]
+    pub timeouts: TimeoutsConfig,
+    #[serde(default)]
+    pub permission_profiles: BTreeMap<String, PermissionProfile>,
+    #[serde(default)]
+    pub default_permission_profile: Option<String>,
+    #[serde(default)]
+    pub continuation: ContinuationDefaultsConfig,
+    #[serde(default)]
+    pub budgets: BudgetDefaultsConfig,
 }
 
 /// Validates user-supplied workspace environment key/value pairs.
@@ -451,6 +522,8 @@ pub struct ProviderConfig {
     pub input_price_per_mtok: Option<f64>,
     #[serde(default)]
     pub output_price_per_mtok: Option<f64>,
+    #[serde(default)]
+    pub timeouts: Option<DeadlineConfig>,
 }
 
 impl ProviderConfig {
@@ -653,7 +726,48 @@ impl Config {
             workspace_defaults: WorkspaceDefaultsConfig::default(),
             workspaces: BTreeMap::new(),
             trigger_resume_checks: BTreeMap::new(),
+            timeouts: TimeoutsConfig::default(),
+            permission_profiles: PermissionProfile::builtins(),
+            default_permission_profile: Some("workspace_edit_supervised".into()),
+            continuation: ContinuationDefaultsConfig::default(),
+            budgets: BudgetDefaultsConfig::default(),
         }
+    }
+
+    /// Returns built-in permission profiles merged with user-configured `[permission_profiles.*]`.
+    pub fn effective_permission_profiles(&self) -> BTreeMap<String, PermissionProfile> {
+        let mut profiles = PermissionProfile::builtins();
+        for (name, mut profile) in self.permission_profiles.clone() {
+            if profile.name.trim().is_empty() {
+                profile.name = name.clone();
+            }
+            profiles.insert(name, profile);
+        }
+        profiles
+    }
+
+    /// Resolves a permission profile by explicit name, default config, or `workspace_edit_supervised`.
+    pub fn resolve_permission_profile(&self, name: Option<&str>) -> PermissionProfile {
+        let profiles = self.effective_permission_profiles();
+        if let Some(requested) = name.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(found) = profiles.get(requested) {
+                return found.clone();
+            }
+        }
+        if let Some(default_name) = self
+            .default_permission_profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(found) = profiles.get(default_name) {
+                return found.clone();
+            }
+        }
+        profiles
+            .get("workspace_edit_supervised")
+            .cloned()
+            .unwrap_or_else(PermissionProfile::workspace_edit_supervised)
     }
 
     /// Explicit opt-in disk access; callers decide when to load user configuration.
@@ -689,6 +803,18 @@ impl Config {
             base.workspace_defaults = loaded.workspace_defaults;
             base.workspaces = loaded.workspaces;
             base.trigger_resume_checks = loaded.trigger_resume_checks;
+            base.timeouts = loaded.timeouts;
+            for (name, mut profile) in loaded.permission_profiles {
+                if profile.name.trim().is_empty() {
+                    profile.name = name.clone();
+                }
+                base.permission_profiles.insert(name, profile);
+            }
+            if loaded.default_permission_profile.is_some() {
+                base.default_permission_profile = loaded.default_permission_profile;
+            }
+            base.continuation = loaded.continuation;
+            base.budgets = loaded.budgets;
         }
         base
     }
@@ -836,5 +962,81 @@ WS_ONLY = "${WORKSPACE_ROOT}/sub"
             resolved.get("BASE_REF").map(String::as_str),
             Some("/Users/test/repo")
         );
+    }
+
+    #[test]
+    fn parses_and_merges_orchestration_config_sections() {
+        let dir = std::env::temp_dir().join(format!(
+            "cockpit-cfg-test-{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+default_permission_profile = "custom_strict"
+
+[timeouts.swarm_worker]
+inactivity_secs = 420
+total_secs = 1200
+
+[providers.codex]
+transport = "codex_cli"
+binary = "codex"
+[providers.codex.timeouts]
+inactivity_secs = 150
+
+[permission_profiles.custom_strict]
+description = "Custom strict profile"
+workspace_read = "allow"
+workspace_write = "ask"
+workspace_delete_move = "deny"
+out_of_workspace = "deny"
+shell = "deny"
+network = "deny"
+external_mcp = "deny"
+git_read = "allow"
+git_write = "deny"
+strict_enforcement = true
+
+[workspaces.demo]
+permission_profile = "read_only"
+
+[continuation]
+enabled = true
+max_iterations = 8
+
+[budgets]
+max_tokens = 250000
+max_cost_usd = 4.5
+warning_threshold_pct = 75
+"#,
+        )
+        .unwrap();
+
+        let cfg = Config::load_or_default(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(cfg.timeouts.swarm_worker.inactivity_secs, Some(420));
+        assert_eq!(cfg.timeouts.swarm_worker.total_secs, Some(1200));
+        // Unspecified stages retain defaults.
+        assert_eq!(cfg.timeouts.swarm_planning.total_secs, Some(90));
+        assert_eq!(
+            cfg.providers["codex"].timeouts.and_then(|t| t.inactivity_secs),
+            Some(150)
+        );
+        assert!(cfg.permission_profiles.contains_key("workspace_edit_supervised"));
+        assert!(cfg.permission_profiles.contains_key("custom_strict"));
+        assert_eq!(cfg.resolve_permission_profile(None).name, "custom_strict");
+        assert_eq!(
+            cfg.workspaces["demo"].permission_profile.as_deref(),
+            Some("read_only")
+        );
+        assert!(cfg.continuation.enabled);
+        assert_eq!(cfg.continuation.max_iterations, 8);
+        assert_eq!(cfg.budgets.max_tokens, Some(250000));
+        assert_eq!(cfg.budgets.max_cost_usd, Some(4.5));
+        assert_eq!(cfg.budgets.warning_threshold_pct, 75);
     }
 }

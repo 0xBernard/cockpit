@@ -6,11 +6,13 @@ pub mod config;
 pub mod memory;
 pub mod migrations;
 pub mod parsers;
+pub mod permissions;
 pub mod plan_run;
 pub mod quota;
 pub mod store;
 pub mod role_bridge;
 pub mod team;
+pub mod timeouts;
 pub mod tools;
 pub mod turn;
 pub mod workflow;
@@ -19,9 +21,16 @@ pub mod worktree;
 pub use adapters::BackendRegistry;
 pub use backend::*;
 pub use config::{
-    default_data_dir, expand_env_value, resolve_workspace_env, validate_env_map, DaemonConfig,
-    WebhookConfig, WorkspaceDefaultsConfig, WorkspaceOverrideConfig, WorktreeCleanupPolicy,
-    WorktreesConfig,
+    default_data_dir, expand_env_value, resolve_workspace_env, validate_env_map,
+    BudgetDefaultsConfig, ContinuationDefaultsConfig, DaemonConfig, WebhookConfig,
+    WorkspaceDefaultsConfig, WorkspaceOverrideConfig, WorktreeCleanupPolicy, WorktreesConfig,
+};
+pub use permissions::{
+    ActionRequest, EvalOutcome, PermissionOverride, PermissionProfile, PolicyAction,
+    SandboxCapabilities,
+};
+pub use timeouts::{
+    ActivityWatchdog, DeadlineConfig, TimeoutError, TimeoutKind, TimeoutSource, TimeoutsConfig,
 };
 pub use memory::{
     assemble_workspace_context, delete_wiki_page, discover_instructions, inspect_workspace,

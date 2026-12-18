@@ -49,6 +49,7 @@ impl Backend for ChatGpt {
             supports_tool_disable: true,
             supports_readonly_sandbox: true,
             usage_granularity: UsageGranularity::ExactTokens,
+            sandbox: Default::default(),
         }
     }
     fn health_check(&self) -> BackendFuture<'_, BackendHealth> {

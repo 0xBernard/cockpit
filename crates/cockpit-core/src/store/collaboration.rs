@@ -13,7 +13,7 @@ impl CockpitDb {
  params![parent,id,stamp,if tokens>0{"Swarm · "}else{"Branch · "}])?!=1{return Err(rusqlite::Error::QueryReturnedNoRows)}
         tx.execute("INSERT INTO messages(id,session_id,seq,role,provider_id,model_id,content_md,stop_reason,created_at)
  SELECT lower(hex(randomblob(16))),?2,seq,role,provider_id,model_id,content_md,stop_reason,created_at FROM messages WHERE session_id=?1",params![parent,id])?;
-        tx.execute("INSERT INTO board_roles SELECT ?2,name,provider,model,instructions FROM board_roles WHERE driver_id=?1",params![parent,id])?;
+        tx.execute("INSERT INTO board_roles(driver_id,name,provider,model,instructions) SELECT ?2,name,provider,model,instructions FROM board_roles WHERE driver_id=?1",params![parent,id])?;
         tx.execute("INSERT INTO recall_settings SELECT ?2,enabled,advisers FROM recall_settings WHERE session_id=?1",params![parent,id])?;
         tx.execute(
             "INSERT INTO branches VALUES(?1,?2,?3,?4)",
@@ -58,7 +58,7 @@ impl CockpitDb {
             |r| r.get(0),
         )?;
         tx.execute("DELETE FROM board_roles WHERE driver_id=?1", [id])?;
-        tx.execute("INSERT INTO board_roles SELECT ?1,value->>'name',value->>'provider',value->>'model',value->>'instructions' FROM json_each(?2)",params![id,roles])?;
+        tx.execute("INSERT INTO board_roles(driver_id,name,provider,model,instructions) SELECT ?1,value->>'name',value->>'provider',value->>'model',value->>'instructions' FROM json_each(?2)",params![id,roles])?;
         tx.commit()
     }
     pub fn progress(&self, id: &str) -> Result<Value> {

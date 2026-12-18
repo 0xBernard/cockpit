@@ -1,3 +1,7 @@
+use crate::{
+    permissions::{PermissionOverride, PermissionProfile, SandboxCapabilities},
+    timeouts::DeadlineConfig,
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, future::Future, path::PathBuf, pin::Pin};
 use tokio::sync::{mpsc, watch};
@@ -34,6 +38,24 @@ pub struct BackendCapabilities {
     pub supports_tool_disable: bool,
     pub supports_readonly_sandbox: bool,
     pub usage_granularity: UsageGranularity,
+    #[serde(default)]
+    pub sandbox: SandboxCapabilities,
+}
+
+impl Default for BackendCapabilities {
+    fn default() -> Self {
+        Self {
+            supports_resume: false,
+            supports_streaming: false,
+            supports_native_tools: false,
+            supports_mcp_injection: false,
+            supports_attachments: false,
+            supports_tool_disable: false,
+            supports_readonly_sandbox: false,
+            usage_granularity: UsageGranularity::None,
+            sandbox: SandboxCapabilities::default(),
+        }
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BackendHealth {
@@ -130,6 +152,18 @@ pub struct TurnRequest {
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub timeouts: Option<DeadlineConfig>,
+    #[serde(default)]
+    pub permission_profile: Option<PermissionProfile>,
+    #[serde(default)]
+    pub permission_overrides: Option<PermissionOverride>,
+    #[serde(default)]
+    pub milestone_id: Option<String>,
+    #[serde(default)]
+    pub delegation_id: Option<String>,
+    #[serde(default)]
+    pub delegation_depth: u32,
 }
 
 impl TurnRequest {

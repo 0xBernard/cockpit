@@ -113,3 +113,72 @@ base_url = "http://localhost:11434/v1"
 # the resume. Abort remains available. Direct launches skip these checks.
 # [trigger_resume_checks]
 # build = '/opt/queue/bin/check-claim "$COCKPIT_TRIGGER_JSON"'
+
+# Optional stage and provider timeouts (in seconds).
+# `inactivity_secs` resets on progress and pauses while waiting for human approval;
+# `total_secs` is the hard wall-clock deadline. Per-provider overrides can also be
+# placed under `[providers.<id>.timeouts]`.
+# [timeouts.acp_prompt]
+# inactivity_secs = 180
+# total_secs = 600
+# [timeouts.board_consultation]
+# inactivity_secs = 90
+# total_secs = 180
+# [timeouts.swarm_planning]
+# inactivity_secs = 60
+# total_secs = 90
+# [timeouts.swarm_worker]
+# inactivity_secs = 300
+# total_secs = 900
+# [timeouts.swarm_verifier]
+# inactivity_secs = 300
+# total_secs = 900
+# [timeouts.provider_default]
+# inactivity_secs = 300
+# total_secs = 900
+# [timeouts.providers.codex]
+# inactivity_secs = 240
+# total_secs = 900
+
+# Default permission profile for work sessions.
+# Built-in profiles: "read_only", "workspace_edit_supervised" (default),
+# "workspace_full", and "yolo". Per-workspace overrides can set
+# `[workspaces.<key>] permission_profile = "..."`.
+# default_permission_profile = "workspace_edit_supervised"
+
+# Optional custom permission profiles (or overrides of built-in profiles).
+# Actions: "allow" | "ask" | "deny".
+# [permission_profiles.custom_supervised]
+# description = "Workspace editing with custom verification commands and protected files"
+# workspace_read = "allow"
+# workspace_write = "allow"
+# workspace_delete_move = "ask"
+# out_of_workspace = "deny"
+# shell = "ask"
+# network = "ask"
+# external_mcp = "ask"
+# git_read = "allow"
+# git_write = "deny"
+# allowed_commands = ["cargo test", "cargo check", "npm test"]
+# protected_paths = [".env*", "secrets/**"]
+# strict_enforcement = true
+
+# Optional autonomous continuation loop defaults for sessions.
+# [continuation]
+# enabled = false
+# max_iterations = 5
+# max_duration_secs = 3600
+# max_tokens = 500000
+# max_cost_usd = 10.0
+# max_consecutive_failures = 2
+# pause_on_human_decision = true
+
+# Optional milestone budget defaults.
+# `unavailable_telemetry_policy`: "allow_with_warning" | "estimate_conservative" | "block"
+# [budgets]
+# max_tokens = 1000000
+# max_cost_usd = 25.0
+# max_elapsed_secs = 7200
+# warning_threshold_pct = 80
+# stop_threshold_pct = 100
+# unavailable_telemetry_policy = "allow_with_warning"

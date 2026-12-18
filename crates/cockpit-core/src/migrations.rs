@@ -17,6 +17,10 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (11, include_str!("../migrations/011_board_plans.sql")),
     (12, include_str!("../migrations/012_local_runs.sql")),
     (13, include_str!("../migrations/013_tool_approvals.sql")),
+    (
+        14,
+        include_str!("../migrations/014_orchestration_enhancements.sql"),
+    ),
 ];
 
 /// Applies each version atomically. Application storage location is owned by Tauri / cockpitd.
@@ -66,7 +70,10 @@ mod tests {
     fn upgrade_archives_existing_artifacts_with_their_author() {
         let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch(
-            "CREATE TABLE sessions(id TEXT PRIMARY KEY); INSERT INTO sessions VALUES ('driver');",
+            "CREATE TABLE sessions(id TEXT PRIMARY KEY);
+             CREATE TABLE workspaces(id TEXT PRIMARY KEY);
+             CREATE TABLE board_roles(driver_id TEXT NOT NULL, name TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, instructions TEXT NOT NULL, PRIMARY KEY(driver_id,name));
+             INSERT INTO sessions VALUES ('driver');",
         )
         .unwrap();
         db.execute_batch(MIGRATIONS[9].1).unwrap();
@@ -278,6 +285,73 @@ mod tests {
                  worktree_ttl_hours = 24, worktree_status = 'active'
              WHERE id = 'r1'",
             [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn upgrades_v13_database_to_v14_and_is_idempotent() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.pragma_update(None, "foreign_keys", true).unwrap();
+        for &(v, sql) in &MIGRATIONS[..13] {
+            db.execute_batch(sql).unwrap();
+            db.pragma_update(None, "user_version", v).unwrap();
+        }
+        db.execute_batch(
+            "INSERT INTO workspaces VALUES ('w','demo','/tmp/demo',NULL,'codex','m','now','now','{}');
+             INSERT INTO sessions(id,workspace_id,mode,title,active_provider,active_model,status,created_at,updated_at)
+             VALUES ('s1','w','work','T1','codex','m','idle','now','now');
+             INSERT INTO board_roles(driver_id,name,provider,model,instructions)
+             VALUES ('s1','reviewer','codex','m','Review carefully');",
+        )
+        .unwrap();
+
+        migrate(&mut db).unwrap();
+        // Idempotent second call must succeed cleanly.
+        migrate(&mut db).unwrap();
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
+                .unwrap(),
+            14
+        );
+
+        let (wa, pp): (String, Option<String>) = db
+            .query_row(
+                "SELECT workspace_access, permission_profile FROM board_roles WHERE driver_id='s1' AND name='reviewer'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(wa, "none");
+        assert_eq!(pp, None);
+
+        // Reject invalid workspace_access value via CHECK constraint.
+        assert!(db
+            .execute(
+                "INSERT INTO board_roles(driver_id,name,provider,model,instructions,workspace_access)
+                 VALUES ('s1','bad','codex','m','x','admin')",
+                [],
+            )
+            .is_err());
+
+        // Exercise orchestration tables and FKs.
+        db.execute_batch(
+            "INSERT INTO session_permission_overrides(session_id,profile_name,overrides_json,updated_at)
+             VALUES ('s1','workspace_edit_supervised','{}','now');
+             INSERT INTO session_continuation_policies(session_id,enabled,updated_at)
+             VALUES ('s1',1,'now');
+             INSERT INTO milestones(id,workspace_id,root_session_id,title,created_at,updated_at)
+             VALUES ('m1','w','s1','Milestone 1','now','now');
+             INSERT INTO delegations(id,milestone_id,parent_session_id,kind,role_name,stage,depth,status,created_at,updated_at)
+             VALUES ('d1','m1','s1','swarm_worker','coder','worker',1,'running','now','now');
+             INSERT INTO milestone_usage_entries(id,milestone_id,delegation_id,session_id,provider_id,model_id,role_name,stage,attempt_status,billing_mode,usage_available,input_tokens,output_tokens,duration_ms,created_at)
+             VALUES ('u1','m1','d1','s1','codex','m','coder','worker','completed','subscription',1,100,50,1200,'now');
+             INSERT INTO milestone_budgets(milestone_id,max_tokens,max_cost_usd,updated_at)
+             VALUES ('m1',50000,5.0,'now');
+             INSERT INTO budget_reservations(id,milestone_id,delegation_id,label,reserved_tokens,reserved_cost_usd,status,created_at,updated_at)
+             VALUES ('br1','m1','d1','worker-1',1000,0.05,'reserved','now','now');
+             INSERT INTO budget_extensions(id,milestone_id,requested_add_tokens,status,created_at)
+             VALUES ('be1','m1',10000,'pending','now');",
         )
         .unwrap();
     }

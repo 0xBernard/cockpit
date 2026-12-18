@@ -149,6 +149,12 @@ User request: {}"#,
         tools: vec![],
         reasoning_effort: None,
         env: BTreeMap::from([("COCKPIT_CONSULT".into(), "1".into())]),
+        timeouts: None,
+        permission_profile: None,
+        permission_overrides: None,
+        milestone_id: None,
+        delegation_id: None,
+        delegation_depth: 0,
     };
     let mut stream = backend
         .send_turn(req)

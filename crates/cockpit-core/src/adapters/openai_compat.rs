@@ -231,6 +231,7 @@ impl Backend for OpenAiCompatAdapter {
             supports_tool_disable: true,
             supports_readonly_sandbox: true,
             usage_granularity: UsageGranularity::ExactTokens,
+            sandbox: Default::default(),
         }
     }
 

@@ -148,6 +148,7 @@ impl Backend for CodexCliAdapter {
             supports_tool_disable: false,
             supports_readonly_sandbox: true,
             usage_granularity: UsageGranularity::ExactTokens,
+            sandbox: Default::default(),
         }
     }
 
@@ -281,6 +282,12 @@ mod tests {
             tools: Vec::new(),
             reasoning_effort: None,
             env: std::collections::BTreeMap::new(),
+            timeouts: None,
+            permission_profile: None,
+            permission_overrides: None,
+            milestone_id: None,
+            delegation_id: None,
+            delegation_depth: 0,
         }
     }
 

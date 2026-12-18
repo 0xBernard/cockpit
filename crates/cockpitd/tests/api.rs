@@ -72,6 +72,7 @@ impl Backend for StubBackend {
             supports_tool_disable: true,
             supports_readonly_sandbox: true,
             usage_granularity: UsageGranularity::ExactTokens,
+            sandbox: Default::default(),
         }
     }
 
@@ -1157,6 +1158,7 @@ impl Backend for SequenceBackend {
             supports_tool_disable: true,
             supports_readonly_sandbox: true,
             usage_granularity: UsageGranularity::ExactTokens,
+            sandbox: Default::default(),
         }
     }
 
@@ -1724,6 +1726,7 @@ impl Backend for RecordingStubBackend {
             supports_tool_disable: true,
             supports_readonly_sandbox: true,
             usage_granularity: UsageGranularity::None,
+            sandbox: Default::default(),
         }
     }
     fn health_check(&self) -> BackendFuture<'_, BackendHealth> {

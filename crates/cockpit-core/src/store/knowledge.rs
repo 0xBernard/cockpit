@@ -319,7 +319,7 @@ impl CockpitDb {
         }
         for r in &changes.roles {
             tx.execute(
-                "INSERT OR REPLACE INTO board_roles VALUES (?1,?2,?3,?4,?5)",
+                "INSERT OR REPLACE INTO board_roles(driver_id,name,provider,model,instructions) VALUES (?1,?2,?3,?4,?5)",
                 params![id, r.name, r.provider, r.model, r.instructions],
             )
             .map_err(db_error)?;
@@ -446,7 +446,7 @@ impl CockpitDb {
                         return Err("Invalid name".into());
                     }
                     conn.execute(
-                        "INSERT OR REPLACE INTO board_roles VALUES (?1,?2,?3,?4,?5)",
+                        "INSERT OR REPLACE INTO board_roles(driver_id,name,provider,model,instructions) VALUES (?1,?2,?3,?4,?5)",
                         params![
                             id,
                             required(&r.name, 80)?,

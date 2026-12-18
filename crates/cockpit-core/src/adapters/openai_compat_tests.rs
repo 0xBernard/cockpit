@@ -142,6 +142,12 @@ fn request() -> TurnRequest {
         tools: Vec::new(),
         reasoning_effort: None,
         env: std::collections::BTreeMap::new(),
+        timeouts: None,
+        permission_profile: None,
+        permission_overrides: None,
+        milestone_id: None,
+        delegation_id: None,
+        delegation_depth: 0,
     }
 }
 
