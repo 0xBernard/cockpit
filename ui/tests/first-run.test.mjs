@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cockpit, transport } from './workflow-test-env.mjs';
+import { cockpit, server, transport } from './workflow-test-env.mjs';
 
 const empty = { providers: [], sessions: [], workspaces: [], quotas: [], usage_events: [] };
 
@@ -76,19 +76,69 @@ test('a failed recheck clears prior readiness without deleting the chat selectio
   assert.equal(cockpit.activeSession.active_model, 'neon');
 });
 
-test('an older daemon cannot reintroduce direct ChatGPT alongside Codex', async () => {
-  const profile = { enabled: true, models: [], health: { reachable: false } };
+test('direct ChatGPT login refreshes its catalog and keeps Codex limits separate', async t => {
+  const { render } = await server.ssrLoadModule('svelte/server');
+  const { default: Account } = await server.ssrLoadModule('/src/lib/components/ChatGptAccount.svelte');
+  const { default: Usage } = await server.ssrLoadModule('/src/lib/components/UsagePopover.svelte');
+  const profile = { enabled: true, models: [], health: { reachable: true, authenticated: false } };
   await cockpit.hydrateFromBootstrap({
     ...empty, sessions: [cockpit.activeSession],
     providers: [
-      { ...profile, id: 'chatgpt', transport: 'chatgpt_plan' },
+      { ...profile, id: 'chatgpt', transport: 'chatgpt_plan', capabilities: { supports_attachments: false } },
       { ...profile, id: 'codex', transport: 'codex_cli' }
     ],
     quotas: [{ provider_id: 'chatgpt' }, { provider_id: 'codex' }]
   }, true);
-  assert.deepEqual(cockpit.liveProviderIds, ['codex']);
-  assert.deepEqual(cockpit.providers.map(p => p.id), ['codex']);
-  assert.deepEqual(cockpit.quotas.map(q => q.provider_id), ['codex']);
+  assert.deepEqual(cockpit.liveProviderIds, ['chatgpt', 'codex']);
+  assert.deepEqual(cockpit.quotas.map(q => q.provider_id), ['chatgpt', 'codex']);
+  const p = cockpit.getProvider('chatgpt');
+  assert.equal(cockpit.providerStatus(p), 'SIGN IN');
+  const calls = [];
+  const desktop = cockpit.isDesktop;
+  const mode = cockpit.daemonMode;
+  t.after(() => {
+    delete globalThis.window;
+    cockpit.isDesktop = desktop;
+    cockpit.daemonMode = mode;
+  });
+  globalThis.window = { __TAURI_INTERNALS__: { invoke: async (cmd, args) => calls.push([cmd, args.action]) } };
+  t.mock.method(globalThis, 'setTimeout', () => 0);
+  t.mock.method(transport, 'checkProviderHealth', async () => ({
+    reachable: true, authenticated: calls.at(-1)[1] === 'login'
+  }));
+  const models = t.mock.method(transport, 'refreshProviderModels', async () => [
+    { model_id: 'live', provider_id: 'chatgpt', supports_attachments: true }
+  ]);
+  cockpit.isDesktop = true;
+  cockpit.daemonMode = 'remote';
+  const account = () => render(Account, { props: { provider: p } }).body;
+  assert.doesNotMatch(account(), /Continue with ChatGPT/);
+  await cockpit.chatGptAccount('login');
+  assert.deepEqual(calls, []);
+  cockpit.daemonMode = 'local_attached';
+  assert.match(account(), /Continue with ChatGPT/);
+  await Promise.all([cockpit.chatGptAccount('login'), cockpit.chatGptAccount('login')]);
+  assert.equal(cockpit.providerStatus(p), 'READY');
+  assert.match(account(), /Sign out/);
+  assert.equal(p.models[0].supports_attachments, false);
+  await cockpit.chatGptAccount('usage');
+  t.mock.method(transport, 'checkProviderQuotas', async () => [
+    { provider_id: 'chatgpt', windows: [] },
+    { provider_id: 'codex', windows: [{ label: 'Weekly', used_percent: 37, resets_at: '1780000000' }] }
+  ]);
+  await cockpit.refreshQuotas();
+  assert.deepEqual(cockpit.getProviderUsageSummary('chatgpt').quota.windows, []);
+  assert.equal(cockpit.getProviderUsageSummary('codex').quota.windows[0].used_percent, 37);
+  const html = render(Usage).body;
+  assert.match(html, /Manage usage/);
+  assert.match(html, /Weekly/);
+  assert.match(html, /Resets/);
+  assert.equal(html.match(/37% used/g)?.length, 1);
+  await cockpit.chatGptAccount('logout');
+  assert.equal(cockpit.providerStatus(p), 'SIGN IN');
+  assert.deepEqual(p.models, []);
+  assert.equal(models.mock.callCount(), 1);
+  assert.deepEqual(calls, ['login', 'usage', 'logout'].map(action => ['chatgpt_account', action]));
 });
 
 test('the Antigravity pause warns once and blocks both transports while Codex stays ready', async t => {

@@ -8,6 +8,7 @@ Cockpit wraps official AI CLIs and OpenAI-compatible HTTP endpoints behind a uni
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `gemini` | `agy_acp` | Yes | Local `agy` CLI auth (ACP) | Stateful (`session/resume` → `session/load` → `session/new`) | Yes (via `session/request_permission`) | No | Warm `agy acp` pool (max 4 processes, 600 s prompt timeout). Supports `-low`/`-medium`/`-high`/`-xhigh` effort levels. |
 | *(legacy opt-in)* | `agy_cli` | No | Local `agy` CLI auth | Stateful (`--conversation <id>`) | **No** | No | Legacy CLI transport; subject to Windows 7,500-byte argv prompt cap (prefer `agy_acp`). |
+| `chatgpt` (Windows) | `chatgpt_plan` | Yes | Browser OAuth | Stateless (bounded history replay) | Yes (Cockpit tools) | No | Uses the ChatGPT plan directly through the Responses API. |
 | `codex` | `codex_cli` | Yes | Local `codex login` (ChatGPT OAuth) | Stateful (`codex exec resume <id> -`) | Yes (`-s read-only` / `workspace-write`) | No | Prompt piped over stdin (no argv cap). Cannot disable native tools (`supports_tool_disable = false`). |
 | `opencode` | `opencode_cli` | No | Local `opencode` CLI auth | Stateful (`opencode run --format json -s <id>`) | **No** | No | Subject to Windows 7,500-byte argv prompt cap. Does not forward `reasoning_effort`. |
 | `claude` | `claude_cli` | **No** (opt-in) | Local `claude` CLI auth | Stateful (`--resume <id>`) | Yes (`--tools Read,Glob,Grep`) | **No** (skips with warning) | Prompt piped over stdin. No MCP injection. Opt in by setting `enabled = true`. |
@@ -21,6 +22,10 @@ Cockpit wraps official AI CLIs and OpenAI-compatible HTTP endpoints behind a uni
 - Use **Sign in with CLI** on local Windows or run `agy login` on the daemon host. Cockpit checks `agy login --status` and lists the models returned by ACP.
 - Supports native tools, read-only sandboxing, streaming text and thoughts, exact token usage, and reasoning effort (`default_effort = "high"`).
 - When a stored ACP session expires, Cockpit falls back to a fresh session and emits a `stale_acp_session` warning.
+
+### Direct ChatGPT (`chatgpt_plan`)
+- On local Windows, choose **Providers → ChatGPT → Continue with ChatGPT**. Approve plan use in your browser. Cockpit protects the session with Windows DPAPI. **Sign out** disconnects Cockpit independently of Codex.
+- Cockpit records the token counts returned by ChatGPT. **Manage usage** opens [ChatGPT usage settings](https://chatgpt.com/settings/usage) for plan and app limits. [Some limits are shared](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions#tracking-usage). The Codex meter reflects its own signed-in account and workspace.
 
 ### Codex CLI (`codex_cli`)
 - Run `codex login` on the daemon host and click **Check again** in Cockpit.

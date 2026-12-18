@@ -1,5 +1,6 @@
 <script lang="ts">
   import CloudKey from './CloudKey.svelte';
+  import ChatGptAccount from './ChatGptAccount.svelte';
   import { isCloudProfile } from './cloudProfiles';
   import { onMount } from 'svelte';
   import { cockpit } from '$lib/stores/cockpit.svelte';
@@ -70,6 +71,7 @@
     if (p.transport === 'agy_acp') return 'Gemini · Antigravity ACP';
     if (p.transport === 'agy_cli') return 'Antigravity · CLI';
     if (p.transport === 'codex_cli') return 'Codex · CLI';
+    if (p.transport === 'chatgpt_plan') return 'ChatGPT · Direct';
     return p.name;
   }
 
@@ -221,8 +223,10 @@
         {#if selected.transport === 'agy_acp' || selected.transport === 'agy_cli'}
           {#if selected.transport === 'agy_acp'}Cockpit connects to Gemini through <code>agy acp</code>.{/if}
           Run <code>agy login</code> in a terminal on {host} to sign in.
+        {:else if selected.transport === 'chatgpt_plan'}
+          Sign in with your browser on {host}.
         {:else if selected.transport === 'codex_cli'}
-          Run <code>codex login</code> in a terminal on {host}. Cockpit uses the CLI’s existing sign-in.
+          Run <code>codex login</code> on {host}. Sign in with ChatGPT to see Codex limits and reset times in Usage.
         {:else if selected.transport === 'claude_cli'}
           Run <code>claude auth login</code> on {host} and finish in your browser.
         {:else if selected.transport === 'opencode_cli'}
@@ -254,6 +258,11 @@
       {#if error}<p role="alert" class="mt-2 text-xs">{error}</p>{/if}
       {#if !selected.enabled}
         <button disabled={checking} class="mt-2 font-medium" onclick={() => selected && refresh(selected, 'enable')}>Enable provider</button>
+      {:else if selected.transport === 'chatgpt_plan'}
+        {@const profile = selected}
+        <ChatGptAccount provider={profile} onchange={() => {
+          if (providerId === profile.id) choose(profile);
+        }} />
       {:else if selected.id === 'gemini' && selected.transport === 'agy_cli'}
         <button disabled={checking} class="mt-2 font-medium" onclick={() => selected && refresh(selected, 'acp')}>Switch to ACP</button>
       {:else if cockpit.canLoginCli(selected) && selected.health.authenticated !== true}

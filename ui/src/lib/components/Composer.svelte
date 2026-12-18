@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ChatGptUsage from './ChatGptUsage.svelte';
   import ToolApprovalPanel from './ToolApprovalPanel.svelte';
   import SwarmRoles from './SwarmRoles.svelte';
   import { swarmOptions } from '$lib/utils/swarmRoles';
@@ -486,7 +487,10 @@
             {cockpit.activeProvider.name} · {cockpit.activeModel.display_name}
           </span>
           <span>·</span>
-          {#if activeBinding}
+          {#if cockpit.activeProvider.transport === 'chatgpt_plan'}
+            <span>Using ChatGPT plan</span>
+            <ChatGptUsage />
+          {:else if activeBinding}
             <span class="flex items-center gap-1 text-[var(--accent-green)]">
               <span class="mc-lamp bg-[var(--accent-green)]"></span>
               <span>SYNC #{activeBinding.last_synced_msg_seq}</span>

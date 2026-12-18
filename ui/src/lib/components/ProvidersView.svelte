@@ -1,4 +1,6 @@
 <script lang="ts">
+  import ChatGptAccount from './ChatGptAccount.svelte';
+  import AccountUsage from './AccountUsage.svelte';
   import CloudKey from './CloudKey.svelte';
   import { isCloudProfile } from './cloudProfiles';
   import { cockpit } from '$lib/stores/cockpit.svelte';
@@ -628,7 +630,22 @@
                   </div>
                 {/if}
 
-                {#if isCloudProfile(provider)}
+                {#if provider.transport === 'chatgpt_plan' && provider.enabled}
+                  <ChatGptAccount {provider} />
+                {:else if provider.transport === 'codex_cli' && provider.enabled}
+                  {#if cockpit.canLoginCli(provider) && provider.health.authenticated !== true}
+                    <button class="font-medium text-[var(--accent-blue)]"
+                      onclick={() => cockpit.loginCli(provider).catch(e => cockpit.pushToast(String(e), 'error'))}>
+                      Sign in with CLI
+                    </button>
+                  {/if}
+                  <div class="flex items-center justify-between">
+                    <span>Codex account limits</span>
+                    <button class="text-[var(--accent-blue)]" disabled={cockpit.checkingQuotas}
+                      onclick={() => cockpit.refreshQuotas()}>{cockpit.checkingQuotas ? 'Refreshing…' : 'Refresh'}</button>
+                  </div>
+                  <AccountUsage quota={billing.quota} />
+                {:else if isCloudProfile(provider)}
                   <CloudKey {provider} />
                 {:else if provider.transport === 'openai_compat' || provider.base_url !== undefined}
                   <div class="grid min-w-0 grid-cols-2 gap-3">

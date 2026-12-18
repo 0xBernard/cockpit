@@ -44,6 +44,29 @@ fn get_daemon_connection(state: State<'_, DaemonRuntime>) -> DaemonConnection {
     state.connection.clone()
 }
 
+#[tauri::command]
+async fn chatgpt_account(state: State<'_, DaemonRuntime>, action: String) -> Result<(), String> {
+    if !matches!(state.connection.mode.as_str(), "local_spawned" | "local_attached") {
+        return Err("Manage ChatGPT on the local daemon host.".into());
+    }
+    #[cfg(windows)]
+    {
+        use cockpit_core::adapters::chatgpt::auth;
+        match action.as_str() {
+            "login" => auth::login().await,
+            "logout" => auth::logout().await,
+            "usage" => auth::manage_usage(),
+            _ => return Err("Unknown ChatGPT action.".into()),
+        }
+        .map_err(|e| e.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = action;
+        Err("ChatGPT plan sign-in currently requires Windows.".into())
+    }
+}
+
 fn read_local_token(data_dir: &Path, daemon_cfg: &DaemonConfig) -> Result<String, String> {
     if let Some(env_var) = daemon_cfg
         .auth_token_env
@@ -383,6 +406,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            chatgpt_account,
             cloud_keys::cloud_key,
             cloud_keys::go_usage,
             updates::check_update,

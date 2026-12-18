@@ -16,11 +16,18 @@ Open **Providers → Setup guide**.
 
 ## 2. Choose one provider
 
+**ChatGPT · Direct**
+
+Select **Continue with ChatGPT** and allow Cockpit to use your plan in the
+browser. This works on local Windows without a CLI or API key. Select
+**Manage usage** to review plan and app limits in ChatGPT settings.
+
 **Gemini · Antigravity ACP** or **Codex · CLI**
 
 Select the provider. If PowerShell opens, let the installer finish.
 Select **Sign in with CLI** if shown, complete sign-in, then **Check again**.
-For a ChatGPT account, choose Codex.
+For live Codex percentages and reset times in Cockpit, sign in to Codex
+with ChatGPT and open **Usage & Quotas**.
 
 **OpenCode Go API** or **Ollama Cloud**
 

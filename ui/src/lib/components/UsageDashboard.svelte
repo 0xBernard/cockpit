@@ -349,7 +349,7 @@
                   </div>
                 {:else}
                   <div class="space-y-3">
-                    <AccountUsage {quota} />
+                    <AccountUsage {quota} directChatGpt={prov.transport === 'chatgpt_plan'} />
                     <div class="mc-mono flex items-center justify-between border-t border-[var(--line-muted)] pt-1.5 text-[10.5px] text-[var(--text-muted)]">
                       <span>Cockpit usage</span>
                       <span>{summary.turns}T · {formatTokens(summary.totalTokens)}</span>

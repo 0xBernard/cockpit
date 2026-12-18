@@ -212,7 +212,7 @@
             {/if}
           </div>
         {:else if summary.billingMode === 'subscription'}
-          <AccountUsage {quota} />
+          <AccountUsage {quota} directChatGpt={provider.transport === 'chatgpt_plan'} />
         {:else if summary.billingMode === 'local'}
           <div class="mc-mono text-[10.5px] text-[var(--text-muted)]">
             Local inference · no API spend

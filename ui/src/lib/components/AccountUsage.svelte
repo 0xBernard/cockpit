@@ -1,8 +1,9 @@
 <script lang="ts">
+  import ChatGptUsage from './ChatGptUsage.svelte';
   import type { ProviderQuota, QuotaWindow } from '$lib/types/cockpit';
   import { formatUsd } from '$lib/utils/format';
 
-  let { quota }: { quota?: ProviderQuota } = $props();
+  let { quota, directChatGpt = false }: { quota?: ProviderQuota; directChatGpt?: boolean } = $props();
   const rows = $derived(quota?.windows.filter(w => w.used_percent != null || w.used_label) ?? []);
   function reset(w: QuotaWindow) {
     if (!w.resets_at) return w.resets_in;
@@ -46,7 +47,9 @@
       {#if when}<div class="text-[10px] text-[var(--text-muted)]">Resets {when}</div>{/if}
     </div>
   {/each}
-  {#if quota?.note}<p>{quota.note}</p>
+  {#if directChatGpt}
+    <p>View plan and app limits in ChatGPT settings. <ChatGptUsage /></p>
+  {:else if quota?.note}<p>{quota.note}</p>
   {:else if !rows.length && quota?.credits_remaining_usd == null && quota?.credit_units == null && quota?.usage_usd_24h == null}
     <p>Account usage unavailable</p>
   {/if}

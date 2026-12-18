@@ -504,6 +504,7 @@ impl ProviderConfig {
         match id {
             "gemini" => "Gemini".into(),
             "codex" => "Codex".into(),
+            "chatgpt" => "ChatGPT".into(),
             "opencode" => "OpenCode CLI".into(),
             "ollama" => "Ollama".into(),
             "claude" => "Claude".into(),
@@ -525,7 +526,7 @@ impl ProviderConfig {
 
 pub fn is_builtin_provider(id: &str) -> bool {
     #[cfg(windows)]
-    if crate::adapters::cloud::Cloud::from_id(id).is_some() {
+    if id == "chatgpt" || crate::adapters::cloud::Cloud::from_id(id).is_some() {
         return true;
     }
     matches!(
@@ -571,6 +572,17 @@ impl Config {
                     medium: Some("gemini-4-neon".into()),
                     light: Some("gemini-4-neon".into()),
                 },
+                billing_mode: Some("subscription".into()),
+                ..Default::default()
+            },
+        );
+        #[cfg(windows)]
+        providers.insert(
+            "chatgpt".into(),
+            ProviderConfig {
+                enabled: true,
+                transport: "chatgpt_plan".into(),
+                display_name: Some("ChatGPT".into()),
                 billing_mode: Some("subscription".into()),
                 ..Default::default()
             },
@@ -654,7 +666,7 @@ impl Config {
         let mut base = Self::default_providers();
         if let Ok(loaded) = Self::load(path) {
             for (k, mut v) in loaded.providers {
-                if v.transport == "chatgpt_plan" {
+                if v.transport == "chatgpt_plan" && (!cfg!(windows) || k != "chatgpt") {
                     continue;
                 }
                 if k == "opencode" && v.transport == "opencode_cli"
@@ -720,7 +732,7 @@ mod tests {
         assert!(defaults.providers["codex"].enabled);
         assert_eq!(defaults.providers["codex"].transport, "codex_cli");
         assert!(!defaults.providers["opencode"].enabled);
-        assert!(!defaults.providers.contains_key("chatgpt"));
+        assert_eq!(defaults.providers.contains_key("chatgpt"), cfg!(windows));
         #[cfg(windows)]
         {
             assert_eq!(defaults.providers["opencode-go"].transport, "openai_compat");
@@ -730,6 +742,7 @@ mod tests {
         assert!(!defaults.providers["claude"].enabled);
         assert_eq!(defaults.providers["claude"].transport, "claude_cli");
         let reg = crate::BackendRegistry::from_config(&defaults);
+        assert_eq!(reg.get("chatgpt").is_some(), cfg!(windows));
         assert!(reg.get("gemini").is_some());
         assert!(reg.get("codex").is_some());
         assert!(reg.get("opencode").is_none());

@@ -326,6 +326,11 @@ pub(super) async fn probe(
                 agy(q, &raw);
             }
         }
+        "chatgpt_plan" => {
+            // Direct OAuth grants inference. Codex may be signed into another workspace.
+            q.source = "ChatGPT plan".into();
+            q.note = Some("Review plan and app limits in ChatGPT settings.".into());
+        }
         "codex_cli" => {
             q.source = "Codex account".into();
             if let Ok(Some(raw)) =
@@ -430,6 +435,19 @@ mod tests {
         assert_eq!(q.credits_remaining_usd, None);
         assert_eq!(q.windows[0].label, "Weekly");
         assert_eq!(q.windows[0].resets_at.as_deref(), Some("1780000000"));
+    }
+
+    #[tokio::test]
+    async fn direct_chatgpt_never_borrows_codex_limits() {
+        let config = ProviderConfig {
+            transport: "chatgpt_plan".into(),
+            ..Default::default()
+        };
+        let mut q = empty();
+        assert!(probe(&mut q, &config, &AtomicU64::new(0)).await);
+        assert_eq!(q.source, "ChatGPT plan");
+        assert!(!q.windows.iter().any(populated));
+        assert!(q.note.unwrap().contains("ChatGPT settings"));
     }
 
     #[cfg(unix)]

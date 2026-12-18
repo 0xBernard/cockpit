@@ -460,9 +460,8 @@ class CockpitStore {
       'ollama',
       'claude'
     ];
-    // Older remote daemons can still advertise the retired sign-in adapter.
     const wasPaused = this.providers.some(p => this.providerStatus(p) === 'PAUSED');
-    const providers = data.providers.filter(p => p.transport !== 'chatgpt_plan');
+    const providers = data.providers;
     this.liveProviderIds = providers.map(p => p.id);
     this.providers = providers.map((bp, index): ProviderProfile => {
       const hydratedModels: ModelSpec[] = bp.models.map((m) => ({
@@ -474,6 +473,7 @@ class CockpitStore {
         supports_attachments: bp.capabilities?.supports_attachments ?? true
       }));
       const isHttp = bp.transport === 'openai_compat';
+      const directChatGpt = bp.transport === 'chatgpt_plan';
       const fallbackModels: ModelSpec[] =
         hydratedModels.length > 0 || !isHttp
           ? hydratedModels
@@ -513,11 +513,11 @@ class CockpitStore {
         input_price_per_mtok: bp.input_price_per_mtok ?? null,
         output_price_per_mtok: bp.output_price_per_mtok ?? null,
         capabilities: bp.capabilities ?? {
-          supports_resume: !isHttp,
+          supports_resume: !isHttp && !directChatGpt,
           supports_streaming: true,
           supports_native_tools: !isHttp,
-          supports_mcp_injection: !isHttp,
-          supports_attachments: true,
+          supports_mcp_injection: !isHttp && !directChatGpt,
+          supports_attachments: !directChatGpt,
           supports_tool_disable: true,
           supports_readonly_sandbox: !isHttp,
           usage_granularity: 'exact_tokens'
@@ -567,7 +567,7 @@ class CockpitStore {
       usage_source: u.usage_source,
       created_at: u.created_at
     }));
-    if (!this.checkingQuotas) this.quotas = data.quotas.filter(q => q.provider_id !== 'chatgpt');
+    if (!this.checkingQuotas) this.quotas = data.quotas;
     if (data.workflows && this.activeView !== 'workflows' && !this.workflowPickerOpen) {
       this.workflows = data.workflows;
     }
@@ -745,7 +745,7 @@ class CockpitStore {
 
     await this.resyncFromDaemon();
     this.usageWatcher = watchUsage(
-      () => this.usagePopoverOpen || this.activeView === 'usage',
+      () => this.usagePopoverOpen || this.activeView === 'usage' || this.activeView === 'providers',
       mode => void this.refreshQuotas(mode)
     );
 
@@ -826,7 +826,7 @@ class CockpitStore {
     if (this.checkingQuotas) return;
     this.checkingQuotas = true;
     try {
-      this.quotas = (await transport.checkProviderQuotas(mode)).filter(q => q.provider_id !== 'chatgpt');
+      this.quotas = await transport.checkProviderQuotas(mode);
     } catch {
       this.quotas = [];
       this.pushToast('Could not refresh account usage.', 'warning');
@@ -1642,6 +1642,30 @@ class CockpitStore {
     void this.refreshWorkspaceSnapshot(ws.id);
   }
 
+  chatGptPending = $state<'login' | 'logout' | null>(null);
+
+  get canManageChatGpt() {
+    return this.isDesktop && (this.daemonMode === 'local_spawned' || this.daemonMode === 'local_attached')
+      && this.liveProviderIds.includes('chatgpt') && this.getProvider('chatgpt')?.transport === 'chatgpt_plan';
+  }
+
+  async chatGptAccount(action: 'login' | 'logout' | 'usage') {
+    if (!this.canManageChatGpt) return;
+    if (action === 'usage') return invoke<void>('chatgpt_account', { action });
+    if (this.chatGptPending || !this.getProvider('chatgpt')?.enabled) return;
+    this.chatGptPending = action;
+    try {
+      await invoke<void>('chatgpt_account', { action });
+    } finally {
+      // Local sign-out can succeed even when remote revocation fails.
+      try {
+        await this.checkProviderHealth('chatgpt');
+      } finally {
+        this.chatGptPending = null;
+      }
+    }
+  }
+
   private localCli(p: ProviderProfile) {
     if (!this.isDesktop || !this.daemonMode?.startsWith('local_') || !/Windows/i.test(navigator.userAgent)
         || !this.liveProviderIds.includes(p.id) || !p.enabled) return;
@@ -1668,6 +1692,7 @@ class CockpitStore {
     if (!this.canLoginCli(p)) return;
     await invoke('login_cli', { transport: p.transport });
     await this.checkProviderHealth(p.id);
+    if (p.transport === 'codex_cli') void this.refreshQuotas();
   }
 
   async installCli(p: ProviderProfile) {
@@ -1689,10 +1714,12 @@ class CockpitStore {
       const result = await transport.checkProviderHealth(provider);
       provider.health = result;
       provider.models = [];
-      if (result.reachable) {
+      if (result.reachable && !(provider.transport === 'chatgpt_plan' && !result.authenticated)) {
         const models = await transport.refreshProviderModels(providerId);
         if (models) {
-          provider.models = models;
+          provider.models = provider.transport === 'chatgpt_plan'
+            ? models.map(m => ({ ...m, supports_attachments: false }))
+            : models;
         }
       }
       const status = this.providerStatus(provider);
