@@ -1,8 +1,11 @@
 use crate::tools::execute_call;
 use crate::{
-    config::ProviderConfig, Backend, BackendCapabilities, BackendFuture, BackendHealth,
-    BackendResult, HistoryRole, ModelSpec, ProviderId, TurnEvent, TurnHandle, TurnRequest,
-    UsageGranularity,
+    adapters::{check_profile_enforcement, evaluate_builtin_tool_call},
+    config::ProviderConfig,
+    permissions::SandboxCapabilities,
+    timeouts::{ActivityWatchdog, TimeoutKind, TimeoutSource, TimeoutsConfig},
+    Backend, BackendCapabilities, BackendFuture, BackendHealth, BackendResult, HistoryRole,
+    ModelSpec, ProviderId, TurnEvent, TurnHandle, TurnRequest, UsageGranularity,
 };
 use futures_util::{future::join_all, StreamExt};
 use reqwest::{
@@ -14,6 +17,7 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, watch};
@@ -231,7 +235,16 @@ impl Backend for OpenAiCompatAdapter {
             supports_tool_disable: true,
             supports_readonly_sandbox: true,
             usage_granularity: UsageGranularity::ExactTokens,
-            sandbox: Default::default(),
+            sandbox: SandboxCapabilities {
+                enforces_filesystem_boundary: true,
+                enforces_network_isolation: true,
+                enforces_git_restrictions: true,
+                enforces_shell_allowlist: true,
+                enforces_protected_paths: true,
+                limitations: vec![
+                    "Only Cockpit's local workspace tools (Read/Write/Edit/Grep/Glob/consult_role) are exposed; no shell, git CLI, or web-fetch tools exist. Model API traffic still goes to the configured base_url.".into(),
+                ],
+            },
         }
     }
 
@@ -312,7 +325,21 @@ impl Backend for OpenAiCompatAdapter {
 
     fn send_turn(&self, req: TurnRequest) -> BackendFuture<'_, TurnHandle> {
         Box::pin(async move {
+            let caps = self.capabilities().sandbox;
+            check_profile_enforcement(
+                req.permission_profile.as_ref(),
+                req.permission_overrides.as_ref(),
+                &caps,
+            )?;
+
             let (request, credential) = self.chat_request(&req.session_id.0).await?;
+            let provider_id = self.provider_id.0.clone();
+            let deadline = TimeoutsConfig::default().resolve_provider_deadline(
+                &provider_id,
+                None,
+                req.timeouts.as_ref(),
+            );
+            let watchdog = Arc::new(ActivityWatchdog::from_deadline(&deadline));
             let (handle, events, mut cancel) = TurnHandle::channel(128);
             tokio::spawn(async move {
                 let round_cancel = cancel.clone();
@@ -322,7 +349,20 @@ impl Backend for OpenAiCompatAdapter {
                         stop_reason: Some("cancelled".into()),
                     },
                     _ = events.closed() => return,
-                    result = stream_turn(request, req, credential.as_ref(), &events, &round_cancel) => match result {
+                    kind = watchdog.wait_expired() => {
+                        let err = watchdog.to_error(kind, TimeoutSource::Provider(provider_id));
+                        let code = if kind == TimeoutKind::Inactivity {
+                            "openai_compat_inactivity_timeout"
+                        } else {
+                            "openai_compat_total_timeout"
+                        };
+                        TurnEvent::TurnError {
+                            code: code.into(),
+                            message: err.to_string(),
+                            retryable: false,
+                        }
+                    },
+                    result = stream_turn(request, req, credential.as_ref(), &events, &round_cancel, &watchdog) => match result {
                         Ok(stop_reason) => TurnEvent::TurnComplete { stop_reason },
                         Err(error) => error,
                     },
@@ -459,6 +499,7 @@ async fn stream_turn(
     credential: Option<&Credential>,
     events: &mpsc::Sender<TurnEvent>,
     cancel: &watch::Receiver<bool>,
+    watchdog: &ActivityWatchdog,
 ) -> Result<Option<String>, TurnEvent> {
     let mut messages = initial_messages(&req, events).await?;
     let mut replay = super::ToolReplay::default();
@@ -478,12 +519,22 @@ async fn stream_turn(
             post.json(&request_body(&req, &messages)),
             credential,
             events,
+            watchdog,
         )
         .await?;
         if round.stop_reason.as_deref() != Some("tool_calls") || round.calls.is_empty() {
             return Ok(round.stop_reason.map(|reason| redact(&reason, credential)));
         }
-        dispatch_tools(round, &req, credential, events, &mut messages, &mut replay).await;
+        dispatch_tools(
+            round,
+            &req,
+            credential,
+            events,
+            &mut messages,
+            &mut replay,
+            watchdog,
+        )
+        .await;
     }
     let _ = events
         .send(TurnEvent::Warning {
@@ -515,6 +566,7 @@ async fn dispatch_tools(
     events: &mpsc::Sender<TurnEvent>,
     messages: &mut Vec<Value>,
     replay: &mut super::ToolReplay,
+    watchdog: &ActivityWatchdog,
 ) {
     let mut assistant_calls = Vec::with_capacity(round.calls.len());
     let mut pending = Vec::with_capacity(round.calls.len());
@@ -539,7 +591,11 @@ async fn dispatch_tools(
         }));
         pending.push(async move {
             let started = Instant::now();
-            let result = execute_call(&call.name, &args, req).await;
+            let result = match evaluate_builtin_tool_call(&call.name, &args, req) {
+                Ok(()) => execute_call(&call.name, &args, req).await,
+                Err(reason) => crate::tools::ToolOutput::error(reason),
+            };
+            watchdog.record_progress();
             (call.id, result, started.elapsed().as_millis() as u64)
         });
     }
@@ -573,6 +629,7 @@ async fn stream_round(
     request: RequestBuilder,
     credential: Option<&Credential>,
     events: &mpsc::Sender<TurnEvent>,
+    watchdog: &ActivityWatchdog,
 ) -> Result<Round, TurnEvent> {
     let response = request.send().await.map_err(|error| {
         turn_error(
@@ -584,6 +641,7 @@ async fn stream_round(
     if !response.status().is_success() {
         return Err(http_error(response, credential).await);
     }
+    watchdog.record_progress();
 
     let mut stream = response.bytes_stream();
     let mut pending = Vec::new();
@@ -594,7 +652,7 @@ async fn stream_round(
         for line in chunk.split_inclusive(|byte| *byte == b'\n') {
             pending.extend_from_slice(line);
             if line.ends_with(b"\n") {
-                if process_line(&pending, credential, &mut round, events).await? {
+                if process_line(&pending, credential, &mut round, events, watchdog).await? {
                     return Ok(round);
                 }
                 pending.clear();
@@ -602,7 +660,7 @@ async fn stream_round(
         }
     }
     if !pending.is_empty() {
-        process_line(&pending, credential, &mut round, events).await?;
+        process_line(&pending, credential, &mut round, events, watchdog).await?;
     }
     Ok(round)
 }
@@ -612,6 +670,7 @@ async fn process_line(
     credential: Option<&Credential>,
     round: &mut Round,
     events: &mpsc::Sender<TurnEvent>,
+    watchdog: &ActivityWatchdog,
 ) -> Result<bool, TurnEvent> {
     let Some(data) = line.strip_prefix(b"data:") else {
         return Ok(false);
@@ -626,11 +685,13 @@ async fn process_line(
         })?
         .trim();
     if data == "[DONE]" {
+        watchdog.record_progress();
         return Ok(true);
     }
     if data.is_empty() {
         return Ok(false);
     }
+    watchdog.record_progress();
     let mut chunk: Value = serde_json::from_str(data)
         .map_err(|_| turn_error("stream_error", "Invalid JSON in the response stream", false))?;
     if !chunk["error"].is_null() {
@@ -805,3 +866,156 @@ fn base64(bytes: &[u8]) -> String {
 #[cfg(test)]
 #[path = "openai_compat_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod policy_and_timeout_tests {
+    use super::*;
+    use crate::{
+        permissions::{PermissionOverride, PermissionProfile},
+        timeouts::DeadlineConfig,
+        ApprovalPolicy, Mode, SessionId,
+    };
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
+
+    #[tokio::test]
+    async fn inactivity_timeout_preserves_partial_text_and_emits_timeout_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut line = String::new();
+            let mut content_len = 0usize;
+            loop {
+                line.clear();
+                reader.read_line(&mut line).await.unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).await.unwrap();
+            let mut socket = reader.into_inner();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"partial stream\"}}]}\n\n";
+            let chunk = format!("{:x}\r\n{payload}\r\n", payload.len());
+            socket.write_all(chunk.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+            // Hold socket open past 1s inactivity timeout.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        });
+
+        let cfg = ProviderConfig {
+            enabled: true,
+            transport: "openai_compat".into(),
+            base_url: Some(format!("http://{addr}/v1")),
+            ..Default::default()
+        };
+        let adapter = OpenAiCompatAdapter::new("ollama".into(), &cfg);
+        let req = TurnRequest {
+            session_id: SessionId("s1".into()),
+            provider_session_id: None,
+            model_id: "m1".into(),
+            mode: Mode::Chat,
+            approval_policy: ApprovalPolicy::Manual,
+            sandbox_policy: None,
+            network_access: false,
+            structured_output: false,
+            workspace_root: None,
+            seed_prefix: None,
+            context_delta: None,
+            history: Vec::new(),
+            user_text: "hi".into(),
+            attachments: Vec::new(),
+            mcp_binding: None,
+            team: None,
+            approvals: None,
+            tools: Vec::new(),
+            reasoning_effort: None,
+            env: Default::default(),
+            timeouts: Some(DeadlineConfig::new(Some(1), Some(30))),
+            permission_profile: None,
+            permission_overrides: None,
+            milestone_id: None,
+            delegation_id: None,
+            delegation_depth: 0,
+        };
+        let mut handle = adapter.send_turn(req).await.unwrap();
+        let mut seen = Vec::new();
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), handle.events.recv())
+            .await
+            .expect("timed out waiting for openai_compat timeout")
+        {
+            seen.push(ev);
+        }
+        assert!(seen
+            .iter()
+            .any(|e| matches!(e, TurnEvent::TextDelta { text } if text == "partial stream")));
+        assert!(matches!(
+            seen.last(),
+            Some(TurnEvent::TurnError { code, message, retryable: false })
+                if code == "openai_compat_inactivity_timeout" && message.contains("ollama")
+        ));
+        server.abort();
+    }
+
+    #[test]
+    fn permission_profile_enforces_protected_paths_and_readonly_on_builtin_tools() {
+        let ws = std::env::temp_dir().join(format!("cockpit-oai-perm-{}", crate::store::new_id()));
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let mut req = TurnRequest {
+            session_id: SessionId("s1".into()),
+            provider_session_id: None,
+            model_id: "m1".into(),
+            mode: Mode::Work,
+            approval_policy: ApprovalPolicy::Manual,
+            sandbox_policy: None,
+            network_access: false,
+            structured_output: false,
+            workspace_root: Some(ws.clone()),
+            seed_prefix: None,
+            context_delta: None,
+            history: Vec::new(),
+            user_text: "hi".into(),
+            attachments: Vec::new(),
+            mcp_binding: None,
+            team: None,
+            approvals: None,
+            tools: crate::tools::builtin_specs(),
+            reasoning_effort: None,
+            env: Default::default(),
+            timeouts: None,
+            permission_profile: Some(PermissionProfile::read_only()),
+            permission_overrides: Some(PermissionOverride {
+                extra_protected_paths: vec![".env*".into()],
+                ..Default::default()
+            }),
+            milestone_id: None,
+            delegation_id: None,
+            delegation_depth: 0,
+        };
+
+        assert!(evaluate_builtin_tool_call("Read", &json!({"file_path": "README.md"}), &req).is_ok());
+        assert!(evaluate_builtin_tool_call("Read", &json!({"file_path": ".env.local"}), &req).is_err());
+        assert!(evaluate_builtin_tool_call("Write", &json!({"file_path": "src/a.rs"}), &req).is_err());
+
+        req.permission_profile = Some(PermissionProfile::workspace_edit_supervised());
+        assert!(evaluate_builtin_tool_call("Write", &json!({"file_path": "src/a.rs"}), &req).is_ok());
+        assert!(evaluate_builtin_tool_call("Write", &json!({"file_path": ".git/config"}), &req).is_err());
+        assert!(evaluate_builtin_tool_call("Read", &json!({"file_path": "../outside.txt"}), &req).is_err());
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+}

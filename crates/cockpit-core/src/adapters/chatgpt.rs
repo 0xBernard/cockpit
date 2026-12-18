@@ -1,13 +1,19 @@
 //! Direct, user-authorized ChatGPT plan requests. Fixed origin, no billing fallback.
 pub mod auth;
 use crate::{
+    adapters::{check_profile_enforcement, evaluate_builtin_tool_call},
+    permissions::SandboxCapabilities,
+    timeouts::{ActivityWatchdog, TimeoutKind, TimeoutSource, TimeoutsConfig},
     Backend, BackendCapabilities, BackendFuture, BackendHealth, BackendResult, HistoryRole,
     ModelSpec, ProviderId, TurnEvent, TurnHandle, TurnRequest, UsageGranularity,
 };
 use futures_util::{future::join_all, StreamExt};
 use serde_json::{json, Value};
-use std::time::{Duration, Instant};
-use tokio::sync::mpsc::Sender;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc::Sender, watch};
 
 pub struct ChatGpt;
 const ROOT: &str = "https://api.openai.com/v1";
@@ -49,7 +55,16 @@ impl Backend for ChatGpt {
             supports_tool_disable: true,
             supports_readonly_sandbox: true,
             usage_granularity: UsageGranularity::ExactTokens,
-            sandbox: Default::default(),
+            sandbox: SandboxCapabilities {
+                enforces_filesystem_boundary: true,
+                enforces_network_isolation: true,
+                enforces_git_restrictions: true,
+                enforces_shell_allowlist: true,
+                enforces_protected_paths: true,
+                limitations: vec![
+                    "Only Cockpit's local workspace tools (Read/Write/Edit/Grep/Glob/consult_role) are exposed; no shell, git CLI, or web-fetch tools exist. Model API traffic still goes to api.openai.com.".into(),
+                ],
+            },
         }
     }
     fn health_check(&self) -> BackendFuture<'_, BackendHealth> {
@@ -104,14 +119,40 @@ impl Backend for ChatGpt {
     }
     fn send_turn(&self, req: TurnRequest) -> BackendFuture<'_, TurnHandle> {
         Box::pin(async move {
+            let caps = self.capabilities().sandbox;
+            check_profile_enforcement(
+                req.permission_profile.as_ref(),
+                req.permission_overrides.as_ref(),
+                &caps,
+            )?;
+
+            let deadline = TimeoutsConfig::default().resolve_provider_deadline(
+                "chatgpt",
+                None,
+                req.timeouts.as_ref(),
+            );
+            let watchdog = Arc::new(ActivityWatchdog::from_deadline(&deadline));
             let (handle, tx, mut cancel) = TurnHandle::channel(128);
             tokio::spawn(async move {
                 let terminal = tokio::select! {
                     biased;
-                    _ = cancel.changed() => TurnEvent::TurnComplete {
+                    _ = wait_cancelled(&mut cancel) => TurnEvent::TurnComplete {
                         stop_reason: Some("cancelled".into())
                     },
-                    result = run(req, &tx) => match result {
+                    kind = watchdog.wait_expired() => {
+                        let err = watchdog.to_error(kind, TimeoutSource::Provider("chatgpt".into()));
+                        let code = if kind == TimeoutKind::Inactivity {
+                            "chatgpt_inactivity_timeout"
+                        } else {
+                            "chatgpt_total_timeout"
+                        };
+                        TurnEvent::TurnError {
+                            code: code.into(),
+                            message: err.to_string(),
+                            retryable: false,
+                        }
+                    },
+                    result = run(req, &tx, &watchdog) => match result {
                         Ok(()) => TurnEvent::TurnComplete { stop_reason: Some("end_turn".into()) },
                         Err(e) => TurnEvent::TurnError {
                             code: "chatgpt".into(), message: e.to_string(), retryable: false
@@ -207,7 +248,23 @@ async fn event(e: Value, tx: &Sender<TurnEvent>) -> BackendResult<Option<Vec<Val
     Ok(None)
 }
 
-async fn stream(response: reqwest::Response, tx: &Sender<TurnEvent>) -> BackendResult<Vec<Value>> {
+async fn wait_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
+    if *cancel_rx.borrow() {
+        return;
+    }
+    while cancel_rx.changed().await.is_ok() {
+        if *cancel_rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+async fn stream(
+    response: reqwest::Response,
+    tx: &Sender<TurnEvent>,
+    watchdog: &ActivityWatchdog,
+) -> BackendResult<Vec<Value>> {
     let mut chunks = response.bytes_stream();
     let mut line = Vec::new();
     while let Some(chunk) = chunks.next().await {
@@ -220,6 +277,7 @@ async fn stream(response: reqwest::Response, tx: &Sender<TurnEvent>) -> BackendR
                 continue;
             }
             if let Some(data) = line.strip_prefix(b"data:") {
+                watchdog.record_progress();
                 if let Some(output) = event(
                     serde_json::from_slice(data).map_err(|_| "Invalid ChatGPT event")?,
                     tx,
@@ -235,7 +293,11 @@ async fn stream(response: reqwest::Response, tx: &Sender<TurnEvent>) -> BackendR
     Err("ChatGPT stream ended before response.completed".into())
 }
 
-async fn run(req: TurnRequest, tx: &Sender<TurnEvent>) -> BackendResult<()> {
+async fn run(
+    req: TurnRequest,
+    tx: &Sender<TurnEvent>,
+    watchdog: &ActivityWatchdog,
+) -> BackendResult<()> {
     if !req.attachments.is_empty() {
         return Err("Direct ChatGPT currently accepts text only".into());
     }
@@ -256,12 +318,12 @@ async fn run(req: TurnRequest, tx: &Sender<TurnEvent>) -> BackendResult<()> {
         let response = check(
             request(reqwest::Method::POST, "responses")
                 .await?
-                .timeout(Duration::from_secs(300))
                 .json(&body(&req, &input))
                 .send()
                 .await?,
         )?;
-        let output = stream(response, tx).await?;
+        watchdog.record_progress();
+        let output = stream(response, tx, watchdog).await?;
         let calls: Vec<_> = output
             .iter()
             .filter(|item| item["type"] == "function_call")
@@ -286,7 +348,11 @@ async fn run(req: TurnRequest, tx: &Sender<TurnEvent>) -> BackendResult<()> {
                     is_subagent: name == crate::team::TOOL,
                 })
                 .await;
-            let result = crate::tools::execute_call(name, &args, &req).await;
+            let result = match evaluate_builtin_tool_call(name, &args, &req) {
+                Ok(()) => crate::tools::execute_call(name, &args, &req).await,
+                Err(reason) => crate::tools::ToolOutput::error(reason),
+            };
+            watchdog.record_progress();
             let _ = tx
                 .send(TurnEvent::ToolCallResult {
                     call_id: id.into(),
@@ -327,5 +393,20 @@ mod tests {
             })
         ));
         assert!(event(json!({"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}}),&tx).await.is_err());
+    }
+
+    #[test]
+    fn capabilities_and_builtin_tool_policy_pass_strict_enforcement() {
+        let caps = ChatGpt.capabilities().sandbox;
+        assert!(crate::permissions::check_enforcement(
+            &crate::permissions::PermissionProfile::read_only(),
+            &caps
+        )
+        .is_ok());
+        assert!(crate::permissions::check_enforcement(
+            &crate::permissions::PermissionProfile::workspace_edit_supervised(),
+            &caps
+        )
+        .is_ok());
     }
 }

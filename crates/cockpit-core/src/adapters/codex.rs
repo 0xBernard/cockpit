@@ -1,6 +1,10 @@
 use crate::{
-    adapters::{probe_cli_version, resolve_binary, select_cwd, spawn_streaming_cli_with_parser},
+    adapters::{
+        check_profile_enforcement, effective_permission_profile, probe_cli_version, resolve_binary,
+        select_cwd, spawn_streaming_cli_with_parser_and_timeout,
+    },
     parsers::StreamParser,
+    permissions::{PolicyAction, SandboxCapabilities},
     ApprovalPolicy, Backend, BackendCapabilities, BackendFuture, BackendHealth, Mode, ModelSpec,
     ProviderId, SandboxPolicy, TurnHandle, TurnRequest, UsageGranularity,
 };
@@ -15,12 +19,39 @@ pub fn build_codex_args_with_effort(
     cwd: &Path,
     default_effort: Option<&str>,
 ) -> Vec<String> {
+    let effective_profile = effective_permission_profile(
+        req.permission_profile.as_ref(),
+        req.permission_overrides.as_ref(),
+    );
     let effective_sandbox = match req.mode {
         Mode::Chat => SandboxPolicy::ReadOnly,
-        Mode::Work => req.sandbox_policy.unwrap_or(match req.approval_policy {
-            ApprovalPolicy::Yolo => SandboxPolicy::WorkspaceWrite,
-            ApprovalPolicy::Manual => SandboxPolicy::ReadOnly,
-        }),
+        Mode::Work => {
+            if req.sandbox_policy == Some(SandboxPolicy::ReadOnly) {
+                SandboxPolicy::ReadOnly
+            } else if let Some(ref prof) = effective_profile {
+                if prof.workspace_write == PolicyAction::Deny {
+                    SandboxPolicy::ReadOnly
+                } else {
+                    SandboxPolicy::WorkspaceWrite
+                }
+            } else {
+                req.sandbox_policy.unwrap_or(match req.approval_policy {
+                    ApprovalPolicy::Yolo => SandboxPolicy::WorkspaceWrite,
+                    ApprovalPolicy::Manual => SandboxPolicy::ReadOnly,
+                })
+            }
+        }
+    };
+    let effective_network = if effective_sandbox != SandboxPolicy::WorkspaceWrite {
+        false
+    } else if let Some(ref prof) = effective_profile {
+        match prof.network {
+            PolicyAction::Deny => false,
+            PolicyAction::Allow => true,
+            PolicyAction::Ask => req.network_access,
+        }
+    } else {
+        req.network_access
     };
     let sandbox_str = match effective_sandbox {
         SandboxPolicy::ReadOnly => "read-only",
@@ -52,7 +83,7 @@ pub fn build_codex_args_with_effort(
             args.push("-c".into());
             args.push(format!("model_reasoning_effort=\"{effort}\""));
         }
-        if effective_sandbox == SandboxPolicy::WorkspaceWrite && req.network_access {
+        if effective_sandbox == SandboxPolicy::WorkspaceWrite && effective_network {
             args.push("-c".into());
             args.push("sandbox_workspace_write.network_access=true".into());
         }
@@ -77,7 +108,7 @@ pub fn build_codex_args_with_effort(
             args.push("-c".into());
             args.push(format!("model_reasoning_effort=\"{effort}\""));
         }
-        if effective_sandbox == SandboxPolicy::WorkspaceWrite && req.network_access {
+        if effective_sandbox == SandboxPolicy::WorkspaceWrite && effective_network {
             args.push("-c".into());
             args.push("sandbox_workspace_write.network_access=true".into());
         }
@@ -148,7 +179,16 @@ impl Backend for CodexCliAdapter {
             supports_tool_disable: false,
             supports_readonly_sandbox: true,
             usage_granularity: UsageGranularity::ExactTokens,
-            sandbox: Default::default(),
+            sandbox: SandboxCapabilities {
+                enforces_filesystem_boundary: true,
+                enforces_network_isolation: true,
+                enforces_git_restrictions: false,
+                enforces_shell_allowlist: false,
+                enforces_protected_paths: false,
+                limitations: vec![
+                    "Codex CLI OS sandbox confines workspace writes and network access, but under approval_policy=\"never\" Cockpit cannot intercept individual git subcommands, enforce shell command allowlists, or protect .git/** and protected_paths globs.".into(),
+                ],
+            },
         }
     }
 
@@ -223,6 +263,14 @@ impl Backend for CodexCliAdapter {
 
     fn send_turn(&self, req: TurnRequest) -> BackendFuture<'_, TurnHandle> {
         Box::pin(async move {
+            let caps = self.capabilities().sandbox;
+            check_profile_enforcement(
+                req.permission_profile.as_ref(),
+                req.permission_overrides.as_ref(),
+                &caps,
+            )
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+
             let resolved = resolve_binary(&self.binary).ok_or_else(|| {
                 format!(
                     "codex CLI not found at '{}'. Configure the binary path in Providers or ~/.config/cockpit/config.toml.",
@@ -235,13 +283,15 @@ impl Backend for CodexCliAdapter {
             let cwd = select_cwd(req.mode, req.workspace_root.as_ref());
             let args = build_codex_args_with_effort(&req, &cwd, self.default_effort.as_deref());
 
-            Ok(spawn_streaming_cli_with_parser(
+            Ok(spawn_streaming_cli_with_parser_and_timeout(
                 StreamParser::codex(req.structured_output),
                 resolved,
                 args,
                 cwd,
                 Some(prompt),
                 req.env,
+                req.timeouts,
+                self.provider_id.0.clone(),
             ))
         })
     }
@@ -368,5 +418,21 @@ mod tests {
         yolo_req.approval_policy = ApprovalPolicy::Yolo;
         let yolo_args = build_codex_args(&yolo_req, Path::new("/repo"));
         assert!(yolo_args.windows(2).any(|w| w == ["-s", "workspace-write"]));
+    }
+
+    #[tokio::test]
+    async fn strict_permission_profile_fails_closed_and_non_strict_maps_flags() {
+        let adapter = CodexCliAdapter::new("codex".into(), PathBuf::from("nonexistent-codex"), None, vec![]);
+        let mut req = sample_request(Mode::Work, None, None);
+        req.permission_profile = Some(crate::permissions::PermissionProfile::workspace_edit_supervised());
+        let err = adapter.send_turn(req).await.err().expect("strict profile must fail closed");
+        assert!(err.to_string().contains("Strict permission enforcement failed"));
+
+        let mut relaxed = crate::permissions::PermissionProfile::read_only();
+        relaxed.strict_enforcement = false;
+        let mut req2 = sample_request(Mode::Work, None, None);
+        req2.permission_profile = Some(relaxed);
+        let args = build_codex_args(&req2, Path::new("/repo"));
+        assert!(args.windows(2).any(|w| w == ["-s", "read-only"]));
     }
 }

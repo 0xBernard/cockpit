@@ -15,7 +15,12 @@ pub mod opencode;
 use crate::{
     config::{Config, ProviderConfig},
     parsers::{Cli, StreamParser},
-    Backend, BackendHealth, Mode, ProviderId, TurnEvent, TurnHandle,
+    permissions::{
+        self, ActionRequest, PermissionOverride, PermissionProfile, PolicyAction,
+        SandboxCapabilities,
+    },
+    timeouts::{ActivityWatchdog, DeadlineConfig, TimeoutKind, TimeoutSource, TimeoutsConfig},
+    Backend, BackendHealth, Mode, ProviderId, TurnEvent, TurnHandle, TurnRequest,
 };
 use std::{
     collections::BTreeMap,
@@ -441,6 +446,85 @@ pub(crate) async fn kill_process_tree(child: &mut tokio::process::Child, pid: Op
     let _ = child.kill().await;
 }
 
+pub(crate) fn effective_permission_profile(
+    profile: Option<&PermissionProfile>,
+    overrides: Option<&PermissionOverride>,
+) -> Option<PermissionProfile> {
+    let profile = profile?;
+    Some(match overrides {
+        Some(ovr) => profile.with_overrides(ovr),
+        None => profile.clone(),
+    })
+}
+
+pub(crate) fn check_profile_enforcement(
+    profile: Option<&PermissionProfile>,
+    overrides: Option<&PermissionOverride>,
+    caps: &SandboxCapabilities,
+) -> Result<(), String> {
+    let Some(effective) = effective_permission_profile(profile, overrides) else {
+        return Ok(());
+    };
+    permissions::check_enforcement(&effective, caps).map_err(|gaps| {
+        format!(
+            "Strict permission enforcement failed for profile '{}': {}",
+            effective.name,
+            gaps.join("; ")
+        )
+    })
+}
+
+pub(crate) fn evaluate_builtin_tool_call(
+    name: &str,
+    args: &serde_json::Value,
+    req: &TurnRequest,
+) -> Result<(), String> {
+    let Some(effective) = effective_permission_profile(
+        req.permission_profile.as_ref(),
+        req.permission_overrides.as_ref(),
+    ) else {
+        return Ok(());
+    };
+
+    if name == crate::team::TOOL {
+        if effective.workspace_write == PolicyAction::Deny && effective.name == "read_only" {
+            return Err(format!(
+                "Tool '{}' is blocked under '{}' permission profile",
+                name, effective.name
+            ));
+        }
+        return Ok(());
+    }
+
+    let action = match name {
+        "Read" => ActionRequest::WorkspaceRead {
+            path: PathBuf::from(args["file_path"].as_str().unwrap_or(".")),
+        },
+        "Grep" | "Glob" => ActionRequest::WorkspaceRead {
+            path: PathBuf::from(args["path"].as_str().unwrap_or(".")),
+        },
+        "Write" | "Edit" => ActionRequest::WorkspaceWrite {
+            path: PathBuf::from(args["file_path"].as_str().unwrap_or(".")),
+        },
+        other => ActionRequest::ExternalMcp {
+            server: "cockpit".into(),
+            tool: other.into(),
+        },
+    };
+
+    let outcome = permissions::evaluate(
+        &effective,
+        None,
+        req.workspace_root.as_deref(),
+        None,
+        &action,
+    );
+    match outcome.decision {
+        PolicyAction::Allow => Ok(()),
+        PolicyAction::Ask | PolicyAction::Deny => Err(outcome.reason),
+    }
+}
+
 /// Spawns a CLI subprocess, pipes optional stdin, streams JSONL stdout through `StreamParser`,
 /// and enforces cancellation + clean process termination.
 pub fn spawn_streaming_cli(
@@ -461,15 +545,67 @@ pub fn spawn_streaming_cli(
     )
 }
 
+pub(crate) fn spawn_streaming_cli_with_timeout(
+    cli: Cli,
+    resolved_binary: PathBuf,
+    args: Vec<String>,
+    cwd: PathBuf,
+    stdin_payload: Option<String>,
+    envs: BTreeMap<String, String>,
+    timeouts: Option<DeadlineConfig>,
+    provider_id: String,
+) -> TurnHandle {
+    spawn_streaming_cli_with_parser_and_timeout(
+        StreamParser::new(cli),
+        resolved_binary,
+        args,
+        cwd,
+        stdin_payload,
+        envs,
+        timeouts,
+        provider_id,
+    )
+}
+
 fn spawn_streaming_cli_with_parser(
-    mut parser: StreamParser,
+    parser: StreamParser,
     resolved_binary: PathBuf,
     args: Vec<String>,
     cwd: PathBuf,
     stdin_payload: Option<String>,
     envs: BTreeMap<String, String>,
 ) -> TurnHandle {
+    let fallback_provider = if parser.is_agy() { "agy" } else { "cli" }.to_string();
+    spawn_streaming_cli_with_parser_and_timeout(
+        parser,
+        resolved_binary,
+        args,
+        cwd,
+        stdin_payload,
+        envs,
+        None,
+        fallback_provider,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_streaming_cli_with_parser_and_timeout(
+    mut parser: StreamParser,
+    resolved_binary: PathBuf,
+    args: Vec<String>,
+    cwd: PathBuf,
+    stdin_payload: Option<String>,
+    envs: BTreeMap<String, String>,
+    timeouts: Option<DeadlineConfig>,
+    provider_id: String,
+) -> TurnHandle {
     let (handle, events_tx, mut cancel_rx) = TurnHandle::channel(128);
+    let resolved_deadline = TimeoutsConfig::default().resolve_provider_deadline(
+        &provider_id,
+        None,
+        timeouts.as_ref(),
+    );
+    let watchdog = ActivityWatchdog::from_deadline(&resolved_deadline);
 
     tokio::spawn(async move {
         let mut cmd = build_command(&resolved_binary, &args);
@@ -564,6 +700,21 @@ fn spawn_streaming_cli_with_parser(
                         return;
                     }
                 }
+                kind = watchdog.wait_expired() => {
+                    kill_process_tree(&mut child, child_pid).await;
+                    let err = watchdog.to_error(kind, TimeoutSource::Provider(provider_id.clone()));
+                    let code = if kind == TimeoutKind::Inactivity {
+                        "provider_inactivity_timeout"
+                    } else {
+                        "provider_total_timeout"
+                    };
+                    let _ = events_tx.send(TurnEvent::TurnError {
+                        code: code.into(),
+                        message: err.to_string(),
+                        retryable: false,
+                    }).await;
+                    return;
+                }
                 next_line = lines.next_line() => {
                     match next_line {
                         Ok(Some(line)) => {
@@ -571,6 +722,7 @@ fn spawn_streaming_cli_with_parser(
                             if trimmed.is_empty() {
                                 continue;
                             }
+                            watchdog.record_progress();
                             if completed {
                                 let _ = events_tx.send(TurnEvent::TurnError {
                                     code: "stream_error".into(),
@@ -642,6 +794,21 @@ fn spawn_streaming_cli_with_parser(
                 kill_process_tree(&mut child, child_pid).await;
                 let _ = events_tx.send(TurnEvent::TurnComplete {
                     stop_reason: Some("cancelled".into()),
+                }).await;
+                return;
+            }
+            kind = watchdog.wait_expired() => {
+                kill_process_tree(&mut child, child_pid).await;
+                let err = watchdog.to_error(kind, TimeoutSource::Provider(provider_id.clone()));
+                let code = if kind == TimeoutKind::Inactivity {
+                    "provider_inactivity_timeout"
+                } else {
+                    "provider_total_timeout"
+                };
+                let _ = events_tx.send(TurnEvent::TurnError {
+                    code: code.into(),
+                    message: err.to_string(),
+                    retryable: false,
                 }).await;
                 return;
             }
@@ -836,6 +1003,55 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1}}'
         assert!(matches!(
             next_event(&mut handle).await,
             TurnEvent::TurnComplete { stop_reason } if stop_reason.as_deref() == Some("cancelled")
+        ));
+    }
+
+    #[tokio::test]
+    async fn streaming_cli_watchdog_preserves_partial_output_on_inactivity_timeout() {
+        #[cfg(windows)]
+        let (bin, args) = (
+            PathBuf::from("powershell.exe"),
+            vec![
+                "-NoProfile".into(),
+                "-Command".into(),
+                r#"Write-Output '{"type":"item.completed","item":{"type":"agent_message","text":"partial cli"}}'; Start-Sleep -Seconds 10"#.into(),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (bin, args) = (
+            PathBuf::from("sh"),
+            vec![
+                "-c".into(),
+                r#"printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"partial cli"}}'; sleep 10"#.into(),
+            ],
+        );
+
+        let mut handle = spawn_streaming_cli_with_parser_and_timeout(
+            StreamParser::codex(false),
+            bin,
+            args,
+            chat_scratch_dir(),
+            None,
+            BTreeMap::new(),
+            Some(DeadlineConfig::new(Some(1), Some(30))),
+            "codex".into(),
+        );
+
+        let mut seen = Vec::new();
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), handle.events.recv())
+            .await
+            .expect("timed out waiting for cli watchdog")
+        {
+            seen.push(ev);
+        }
+
+        assert!(seen
+            .iter()
+            .any(|e| matches!(e, TurnEvent::TextDelta { text } if text == "partial cli")));
+        assert!(matches!(
+            seen.last(),
+            Some(TurnEvent::TurnError { code, message, retryable: false })
+                if code == "provider_inactivity_timeout" && message.contains("codex")
         ));
     }
 }

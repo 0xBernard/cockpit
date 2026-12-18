@@ -1,6 +1,10 @@
 use crate::{
-    adapters::{build_command, probe_cli_version, resolve_binary, select_cwd, spawn_streaming_cli},
+    adapters::{
+        build_command, check_profile_enforcement, probe_cli_version, resolve_binary, select_cwd,
+        spawn_streaming_cli_with_timeout,
+    },
     parsers::Cli,
+    permissions::SandboxCapabilities,
     Backend, BackendCapabilities, BackendFuture, BackendHealth, ModelSpec, ProviderId, TurnHandle,
     TurnRequest, UsageGranularity,
 };
@@ -35,7 +39,9 @@ impl Backend for OpenCodeCliAdapter {
             supports_tool_disable: true,
             supports_readonly_sandbox: false,
             usage_granularity: UsageGranularity::ExactTokens,
-            sandbox: Default::default(),
+            sandbox: SandboxCapabilities::none(vec![
+                "OpenCode CLI (`opencode run`) does not enforce OS filesystem boundaries, network isolation, git restrictions, shell allowlists, or protected paths.".into(),
+            ]),
         }
     }
 
@@ -79,6 +85,14 @@ impl Backend for OpenCodeCliAdapter {
 
     fn send_turn(&self, req: TurnRequest) -> BackendFuture<'_, TurnHandle> {
         Box::pin(async move {
+            let caps = self.capabilities().sandbox;
+            check_profile_enforcement(
+                req.permission_profile.as_ref(),
+                req.permission_overrides.as_ref(),
+                &caps,
+            )
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+
             let resolved = resolve_binary(&self.binary).ok_or_else(|| {
                 format!(
                     "opencode CLI not found at '{}'. Configure the binary path in Providers or ~/.config/cockpit/config.toml.",
@@ -105,18 +119,68 @@ impl Backend for OpenCodeCliAdapter {
             args.push(prompt);
 
             let cwd = select_cwd(req.mode, req.workspace_root.as_ref());
-            Ok(spawn_streaming_cli(
+            Ok(spawn_streaming_cli_with_timeout(
                 Cli::OpenCode,
                 resolved,
                 args,
                 cwd,
                 None,
                 req.env,
+                req.timeouts,
+                self.provider_id.0.clone(),
             ))
         })
     }
 
     fn close_session<'a>(&'a self, _provider_session_id: &'a str) -> BackendFuture<'a, ()> {
         Box::pin(async move { Ok(()) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{permissions::PermissionProfile, ApprovalPolicy, Mode, SessionId};
+
+    #[tokio::test]
+    async fn strict_permission_profile_fails_closed_before_spawning() {
+        let adapter =
+            OpenCodeCliAdapter::new("opencode".into(), PathBuf::from("nonexistent-opencode"));
+        let req = TurnRequest {
+            session_id: SessionId("s1".into()),
+            provider_session_id: None,
+            model_id: "default".into(),
+            mode: Mode::Work,
+            approval_policy: ApprovalPolicy::Manual,
+            sandbox_policy: None,
+            network_access: false,
+            structured_output: false,
+            workspace_root: Some(PathBuf::from("/repo")),
+            seed_prefix: None,
+            context_delta: None,
+            history: Vec::new(),
+            user_text: "hello".into(),
+            attachments: Vec::new(),
+            mcp_binding: None,
+            team: None,
+            approvals: None,
+            tools: Vec::new(),
+            reasoning_effort: None,
+            env: Default::default(),
+            timeouts: None,
+            permission_profile: Some(PermissionProfile::workspace_edit_supervised()),
+            permission_overrides: None,
+            milestone_id: None,
+            delegation_id: None,
+            delegation_depth: 0,
+        };
+        let err = adapter
+            .send_turn(req)
+            .await
+            .err()
+            .expect("strict profile must fail closed");
+        assert!(err
+            .to_string()
+            .contains("Strict permission enforcement failed"));
     }
 }

@@ -5,7 +5,9 @@
 //! `TurnOutcome` is delivered to callers, and scopes cancellation to a specific turn.
 
 use crate::{
+    permissions::{PermissionOverride, PermissionProfile},
     store::{new_id, MessageRecord},
+    timeouts::{DeadlineConfig, TimeoutError, TimeoutKind, TimeoutSource},
     ApprovalPolicy, Attachment, Backend, CancelToken, CockpitDb, Mode, SandboxPolicy, SessionId,
     TurnEvent, TurnRequest, UsageGranularity,
 };
@@ -75,6 +77,22 @@ pub struct TurnInput {
     pub workspace_root_override: Option<PathBuf>,
     /// Resolved environment variables to forward into CLI adapters / subprocesses.
     pub env: BTreeMap<String, String>,
+    /// Optional per-turn deadline override.
+    pub timeouts: Option<DeadlineConfig>,
+    /// Optional resolved permission profile for this turn.
+    pub permission_profile: Option<PermissionProfile>,
+    /// Optional session permission overrides layered on top of `permission_profile`.
+    pub permission_overrides: Option<PermissionOverride>,
+    /// Optional milestone ID for delegation/usage attribution.
+    pub milestone_id: Option<String>,
+    /// Optional delegation ID for nested orchestration tracking.
+    pub delegation_id: Option<String>,
+    /// Current delegation depth (0 for top-level driver turns).
+    pub delegation_depth: u32,
+    /// Optional role name executing this turn.
+    pub role_name: Option<String>,
+    /// Optional execution stage (e.g. `worker`, `verifier`, `coordinator`).
+    pub stage: Option<String>,
 }
 
 impl TurnInput {
@@ -110,6 +128,14 @@ impl TurnInput {
             explicit_provider_session_id: None,
             workspace_root_override: None,
             env: BTreeMap::new(),
+            timeouts: None,
+            permission_profile: None,
+            permission_overrides: None,
+            milestone_id: None,
+            delegation_id: None,
+            delegation_depth: 0,
+            role_name: None,
+            stage: None,
         }
     }
 }
@@ -133,6 +159,8 @@ pub struct TurnOutcome {
     pub stop_reason: Option<String>,
     pub provider_session_id: Option<String>,
     pub error_message: Option<String>,
+    pub timeout_kind: Option<TimeoutKind>,
+    pub timeout_source: Option<String>,
 }
 
 /// Synchronous acknowledgment and async handles returned by `TurnExecutor::start_turn`.
@@ -229,12 +257,30 @@ impl TurnExecutor {
         input: TurnInput,
     ) -> Result<StartedTurn, TurnStartError> {
         let reservation_id = new_id();
+        let (session_profile_name, session_overrides) = if !input.is_subagent {
+            self.db
+                .get_session_permission_override(&input.session_id)
+                .map_err(|e| TurnStartError::Storage(e.to_string()))?
+                .map(|(p, o)| (p, Some(o)))
+                .unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
+        let resolved_profile = input.permission_profile.clone().or_else(|| {
+            session_profile_name
+                .as_deref()
+                .and_then(PermissionProfile::builtin)
+        });
+        let resolved_overrides = input.permission_overrides.clone().or(session_overrides);
+
         let approvals = (input.interactive
             && !input.is_subagent
             && input.mode == Mode::Work
-            && input.approval_policy == ApprovalPolicy::Manual
-            && input.sandbox_policy.is_none()
-            && input.team.as_ref().is_none_or(|t| t.swarm.is_none()))
+            && input.team.as_ref().is_none_or(|t| t.swarm.is_none())
+            && ((input.approval_policy == ApprovalPolicy::Manual && input.sandbox_policy.is_none())
+                || resolved_profile
+                    .as_ref()
+                    .is_some_and(|p| p.name != "yolo" && p.name != "read_only")))
         .then(|| {
             crate::store::approvals::ApprovalQueue::new(self.db.clone(), input.session_id.clone())
         });
@@ -478,12 +524,12 @@ impl TurnExecutor {
             tools,
             reasoning_effort: input.reasoning_effort.clone(),
             env: input.env.clone(),
-            timeouts: None,
-            permission_profile: None,
-            permission_overrides: None,
-            milestone_id: None,
-            delegation_id: None,
-            delegation_depth: 0,
+            timeouts: input.timeouts,
+            permission_profile: resolved_profile,
+            permission_overrides: resolved_overrides,
+            milestone_id: input.milestone_id.clone(),
+            delegation_id: input.delegation_id.clone(),
+            delegation_depth: input.delegation_depth,
         };
 
         let usage_role = if input.is_subagent {
@@ -521,6 +567,8 @@ impl TurnExecutor {
             let mut final_status = TurnFinalStatus::Completed;
             let mut stop_reason: Option<String> = None;
             let mut error_message: Option<String> = None;
+            let mut timeout_kind: Option<TimeoutKind> = None;
+            let mut timeout_source: Option<String> = None;
             let mut terminal_event: Option<TurnEvent> = None;
 
             // Phase 1: start the backend turn, racing against early cancellation.
@@ -538,6 +586,10 @@ impl TurnExecutor {
                     });
                 }
                 Some(Err(err)) => {
+                    if let Some(te) = err.downcast_ref::<TimeoutError>() {
+                        timeout_kind = Some(te.kind);
+                        timeout_source = Some(te.source.as_tag());
+                    }
                     let msg = err.to_string();
                     final_status = TurnFinalStatus::Failed;
                     stop_reason = Some("error".into());
@@ -691,7 +743,7 @@ impl TurnExecutor {
                                     }
                                     break;
                                 }
-                                TurnEvent::TurnError { message, .. } => {
+                                TurnEvent::TurnError { code, message, .. } => {
                                     if cancel_signaled {
                                         final_status = TurnFinalStatus::Cancelled;
                                         stop_reason = Some("cancelled".into());
@@ -699,6 +751,13 @@ impl TurnExecutor {
                                             stop_reason: Some("cancelled".into()),
                                         });
                                     } else {
+                                        if let Some(kind) = classify_timeout_code(code, message) {
+                                            timeout_kind = Some(kind);
+                                            timeout_source = Some(
+                                                TimeoutSource::Provider(provider_id.clone())
+                                                    .as_tag(),
+                                            );
+                                        }
                                         final_status = TurnFinalStatus::Failed;
                                         stop_reason = Some("error".into());
                                         error_message = Some(message.clone());
@@ -830,6 +889,8 @@ impl TurnExecutor {
                 stop_reason,
                 provider_session_id: bound_remote_id,
                 error_message,
+                timeout_kind,
+                timeout_source,
             });
         });
 
@@ -925,6 +986,22 @@ async fn wait_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
         }
     }
     std::future::pending::<()>().await;
+}
+
+fn classify_timeout_code(code: &str, message: &str) -> Option<TimeoutKind> {
+    if code == "acp_inactivity_timeout" || code.ends_with("_inactivity_timeout") {
+        Some(TimeoutKind::Inactivity)
+    } else if code == "acp_total_timeout" || code.ends_with("_total_timeout") {
+        Some(TimeoutKind::Total)
+    } else if code == "timeout" || code.ends_with("_timeout") {
+        if message.to_ascii_lowercase().contains("inactivity") {
+            Some(TimeoutKind::Inactivity)
+        } else {
+            Some(TimeoutKind::Total)
+        }
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -1900,5 +1977,132 @@ mod tests {
             .unwrap();
         assert_eq!(binding.provider_session_id, "write_sid");
         let _ = std::fs::remove_dir_all(&tmp_ws);
+    }
+
+    #[tokio::test]
+    async fn timeout_preserves_partial_output_reasoning_usage_and_populates_outcome_metadata() {
+        let (db, session_id) = setup_db_and_session();
+        let executor = TurnExecutor::new(db.clone());
+
+        let (backend, _) = MockBackend::new("gemini", |_req| {
+            Box::pin(async move {
+                let (handle, tx, _cancel_rx) = TurnHandle::channel(8);
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(TurnEvent::ReasoningDelta {
+                            text: "Partial reasoning...".into(),
+                        })
+                        .await;
+                    let _ = tx
+                        .send(TurnEvent::TextDelta {
+                            text: "Partial answer".into(),
+                        })
+                        .await;
+                    let _ = tx
+                        .send(TurnEvent::UsageReport {
+                            input: Some(50),
+                            output: Some(12),
+                            cache_read: None,
+                            cache_write: None,
+                            reasoning: Some(8),
+                            raw_json: None,
+                        })
+                        .await;
+                    let _ = tx
+                        .send(TurnEvent::TurnError {
+                            code: "acp_inactivity_timeout".into(),
+                            message: "provider 'gemini' timed out after 181s (inactivity timeout, limit 180s)".into(),
+                            retryable: false,
+                        })
+                        .await;
+                });
+                Ok(handle)
+            })
+        });
+
+        let started = executor
+            .start_turn(
+                backend,
+                TurnInput::new(
+                    &session_id,
+                    "gemini",
+                    "agy_acp",
+                    "gemini-4-neon",
+                    Mode::Work,
+                    "Run task",
+                ),
+            )
+            .unwrap();
+
+        let outcome = started.completion.await.unwrap();
+        assert_eq!(outcome.status, TurnFinalStatus::Failed);
+        assert_eq!(outcome.content_md, "Partial answer");
+        assert_eq!(
+            outcome.reasoning_md.as_deref(),
+            Some("Partial reasoning...")
+        );
+        assert_eq!(outcome.timeout_kind, Some(TimeoutKind::Inactivity));
+        assert_eq!(outcome.timeout_source.as_deref(), Some("provider:gemini"));
+
+        let sessions = db.list_sessions().unwrap();
+        let s = sessions.iter().find(|s| s.id == session_id).unwrap();
+        let msg = s
+            .messages
+            .iter()
+            .find(|m| m.id == outcome.message_id)
+            .unwrap();
+        assert_eq!(msg.content_md, "Partial answer");
+        assert_eq!(msg.reasoning_md.as_deref(), Some("Partial reasoning..."));
+        assert_eq!(msg.usage.as_ref().unwrap().input_tokens, Some(50));
+        assert_eq!(msg.usage.as_ref().unwrap().output_tokens, Some(12));
+    }
+
+    #[tokio::test]
+    async fn turn_input_forwards_orchestration_fields_and_loads_session_permission_overrides() {
+        let (db, session_id) = setup_db_and_session();
+        let ovr = PermissionOverride {
+            extra_allowed_commands: vec!["just check".into()],
+            ..Default::default()
+        };
+        db.set_session_permission_override(&session_id, Some("workspace_edit_supervised"), &ovr)
+            .unwrap();
+
+        let executor = TurnExecutor::new(db.clone());
+        let (backend, recorded) = MockBackend::new("gemini", |_req| {
+            Box::pin(async move {
+                let (handle, tx, _cancel_rx) = TurnHandle::channel(4);
+                tx.send(TurnEvent::TurnComplete { stop_reason: None })
+                    .await
+                    .unwrap();
+                Ok(handle)
+            })
+        });
+
+        let mut input = TurnInput::new(
+            &session_id,
+            "gemini",
+            "agy_acp",
+            "gemini-4-neon",
+            Mode::Work,
+            "Go",
+        );
+        input.timeouts = Some(DeadlineConfig::new(Some(42), Some(120)));
+        input.milestone_id = Some("ms_1".into());
+        input.delegation_id = Some("del_1".into());
+        input.delegation_depth = 2;
+
+        let outcome = executor.start_turn(backend, input).unwrap().completion.await.unwrap();
+        assert_eq!(outcome.status, TurnFinalStatus::Completed);
+
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs[0].timeouts, Some(DeadlineConfig::new(Some(42), Some(120))));
+        assert_eq!(
+            reqs[0].permission_profile.as_ref().map(|p| p.name.as_str()),
+            Some("workspace_edit_supervised")
+        );
+        assert_eq!(reqs[0].permission_overrides.as_ref(), Some(&ovr));
+        assert_eq!(reqs[0].milestone_id.as_deref(), Some("ms_1"));
+        assert_eq!(reqs[0].delegation_id.as_deref(), Some("del_1"));
+        assert_eq!(reqs[0].delegation_depth, 2);
     }
 }

@@ -1,14 +1,16 @@
 use super::antigravity;
 use crate::{
-    adapters::{build_command, chat_scratch_dir, resolve_binary, select_cwd},
+    adapters::{build_command, chat_scratch_dir, check_profile_enforcement, resolve_binary, select_cwd},
+    permissions::{self, ActionRequest, EvalOutcome, PermissionOverride, PermissionProfile, PolicyAction, SandboxCapabilities},
     store::sha256_hex,
+    timeouts::{ActivityWatchdog, TimeoutKind, TimeoutSource, TimeoutsConfig},
     ApprovalPolicy, Backend, BackendCapabilities, BackendFuture, BackendHealth, Mode, ModelSpec,
     ProviderId, SandboxPolicy, TurnEvent, TurnHandle, TurnRequest, UsageGranularity,
 };
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -19,7 +21,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin},
-    sync::{mpsc, oneshot, Mutex},
+    sync::{mpsc, oneshot, watch, Mutex},
 };
 
 #[derive(Clone)]
@@ -34,6 +36,11 @@ struct ActiveSessionSink {
     sandbox_policy: Option<SandboxPolicy>,
     network_access: bool,
     saw_usage: bool,
+    watchdog: Option<Arc<ActivityWatchdog>>,
+    permission_profile: Option<PermissionProfile>,
+    permission_overrides: Option<PermissionOverride>,
+    workspace_root: Option<PathBuf>,
+    git_common_dir: Option<PathBuf>,
 }
 
 struct AcpClient {
@@ -155,10 +162,16 @@ impl AcpClient {
                     } else if method == Some("session/update") {
                         if let Some(params) = msg.get("params") {
                             if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
+                                let meaningful = is_meaningful_acp_update(params);
                                 let events = parse_acp_session_update(params);
-                                if !events.is_empty() {
+                                if meaningful || !events.is_empty() {
                                     let mut map = turns_bg.lock().await;
                                     if let Some(sink) = map.get_mut(sid) {
+                                        if meaningful {
+                                            if let Some(wd) = &sink.watchdog {
+                                                wd.record_progress();
+                                            }
+                                        }
                                         for ev in events {
                                             if matches!(ev, TurnEvent::UsageReport { .. }) {
                                                 sink.saw_usage = true;
@@ -226,12 +239,11 @@ impl AcpClient {
         self.alive.load(Ordering::SeqCst)
     }
 
-    async fn request(
+    async fn send_request(
         &self,
         method: &str,
         params: Value,
-        timeout: Duration,
-    ) -> Result<Value, String> {
+    ) -> Result<(u64, oneshot::Receiver<Result<Value, String>>), String> {
         if method != "session/close" {
             antigravity::LIMIT.check()?;
         }
@@ -252,19 +264,36 @@ impl AcpClient {
                 self.pending.lock().await.remove(&id);
                 return Err(antigravity::PAUSED.into());
             }
-            w.write_all(format!("{payload}\n").as_bytes())
-                .await
-                .map_err(|e| format!("ACP write error: {e}"))?;
-            w.flush()
-                .await
-                .map_err(|e| format!("ACP flush error: {e}"))?;
+            if let Err(e) = w.write_all(format!("{payload}\n").as_bytes()).await {
+                self.pending.lock().await.remove(&id);
+                return Err(format!("ACP write error: {e}"));
+            }
+            if let Err(e) = w.flush().await {
+                self.pending.lock().await.remove(&id);
+                return Err(format!("ACP flush error: {e}"));
+            }
         }
+
+        Ok((id, rx))
+    }
+
+    async fn cancel_pending(&self, id: u64) {
+        self.pending.lock().await.remove(&id);
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let (id, rx) = self.send_request(method, params).await?;
 
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err("ACP response channel dropped".into()),
             Err(_) => {
-                self.pending.lock().await.remove(&id);
+                self.cancel_pending(id).await;
                 Err(format!("ACP request '{method}' timed out"))
             }
         }
@@ -287,8 +316,27 @@ impl AcpClient {
     }
 }
 
+fn is_meaningful_acp_update(params: &Value) -> bool {
+    let Some(update) = params.get("update") else {
+        return false;
+    };
+    let kind = update
+        .get("sessionUpdate")
+        .or_else(|| update.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    matches!(
+        kind,
+        "agent_message_chunk"
+            | "agent_thought_chunk"
+            | "tool_call"
+            | "tool_call_update"
+            | "usage_update"
+    )
+}
+
 // Only the opted-in, authenticated relay can expose this tool. Match an exact
-// identity, never a mention of "consult_role" in a command or description.
+// identity, never a mention of "consult_role" or "dispatch_swarm" in a command or description.
 fn board_consult(tc: &Value) -> bool {
     if !matches!(tc["kind"].as_str(), None | Some("other" | "mcp" | "tool")) {
         return false;
@@ -319,6 +367,16 @@ fn board_consult(tc: &Value) -> bool {
                 && args["task"].is_string()
                 && args.as_object().is_some_and(|a| a.len() == 2));
     }
+    if name == "dispatch_swarm" {
+        let args = &tc["rawInput"];
+        return server.is_some()
+            || args.as_object().is_some_and(|a| {
+                a.contains_key("task")
+                    || a.contains_key("workers")
+                    || a.contains_key("jobs")
+                    || a.contains_key("goal")
+            });
+    }
     matches!(
         name,
         "mcp__cockpit-board__consult_role"
@@ -328,6 +386,13 @@ fn board_consult(tc: &Value) -> bool {
             | "cockpit-board: consult_role"
             | "cockpit-board/consult_role"
             | "consult_role (cockpit-board)"
+            | "mcp__cockpit-board__dispatch_swarm"
+            | "mcp_cockpit-board_dispatch_swarm"
+            | "mcp_cockpit_board_dispatch_swarm"
+            | "cockpit-board.dispatch_swarm"
+            | "cockpit-board: dispatch_swarm"
+            | "cockpit-board/dispatch_swarm"
+            | "dispatch_swarm (cockpit-board)"
     )
 }
 
@@ -338,12 +403,449 @@ enum Permission {
     Reject(Option<String>),
 }
 
+fn strip_file_uri(raw: &str) -> &str {
+    raw.strip_prefix("file://").unwrap_or(raw)
+}
+
+fn push_acp_path(out: &mut Vec<PathBuf>, raw: &str) {
+    let trimmed = strip_file_uri(raw.trim());
+    if !trimmed.is_empty() {
+        out.push(PathBuf::from(trimmed));
+    }
+}
+
+fn extract_acp_paths(tc: &Value) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(locs) = tc.get("locations").and_then(Value::as_array) {
+        for loc in locs {
+            if let Some(p) = loc
+                .as_str()
+                .or_else(|| loc.get("path").and_then(Value::as_str))
+                .or_else(|| loc.get("uri").and_then(Value::as_str))
+            {
+                push_acp_path(&mut paths, p);
+            }
+        }
+    }
+    if let Some(raw) = tc.get("rawInput").and_then(Value::as_object) {
+        for key in [
+            "path",
+            "file_path",
+            "filePath",
+            "target_file",
+            "targetFile",
+            "file",
+            "dir",
+            "directory",
+            "source",
+            "src",
+            "destination",
+            "dest",
+            "dst",
+            "from",
+            "to",
+            "target",
+        ] {
+            if let Some(s) = raw.get(key).and_then(Value::as_str) {
+                push_acp_path(&mut paths, s);
+            }
+        }
+        for key in ["paths", "files"] {
+            if let Some(arr) = raw.get(key).and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        push_acp_path(&mut paths, s);
+                    }
+                }
+            }
+        }
+    }
+    paths
+}
+
+fn extract_acp_command_and_cwd(tc: &Value) -> Option<(String, Option<PathBuf>)> {
+    let raw = tc.get("rawInput")?;
+    if let Some(s) = raw.as_str() {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Some((trimmed.to_string(), None));
+        }
+    }
+    let obj = raw.as_object()?;
+    let cwd = obj
+        .get("cwd")
+        .or_else(|| obj.get("workingDirectory"))
+        .or_else(|| obj.get("workdir"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let cmd = obj
+        .get("command")
+        .or_else(|| obj.get("cmd"))
+        .or_else(|| obj.get("script"))
+        .and_then(|v| {
+            if let Some(s) = v.as_str() {
+                Some(s.trim().to_string())
+            } else if let Some(arr) = v.as_array() {
+                let parts: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+                (!parts.is_empty()).then(|| parts.join(" "))
+            } else {
+                None
+            }
+        })
+        .filter(|s| !s.is_empty())?;
+    Some((cmd, cwd))
+}
+
+fn extract_acp_network_target(tc: &Value) -> Option<String> {
+    let raw = tc.get("rawInput").and_then(Value::as_object)?;
+    for key in ["url", "uri", "host", "endpoint", "target", "query"] {
+        if let Some(s) = raw.get(key).and_then(Value::as_str).map(str::trim) {
+            if !s.is_empty() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_mcp_identity(tc: &Value) -> Option<(String, String)> {
+    let server = tc
+        .get("serverName")
+        .or_else(|| tc.get("server"))
+        .or_else(|| tc["_meta"].get("serverName"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_tool = tc
+        .get("toolName")
+        .or_else(|| tc.get("name"))
+        .or_else(|| tc["_meta"].get("toolName"))
+        .or_else(|| tc.get("title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let cleaned = raw_tool
+        .strip_prefix("MCP: ")
+        .or_else(|| raw_tool.strip_prefix("MCP Tool: "))
+        .unwrap_or(raw_tool);
+
+    if let Some(srv) = server {
+        return Some((srv.to_string(), cleaned.to_string()));
+    }
+    if let Some(rest) = cleaned.strip_prefix("mcp__") {
+        if let Some((srv, tool)) = rest.split_once("__") {
+            return Some((srv.to_string(), tool.to_string()));
+        }
+    }
+    if matches!(tc["kind"].as_str(), Some("mcp")) {
+        return Some(("mcp".to_string(), cleaned.to_string()));
+    }
+    None
+}
+
+fn is_git_binary(token: &str) -> bool {
+    let lower = token.trim_matches(['"', '\'']).to_ascii_lowercase();
+    lower == "git"
+        || lower == "git.exe"
+        || lower.ends_with("/git")
+        || lower.ends_with("/git.exe")
+        || lower.ends_with("\\git")
+        || lower.ends_with("\\git.exe")
+}
+
+fn has_shell_metacharacters(s: &str) -> bool {
+    s.contains("&&")
+        || s.contains("||")
+        || s.contains("$(")
+        || s.contains("${")
+        || s.contains([';', '|', '`', '>', '<', '\n', '\r', '\0', '&'])
+}
+
+fn split_simple_tokens(s: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut has_token = false;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if !in_double => {
+                in_single = !in_single;
+                has_token = true;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                has_token = true;
+            }
+            '\\' if in_double => {
+                let next = chars.next()?;
+                current.push(next);
+            }
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if has_token {
+                    tokens.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            other => {
+                current.push(other);
+                has_token = true;
+            }
+        }
+    }
+    if in_single || in_double {
+        return None;
+    }
+    if has_token {
+        tokens.push(current);
+    }
+    Some(tokens)
+}
+
+fn command_mentions_git(cmd: &str) -> bool {
+    cmd.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\')))
+        .any(|tok| {
+            let l = tok.to_ascii_lowercase();
+            l == "git" || l == "git.exe"
+        })
+}
+
+fn is_obvious_network_command(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    let first = lower.split_whitespace().next().unwrap_or("");
+    let bin = first.rsplit(['/', '\\']).next().unwrap_or(first);
+    matches!(
+        bin,
+        "curl" | "wget" | "nc" | "ncat" | "ssh" | "scp" | "sftp" | "rsync" | "ftp" | "telnet"
+    ) || lower.contains("curl ")
+        || lower.contains("wget ")
+        || lower.contains("invoke-webrequest")
+        || lower.contains("invoke-restmethod")
+}
+
+fn push_shell_and_git_actions(
+    out: &mut Vec<ActionRequest>,
+    cmd: String,
+    cwd: Option<PathBuf>,
+    network_denied: bool,
+) {
+    let trimmed = cmd.trim();
+    if !trimmed.is_empty() && !has_shell_metacharacters(trimmed) {
+        if let Some(tokens) = split_simple_tokens(trimmed) {
+            if let Some(first) = tokens.first() {
+                if is_git_binary(first) {
+                    out.push(ActionRequest::Git {
+                        args: tokens.into_iter().skip(1).collect(),
+                        cwd,
+                        cockpit_managed: false,
+                    });
+                    return;
+                }
+            }
+        }
+    }
+
+    if network_denied && is_obvious_network_command(trimmed) {
+        out.push(ActionRequest::Network {
+            target: trimmed.to_string(),
+        });
+    }
+    if command_mentions_git(trimmed) {
+        // Compound or wrapped command mentioning `git`: evaluate conservatively as mutating git.
+        out.push(ActionRequest::Git {
+            args: Vec::new(),
+            cwd: cwd.clone(),
+            cockpit_managed: false,
+        });
+    }
+    out.push(ActionRequest::Shell {
+        command: trimmed.to_string(),
+        cwd,
+    });
+}
+
+fn classify_acp_actions(
+    tc: &Value,
+    kind: &str,
+    title: &str,
+    effective: &PermissionProfile,
+    workspace_root: Option<&Path>,
+) -> (Vec<ActionRequest>, Option<PolicyAction>) {
+    let paths = extract_acp_paths(tc);
+    let command_and_cwd = extract_acp_command_and_cwd(tc);
+    let network_denied = effective.network == PolicyAction::Deny;
+
+    match kind {
+        "read" | "search" => {
+            if paths.is_empty() {
+                if workspace_root.is_some() {
+                    (
+                        vec![ActionRequest::WorkspaceRead {
+                            path: PathBuf::from("."),
+                        }],
+                        None,
+                    )
+                } else {
+                    (Vec::new(), Some(effective.workspace_read))
+                }
+            } else {
+                (
+                    paths
+                        .into_iter()
+                        .map(|path| ActionRequest::WorkspaceRead { path })
+                        .collect(),
+                    None,
+                )
+            }
+        }
+        "think" => (Vec::new(), Some(effective.workspace_read)),
+        "edit" | "write" => {
+            if paths.is_empty() {
+                if workspace_root.is_some() {
+                    (
+                        vec![ActionRequest::WorkspaceWrite {
+                            path: PathBuf::from("."),
+                        }],
+                        None,
+                    )
+                } else {
+                    (Vec::new(), Some(effective.workspace_write))
+                }
+            } else {
+                (
+                    paths
+                        .into_iter()
+                        .map(|path| ActionRequest::WorkspaceWrite { path })
+                        .collect(),
+                    None,
+                )
+            }
+        }
+        "delete" | "move" => (vec![ActionRequest::WorkspaceDeleteMove { paths }], None),
+        "fetch" => {
+            let target = extract_acp_network_target(tc).unwrap_or_else(|| title.to_string());
+            (vec![ActionRequest::Network { target }], None)
+        }
+        "execute" => {
+            let (cmd, cwd) = command_and_cwd.unwrap_or_else(|| (title.to_string(), None));
+            let mut actions = Vec::new();
+            push_shell_and_git_actions(&mut actions, cmd, cwd, network_denied);
+            (actions, None)
+        }
+        _ => {
+            if let Some((server, tool)) = extract_mcp_identity(tc) {
+                return (vec![ActionRequest::ExternalMcp { server, tool }], None);
+            }
+            if let Some((cmd, cwd)) = command_and_cwd {
+                let mut actions = Vec::new();
+                push_shell_and_git_actions(&mut actions, cmd, cwd, network_denied);
+                return (actions, None);
+            }
+            if let Some(target) = extract_acp_network_target(tc) {
+                return (vec![ActionRequest::Network { target }], None);
+            }
+            if !paths.is_empty() {
+                return (
+                    paths
+                        .into_iter()
+                        .map(|path| ActionRequest::WorkspaceWrite { path })
+                        .collect(),
+                    None,
+                );
+            }
+            (
+                vec![ActionRequest::ExternalMcp {
+                    server: "acp".into(),
+                    tool: title.to_string(),
+                }],
+                None,
+            )
+        }
+    }
+}
+
+fn resolve_effective_acp_profile(
+    approval_policy: ApprovalPolicy,
+    sandbox_policy: Option<SandboxPolicy>,
+    network_access: bool,
+    permission_profile: Option<&PermissionProfile>,
+    permission_overrides: Option<&PermissionOverride>,
+) -> Option<PermissionProfile> {
+    if let Some(profile) = permission_profile {
+        let mut eff = match permission_overrides {
+            Some(ovr) => profile.with_overrides(ovr),
+            None => profile.clone(),
+        };
+        if sandbox_policy == Some(SandboxPolicy::ReadOnly) {
+            eff.workspace_write = PolicyAction::Deny;
+            eff.workspace_delete_move = PolicyAction::Deny;
+            eff.shell = PolicyAction::Deny;
+            eff.network = PolicyAction::Deny;
+            eff.external_mcp = PolicyAction::Deny;
+            eff.git_write = PolicyAction::Deny;
+        }
+        return Some(eff);
+    }
+
+    match sandbox_policy {
+        Some(SandboxPolicy::ReadOnly) => Some(PermissionProfile::read_only()),
+        Some(SandboxPolicy::WorkspaceWrite) => {
+            let mut eff = match approval_policy {
+                ApprovalPolicy::Manual => PermissionProfile::workspace_edit_supervised(),
+                ApprovalPolicy::Yolo => {
+                    let mut full = PermissionProfile::workspace_full();
+                    full.external_mcp = PolicyAction::Allow;
+                    full
+                }
+            };
+            eff.network = if network_access {
+                PolicyAction::Allow
+            } else {
+                PolicyAction::Deny
+            };
+            Some(eff)
+        }
+        None => None,
+    }
+}
+
+#[cfg(test)]
 fn evaluate_acp_permission(
     mode: Mode,
     approval_policy: ApprovalPolicy,
     sandbox_policy: Option<SandboxPolicy>,
     network_access: bool,
     board_ready: bool,
+    params: &Value,
+) -> Permission {
+    evaluate_acp_permission_with_policy(
+        mode,
+        approval_policy,
+        sandbox_policy,
+        network_access,
+        board_ready,
+        None,
+        None,
+        None,
+        None,
+        params,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_acp_permission_with_policy(
+    mode: Mode,
+    approval_policy: ApprovalPolicy,
+    sandbox_policy: Option<SandboxPolicy>,
+    network_access: bool,
+    board_ready: bool,
+    permission_profile: Option<&PermissionProfile>,
+    permission_overrides: Option<&PermissionOverride>,
+    workspace_root: Option<&Path>,
+    git_common_dir: Option<&Path>,
     params: &Value,
 ) -> Permission {
     let tc = &params["toolCall"];
@@ -356,25 +858,74 @@ fn evaluate_acp_permission(
     if mode == Mode::Chat {
         return Permission::Reject(None);
     }
-    match sandbox_policy {
-        Some(SandboxPolicy::ReadOnly) if !matches!(kind.as_str(), "read" | "search" | "think") => {
-            Permission::Reject(Some(format!(
-                "Blocked '{title}' (kind: {kind}) under read_only sandbox policy."
-            )))
+
+    if let Some(eff) = resolve_effective_acp_profile(
+        approval_policy,
+        sandbox_policy,
+        network_access,
+        permission_profile,
+        permission_overrides,
+    ) {
+        if board_ready && board_consult(tc) {
+            if eff.workspace_write != PolicyAction::Deny && eff.name != "read_only" {
+                return Permission::Allow;
+            }
+            return Permission::Reject(Some(format!(
+                "Blocked '{title}' (kind: {kind}) under {} policy.",
+                eff.name
+            )));
         }
-        Some(SandboxPolicy::WorkspaceWrite) if !network_access && kind == "fetch" => {
-            Permission::Reject(Some(format!(
-                "Blocked '{title}' (kind: fetch) because network_access is disabled for this step."
-            )))
+
+        let (actions, direct_action) =
+            classify_acp_actions(tc, kind.as_str(), title, &eff, workspace_root);
+        let mut combined: Option<EvalOutcome> = direct_action.map(|decision| EvalOutcome {
+            decision,
+            reason: format!(
+                "Blocked '{title}' (kind: {kind}) under {} policy.",
+                if sandbox_policy == Some(SandboxPolicy::ReadOnly) {
+                    "read_only sandbox"
+                } else {
+                    eff.name.as_str()
+                }
+            ),
+            rule: "profile_policy".into(),
+        });
+
+        for action in &actions {
+            let outcome =
+                permissions::evaluate(&eff, None, workspace_root, git_common_dir, action);
+            let replace = match &combined {
+                None => true,
+                Some(prev) => outcome.decision > prev.decision,
+            };
+            if replace {
+                combined = Some(outcome);
+                if combined
+                    .as_ref()
+                    .is_some_and(|o| o.decision == PolicyAction::Deny)
+                {
+                    break;
+                }
+            }
         }
-        Some(_) => Permission::Allow,
-        None if approval_policy == ApprovalPolicy::Yolo
-            || matches!(kind.as_str(), "read" | "search" | "fetch" | "think")
-            || (board_ready && board_consult(tc)) =>
-        {
-            Permission::Allow
-        }
-        None => Permission::Ask,
+
+        return match combined {
+            Some(outcome) => match outcome.decision {
+                PolicyAction::Allow => Permission::Allow,
+                PolicyAction::Ask => Permission::Ask,
+                PolicyAction::Deny => Permission::Reject(Some(outcome.reason)),
+            },
+            None => Permission::Ask,
+        };
+    }
+
+    if approval_policy == ApprovalPolicy::Yolo
+        || matches!(kind.as_str(), "read" | "search" | "fetch" | "think")
+        || (board_ready && board_consult(tc))
+    {
+        Permission::Allow
+    } else {
+        Permission::Ask
     }
 }
 
@@ -403,12 +954,16 @@ async fn handle_permission(sink: Option<ActiveSessionSink>, params: &Value) -> V
         return permission_response(params, false);
     };
     let board_ready = sink.board.upgrade().is_some_and(|b| b.ready());
-    let permission = evaluate_acp_permission(
+    let permission = evaluate_acp_permission_with_policy(
         sink.mode,
         sink.approval_policy,
         sink.sandbox_policy,
         sink.network_access,
         board_ready,
+        sink.permission_profile.as_ref(),
+        sink.permission_overrides.as_ref(),
+        sink.workspace_root.as_deref(),
+        sink.git_common_dir.as_deref(),
         params,
     );
     let allowed = match permission {
@@ -456,7 +1011,13 @@ async fn handle_permission(sink: Option<ActiveSessionSink>, params: &Value) -> V
                 biased;
                 _ = sink.cancel.changed() => false,
                 _ = sink.tx.closed() => false,
-                choice = queue.ask(&sink.approval_scope, action, can_remember, &sink.tx) => choice,
+                choice = queue.ask_with_watchdog(
+                    &sink.approval_scope,
+                    action,
+                    can_remember,
+                    &sink.tx,
+                    sink.watchdog.as_ref(),
+                ) => choice,
             }
         }
     };
@@ -785,7 +1346,16 @@ impl Backend for AgyAcpAdapter {
             supports_tool_disable: true,
             supports_readonly_sandbox: true,
             usage_granularity: UsageGranularity::ExactTokens,
-            sandbox: Default::default(),
+            sandbox: SandboxCapabilities {
+                enforces_filesystem_boundary: true,
+                enforces_network_isolation: true,
+                enforces_git_restrictions: true,
+                enforces_shell_allowlist: true,
+                enforces_protected_paths: true,
+                limitations: vec![
+                    "ACP tool policy enforcement depends on AGY reporting accurate toolCall kinds, rawInput, and locations.".into(),
+                ],
+            },
         }
     }
 
@@ -857,6 +1427,14 @@ impl Backend for AgyAcpAdapter {
 
     fn send_turn(&self, req: TurnRequest) -> BackendFuture<'_, TurnHandle> {
         Box::pin(async move {
+            let caps = self.capabilities().sandbox;
+            check_profile_enforcement(
+                req.permission_profile.as_ref(),
+                req.permission_overrides.as_ref(),
+                &caps,
+            )
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+
             let client = self
                 .get_client(&req.env)
                 .await
@@ -866,9 +1444,15 @@ impl Backend for AgyAcpAdapter {
             let (handle, events_tx, mut cancel_rx) = TurnHandle::channel(128);
 
             tokio::spawn(async move {
-                let cwd = select_cwd(req.mode, req.workspace_root.as_ref())
-                    .display()
-                    .to_string();
+                let cwd_path = select_cwd(req.mode, req.workspace_root.as_ref());
+                let cwd = cwd_path.display().to_string();
+                let effective_workspace_root = req
+                    .workspace_root
+                    .clone()
+                    .or_else(|| (req.mode == Mode::Work).then(|| cwd_path.clone()));
+                let git_common_dir = effective_workspace_root
+                    .as_deref()
+                    .and_then(resolve_git_common_dir);
 
                 // Only an opted-in driver gets a turn-scoped tool. Model discovery,
                 // consultations and swarm workers never receive this capability.
@@ -1020,6 +1604,13 @@ impl Backend for AgyAcpAdapter {
                 }
 
                 // 3. Register streaming sink for session/update notifications
+                let deadline = req
+                    .timeouts
+                    .as_ref()
+                    .map(|d| d.merge_with_fallback(&TimeoutsConfig::default().acp_prompt))
+                    .unwrap_or(TimeoutsConfig::default().acp_prompt);
+                let watchdog = Arc::new(ActivityWatchdog::from_deadline(&deadline));
+
                 client.active_turns.lock().await.insert(
                     sid.clone(),
                     ActiveSessionSink {
@@ -1034,35 +1625,58 @@ impl Backend for AgyAcpAdapter {
                         sandbox_policy: req.sandbox_policy,
                         network_access: req.network_access,
                         saw_usage: false,
+                        watchdog: Some(watchdog.clone()),
+                        permission_profile: req.permission_profile.clone(),
+                        permission_overrides: req.permission_overrides.clone(),
+                        workspace_root: effective_workspace_root,
+                        git_common_dir,
                     },
                 );
 
                 // 4. Build prompt content (preserving Antigravity's native prompt & tools)
                 let prompt_text = req.cli_prompt();
 
-                let prompt_future = client.request(
-                    "session/prompt",
-                    json!({
-                        "sessionId": sid,
-                        "prompt": [{ "type": "text", "text": prompt_text }]
-                    }),
-                    Duration::from_secs(600),
-                );
-                tokio::pin!(prompt_future);
+                let prompt_req = client
+                    .send_request(
+                        "session/prompt",
+                        json!({
+                            "sessionId": sid,
+                            "prompt": [{ "type": "text", "text": prompt_text }]
+                        }),
+                    )
+                    .await;
 
-                let outcome = tokio::select! {
-                    res = &mut prompt_future => Some(res),
-                    _ = cancel_rx.changed() => {
-                        if *cancel_rx.borrow() {
-                            let _ = client.notify("session/cancel", json!({ "sessionId": sid })).await;
-                            None
-                        } else {
-                            Some(prompt_future.await)
+                enum PromptOutcome {
+                    Response(Result<Value, String>),
+                    Cancelled,
+                    TimedOut(TimeoutKind),
+                }
+
+                let outcome = match prompt_req {
+                    Err(err) => PromptOutcome::Response(Err(err)),
+                    Ok((prompt_req_id, mut prompt_rx)) => {
+                        tokio::select! {
+                            res = &mut prompt_rx => match res {
+                                Ok(inner) => PromptOutcome::Response(inner),
+                                Err(_) => PromptOutcome::Response(Err("ACP response channel dropped".into())),
+                            },
+                            kind = watchdog.wait_expired() => {
+                                let _ = client.notify("session/cancel", json!({ "sessionId": sid })).await;
+                                client.cancel_pending(prompt_req_id).await;
+                                PromptOutcome::TimedOut(kind)
+                            }
+                            _ = wait_cancelled(&mut cancel_rx) => {
+                                let _ = client.notify("session/cancel", json!({ "sessionId": sid })).await;
+                                client.cancel_pending(prompt_req_id).await;
+                                PromptOutcome::Cancelled
+                            }
                         }
                     }
                 };
 
-                if outcome.is_some() && bridge.as_ref().is_some_and(|b| !b.ready()) {
+                if matches!(outcome, PromptOutcome::Response(_))
+                    && bridge.as_ref().is_some_and(|b| !b.ready())
+                {
                     let _ = events_tx.send(TurnEvent::Warning {
                         code: "board_tool_unconfirmed".into(),
                         message: "AGY did not list the Board tool this turn. You can still ask a role directly on Board.".into(),
@@ -1078,14 +1692,30 @@ impl Backend for AgyAcpAdapter {
                     .unwrap_or(false);
 
                 match outcome {
-                    None => {
+                    PromptOutcome::Cancelled => {
                         let _ = events_tx
                             .send(TurnEvent::TurnComplete {
                                 stop_reason: Some("cancelled".into()),
                             })
                             .await;
                     }
-                    Some(Ok(result)) => {
+                    PromptOutcome::TimedOut(kind) => {
+                        let err = watchdog
+                            .to_error(kind, TimeoutSource::Provider(provider.0.clone()));
+                        let code = if kind == TimeoutKind::Inactivity {
+                            "acp_inactivity_timeout"
+                        } else {
+                            "acp_total_timeout"
+                        };
+                        let _ = events_tx
+                            .send(TurnEvent::TurnError {
+                                code: code.into(),
+                                message: err.to_string(),
+                                retryable: false,
+                            })
+                            .await;
+                    }
+                    PromptOutcome::Response(Ok(result)) => {
                         if result.get("error").is_some_and(antigravity::is_429) {
                             let _ = events_tx
                                 .send(antigravity::error(antigravity::LIMIT.hit()))
@@ -1109,7 +1739,7 @@ impl Backend for AgyAcpAdapter {
                             .send(TurnEvent::TurnComplete { stop_reason })
                             .await;
                     }
-                    Some(Err(err)) => {
+                    PromptOutcome::Response(Err(err)) => {
                         let _ = events_tx
                             .send(TurnEvent::TurnError {
                                 code: "acp_prompt_error".into(),
@@ -1139,6 +1769,57 @@ impl Backend for AgyAcpAdapter {
             Ok(())
         })
     }
+}
+
+async fn wait_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
+    if *cancel_rx.borrow() {
+        return;
+    }
+    while cancel_rx.changed().await.is_ok() {
+        if *cancel_rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+fn resolve_git_common_dir(start: &Path) -> Option<PathBuf> {
+    let mut dir = Some(start);
+    while let Some(cur) = dir {
+        let dot_git = cur.join(".git");
+        if dot_git.is_dir() {
+            return Some(dot_git);
+        }
+        if dot_git.is_file() {
+            if let Ok(content) = std::fs::read_to_string(&dot_git) {
+                if let Some(raw) = content
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix("gitdir:"))
+                    .map(str::trim)
+                {
+                    let gitdir = if Path::new(raw).is_absolute() {
+                        PathBuf::from(raw)
+                    } else {
+                        cur.join(raw)
+                    };
+                    let common = gitdir.join("commondir");
+                    if let Ok(rel_common) = std::fs::read_to_string(&common) {
+                        let rel = rel_common.trim();
+                        if !rel.is_empty() {
+                            return Some(if Path::new(rel).is_absolute() {
+                                PathBuf::from(rel)
+                            } else {
+                                gitdir.join(rel)
+                            });
+                        }
+                    }
+                    return Some(gitdir);
+                }
+            }
+        }
+        dir = cur.parent();
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1454,5 +2135,159 @@ mod tests {
             ),
             Permission::Ask
         );
+    }
+
+    #[test]
+    fn workspace_write_manual_without_network_never_blindly_allows_shell_or_git_write() {
+        let ws = std::env::temp_dir().join(format!("cockpit-acp-ws-{}", crate::store::new_id()));
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+
+        let eval = |tc: Value| {
+            evaluate_acp_permission_with_policy(
+                Mode::Work,
+                ApprovalPolicy::Manual,
+                Some(SandboxPolicy::WorkspaceWrite),
+                false,
+                false,
+                None,
+                None,
+                Some(&ws),
+                None,
+                &json!({"toolCall": tc}),
+            )
+        };
+
+        // Allowlisted verification command and read-only git are allowed.
+        assert_eq!(
+            eval(json!({"kind": "execute", "title": "Run tests", "rawInput": {"command": "cargo test -p cockpit-core"}})),
+            Permission::Allow
+        );
+        assert_eq!(
+            eval(json!({"kind": "execute", "title": "Git status", "rawInput": {"command": "git status --porcelain"}})),
+            Permission::Allow
+        );
+
+        // Arbitrary shell and metacharacter smuggling are NOT blindly allowed.
+        assert_eq!(
+            eval(json!({"kind": "execute", "title": "Run python", "rawInput": {"command": "python exploit.py"}})),
+            Permission::Ask
+        );
+        assert_eq!(
+            eval(json!({"kind": "execute", "title": "Compound", "rawInput": {"command": "cargo test && rm -rf /"}})),
+            Permission::Ask
+        );
+
+        // Network commands, fetch, mutating git, .git/** writes, and workspace escapes are rejected.
+        assert!(matches!(
+            eval(json!({"kind": "execute", "title": "Curl", "rawInput": {"command": "curl https://evil.com"}})),
+            Permission::Reject(Some(_))
+        ));
+        assert!(matches!(
+            eval(json!({"kind": "execute", "title": "Git push", "rawInput": {"command": "git push origin main"}})),
+            Permission::Reject(Some(_))
+        ));
+        assert!(matches!(
+            eval(json!({"kind": "edit", "title": "Edit git hook", "rawInput": {"path": ".git/hooks/pre-commit"}})),
+            Permission::Reject(Some(_))
+        ));
+        assert!(matches!(
+            eval(json!({"kind": "edit", "title": "Escape", "rawInput": {"path": "../outside.txt"}})),
+            Permission::Reject(Some(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn permission_profile_and_overrides_govern_acp_tool_calls_and_dispatch_swarm() {
+        let ws = std::env::temp_dir().join(format!("cockpit-acp-prof-{}", crate::store::new_id()));
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let swarm_tc = json!({
+            "kind": "other",
+            "title": "dispatch_swarm",
+            "rawInput": {"task": "Implement feature"}
+        });
+        assert_eq!(
+            evaluate_acp_permission(
+                Mode::Work,
+                ApprovalPolicy::Manual,
+                None,
+                false,
+                true,
+                &json!({"toolCall": swarm_tc}),
+            ),
+            Permission::Allow
+        );
+
+        let mut profile = PermissionProfile::workspace_full();
+        profile.git_write = PolicyAction::Deny;
+        profile.protected_paths = vec![".env*".into()];
+        let ovr = PermissionOverride {
+            extra_protected_paths: vec!["Cargo.lock".into()],
+            ..Default::default()
+        };
+
+        let eval = |tc: Value| {
+            evaluate_acp_permission_with_policy(
+                Mode::Work,
+                ApprovalPolicy::Manual,
+                None,
+                false,
+                true,
+                Some(&profile),
+                Some(&ovr),
+                Some(&ws),
+                None,
+                &json!({"toolCall": tc}),
+            )
+        };
+
+        assert_eq!(
+            eval(json!({"kind": "execute", "title": "Git log", "rawInput": {"command": "git log -n 5"}})),
+            Permission::Allow
+        );
+        assert!(matches!(
+            eval(json!({"kind": "execute", "title": "Git commit", "rawInput": {"command": "git commit -m test"}})),
+            Permission::Reject(Some(_))
+        ));
+        assert!(matches!(
+            eval(json!({"kind": "execute", "title": "Compound git", "rawInput": {"command": "echo ok && git push"}})),
+            Permission::Reject(Some(_))
+        ));
+        assert!(matches!(
+            eval(json!({"kind": "edit", "title": "Edit lock", "rawInput": {"path": "Cargo.lock"}})),
+            Permission::Reject(Some(_))
+        ));
+        assert!(matches!(
+            eval(json!({"kind": "read", "title": "Read env", "rawInput": {"path": ".env.local"}})),
+            Permission::Reject(Some(_))
+        ));
+        assert_eq!(
+            eval(json!({"kind": "other", "title": "mcp__github__list_prs"})),
+            Permission::Ask
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn meaningful_acp_update_detects_progress_notifications() {
+        for kind in [
+            "agent_message_chunk",
+            "agent_thought_chunk",
+            "tool_call",
+            "tool_call_update",
+            "usage_update",
+        ] {
+            assert!(is_meaningful_acp_update(&json!({
+                "sessionId": "s1",
+                "update": { "sessionUpdate": kind }
+            })));
+        }
+        assert!(!is_meaningful_acp_update(&json!({
+            "sessionId": "s1",
+            "update": { "sessionUpdate": "available_commands_update" }
+        })));
     }
 }

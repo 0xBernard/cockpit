@@ -1,6 +1,10 @@
 use crate::{
-    adapters::{probe_cli_version, resolve_binary, select_cwd, spawn_streaming_cli},
+    adapters::{
+        check_profile_enforcement, effective_permission_profile, probe_cli_version, resolve_binary,
+        select_cwd, spawn_streaming_cli_with_timeout,
+    },
     parsers::Cli,
+    permissions::{PolicyAction, SandboxCapabilities},
     Backend, BackendCapabilities, BackendFuture, BackendHealth, Mode, ModelSpec, ProviderId,
     SandboxPolicy, TurnEvent, TurnHandle, TurnRequest, UsageGranularity,
 };
@@ -9,7 +13,6 @@ use std::path::PathBuf;
 const DEFAULT_WORK_TOOLS: &[&str] = &["Read", "Edit", "Write", "Glob", "Grep"];
 const READONLY_TOOLS: &str = "Read,Glob,Grep";
 const READONLY_DISALLOWED_TOOLS: &str = "Edit,Write,NotebookEdit,Bash";
-const NETWORK_DISALLOWED_TOOLS: &str = "WebFetch,WebSearch";
 
 pub struct ClaudeCliAdapter {
     provider_id: ProviderId,
@@ -108,40 +111,74 @@ pub fn build_claude_args(
             args.push("--strict-mcp-config".into());
         }
         Mode::Work => {
-            let sandbox = req.sandbox_policy.unwrap_or(SandboxPolicy::WorkspaceWrite);
-            match sandbox {
-                SandboxPolicy::ReadOnly => {
-                    args.push("--permission-mode".into());
-                    args.push("dontAsk".into());
-                    args.push("--tools".into());
-                    args.push(READONLY_TOOLS.into());
-                    args.push("--allowedTools".into());
-                    args.push(READONLY_TOOLS.into());
-                    args.push("--disallowedTools".into());
-                    args.push(READONLY_DISALLOWED_TOOLS.into());
-                    args.push("--strict-mcp-config".into());
-                }
-                SandboxPolicy::WorkspaceWrite => {
-                    let perm = configured_permission_mode
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("acceptEdits");
-                    args.push("--permission-mode".into());
-                    args.push(perm.into());
+            let effective_profile = effective_permission_profile(
+                req.permission_profile.as_ref(),
+                req.permission_overrides.as_ref(),
+            );
+            let readonly = req.sandbox_policy == Some(SandboxPolicy::ReadOnly)
+                || effective_profile
+                    .as_ref()
+                    .is_some_and(|p| p.workspace_write == PolicyAction::Deny);
 
-                    if perm != "bypassPermissions" {
-                        let tools_csv = if configured_allowed_tools.is_empty() {
-                            DEFAULT_WORK_TOOLS.join(",")
-                        } else {
-                            configured_allowed_tools.join(",")
-                        };
-                        args.push("--allowedTools".into());
-                        args.push(tools_csv);
+            if readonly {
+                args.push("--permission-mode".into());
+                args.push("dontAsk".into());
+                args.push("--tools".into());
+                args.push(READONLY_TOOLS.into());
+                args.push("--allowedTools".into());
+                args.push(READONLY_TOOLS.into());
+                args.push("--disallowedTools".into());
+                args.push(READONLY_DISALLOWED_TOOLS.into());
+                args.push("--strict-mcp-config".into());
+            } else {
+                let perm = configured_permission_mode
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("acceptEdits");
+                args.push("--permission-mode".into());
+                args.push(perm.into());
 
-                        if !req.network_access {
-                            args.push("--disallowedTools".into());
-                            args.push(NETWORK_DISALLOWED_TOOLS.into());
+                if perm != "bypassPermissions" {
+                    let mut tools_list: Vec<String> = if configured_allowed_tools.is_empty() {
+                        DEFAULT_WORK_TOOLS.iter().map(|s| (*s).to_string()).collect()
+                    } else {
+                        configured_allowed_tools.to_vec()
+                    };
+                    let mut disallowed: Vec<&str> = Vec::new();
+                    let net_allowed = if let Some(ref prof) = effective_profile {
+                        match prof.network {
+                            PolicyAction::Deny => false,
+                            PolicyAction::Allow => true,
+                            PolicyAction::Ask => req.network_access,
                         }
+                    } else {
+                        req.network_access
+                    };
+                    if !net_allowed {
+                        disallowed.extend(["WebFetch", "WebSearch"]);
+                    }
+                    if let Some(ref prof) = effective_profile {
+                        if prof.shell == PolicyAction::Allow
+                            && prof.git_write == PolicyAction::Allow
+                            && configured_allowed_tools.is_empty()
+                            && !tools_list.iter().any(|t| t == "Bash")
+                        {
+                            tools_list.push("Bash".into());
+                        } else if prof.shell == PolicyAction::Deny
+                            || prof.git_write == PolicyAction::Deny
+                        {
+                            tools_list.retain(|t| t != "Bash" && !t.starts_with("Bash("));
+                            disallowed.push("Bash");
+                        }
+                        if prof.external_mcp == PolicyAction::Deny {
+                            args.push("--strict-mcp-config".into());
+                        }
+                    }
+                    args.push("--allowedTools".into());
+                    args.push(tools_list.join(","));
+                    if !disallowed.is_empty() {
+                        args.push("--disallowedTools".into());
+                        args.push(disallowed.join(","));
                     }
                 }
             }
@@ -166,7 +203,16 @@ impl Backend for ClaudeCliAdapter {
             supports_tool_disable: true,
             supports_readonly_sandbox: true,
             usage_granularity: UsageGranularity::ExactTokens,
-            sandbox: Default::default(),
+            sandbox: SandboxCapabilities {
+                enforces_filesystem_boundary: false,
+                enforces_network_isolation: false,
+                enforces_git_restrictions: false,
+                enforces_shell_allowlist: false,
+                enforces_protected_paths: false,
+                limitations: vec![
+                    "Claude CLI restricts tool categories via --allowedTools/--disallowedTools, but does not enforce OS filesystem boundaries, protected_paths globs, git read-vs-write rules, or metacharacter-safe shell allowlists.".into(),
+                ],
+            },
         }
     }
 
@@ -201,6 +247,14 @@ impl Backend for ClaudeCliAdapter {
 
     fn send_turn(&self, req: TurnRequest) -> BackendFuture<'_, TurnHandle> {
         Box::pin(async move {
+            let caps = self.capabilities().sandbox;
+            check_profile_enforcement(
+                req.permission_profile.as_ref(),
+                req.permission_overrides.as_ref(),
+                &caps,
+            )
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+
             let resolved = resolve_binary(&self.binary).ok_or_else(|| {
                 format!(
                     "Claude CLI not found at '{}'. Install Claude Code or configure binary path in ~/.config/cockpit/config.toml.",
@@ -219,8 +273,16 @@ impl Backend for ClaudeCliAdapter {
             let cwd = select_cwd(req.mode, req.workspace_root.as_ref());
             let skipped_attachments = !req.attachments.is_empty();
 
-            let mut inner =
-                spawn_streaming_cli(Cli::Claude, resolved, args, cwd, Some(prompt), req.env);
+            let mut inner = spawn_streaming_cli_with_timeout(
+                Cli::Claude,
+                resolved,
+                args,
+                cwd,
+                Some(prompt),
+                req.env,
+                req.timeouts,
+                self.provider_id.0.clone(),
+            );
             if !skipped_attachments {
                 return Ok(inner);
             }
@@ -359,5 +421,31 @@ mod tests {
             .windows(2)
             .any(|w| w == ["--permission-mode", "bypassPermissions"]));
         assert!(!bypass_args.contains(&"--allowedTools".into()));
+    }
+
+    #[tokio::test]
+    async fn strict_profile_fails_closed_and_git_deny_disallows_bash() {
+        let adapter = ClaudeCliAdapter::new(
+            "claude".into(),
+            PathBuf::from("nonexistent-claude"),
+            None,
+            None,
+            vec![],
+            vec![],
+        );
+        let mut req = sample_req(Mode::Work, None);
+        req.permission_profile = Some(crate::permissions::PermissionProfile::read_only());
+        let err = adapter.send_turn(req).await.err().expect("strict profile must fail closed");
+        assert!(err.to_string().contains("Strict permission enforcement failed"));
+
+        let mut no_git_write = crate::permissions::PermissionProfile::workspace_full();
+        no_git_write.git_write = PolicyAction::Deny;
+        no_git_write.strict_enforcement = false;
+        let mut req2 = sample_req(Mode::Work, None);
+        req2.permission_profile = Some(no_git_write);
+        let args = build_claude_args(&req2, None, None, &[]);
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--disallowedTools", "WebFetch,WebSearch,Bash"]));
     }
 }
