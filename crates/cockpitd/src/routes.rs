@@ -26,7 +26,8 @@ use cockpit_core::{
     budget::{BudgetReservationOutcome, MilestoneBudgetInput},
     config::{
         is_builtin_provider, resolve_workspace_env, validate_env_map, BudgetDefaultsConfig,
-        Config, ContinuationDefaultsConfig, ProviderConfig, WorkspaceOverrideConfig,
+        Config, ContinuationDefaultsConfig, ProviderConfig, ToolLimitPolicy, ToolLimitsConfig,
+        WorkspaceOverrideConfig,
     },
     delegation::{
         ContinuationDecision, ContinuationPolicyInput, ContinuationPolicyRecord,
@@ -35,9 +36,9 @@ use cockpit_core::{
     },
     permissions::{check_enforcement, PermissionOverride, PermissionProfile, PolicyAction},
     store::{
-        approvals::SessionPermissionOverrideRecord, knowledge::RoleWorkspaceAccess, new_id,
-        now_iso, CockpitDb, MessageRecord, SessionRecord, UsageEventRecord, WorkflowRunRecord,
-        WorkspaceRecord,
+        approvals::SessionPermissionOverrideRecord, is_valid_reasoning_effort,
+        knowledge::RoleWorkspaceAccess, new_id, now_iso, CockpitDb, MessageRecord, SessionRecord,
+        UsageEventRecord, WorkflowRunRecord, WorkspaceRecord,
     },
     timeouts::{ActivityWatchdog, DeadlineConfig, TimeoutKind, TimeoutSource, TimeoutsConfig},
     workflow::{
@@ -88,6 +89,7 @@ pub struct ProviderBootstrap {
     pub input_price_per_mtok: Option<f64>,
     pub output_price_per_mtok: Option<f64>,
     pub timeouts: Option<DeadlineConfig>,
+    pub tool_limits: Option<ToolLimitPolicy>,
     pub capabilities: Option<BackendCapabilities>,
     pub health: BackendHealth,
     pub models: Vec<ModelSpec>,
@@ -118,6 +120,7 @@ pub struct BootstrapPayload {
     pub default_permission_profile: Option<String>,
     pub continuation: ContinuationDefaultsConfig,
     pub budgets: BudgetDefaultsConfig,
+    pub tool_limits: ToolLimitsConfig,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -358,6 +361,8 @@ struct CreateSessionBody {
     active_provider: Option<String>,
     active_model: Option<String>,
     #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
     worktree: Option<SessionWorktreeRequest>,
 }
 
@@ -368,6 +373,8 @@ struct PatchSessionBody {
     model_id: Option<String>,
     mode: Option<Mode>,
     workspace_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    reasoning_effort: Option<Option<String>>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -384,6 +391,8 @@ struct SendTurnBody {
     attachments: Option<Vec<Attachment>>,
     #[serde(default)]
     timeouts: Option<DeadlineConfig>,
+    #[serde(default)]
+    tool_limits: Option<ToolLimitPolicy>,
     #[serde(default)]
     permission_profile: Option<String>,
     #[serde(default)]
@@ -417,6 +426,8 @@ struct ProviderConfigPatch {
     output_price_per_mtok: Option<f64>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     timeouts: Option<Option<DeadlineConfig>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    tool_limits: Option<Option<ToolLimitPolicy>>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -675,6 +686,10 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         )
         .route("/api/config/skill-dirs", put(update_skill_dirs))
         .route("/api/config/timeouts", put(update_timeouts_config))
+        .route(
+            "/api/config/tool-limits",
+            get(get_tool_limits_config).put(update_tool_limits_config),
+        )
         .route(
             "/api/permissions/profiles",
             get(list_permission_profiles).put(update_permission_profiles),
@@ -1867,6 +1882,7 @@ async fn get_bootstrap(State(state): State<Arc<DaemonState>>) -> Response {
             input_price_per_mtok: pcfg.input_price_per_mtok,
             output_price_per_mtok: pcfg.output_price_per_mtok,
             timeouts: pcfg.timeouts,
+            tool_limits: pcfg.tool_limits,
             capabilities,
             health,
             models,
@@ -1941,6 +1957,7 @@ async fn get_bootstrap(State(state): State<Arc<DaemonState>>) -> Response {
         default_permission_profile,
         continuation: cfg.continuation,
         budgets: cfg.budgets,
+        tool_limits: cfg.tool_limits,
     })
     .into_response()
 }
@@ -1974,14 +1991,27 @@ async fn create_session(
     State(state): State<Arc<DaemonState>>,
     Json(body): Json<CreateSessionBody>,
 ) -> Response {
+    if let Some(ref eff) = body.reasoning_effort {
+        if !is_valid_reasoning_effort(eff) {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_reasoning_effort",
+                format!(
+                    "Invalid reasoning_effort '{eff}'. Expected 'low', 'medium', 'high', or 'xhigh'."
+                ),
+            );
+        }
+    }
     let wants_worktree = body.worktree.as_ref().is_some_and(|w| w.enabled);
     if !wants_worktree {
-        return match state.db.create_session(
+        return match state.db.create_session_with_effort(
+            None,
             body.workspace_id.as_deref(),
             body.mode,
             &body.title,
             body.active_provider.as_deref(),
             body.active_model.as_deref(),
+            body.reasoning_effort.as_deref(),
         ) {
             Ok(session) => {
                 let cfg = state.config.read().unwrap().clone();
@@ -2100,13 +2130,14 @@ async fn create_session(
         }
     };
 
-    let mut session = match state.db.create_session_with_id(
+    let mut session = match state.db.create_session_with_effort(
         Some(&session_id),
         Some(&ws.id),
         body.mode,
         &body.title,
         body.active_provider.as_deref(),
         body.active_model.as_deref(),
+        body.reasoning_effort.as_deref(),
     ) {
         Ok(s) => s,
         Err(e) => {
@@ -2450,6 +2481,20 @@ async fn patch_session(
     Path(session_id): Path<String>,
     Json(body): Json<PatchSessionBody>,
 ) -> Response {
+    if let Some(ref effort_opt) = body.reasoning_effort {
+        if let Some(ref eff) = effort_opt {
+            if !is_valid_reasoning_effort(eff) {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_reasoning_effort",
+                    format!(
+                        "Invalid reasoning_effort '{eff}'. Expected 'low', 'medium', 'high', or 'xhigh'."
+                    ),
+                );
+            }
+        }
+    }
+
     if body.mode.is_some() || body.workspace_id.is_some() {
         if let Ok(Some(meta)) = state.db.get_session_meta(&session_id) {
             let has_active_wt =
@@ -2495,6 +2540,18 @@ async fn patch_session(
             state
                 .db
                 .update_session_mode(&session_id, mode, body.workspace_id.as_deref())
+        {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            );
+        }
+    }
+    if let Some(effort_opt) = body.reasoning_effort {
+        if let Err(e) = state
+            .db
+            .update_session_effort(&session_id, effort_opt.as_deref())
         {
             return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -2669,6 +2726,7 @@ async fn run_plan_task(
         fresh_context: true,
         exclude_implementer_conclusions: false,
         timeouts: None,
+        tool_limits: None,
         milestone_id: None,
         delegation_id: None,
     };
@@ -2712,6 +2770,11 @@ async fn adviser_reply(
             .into());
     }
     if let Some(error) = data["failure"].as_str() {
+        if data["tool_limit_reached"].as_bool() == Some(true) {
+            if let Some(answer) = data["answer"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                return Err(format!("{error}\n\n{answer}"));
+            }
+        }
         return Err(error.into());
     }
     data["answer"]
@@ -2782,6 +2845,8 @@ struct ConsultBody {
     #[serde(default)]
     timeouts: Option<DeadlineConfig>,
     #[serde(default)]
+    tool_limits: Option<ToolLimitPolicy>,
+    #[serde(default)]
     milestone_id: Option<String>,
     #[serde(default)]
     delegation_id: Option<String>,
@@ -2827,6 +2892,7 @@ struct DriverTeam {
     milestone_id: Option<String>,
     parent_delegation_id: Option<String>,
     delegation_depth: u32,
+    tool_limits: ToolLimitsConfig,
 }
 
 impl cockpit_core::team::Adviser for DriverTeam {
@@ -2867,6 +2933,7 @@ impl cockpit_core::team::Adviser for DriverTeam {
                 parent_delegation_id: self.parent_delegation_id.clone(),
                 delegation_depth: self.delegation_depth + 1,
                 parent_profile: Some(self.parent_profile.clone()),
+                tool_limits: None,
             };
             Ok(call
                 .prepare(self.state.clone(), self.driver.clone(), false)?
@@ -2881,7 +2948,7 @@ fn worker_context(agent: &str, worker: &cockpit_core::team::Worker) -> String {
         (_, true) => "Read only. Use available baseline files and supplied diffs. Never edit.",
         (_, false) => "Edit only your Git worktree. No branch switches, merges, pushes or changes to other checkouts. Leave edits for manual review.",
     };
-    let mut text = format!("You are {agent}. Own task only. No delegation. {access} Report only observed evidence and gaps. Other assignments are context only:\n{}\n\n",worker.board);
+    let mut text = format!("You are {agent}. Own task only. No delegation. {access} Report only observed evidence and gaps. Conclude with an explicit status line: STATUS: completed (or STATUS: incomplete / STATUS: blocked if unfinished). Other assignments are context only:\n{}\n\n",worker.board);
     if !worker.worktree_targets.is_empty()
         || !worker.approved_checks.is_empty()
         || worker.independent_review
@@ -2949,6 +3016,7 @@ async fn consult_inner(
         fresh_context,
         exclude_implementer_conclusions,
         timeouts: req_timeouts,
+        tool_limits: req_tool_limits,
         milestone_id: req_milestone_id,
         delegation_id: req_delegation_id,
     } = body;
@@ -3423,9 +3491,19 @@ async fn consult_inner(
             _ => cockpit_core::SandboxPolicy::ReadOnly,
         });
     }
+    let resolved_tool_limit = cfg_snapshot.tool_limits.resolve_policy(
+        &provider_id,
+        &stage_name,
+        provider_cfg.tool_limits.as_ref(),
+        req_tool_limits.as_ref(),
+    );
     input.is_subagent = true;
     input.adviser_context = adviser_context;
     input.timeouts = Some(deadline);
+    input.tool_limits = Some(ToolLimitPolicy {
+        max_rounds: Some(resolved_tool_limit.max_rounds),
+        on_limit: Some(resolved_tool_limit.on_limit),
+    });
     input.permission_profile = child_profile;
     input.permission_overrides = child_overrides;
     input.milestone_id = req_milestone_id.clone();
@@ -3696,6 +3774,8 @@ async fn consult_inner(
             "decision": decision,
             "actual": actual,
             "thread": external,
+            "tool_limit_reached": false,
+            "stop_reason": serde_json::Value::Null,
             "partial_output": partial_or_final_text,
             "answer": partial_or_final_text,
         });
@@ -3708,15 +3788,35 @@ async fn consult_inner(
     }
 
     let outcome = outcome_opt.expect("non-timeout must have outcome");
-    let failure = match outcome.status {
-        cockpit_core::TurnFinalStatus::Completed if !outcome.content_md.trim().is_empty() => None,
-        cockpit_core::TurnFinalStatus::Cancelled => Some("Consultation cancelled".to_string()),
-        _ => Some(
-            outcome
-                .error_message
-                .clone()
-                .unwrap_or_else(|| "No answer returned".into()),
-        ),
+    let tool_limit_reached = outcome.tool_limit_reached
+        || matches!(
+            outcome.stop_reason.as_deref(),
+            Some("tool_round_limit" | "tool_round_limit_synthesized")
+        );
+    let failure = if tool_limit_reached {
+        Some(
+            if outcome.stop_reason.as_deref() == Some("tool_round_limit_synthesized") {
+                "Reached tool call limit (final synthesis captured)".to_string()
+            } else {
+                outcome
+                    .error_message
+                    .clone()
+                    .unwrap_or_else(|| "Reached tool call limit".to_string())
+            },
+        )
+    } else {
+        match outcome.status {
+            cockpit_core::TurnFinalStatus::Completed if !outcome.content_md.trim().is_empty() => {
+                None
+            }
+            cockpit_core::TurnFinalStatus::Cancelled => Some("Consultation cancelled".to_string()),
+            _ => Some(
+                outcome
+                    .error_message
+                    .clone()
+                    .unwrap_or_else(|| "No answer returned".into()),
+            ),
+        }
     };
     let Some(record) = record_opt else {
         if let Some(ref res_id) = reservation_id {
@@ -3856,19 +3956,28 @@ async fn consult_inner(
 
     let mut actual_final = actual;
     actual_final["resumed"] = json!(resumed);
+    let partial_output = if tool_limit_reached || failure.is_some() {
+        Some(message.content_md.clone()).filter(|s| !s.is_empty())
+    } else {
+        None
+    };
     let mut result = json!({
         "message_id": message.id,
         "session_id": session_id,
         "failure": failure,
+        "tool_limit_reached": tool_limit_reached,
+        "stop_reason": outcome.stop_reason,
+        "partial_output": partial_output,
         "decision": decision,
         "actual": actual_final,
         "thread": external,
         "timeout_kind": serde_json::Value::Null,
         "timeout_source": serde_json::Value::Null,
     });
-    if reply_only {
+    if reply_only || tool_limit_reached {
         result["answer"] = json!(message.content_md);
-    } else {
+    }
+    if !reply_only {
         result["session"] = json!(record);
     }
     Json(result).into_response()
@@ -4017,9 +4126,30 @@ async fn send_turn_with_parent_delegation(
         effective_profile = cfg_snapshot.resolve_permission_profile(Some("yolo"));
     }
 
+    if let Some(ref eff) = body.reasoning_effort {
+        if !is_valid_reasoning_effort(eff) {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_reasoning_effort",
+                format!(
+                    "Invalid reasoning_effort '{eff}'. Expected 'low', 'medium', 'high', or 'xhigh'."
+                ),
+            );
+        }
+        if let Err(e) = state.db.update_session_effort(&session_id, Some(eff)) {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            );
+        }
+    }
+
     let mut effective_ws_root: Option<PathBuf> = None;
     let mut session_env: BTreeMap<String, String> = BTreeMap::new();
+    let mut session_saved_effort: Option<String> = None;
     if let Ok(Some(meta)) = state.db.get_session_meta(&session_id) {
+        session_saved_effort = meta.reasoning_effort.clone();
         if let Some(ws_id) = meta.workspace_id.as_deref() {
             if let Ok(Some(ws)) = state.db.get_workspace(ws_id) {
                 let active_wt = meta
@@ -4135,9 +4265,12 @@ async fn send_turn_with_parent_delegation(
                     .clone()
                     .or_else(|| parent_delegation_id.clone()),
                 delegation_depth: 0,
+                tool_limits: cfg_snapshot.tool_limits.clone(),
             });
             let mut team = cockpit_core::team::Team::new(&driver.roles, swarm, driver.clone());
             team.timeouts = cfg_snapshot.timeouts.clone();
+            team.tool_limits = cfg_snapshot.tool_limits.clone();
+            team.require_explicit_status = cfg_snapshot.tool_limits.require_explicit_worker_status;
             team.isolation = Some((state.worktrees.clone(), wt_root));
             team.workspace_root = effective_ws_root.clone();
             team.permission_profile = Some(effective_profile.name.clone());
@@ -4205,6 +4338,7 @@ async fn send_turn_with_parent_delegation(
                 // Recreate driver Arc with updated milestone/profile if --milestone or --permission-profile changed them.
                 if team.milestone_id != driver.milestone_id
                     || effective_profile.name != driver.parent_profile.name
+                    || team.tool_limits != driver.tool_limits
                 {
                     let updated_driver = Arc::new(DriverTeam {
                         acp: driver.acp,
@@ -4219,6 +4353,7 @@ async fn send_turn_with_parent_delegation(
                             .map(|d| d.id.clone())
                             .or_else(|| parent_delegation_id.clone()),
                         delegation_depth: team.delegation_depth,
+                        tool_limits: team.tool_limits.clone(),
                     });
                     let roles_for_rebuild = updated_driver.roles.clone();
                     let mut rebuilt = cockpit_core::team::Team::new(
@@ -4236,6 +4371,9 @@ async fn send_turn_with_parent_delegation(
                     rebuilt.delegation_depth = team.delegation_depth;
                     rebuilt.max_delegation_depth = team.max_delegation_depth;
                     rebuilt.timeouts = team.timeouts;
+                    rebuilt.tool_limits = team.tool_limits;
+                    rebuilt.require_explicit_status = team.require_explicit_status;
+                    rebuilt.tool_limit_override = team.tool_limit_override;
                     rebuilt.readonly = team.readonly;
                     rebuilt.workspace_root = team.workspace_root;
                     let _ = rebuilt.configure_swarm();
@@ -4313,13 +4451,24 @@ async fn send_turn_with_parent_delegation(
         .as_ref()
         .map(|d| d.id.clone())
         .or_else(|| parent_delegation_id.clone());
-    input.role_name = Some("driver".into());
-    input.stage = Some(if swarm_delegation.is_some() {
-        "synthesis".into()
+    let turn_stage = if swarm_delegation.is_some() {
+        "synthesis"
     } else {
-        "driver".into()
+        "driver"
+    };
+    let resolved_tool_limit = cfg_snapshot.tool_limits.resolve_policy(
+        &body.provider_id,
+        turn_stage,
+        provider_cfg.as_ref().and_then(|p| p.tool_limits.as_ref()),
+        body.tool_limits.as_ref(),
+    );
+    input.tool_limits = Some(ToolLimitPolicy {
+        max_rounds: Some(resolved_tool_limit.max_rounds),
+        on_limit: Some(resolved_tool_limit.on_limit),
     });
-    input.reasoning_effort = body.reasoning_effort;
+    input.role_name = Some("driver".into());
+    input.stage = Some(turn_stage.into());
+    input.reasoning_effort = body.reasoning_effort.or(session_saved_effort);
     input.attachments = body.attachments.unwrap_or_default();
 
     // Inject global instructions + per-project LLM wiki on fresh provider sessions (and stateless HTTP APIs)
@@ -5110,6 +5259,12 @@ async fn update_provider_config(
         if let Some(t) = patch.timeouts {
             entry.timeouts = t.filter(|d| !d.is_empty());
         }
+        if let Some(tl) = patch.tool_limits {
+            entry.tool_limits = tl.filter(|p| !p.is_empty()).map(|mut p| {
+                p.max_rounds = p.max_rounds.map(|n| n.max(1));
+                p
+            });
+        }
         cfg.clone()
     };
 
@@ -5678,13 +5833,116 @@ pub(super) fn augment_board_or_progress(
         .ok()
         .flatten();
     let verifier_coverage = compute_verifier_coverage(state, session_id);
+    let worker_statuses = compute_worker_statuses(state, session_id);
     if let Some(obj) = value.as_object_mut() {
         obj.insert("coordinator".into(), json!(coordinator));
         obj.insert("delegations".into(), json!(delegations));
         obj.insert("continuation".into(), json!(continuation));
         obj.insert("verifier_coverage".into(), json!(verifier_coverage));
+        obj.insert("worker_statuses".into(), json!(worker_statuses));
     }
     value
+}
+
+fn compute_worker_statuses(state: &DaemonState, session_id: &str) -> Vec<serde_json::Value> {
+    let Some(session) = state.db.get_session(session_id).ok().flatten() else {
+        return Vec::new();
+    };
+    let require_explicit = state
+        .config
+        .read()
+        .unwrap()
+        .tool_limits
+        .require_explicit_worker_status;
+    for msg in session.messages.iter().rev() {
+        let swarm_calls: Vec<_> = msg
+            .tool_invocations
+            .iter()
+            .filter(|inv| inv.tool_name.starts_with("swarm/@"))
+            .collect();
+        if swarm_calls.is_empty() {
+            continue;
+        }
+        return swarm_calls
+            .into_iter()
+            .map(|inv| {
+                let name = inv.tool_name.trim_start_matches("swarm/@");
+                let role = inv.args_json.get("role").and_then(|v| v.as_str());
+                let is_verifier = inv
+                    .args_json
+                    .get("checks")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|a| !a.is_empty());
+                let depends_on = inv
+                    .args_json
+                    .get("depends_on")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let missing_prerequisites = inv
+                    .args_json
+                    .get("missing_prerequisites")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let (status_str, failed) = if inv.ended_at.is_none() {
+                    ("running".to_string(), false)
+                } else if inv.args_json.get("status").and_then(|v| v.as_str())
+                    == Some("skipped_missing_prereqs")
+                {
+                    ("skipped_missing_prereqs".to_string(), true)
+                } else if is_verifier {
+                    let raw = inv.result_text.as_deref().unwrap_or("");
+                    if raw.contains("tool_round_limit") || raw.contains("Reached tool call limit") {
+                        ("tool_limit_reached".to_string(), true)
+                    } else if inv.is_error {
+                        ("failed".to_string(), true)
+                    } else {
+                        ("completed".to_string(), false)
+                    }
+                } else {
+                    let raw = inv.result_text.as_deref().unwrap_or("");
+                    if raw.contains("[status: unreported]") {
+                        ("unreported".to_string(), true)
+                    } else {
+                        let (st, _) = cockpit_core::team::parse_worker_status(
+                            raw,
+                            inv.is_error,
+                            false,
+                            require_explicit,
+                        );
+                        (
+                            st.as_str().to_string(),
+                            st != cockpit_core::team::WorkerStatus::Completed,
+                        )
+                    }
+                };
+                let mut entry = json!({
+                    "name": name,
+                    "role": role,
+                    "status": status_str,
+                    "failed": failed,
+                    "is_verifier": is_verifier,
+                });
+                if !depends_on.is_empty() {
+                    entry["depends_on"] = json!(depends_on);
+                }
+                if !missing_prerequisites.is_empty() {
+                    entry["missing_prerequisites"] = json!(missing_prerequisites);
+                }
+                entry
+            })
+            .collect();
+    }
+    Vec::new()
 }
 
 fn compute_verifier_coverage(state: &DaemonState, session_id: &str) -> Option<serde_json::Value> {
@@ -5977,6 +6235,7 @@ fn try_trigger_continuation(
                     reasoning_effort: None,
                     attachments: None,
                     timeouts: None,
+                    tool_limits: None,
                     permission_profile: None,
                     permission_overrides: None,
                     milestone_id: del_clone.milestone_id.clone(),
@@ -6020,6 +6279,38 @@ async fn update_timeouts_config(
         );
     }
     Json(updated_cfg.timeouts).into_response()
+}
+
+async fn get_tool_limits_config(State(state): State<Arc<DaemonState>>) -> Response {
+    let cfg = state.config.read().unwrap();
+    Json(cfg.tool_limits.clone()).into_response()
+}
+
+async fn update_tool_limits_config(
+    State(state): State<Arc<DaemonState>>,
+    Json(mut body): Json<ToolLimitsConfig>,
+) -> Response {
+    body.default_max_rounds = body.default_max_rounds.max(1);
+    body.board_consultation_max_rounds = body.board_consultation_max_rounds.max(1);
+    body.swarm_worker_max_rounds = body.swarm_worker_max_rounds.max(1);
+    body.swarm_verifier_max_rounds = body.swarm_verifier_max_rounds.max(1);
+    for policy in body.providers.values_mut() {
+        policy.max_rounds = policy.max_rounds.map(|n| n.max(1));
+    }
+    body.providers.retain(|_, p| !p.is_empty());
+    let updated_cfg = {
+        let mut cfg = state.config.write().unwrap();
+        cfg.tool_limits = body;
+        cfg.clone()
+    };
+    if let Err(e) = updated_cfg.save(&state.config_path) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "config_save_failed",
+            e.to_string(),
+        );
+    }
+    Json(updated_cfg.tool_limits).into_response()
 }
 
 #[derive(Deserialize)]

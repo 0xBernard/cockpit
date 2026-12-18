@@ -333,6 +333,7 @@ mod tests {
             reasoning_effort: None,
             env: std::collections::BTreeMap::new(),
             timeouts: None,
+            tool_limits: None,
             permission_profile: None,
             permission_overrides: None,
             milestone_id: None,

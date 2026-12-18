@@ -79,6 +79,20 @@ fn parse_env_json(raw: Option<String>) -> BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
+pub fn is_valid_reasoning_effort(effort: &str) -> bool {
+    matches!(effort, "low" | "medium" | "high" | "xhigh")
+}
+
+fn validate_reasoning_effort(effort: Option<&str>) -> SqlResult<()> {
+    match effort {
+        None => Ok(()),
+        Some(v) if is_valid_reasoning_effort(v) => Ok(()),
+        Some(other) => Err(rusqlite::Error::InvalidParameterName(format!(
+            "invalid reasoning_effort '{other}'; expected low, medium, high, or xhigh"
+        ))),
+    }
+}
+
 fn format_unix_rfc3339(unix_secs: u64) -> String {
     let days = (unix_secs / 86_400) as i64;
     let rem = unix_secs % 86_400;
@@ -286,6 +300,8 @@ pub struct SessionMeta {
     pub status: String,
     pub active_provider: Option<String>,
     pub active_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     pub message_count: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_path: Option<String>,
@@ -307,6 +323,8 @@ pub struct SessionRecord {
     pub title: String,
     pub active_provider: Option<String>,
     pub active_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_path: Option<String>,
@@ -556,6 +574,7 @@ impl CockpitDb {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
             "SELECT s.id, s.workspace_id, s.mode, s.title, s.status, s.active_provider, s.active_model,
+                    s.reasoning_effort,
                     (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id),
                     s.worktree_path, s.worktree_branch, s.worktree_base_ref, s.worktree_status, s.worktree_cleaned_at
              FROM sessions s
@@ -570,12 +589,13 @@ impl CockpitDb {
                     status: r.get(4)?,
                     active_provider: r.get(5)?,
                     active_model: r.get(6)?,
-                    message_count: r.get(7)?,
-                    worktree_path: r.get(8)?,
-                    worktree_branch: r.get(9)?,
-                    worktree_base_ref: r.get(10)?,
-                    worktree_status: r.get(11)?,
-                    worktree_cleaned_at: r.get(12)?,
+                    reasoning_effort: r.get(7)?,
+                    message_count: r.get(8)?,
+                    worktree_path: r.get(9)?,
+                    worktree_branch: r.get(10)?,
+                    worktree_base_ref: r.get(11)?,
+                    worktree_status: r.get(12)?,
+                    worktree_cleaned_at: r.get(13)?,
                 })
             },
         )
@@ -760,6 +780,28 @@ impl CockpitDb {
         active_provider: Option<&str>,
         active_model: Option<&str>,
     ) -> SqlResult<SessionRecord> {
+        self.create_session_with_effort(
+            id_override,
+            workspace_id,
+            mode,
+            title,
+            active_provider,
+            active_model,
+            None,
+        )
+    }
+
+    pub fn create_session_with_effort(
+        &self,
+        id_override: Option<&str>,
+        workspace_id: Option<&str>,
+        mode: Mode,
+        title: &str,
+        active_provider: Option<&str>,
+        active_model: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> SqlResult<SessionRecord> {
+        validate_reasoning_effort(reasoning_effort)?;
         let conn = self.conn.lock().unwrap();
         let id = id_override.map(String::from).unwrap_or_else(new_id);
         let now = now_iso();
@@ -768,9 +810,9 @@ impl CockpitDb {
             Mode::Work => "work",
         };
         conn.execute(
-            "INSERT INTO sessions (id, workspace_id, mode, title, active_provider, active_model, status, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'idle', ?7, ?7)",
-            params![&id, workspace_id, mode_str, title, active_provider, active_model, &now],
+            "INSERT INTO sessions (id, workspace_id, mode, title, active_provider, active_model, reasoning_effort, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'idle', ?8, ?8)",
+            params![&id, workspace_id, mode_str, title, active_provider, active_model, reasoning_effort, &now],
         )?;
         Ok(SessionRecord {
             id,
@@ -779,6 +821,7 @@ impl CockpitDb {
             title: title.into(),
             active_provider: active_provider.map(String::from),
             active_model: active_model.map(String::from),
+            reasoning_effort: reasoning_effort.map(String::from),
             status: "idle".into(),
             worktree_path: None,
             worktree_branch: None,
@@ -853,6 +896,20 @@ impl CockpitDb {
         conn.execute(
             "UPDATE sessions SET active_provider = ?1, active_model = ?2, updated_at = ?3 WHERE id = ?4",
             params![provider_id, model_id, now_iso(), session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_session_effort(
+        &self,
+        session_id: &str,
+        reasoning_effort: Option<&str>,
+    ) -> SqlResult<()> {
+        validate_reasoning_effort(reasoning_effort)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE sessions SET reasoning_effort = ?1, updated_at = ?2 WHERE id = ?3",
+            params![reasoning_effort, now_iso(), session_id],
         )?;
         Ok(())
     }
@@ -1330,14 +1387,15 @@ impl CockpitDb {
             title: r.get(3)?,
             active_provider: r.get(4)?,
             active_model: r.get(5)?,
-            status: r.get(6)?,
-            worktree_path: r.get(7)?,
-            worktree_branch: r.get(8)?,
-            worktree_base_ref: r.get(9)?,
-            worktree_status: r.get(10)?,
-            worktree_cleaned_at: r.get(11)?,
-            created_at: r.get(12)?,
-            updated_at: r.get(13)?,
+            reasoning_effort: r.get(6)?,
+            status: r.get(7)?,
+            worktree_path: r.get(8)?,
+            worktree_branch: r.get(9)?,
+            worktree_base_ref: r.get(10)?,
+            worktree_status: r.get(11)?,
+            worktree_cleaned_at: r.get(12)?,
+            created_at: r.get(13)?,
+            updated_at: r.get(14)?,
             messages: Vec::new(),
             bindings: Vec::new(),
         })
@@ -1347,7 +1405,7 @@ impl CockpitDb {
         let conn = self.conn.lock().unwrap();
         let Some(mut session) = conn
             .query_row(
-                "SELECT id, workspace_id, mode, title, active_provider, active_model, status,
+                "SELECT id, workspace_id, mode, title, active_provider, active_model, reasoning_effort, status,
                         worktree_path, worktree_branch, worktree_base_ref, worktree_status, worktree_cleaned_at,
                         created_at, updated_at
                  FROM sessions WHERE id = ?1",
@@ -1365,7 +1423,7 @@ impl CockpitDb {
     pub fn list_sessions(&self) -> SqlResult<Vec<SessionRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut s_stmt = conn.prepare(
-            "SELECT id, workspace_id, mode, title, active_provider, active_model, status,
+            "SELECT id, workspace_id, mode, title, active_provider, active_model, reasoning_effort, status,
                     worktree_path, worktree_branch, worktree_base_ref, worktree_status, worktree_cleaned_at,
                     created_at, updated_at
              FROM sessions WHERE NOT (title LIKE 'Swarm · @%' AND EXISTS

@@ -189,7 +189,7 @@ impl Backend for StubBackend {
                             assert!(req.user_text.contains("Detailed markdown"));
                             r#"{"summary":"spelling checked","verified":["a"]}"#.into()
                         } else {
-                            format!("# Step {n} Output\n\nDetailed markdown output for step {n}.")
+                            format!("# Step {n} Output\n\nDetailed markdown output for step {n}.\n\nSTATUS: completed")
                         },
                     })
                     .await;

@@ -30,6 +30,10 @@ enum OrchBehavior {
     },
     HoldUntilCancelled,
     CoordinatorSwarm,
+    ToolLimitSynthesized {
+        summary: String,
+    },
+    DependencyGatedSwarm,
 }
 
 impl OrchStubBackend {
@@ -166,7 +170,7 @@ impl Backend for OrchStubBackend {
                             {
                                 let _ = fs::write(root.join("worker_note.txt"), "done");
                             }
-                            "Worker done".to_string()
+                            "Worker done\n\nSTATUS: completed".to_string()
                         };
                         let _ = tx.send(TurnEvent::TextDelta { text }).await;
                         let _ = tx
@@ -184,6 +188,101 @@ impl Backend for OrchStubBackend {
                                 stop_reason: Some("end_turn".into()),
                             })
                             .await;
+                    }
+                    OrchBehavior::ToolLimitSynthesized { summary } => {
+                        let _ = tx
+                            .send(TurnEvent::Warning {
+                                code: "tool_round_limit".into(),
+                                message: "Reached tool call limit".into(),
+                            })
+                            .await;
+                        let _ = tx.send(TurnEvent::TextDelta { text: summary }).await;
+                        let _ = tx
+                            .send(TurnEvent::TurnComplete {
+                                stop_reason: Some("tool_round_limit_synthesized".into()),
+                            })
+                            .await;
+                    }
+                    OrchBehavior::DependencyGatedSwarm => {
+                        if req.user_text.contains("COCKPIT SWARM PLAN") {
+                            let plan = json!([
+                                {"role":"WorkerRole","name":"w_limit","task":"Hit tool limit"},
+                                {"role":"WorkerRole","name":"w_unreported","task":"No status"},
+                                {"role":"WorkerRole","name":"w_ok","task":"Complete cleanly"},
+                                {"role":"WorkerRole","name":"w_downstream","task":"Should skip","depends_on":["w_limit"]},
+                                {"role":"VerifierRole","name":"v_blocked","task":"Check failed chain","checks":["w_limit","w_downstream"]},
+                                {"role":"VerifierRole","name":"v_mixed","task":"Check mixed","checks":["w_unreported","w_ok"]}
+                            ])
+                            .to_string();
+                            let _ = tx.send(TurnEvent::TextDelta { text: plan }).await;
+                            let _ = tx
+                                .send(TurnEvent::TurnComplete {
+                                    stop_reason: Some("end_turn".into()),
+                                })
+                                .await;
+                        } else if req.user_text.contains("Swarm delegation is complete") {
+                            let _ = tx
+                                .send(TurnEvent::TextDelta {
+                                    text: "Synthesis noted skipped tasks".into(),
+                                })
+                                .await;
+                            let _ = tx
+                                .send(TurnEvent::TurnComplete {
+                                    stop_reason: Some("end_turn".into()),
+                                })
+                                .await;
+                        } else if req.user_text.contains("Independently verify") {
+                            let _ = tx
+                                .send(TurnEvent::TextDelta {
+                                    text: json!({"summary":"Verified w_ok","fixes":{}}).to_string(),
+                                })
+                                .await;
+                            let _ = tx
+                                .send(TurnEvent::TurnComplete {
+                                    stop_reason: Some("end_turn".into()),
+                                })
+                                .await;
+                        } else if req.user_text.contains("Hit tool limit") {
+                            let _ = tx
+                                .send(TurnEvent::Warning {
+                                    code: "tool_round_limit".into(),
+                                    message: "Reached tool call limit".into(),
+                                })
+                                .await;
+                            let _ = tx
+                                .send(TurnEvent::TextDelta {
+                                    text: "Partial findings\n{\"status\":\"tool_limit_reached\",\"summary\":\"stopped early\"}"
+                                        .into(),
+                                })
+                                .await;
+                            let _ = tx
+                                .send(TurnEvent::TurnComplete {
+                                    stop_reason: Some("tool_round_limit_synthesized".into()),
+                                })
+                                .await;
+                        } else if req.user_text.contains("No status") {
+                            let _ = tx
+                                .send(TurnEvent::TextDelta {
+                                    text: "Did work without status line".into(),
+                                })
+                                .await;
+                            let _ = tx
+                                .send(TurnEvent::TurnComplete {
+                                    stop_reason: Some("end_turn".into()),
+                                })
+                                .await;
+                        } else {
+                            let _ = tx
+                                .send(TurnEvent::TextDelta {
+                                    text: "Completed cleanly\n\nSTATUS: completed".into(),
+                                })
+                                .await;
+                            let _ = tx
+                                .send(TurnEvent::TurnComplete {
+                                    stop_reason: Some("end_turn".into()),
+                                })
+                                .await;
+                        }
                     }
                 }
             });
@@ -1302,6 +1401,440 @@ async fn features6_7_8_9_coordinator_swarm_milestones_accounting_export_and_budg
         .await
         .unwrap();
     assert_eq!(unblocked.status(), StatusCode::OK);
+
+    daemon.shutdown().await.unwrap();
+}
+
+async fn wait_for_session_idle(
+    client: &reqwest::Client,
+    base_url: &str,
+    token: &str,
+    session_id: &str,
+) {
+    for _ in 0..100 {
+        let sess: Value = client
+            .get(format!("{base_url}/api/sessions/{session_id}"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if sess["status"] != "streaming" {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("session {session_id} stayed streaming");
+}
+
+#[tokio::test]
+async fn followup_session_reasoning_effort_persists_across_create_patch_turn_branch_and_bootstrap() {
+    let tmp = TempDir::new("f-effort");
+    let backend = OrchStubBackend::new(
+        "eff",
+        BackendCapabilities {
+            supports_readonly_sandbox: true,
+            sandbox: SandboxCapabilities::full(),
+            ..Default::default()
+        },
+        OrchBehavior::Normal {
+            reply: "ok".into(),
+            delay_ms: 0,
+            emit_usage: false,
+        },
+    );
+    let recorded = backend.recorded.clone();
+    let daemon = spawn_orch_daemon(
+        tmp.path(),
+        vec![(
+            "eff",
+            backend,
+            ProviderConfig {
+                enabled: true,
+                transport: "stub".into(),
+                ..Default::default()
+            },
+        )],
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    // Invalid effort rejected on create
+    let bad_create = client
+        .post(format!("{}/api/sessions", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&json!({
+            "mode": "chat",
+            "title": "Bad Effort",
+            "reasoning_effort": "ultra"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_create.status(), StatusCode::BAD_REQUEST);
+
+    // Create with "low"
+    let created: Value = client
+        .post(format!("{}/api/sessions", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&json!({
+            "mode": "chat",
+            "title": "Effort Session",
+            "active_provider": "eff",
+            "active_model": "orch-model",
+            "reasoning_effort": "low"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = created["id"].as_str().unwrap().to_string();
+    assert_eq!(created["reasoning_effort"], "low");
+
+    // Invalid effort rejected on PATCH
+    let bad_patch = client
+        .patch(format!("{}/api/sessions/{sid}", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&json!({ "reasoning_effort": "extreme" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_patch.status(), StatusCode::BAD_REQUEST);
+
+    // Patch to "medium"
+    client
+        .patch(format!("{}/api/sessions/{sid}", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&json!({ "reasoning_effort": "medium" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let fetched: Value = client
+        .get(format!("{}/api/sessions/{sid}", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fetched["reasoning_effort"], "medium");
+
+    // Send turn with "xhigh" -> persists on session & forwards to backend
+    client
+        .post(format!("{}/api/sessions/{sid}/turns", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&json!({
+            "provider_id": "eff",
+            "model_id": "orch-model",
+            "mode": "chat",
+            "reasoning_effort": "xhigh",
+            "user_text": "hello"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    wait_for_session_idle(&client, &daemon.base_url, &daemon.token, &sid).await;
+
+    let boot: Value = client
+        .get(format!("{}/api/bootstrap", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let boot_sess = boot["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == sid)
+        .unwrap();
+    assert_eq!(boot_sess["reasoning_effort"], "xhigh");
+    assert_eq!(
+        recorded.lock().unwrap().last().unwrap().reasoning_effort.as_deref(),
+        Some("xhigh")
+    );
+
+    // Branch preserves reasoning_effort
+    let branched_id = daemon.state.db.branch(&sid, 2, 0).unwrap();
+    let branched = daemon.state.db.get_session(&branched_id).unwrap().unwrap();
+    assert_eq!(branched.reasoning_effort.as_deref(), Some("xhigh"));
+
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn followup_tool_limits_config_and_consult_limit_handling() {
+    let tmp = TempDir::new("f-tool-limits");
+    let backend = OrchStubBackend::new(
+        "tl",
+        BackendCapabilities {
+            supports_readonly_sandbox: true,
+            sandbox: SandboxCapabilities::full(),
+            ..Default::default()
+        },
+        OrchBehavior::ToolLimitSynthesized {
+            summary: "Partial synthesis summary".into(),
+        },
+    );
+    let recorded = backend.recorded.clone();
+    let daemon = spawn_orch_daemon(
+        tmp.path(),
+        vec![(
+            "tl",
+            backend,
+            ProviderConfig {
+                enabled: true,
+                transport: "stub".into(),
+                ..Default::default()
+            },
+        )],
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    // GET & PUT /api/config/tool-limits
+    let initial: Value = client
+        .get(format!("{}/api/config/tool-limits", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(initial["default_max_rounds"], 32);
+    assert_eq!(initial["board_consultation_max_rounds"], 24);
+    assert_eq!(initial["on_limit"], "final_synthesis");
+    assert_eq!(initial["require_explicit_worker_status"], true);
+
+    let mut next_limits = initial.clone();
+    next_limits["board_consultation_max_rounds"] = json!(11);
+    next_limits["providers"] = json!({
+        "tl": { "max_rounds": 7, "on_limit": "final_synthesis" }
+    });
+    let saved: Value = client
+        .put(format!("{}/api/config/tool-limits", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&next_limits)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(saved["board_consultation_max_rounds"], 11);
+    assert_eq!(saved["providers"]["tl"]["max_rounds"], 7);
+
+    // Consult triggers tool_round_limit_synthesized -> failure + tool_limit_reached + preserved answer
+    let consult_res: Value = client
+        .post(format!("{}/api/consult", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&json!({
+            "provider_id": "tl",
+            "model_id": "orch-model",
+            "reply_only": true,
+            "user_text": "Investigate codebase"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(consult_res["tool_limit_reached"], true);
+    assert_eq!(consult_res["stop_reason"], "tool_round_limit_synthesized");
+    assert_eq!(consult_res["answer"], "Partial synthesis summary");
+    assert_eq!(consult_res["partial_output"], "Partial synthesis summary");
+    assert!(consult_res["failure"]
+        .as_str()
+        .unwrap()
+        .contains("tool call limit"));
+    let captured_policy = recorded.lock().unwrap().last().unwrap().tool_limits.unwrap();
+    assert_eq!(captured_policy.max_rounds, Some(7));
+
+    // PATCH /api/providers/ollama with per-provider tool_limits
+    client
+        .patch(format!("{}/api/providers/ollama", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&json!({ "tool_limits": { "max_rounds": 9, "on_limit": "fail" } }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let boot: Value = client
+        .get(format!("{}/api/bootstrap", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(boot["tool_limits"]["board_consultation_max_rounds"], 11);
+    let ollama_prov = boot["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "ollama")
+        .unwrap();
+    assert_eq!(ollama_prov["tool_limits"]["max_rounds"], 9);
+    assert_eq!(ollama_prov["tool_limits"]["on_limit"], "fail");
+
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn followup_swarm_dependency_gating_and_explicit_worker_status() {
+    let tmp = TempDir::new("f-swarm-deps");
+    let backend = OrchStubBackend::new(
+        "coord",
+        BackendCapabilities {
+            supports_readonly_sandbox: true,
+            sandbox: SandboxCapabilities::full(),
+            ..Default::default()
+        },
+        OrchBehavior::DependencyGatedSwarm,
+    );
+    let recorded = backend.recorded.clone();
+    let daemon = spawn_orch_daemon(
+        tmp.path(),
+        vec![(
+            "coord",
+            backend,
+            ProviderConfig {
+                enabled: true,
+                transport: "stub".into(),
+                ..Default::default()
+            },
+        )],
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    let driver = daemon
+        .state
+        .db
+        .create_session(
+            None,
+            cockpit_core::Mode::Chat,
+            "Swarm Deps",
+            Some("coord"),
+            Some("orch-model"),
+        )
+        .unwrap();
+    for (name, instructions) in [
+        ("WorkerRole", "Do work"),
+        ("VerifierRole", "Verify work"),
+    ] {
+        client
+            .post(format!("{}/api/sessions/{}/board", daemon.base_url, driver.id))
+            .bearer_auth(&daemon.token)
+            .json(&json!({
+                "action": "role",
+                "role": {
+                    "name": name,
+                    "provider": "coord",
+                    "model": "orch-model",
+                    "instructions": instructions,
+                    "workspace_access": "none"
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+
+    client
+        .post(format!("{}/api/sessions/{}/turns", daemon.base_url, driver.id))
+        .bearer_auth(&daemon.token)
+        .json(&json!({
+            "provider_id": "coord",
+            "model_id": "orch-model",
+            "mode": "chat",
+            "user_text": "/swarm Execute gated dependency plan"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    wait_for_session_idle(&client, &daemon.base_url, &daemon.token, &driver.id).await;
+
+    // Downstream worker and fully-blocked verifier must NEVER have been invoked on the backend.
+    let prompts: Vec<String> = recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.user_text.clone())
+        .collect();
+    assert!(!prompts.iter().any(|p| p.contains("Should skip")));
+    assert!(!prompts.iter().any(|p| p.contains("Check failed chain")));
+
+    let board: Value = client
+        .get(format!("{}/api/sessions/{}/board", daemon.base_url, driver.id))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let statuses = board["worker_statuses"].as_array().unwrap();
+    let find_st = |n: &str| statuses.iter().find(|s| s["name"] == n).unwrap();
+    assert_eq!(find_st("w_limit")["status"], "tool_limit_reached");
+    assert_eq!(find_st("w_limit")["failed"], true);
+    assert_eq!(find_st("w_unreported")["status"], "unreported");
+    assert_eq!(find_st("w_unreported")["failed"], true);
+    assert_eq!(find_st("w_ok")["status"], "completed");
+    assert_eq!(find_st("w_ok")["failed"], false);
+    assert_eq!(find_st("w_downstream")["status"], "skipped_missing_prereqs");
+    assert_eq!(find_st("w_downstream")["missing_prerequisites"], json!(["w_limit"]));
+    assert_eq!(find_st("v_blocked")["status"], "skipped_missing_prereqs");
+    assert_eq!(find_st("v_mixed")["status"], "completed");
+
+    // Verify assignment status for w_limit in SQLite is "failed" (never "done").
+    let progress = daemon.state.db.progress(&driver.id).unwrap();
+    let w_limit_task = progress["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "w_limit")
+        .unwrap();
+    assert_eq!(w_limit_task["status"], "failed");
 
     daemon.shutdown().await.unwrap();
 }

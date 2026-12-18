@@ -1,7 +1,7 @@
 use crate::tools::execute_call;
 use crate::{
     adapters::{check_profile_enforcement, evaluate_builtin_tool_call},
-    config::ProviderConfig,
+    config::{ProviderConfig, ToolLimitBehavior, ToolLimitsConfig},
     permissions::SandboxCapabilities,
     timeouts::{ActivityWatchdog, TimeoutKind, TimeoutSource, TimeoutsConfig},
     Backend, BackendCapabilities, BackendFuture, BackendHealth, BackendResult, HistoryRole,
@@ -23,8 +23,6 @@ use std::{
 use tokio::sync::{mpsc, watch};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-
-const MAX_ROUNDS: usize = 16;
 
 pub struct OpenAiCompatAdapter {
     provider_id: ProviderId,
@@ -350,7 +348,7 @@ impl Backend for OpenAiCompatAdapter {
                     },
                     _ = events.closed() => return,
                     kind = watchdog.wait_expired() => {
-                        let err = watchdog.to_error(kind, TimeoutSource::Provider(provider_id));
+                        let err = watchdog.to_error(kind, TimeoutSource::Provider(provider_id.clone()));
                         let code = if kind == TimeoutKind::Inactivity {
                             "openai_compat_inactivity_timeout"
                         } else {
@@ -362,7 +360,7 @@ impl Backend for OpenAiCompatAdapter {
                             retryable: false,
                         }
                     },
-                    result = stream_turn(request, req, credential.as_ref(), &events, &round_cancel, &watchdog) => match result {
+                    result = stream_turn(&provider_id, request, req, credential.as_ref(), &events, &round_cancel, &watchdog) => match result {
                         Ok(stop_reason) => TurnEvent::TurnComplete { stop_reason },
                         Err(error) => error,
                     },
@@ -494,6 +492,7 @@ async fn error_body(response: Response) -> String {
 }
 
 async fn stream_turn(
+    provider_id: &str,
     request: RequestBuilder,
     req: TurnRequest,
     credential: Option<&Credential>,
@@ -501,9 +500,16 @@ async fn stream_turn(
     cancel: &watch::Receiver<bool>,
     watchdog: &ActivityWatchdog,
 ) -> Result<Option<String>, TurnEvent> {
+    let policy = ToolLimitsConfig::default().resolve_policy(
+        provider_id,
+        "driver",
+        None,
+        req.tool_limits.as_ref(),
+    );
+    let max_rounds = policy.max_rounds;
     let mut messages = initial_messages(&req, events).await?;
     let mut replay = super::ToolReplay::default();
-    for _ in 0..MAX_ROUNDS {
+    for _ in 0..max_rounds {
         if *cancel.borrow() {
             return Ok(Some("cancelled".into()));
         }
@@ -539,10 +545,45 @@ async fn stream_turn(
     let _ = events
         .send(TurnEvent::Warning {
             code: "tool_round_limit".into(),
-            message: format!("Stopped after {MAX_ROUNDS} rounds of tool calls"),
+            message: format!("Reached tool call limit ({max_rounds} rounds)"),
         })
         .await;
-    Ok(Some("tool_round_limit".into()))
+    match policy.on_limit {
+        ToolLimitBehavior::WarnOnly => Ok(Some("tool_round_limit".into())),
+        ToolLimitBehavior::Fail => Err(turn_error(
+            "tool_round_limit",
+            format!("Stopped after {max_rounds} rounds of tool calls"),
+            false,
+        )),
+        ToolLimitBehavior::FinalSynthesis => {
+            if *cancel.borrow() {
+                return Ok(Some("cancelled".into()));
+            }
+            messages.push(json!({
+                "role": "user",
+                "content": format!(
+                    "Tool call limit reached after {max_rounds} rounds. Tools are now disabled — do not invoke any tools. Summarize what you inspected/completed, what remains unfinished, and conclude with an explicit status JSON block {{\"status\":\"tool_limit_reached\"|\"incomplete\"|\"blocked\"|\"completed\",\"summary\":\"...\",\"missing\":[...]}}."
+                ),
+            }));
+            let mut synth_req = req;
+            synth_req.tools.clear();
+            let post = request.try_clone().ok_or_else(|| {
+                turn_error(
+                    "request_failed",
+                    "OpenAI-compatible HTTP request failed",
+                    false,
+                )
+            })?;
+            let _ = stream_round(
+                post.json(&request_body(&synth_req, &messages)),
+                credential,
+                events,
+                watchdog,
+            )
+            .await?;
+            Ok(Some("tool_round_limit_synthesized".into()))
+        }
+    }
 }
 
 #[derive(Default)]
@@ -945,6 +986,7 @@ mod policy_and_timeout_tests {
             reasoning_effort: None,
             env: Default::default(),
             timeouts: Some(DeadlineConfig::new(Some(1), Some(30))),
+            tool_limits: None,
             permission_profile: None,
             permission_overrides: None,
             milestone_id: None,
@@ -997,6 +1039,7 @@ mod policy_and_timeout_tests {
             reasoning_effort: None,
             env: Default::default(),
             timeouts: None,
+            tool_limits: None,
             permission_profile: Some(PermissionProfile::read_only()),
             permission_overrides: Some(PermissionOverride {
                 extra_protected_paths: vec![".env*".into()],

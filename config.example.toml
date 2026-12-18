@@ -182,3 +182,18 @@ base_url = "http://localhost:11434/v1"
 # warning_threshold_pct = 80
 # stop_threshold_pct = 100
 # unavailable_telemetry_policy = "allow_with_warning"
+
+# Optional tool call round limits and swarm explicit status enforcement.
+# `on_limit`: "final_synthesis" | "fail" | "warn_only"
+# Per-provider overrides can be placed under `[tool_limits.providers.<id>]`
+# or `[providers.<id>.tool_limits]`.
+# [tool_limits]
+# default_max_rounds = 32
+# board_consultation_max_rounds = 24
+# swarm_worker_max_rounds = 40
+# swarm_verifier_max_rounds = 32
+# on_limit = "final_synthesis"
+# require_explicit_worker_status = true
+# [tool_limits.providers.ollama]
+# max_rounds = 16
+# on_limit = "final_synthesis"

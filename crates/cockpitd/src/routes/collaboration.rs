@@ -1,6 +1,7 @@
 use super::*;
 use crate::webhooks::{NotificationEvent, NotificationKind, NotificationSeverity};
 use cockpit_core::{
+    config::ToolLimitPolicy,
     delegation::{DelegationKind, DelegationStatus, NewDelegation},
     permissions::PermissionProfile,
     store::knowledge::{Role, RoleWorkspaceAccess},
@@ -42,6 +43,8 @@ pub(super) struct Call {
     pub delegation_depth: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_profile: Option<PermissionProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_limits: Option<ToolLimitPolicy>,
 }
 
 impl Call {
@@ -181,6 +184,12 @@ impl Call {
             force_no_continuation: self.worker.is_some(),
         };
 
+        let call_tool_limits = self
+            .worker
+            .as_ref()
+            .and_then(|w| w.tool_limits)
+            .or(self.tool_limits);
+
         Ok(async move {
             let body = ConsultBody {
                 driver_id: Some(driver),
@@ -202,6 +211,7 @@ impl Call {
                 fresh_context: independent_verifier,
                 exclude_implementer_conclusions: independent_verifier,
                 timeouts: None,
+                tool_limits: call_tool_limits,
                 milestone_id: self.milestone_id,
                 delegation_id: None,
             };
@@ -215,11 +225,21 @@ impl Call {
 }
 impl Assignment {
     pub(super) fn finish(&mut self, data: &Value, ok: bool) -> Outcome<()> {
+        let tool_limit_reached = data["tool_limit_reached"].as_bool() == Some(true)
+            || matches!(
+                data["stop_reason"].as_str(),
+                Some("tool_round_limit" | "tool_round_limit_synthesized")
+            );
         let failure = data["failure"]
             .as_str()
             .or_else(|| data["error"]["message"].as_str());
         let text = failure.unwrap_or_default().to_lowercase();
-        let status = if [
+        let status = if tool_limit_reached
+            || text.contains("tool_round_limit")
+            || text.contains("tool call limit")
+        {
+            "failed"
+        } else if [
             "quota",
             "rate limit",
             "rate_limit",

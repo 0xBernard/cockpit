@@ -224,6 +224,132 @@ impl Default for BudgetDefaultsConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolLimitBehavior {
+    #[default]
+    FinalSynthesis,
+    Fail,
+    WarnOnly,
+}
+
+impl ToolLimitBehavior {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FinalSynthesis => "final_synthesis",
+            Self::Fail => "fail",
+            Self::WarnOnly => "warn_only",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolLimitPolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rounds: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_limit: Option<ToolLimitBehavior>,
+}
+
+impl ToolLimitPolicy {
+    pub fn is_empty(&self) -> bool {
+        self.max_rounds.is_none() && self.on_limit.is_none()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedToolLimit {
+    pub max_rounds: usize,
+    pub on_limit: ToolLimitBehavior,
+}
+
+fn default_tool_default_max_rounds() -> usize {
+    32
+}
+
+fn default_tool_consultation_max_rounds() -> usize {
+    24
+}
+
+fn default_tool_swarm_worker_max_rounds() -> usize {
+    40
+}
+
+fn default_tool_swarm_verifier_max_rounds() -> usize {
+    32
+}
+
+fn default_require_explicit_worker_status() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolLimitsConfig {
+    #[serde(default = "default_tool_default_max_rounds")]
+    pub default_max_rounds: usize,
+    #[serde(default = "default_tool_consultation_max_rounds")]
+    pub board_consultation_max_rounds: usize,
+    #[serde(default = "default_tool_swarm_worker_max_rounds")]
+    pub swarm_worker_max_rounds: usize,
+    #[serde(default = "default_tool_swarm_verifier_max_rounds")]
+    pub swarm_verifier_max_rounds: usize,
+    #[serde(default)]
+    pub on_limit: ToolLimitBehavior,
+    #[serde(default = "default_require_explicit_worker_status")]
+    pub require_explicit_worker_status: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub providers: BTreeMap<String, ToolLimitPolicy>,
+}
+
+impl Default for ToolLimitsConfig {
+    fn default() -> Self {
+        Self {
+            default_max_rounds: default_tool_default_max_rounds(),
+            board_consultation_max_rounds: default_tool_consultation_max_rounds(),
+            swarm_worker_max_rounds: default_tool_swarm_worker_max_rounds(),
+            swarm_verifier_max_rounds: default_tool_swarm_verifier_max_rounds(),
+            on_limit: ToolLimitBehavior::FinalSynthesis,
+            require_explicit_worker_status: true,
+            providers: BTreeMap::new(),
+        }
+    }
+}
+
+impl ToolLimitsConfig {
+    pub fn resolve_policy(
+        &self,
+        provider_id: &str,
+        stage: &str,
+        provider_override: Option<&ToolLimitPolicy>,
+        request_override: Option<&ToolLimitPolicy>,
+    ) -> ResolvedToolLimit {
+        let stage_rounds = match stage {
+            "consultation" | "board_consultation" => self.board_consultation_max_rounds,
+            "implementation" | "correction" | "swarm_worker" => self.swarm_worker_max_rounds,
+            "review" | "recheck" | "swarm_verifier" => self.swarm_verifier_max_rounds,
+            _ => self.default_max_rounds,
+        };
+        let cfg_provider = self.providers.get(provider_id);
+        let max_rounds = request_override
+            .and_then(|p| p.max_rounds)
+            .or_else(|| provider_override.and_then(|p| p.max_rounds))
+            .or_else(|| cfg_provider.and_then(|p| p.max_rounds))
+            .unwrap_or(stage_rounds)
+            .max(1);
+        let on_limit = request_override
+            .and_then(|p| p.on_limit)
+            .or_else(|| provider_override.and_then(|p| p.on_limit))
+            .or_else(|| cfg_provider.and_then(|p| p.on_limit))
+            .unwrap_or(self.on_limit);
+        ResolvedToolLimit {
+            max_rounds,
+            on_limit,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -253,6 +379,8 @@ pub struct Config {
     pub continuation: ContinuationDefaultsConfig,
     #[serde(default)]
     pub budgets: BudgetDefaultsConfig,
+    #[serde(default)]
+    pub tool_limits: ToolLimitsConfig,
 }
 
 /// Validates user-supplied workspace environment key/value pairs.
@@ -524,6 +652,8 @@ pub struct ProviderConfig {
     pub output_price_per_mtok: Option<f64>,
     #[serde(default)]
     pub timeouts: Option<DeadlineConfig>,
+    #[serde(default)]
+    pub tool_limits: Option<ToolLimitPolicy>,
 }
 
 impl ProviderConfig {
@@ -731,6 +861,7 @@ impl Config {
             default_permission_profile: Some("workspace_edit_supervised".into()),
             continuation: ContinuationDefaultsConfig::default(),
             budgets: BudgetDefaultsConfig::default(),
+            tool_limits: ToolLimitsConfig::default(),
         }
     }
 
@@ -815,6 +946,7 @@ impl Config {
             }
             base.continuation = loaded.continuation;
             base.budgets = loaded.budgets;
+            base.tool_limits = loaded.tool_limits;
         }
         base
     }

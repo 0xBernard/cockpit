@@ -42,8 +42,8 @@ impl CockpitDb {
         let tx = db.transaction()?;
         let id = new_id();
         let stamp = now_iso();
-        if tx.execute("INSERT INTO sessions(id,workspace_id,mode,title,active_provider,active_model,status,created_at,updated_at)
- SELECT ?2,workspace_id,mode,?4||title,active_provider,active_model,'idle',?3,?3 FROM sessions WHERE id=?1 AND status='idle' AND worktree_path IS NULL",
+        if tx.execute("INSERT INTO sessions(id,workspace_id,mode,title,active_provider,active_model,reasoning_effort,status,created_at,updated_at)
+ SELECT ?2,workspace_id,mode,?4||title,active_provider,active_model,reasoning_effort,'idle',?3,?3 FROM sessions WHERE id=?1 AND status='idle' AND worktree_path IS NULL",
  params![parent,id,stamp,if tokens>0{"Swarm · "}else{"Branch · "}])?!=1{return Err(rusqlite::Error::QueryReturnedNoRows)}
         tx.execute("INSERT INTO messages(id,session_id,seq,role,provider_id,model_id,content_md,stop_reason,created_at)
  SELECT lower(hex(randomblob(16))),?2,seq,role,provider_id,model_id,content_md,stop_reason,created_at FROM messages WHERE session_id=?1",params![parent,id])?;

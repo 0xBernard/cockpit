@@ -5,6 +5,7 @@
 //! `TurnOutcome` is delivered to callers, and scopes cancellation to a specific turn.
 
 use crate::{
+    config::ToolLimitPolicy,
     permissions::{PermissionOverride, PermissionProfile},
     store::{new_id, MessageRecord},
     timeouts::{DeadlineConfig, TimeoutError, TimeoutKind, TimeoutSource},
@@ -79,6 +80,8 @@ pub struct TurnInput {
     pub env: BTreeMap<String, String>,
     /// Optional per-turn deadline override.
     pub timeouts: Option<DeadlineConfig>,
+    /// Optional per-turn tool round limit override.
+    pub tool_limits: Option<ToolLimitPolicy>,
     /// Optional resolved permission profile for this turn.
     pub permission_profile: Option<PermissionProfile>,
     /// Optional session permission overrides layered on top of `permission_profile`.
@@ -129,6 +132,7 @@ impl TurnInput {
             workspace_root_override: None,
             env: BTreeMap::new(),
             timeouts: None,
+            tool_limits: None,
             permission_profile: None,
             permission_overrides: None,
             milestone_id: None,
@@ -161,6 +165,7 @@ pub struct TurnOutcome {
     pub error_message: Option<String>,
     pub timeout_kind: Option<TimeoutKind>,
     pub timeout_source: Option<String>,
+    pub tool_limit_reached: bool,
 }
 
 /// Synchronous acknowledgment and async handles returned by `TurnExecutor::start_turn`.
@@ -525,6 +530,7 @@ impl TurnExecutor {
             reasoning_effort: input.reasoning_effort.clone(),
             env: input.env.clone(),
             timeouts: input.timeouts,
+            tool_limits: input.tool_limits,
             permission_profile: resolved_profile,
             permission_overrides: resolved_overrides,
             milestone_id: input.milestone_id.clone(),
@@ -566,6 +572,7 @@ impl TurnExecutor {
             let mut bound_remote_id: Option<String> = initial_remote_id;
             let mut final_status = TurnFinalStatus::Completed;
             let mut stop_reason: Option<String> = None;
+            let mut error_code: Option<String> = None;
             let mut error_message: Option<String> = None;
             let mut timeout_kind: Option<TimeoutKind> = None;
             let mut timeout_source: Option<String> = None;
@@ -760,6 +767,7 @@ impl TurnExecutor {
                                         }
                                         final_status = TurnFinalStatus::Failed;
                                         stop_reason = Some("error".into());
+                                        error_code = Some(code.clone());
                                         error_message = Some(message.clone());
                                         terminal_event = Some(ev);
                                     }
@@ -876,6 +884,11 @@ impl TurnExecutor {
                 })
                 .await;
 
+            let tool_limit_reached = matches!(
+                stop_reason.as_deref(),
+                Some("tool_round_limit" | "tool_round_limit_synthesized")
+            ) || error_code.as_deref() == Some("tool_round_limit");
+
             let _ = completion_tx.send(TurnOutcome {
                 session_id,
                 message_id,
@@ -891,6 +904,7 @@ impl TurnExecutor {
                 error_message,
                 timeout_kind,
                 timeout_source,
+                tool_limit_reached,
             });
         });
 

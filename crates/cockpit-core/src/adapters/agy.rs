@@ -203,6 +203,7 @@ mod tests {
             reasoning_effort: None,
             env: Default::default(),
             timeouts: None,
+            tool_limits: None,
             permission_profile: Some(PermissionProfile::read_only()),
             permission_overrides: None,
             milestone_id: None,

@@ -2,6 +2,7 @@
 pub mod auth;
 use crate::{
     adapters::{check_profile_enforcement, evaluate_builtin_tool_call},
+    config::{ToolLimitBehavior, ToolLimitsConfig},
     permissions::SandboxCapabilities,
     timeouts::{ActivityWatchdog, TimeoutKind, TimeoutSource, TimeoutsConfig},
     Backend, BackendCapabilities, BackendFuture, BackendHealth, BackendResult, HistoryRole,
@@ -153,10 +154,8 @@ impl Backend for ChatGpt {
                         }
                     },
                     result = run(req, &tx, &watchdog) => match result {
-                        Ok(()) => TurnEvent::TurnComplete { stop_reason: Some("end_turn".into()) },
-                        Err(e) => TurnEvent::TurnError {
-                            code: "chatgpt".into(), message: e.to_string(), retryable: false
-                        }
+                        Ok(stop_reason) => TurnEvent::TurnComplete { stop_reason },
+                        Err(err_event) => err_event,
                     }
                 };
                 let _ = tx.send(terminal).await;
@@ -171,6 +170,14 @@ impl Backend for ChatGpt {
 
 fn body(req: &TurnRequest, input: &[Value]) -> Value {
     let mut body = json!({"model":req.model_id,"stream":true,"store":false,"input":input});
+    if let Some(effort) = req
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body["reasoning"] = json!({"effort": effort});
+    }
     let instructions = [req.seed_prefix.as_deref(), req.context_delta.as_deref()]
         .into_iter()
         .flatten()
@@ -297,10 +304,47 @@ async fn run(
     req: TurnRequest,
     tx: &Sender<TurnEvent>,
     watchdog: &ActivityWatchdog,
-) -> BackendResult<()> {
+) -> Result<Option<String>, TurnEvent> {
+    let token = auth::access().await.map_err(|e| TurnEvent::TurnError {
+        code: "chatgpt".into(),
+        message: e.to_string(),
+        retryable: false,
+    })?;
+    let url = format!("{ROOT}/responses");
+    run_with_endpoint(&url, &token, req, tx, watchdog).await
+}
+
+async fn run_with_endpoint(
+    url: &str,
+    token: &str,
+    req: TurnRequest,
+    tx: &Sender<TurnEvent>,
+    watchdog: &ActivityWatchdog,
+) -> Result<Option<String>, TurnEvent> {
+    let err_evt = |e: Box<dyn std::error::Error + Send + Sync>| TurnEvent::TurnError {
+        code: "chatgpt".into(),
+        message: e.to_string(),
+        retryable: false,
+    };
     if !req.attachments.is_empty() {
-        return Err("Direct ChatGPT currently accepts text only".into());
+        return Err(TurnEvent::TurnError {
+            code: "chatgpt".into(),
+            message: "Direct ChatGPT currently accepts text only".into(),
+            retryable: false,
+        });
     }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|e| err_evt(e.into()))?;
+    let policy = ToolLimitsConfig::default().resolve_policy(
+        "chatgpt",
+        "driver",
+        None,
+        req.tool_limits.as_ref(),
+    );
+    let max_rounds = policy.max_rounds;
     let mut input: Vec<_> = req
         .history
         .iter()
@@ -314,25 +358,32 @@ async fn run(
         .collect();
     input.push(json!({"role":"user","content":req.user_text}));
     let mut replay = super::ToolReplay::default();
-    for _ in 0..16 {
+    for _ in 0..max_rounds {
         let response = check(
-            request(reqwest::Method::POST, "responses")
-                .await?
+            client
+                .post(url)
+                .bearer_auth(token)
                 .json(&body(&req, &input))
                 .send()
-                .await?,
-        )?;
+                .await
+                .map_err(|e| err_evt(e.into()))?,
+        )
+        .map_err(err_evt)?;
         watchdog.record_progress();
-        let output = stream(response, tx, watchdog).await?;
+        let output = stream(response, tx, watchdog).await.map_err(err_evt)?;
         let calls: Vec<_> = output
             .iter()
             .filter(|item| item["type"] == "function_call")
             .collect();
         if calls.is_empty() {
-            return Ok(());
+            return Ok(Some("end_turn".into()));
         }
         if calls.len() > 32 {
-            return Err("Too many simultaneous tool calls".into());
+            return Err(TurnEvent::TurnError {
+                code: "chatgpt".into(),
+                message: "Too many simultaneous tool calls".into(),
+                retryable: false,
+            });
         }
         let pending = calls.into_iter().map(|item| async {
             let id = item["call_id"].as_str().ok_or("Missing tool call ID")?;
@@ -369,11 +420,47 @@ async fn run(
         let results = join_all(pending).await;
         input.extend(output);
         for result in results {
-            let (item, failed) = result?;
+            let (item, failed) = result.map_err(err_evt)?;
             replay.push(&mut input, item, "output", failed);
         }
     }
-    Err("ChatGPT tool round limit reached".into())
+    let _ = tx
+        .send(TurnEvent::Warning {
+            code: "tool_round_limit".into(),
+            message: format!("Reached tool call limit ({max_rounds} rounds)"),
+        })
+        .await;
+    match policy.on_limit {
+        ToolLimitBehavior::WarnOnly => Ok(Some("tool_round_limit".into())),
+        ToolLimitBehavior::Fail => Err(TurnEvent::TurnError {
+            code: "tool_round_limit".into(),
+            message: format!("Stopped after {max_rounds} rounds of tool calls"),
+            retryable: false,
+        }),
+        ToolLimitBehavior::FinalSynthesis => {
+            input.push(json!({
+                "role": "user",
+                "content": format!(
+                    "Tool call limit reached after {max_rounds} rounds. Tools are now disabled — do not invoke any tools. Summarize what you inspected/completed, what remains unfinished, and conclude with an explicit status JSON block {{\"status\":\"tool_limit_reached\"|\"incomplete\"|\"blocked\"|\"completed\",\"summary\":\"...\",\"missing\":[...]}}."
+                ),
+            }));
+            let mut synth_req = req;
+            synth_req.tools.clear();
+            let response = check(
+                client
+                    .post(url)
+                    .bearer_auth(token)
+                    .json(&body(&synth_req, &input))
+                    .send()
+                    .await
+                    .map_err(|e| err_evt(e.into()))?,
+            )
+            .map_err(err_evt)?;
+            watchdog.record_progress();
+            let _ = stream(response, tx, watchdog).await.map_err(err_evt)?;
+            Ok(Some("tool_round_limit_synthesized".into()))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -408,5 +495,180 @@ mod tests {
             &caps
         )
         .is_ok());
+    }
+
+    fn sample_req() -> TurnRequest {
+        TurnRequest {
+            session_id: crate::SessionId("s1".into()),
+            provider_session_id: None,
+            model_id: "gpt-5.3".into(),
+            mode: crate::Mode::Chat,
+            approval_policy: crate::ApprovalPolicy::Manual,
+            sandbox_policy: None,
+            network_access: false,
+            structured_output: false,
+            workspace_root: None,
+            seed_prefix: None,
+            context_delta: None,
+            history: vec![],
+            user_text: "hello".into(),
+            attachments: vec![],
+            mcp_binding: None,
+            team: None,
+            approvals: None,
+            tools: crate::tools::builtin_specs(),
+            reasoning_effort: None,
+            env: Default::default(),
+            timeouts: None,
+            tool_limits: None,
+            permission_profile: None,
+            permission_overrides: None,
+            milestone_id: None,
+            delegation_id: None,
+            delegation_depth: 0,
+        }
+    }
+
+    #[test]
+    fn body_forwards_non_empty_reasoning_effort_only() {
+        let mut req = sample_req();
+        let b_none = body(&req, &[]);
+        assert!(b_none.get("reasoning").is_none());
+
+        req.reasoning_effort = Some("  ".into());
+        let b_blank = body(&req, &[]);
+        assert!(b_blank.get("reasoning").is_none());
+
+        req.reasoning_effort = Some("low".into());
+        let b_low = body(&req, &[]);
+        assert_eq!(b_low["reasoning"], json!({"effort": "low"}));
+    }
+
+    async fn read_http_body(listener: &tokio::net::TcpListener, sse_payload: String) -> Value {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        let mut content_len = 0usize;
+        loop {
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                if k.eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        let mut req_body = vec![0u8; content_len];
+        reader.read_exact(&mut req_body).await.unwrap();
+        let mut socket = reader.into_inner();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse_payload.len(),
+            sse_payload
+        );
+        socket.write_all(resp.as_bytes()).await.unwrap();
+        serde_json::from_slice(&req_body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn chatgpt_respects_custom_max_rounds_fail_and_final_synthesis() {
+        use crate::config::ToolLimitPolicy;
+        // 1. Fail mode at 2 rounds
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for i in 0..2 {
+                let evt = json!({
+                    "type": "response.completed",
+                    "response": {
+                        "output": [{
+                            "type": "function_call",
+                            "call_id": format!("call_{i}"),
+                            "name": "Read",
+                            "arguments": "{}"
+                        }],
+                        "usage": {"input_tokens": 10, "output_tokens": 5}
+                    }
+                });
+                let sse = format!("data: {evt}\n\n");
+                read_http_body(&listener, sse).await;
+            }
+        });
+        let mut req = sample_req();
+        req.tool_limits = Some(ToolLimitPolicy {
+            max_rounds: Some(2),
+            on_limit: Some(ToolLimitBehavior::Fail),
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let wd = ActivityWatchdog::from_deadline(&Default::default());
+        let res = run_with_endpoint(&format!("http://{addr}/responses"), "tok", req, &tx, &wd).await;
+        server.await.unwrap();
+        assert!(matches!(
+            res,
+            Err(TurnEvent::TurnError { ref code, .. }) if code == "tool_round_limit"
+        ));
+        let mut saw_warning = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, TurnEvent::Warning { ref code, .. } if code == "tool_round_limit") {
+                saw_warning = true;
+            }
+        }
+        assert!(saw_warning);
+
+        // 2. FinalSynthesis mode at 2 rounds: 3rd request omits tools & streams text
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for i in 0..2 {
+                let evt = json!({
+                    "type": "response.completed",
+                    "response": {
+                        "output": [{
+                            "type": "function_call",
+                            "call_id": format!("call_{i}"),
+                            "name": "Read",
+                            "arguments": "{}"
+                        }],
+                        "usage": {"input_tokens": 10, "output_tokens": 5}
+                    }
+                });
+                bodies.push(read_http_body(&listener2, format!("data: {evt}\n\n")).await);
+            }
+            let delta = json!({"type": "response.output_text.delta", "delta": "Synthesized summary"});
+            let done = json!({
+                "type": "response.completed",
+                "response": {"output": [], "usage": {"input_tokens": 15, "output_tokens": 8}}
+            });
+            let sse = format!("data: {delta}\n\ndata: {done}\n\n");
+            bodies.push(read_http_body(&listener2, sse).await);
+            bodies
+        });
+        let mut req2 = sample_req();
+        req2.reasoning_effort = Some("medium".into());
+        req2.tool_limits = Some(ToolLimitPolicy {
+            max_rounds: Some(2),
+            on_limit: Some(ToolLimitBehavior::FinalSynthesis),
+        });
+        let (tx2, mut rx2) = tokio::sync::mpsc::channel(32);
+        let wd2 = ActivityWatchdog::from_deadline(&Default::default());
+        let res2 = run_with_endpoint(&format!("http://{addr2}/responses"), "tok", req2, &tx2, &wd2).await;
+        let bodies = server2.await.unwrap();
+        assert_eq!(res2, Ok(Some("tool_round_limit_synthesized".into())));
+        assert_eq!(bodies.len(), 3);
+        assert_eq!(bodies[0]["reasoning"], json!({"effort": "medium"}));
+        assert!(bodies[0].get("tools").is_some());
+        assert!(bodies[2].get("tools").is_none());
+        let mut streamed = String::new();
+        while let Ok(ev) = rx2.try_recv() {
+            if let TurnEvent::TextDelta { text } = ev {
+                streamed.push_str(&text);
+            }
+        }
+        assert_eq!(streamed, "Synthesized summary");
     }
 }

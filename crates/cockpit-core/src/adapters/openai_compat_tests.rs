@@ -1,7 +1,9 @@
 use super::OpenAiCompatAdapter;
 use crate::{
-    config::ProviderConfig, store::new_id, Attachment, Backend, HistoryMessage, HistoryRole, Mode,
-    SessionId, TurnEvent, TurnHandle, TurnRequest,
+    config::{ProviderConfig, ToolLimitBehavior, ToolLimitPolicy},
+    store::new_id,
+    Attachment, Backend, HistoryMessage, HistoryRole, Mode, SessionId, TurnEvent, TurnHandle,
+    TurnRequest,
 };
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, future::Future, path::PathBuf, time::Duration};
@@ -143,6 +145,7 @@ fn request() -> TurnRequest {
         reasoning_effort: None,
         env: std::collections::BTreeMap::new(),
         timeouts: None,
+        tool_limits: None,
         permission_profile: None,
         permission_overrides: None,
         milestone_id: None,
@@ -434,6 +437,10 @@ async fn repeated_tool_requests_stop_at_sixteen_rounds() {
     });
     let mut turn = request();
     turn.tools = crate::tools::builtin_specs();
+    turn.tool_limits = Some(ToolLimitPolicy {
+        max_rounds: Some(16),
+        on_limit: Some(ToolLimitBehavior::WarnOnly),
+    });
     let recorded = events(adapter(&config(base_url)).send_turn(turn).await.unwrap()).await;
     server.await.unwrap();
     assert_eq!(recorded.len(), 34);
@@ -453,6 +460,111 @@ async fn repeated_tool_requests_stop_at_sixteen_rounds() {
         TurnEvent::TurnComplete {
             stop_reason: Some("tool_round_limit".into())
         }
+    );
+}
+
+#[tokio::test]
+async fn custom_tool_limit_fail_emits_warning_and_turn_error() {
+    let (base_url, listener) = stub_listener().await;
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            stub_request(&listener, |socket| {
+                sse_choices(
+                    socket,
+                    [json!({
+                        "delta": {"tool_calls": [{
+                            "index": 0, "id": "r", "function": {"name": "Read", "arguments": "invalid"}
+                        }]},
+                        "finish_reason": "tool_calls"
+                    })],
+                )
+            })
+            .await;
+        }
+    });
+    let mut turn = request();
+    turn.tools = crate::tools::builtin_specs();
+    turn.tool_limits = Some(ToolLimitPolicy {
+        max_rounds: Some(2),
+        on_limit: Some(ToolLimitBehavior::Fail),
+    });
+    let recorded = events(adapter(&config(base_url)).send_turn(turn).await.unwrap()).await;
+    server.await.unwrap();
+    assert!(recorded
+        .iter()
+        .any(|e| matches!(e, TurnEvent::Warning { code, .. } if code == "tool_round_limit")));
+    assert!(matches!(
+        recorded.last(),
+        Some(TurnEvent::TurnError { code, retryable: false, .. }) if code == "tool_round_limit"
+    ));
+}
+
+#[tokio::test]
+async fn custom_tool_limit_final_synthesis_omits_tools_and_streams_summary() {
+    let (base_url, listener) = stub_listener().await;
+    let server = tokio::spawn(async move {
+        let mut bodies = Vec::new();
+        for _ in 0..2 {
+            let req = stub_request(&listener, |socket| {
+                sse_choices(
+                    socket,
+                    [json!({
+                        "delta": {"tool_calls": [{
+                            "index": 0, "id": "r", "function": {"name": "Read", "arguments": "invalid"}
+                        }]},
+                        "finish_reason": "tool_calls"
+                    })],
+                )
+            })
+            .await;
+            bodies.push(serde_json::from_slice::<Value>(&req.body).unwrap());
+        }
+        let synth = stub_request(&listener, |socket| {
+            sse_choices(
+                socket,
+                [json!({
+                    "delta": {"content": "Summary\n{\"status\":\"tool_limit_reached\",\"summary\":\"Checked 2 rounds\",\"missing\":[\"rest\"]}"},
+                    "finish_reason": "stop"
+                })],
+            )
+        })
+        .await;
+        bodies.push(serde_json::from_slice::<Value>(&synth.body).unwrap());
+        bodies
+    });
+    let mut turn = request();
+    turn.tools = crate::tools::builtin_specs();
+    turn.tool_limits = Some(ToolLimitPolicy {
+        max_rounds: Some(2),
+        on_limit: Some(ToolLimitBehavior::FinalSynthesis),
+    });
+    let recorded = events(adapter(&config(base_url)).send_turn(turn).await.unwrap()).await;
+    let bodies = server.await.unwrap();
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies[0].get("tools").is_some());
+    assert!(bodies[1].get("tools").is_some());
+    assert!(
+        bodies[2].get("tools").is_none(),
+        "final synthesis request must omit tools: {:?}",
+        bodies[2]
+    );
+    let last_msg = bodies[2]["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last_msg["role"], "user");
+    assert!(last_msg["content"]
+        .as_str()
+        .unwrap()
+        .contains("Tool call limit reached after 2 rounds"));
+    assert!(recorded
+        .iter()
+        .any(|e| matches!(e, TurnEvent::Warning { code, .. } if code == "tool_round_limit")));
+    assert!(recorded
+        .iter()
+        .any(|e| matches!(e, TurnEvent::TextDelta { text } if text.contains("tool_limit_reached"))));
+    assert_eq!(
+        recorded.last(),
+        Some(&TurnEvent::TurnComplete {
+            stop_reason: Some("tool_round_limit_synthesized".into())
+        })
     );
 }
 

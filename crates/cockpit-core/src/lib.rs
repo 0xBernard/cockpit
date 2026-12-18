@@ -25,7 +25,8 @@ pub use adapters::BackendRegistry;
 pub use backend::*;
 pub use config::{
     default_data_dir, expand_env_value, resolve_workspace_env, validate_env_map,
-    BudgetDefaultsConfig, ContinuationDefaultsConfig, DaemonConfig, WebhookConfig,
+    BudgetDefaultsConfig, ContinuationDefaultsConfig, DaemonConfig, ResolvedToolLimit,
+    ToolLimitBehavior, ToolLimitPolicy, ToolLimitsConfig, WebhookConfig,
     WorkspaceDefaultsConfig, WorkspaceOverrideConfig, WorktreeCleanupPolicy, WorktreesConfig,
 };
 pub use permissions::{

@@ -21,6 +21,10 @@ const MIGRATIONS: &[(u32, &str)] = &[
         14,
         include_str!("../migrations/014_orchestration_enhancements.sql"),
     ),
+    (
+        15,
+        include_str!("../migrations/015_effort_and_tool_limits.sql"),
+    ),
 ];
 
 /// Applies each version atomically. Application storage location is owned by Tauri / cockpitd.
@@ -312,7 +316,7 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
                 .unwrap(),
-            14
+            MIGRATIONS.last().unwrap().0 as i32
         );
 
         let (wa, pp): (String, Option<String>) = db
@@ -354,5 +358,52 @@ mod tests {
              VALUES ('be1','m1',10000,'pending','now');",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn upgrades_v14_database_to_v15() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.pragma_update(None, "foreign_keys", true).unwrap();
+        for &(v, sql) in &MIGRATIONS[..14] {
+            db.execute_batch(sql).unwrap();
+            db.pragma_update(None, "user_version", v).unwrap();
+        }
+        db.execute_batch(
+            "INSERT INTO workspaces VALUES ('w','demo','/tmp/demo',NULL,'codex','m','now','now','{}');
+             INSERT INTO sessions(id,workspace_id,mode,title,active_provider,active_model,status,created_at,updated_at)
+             VALUES ('s1','w','work','T1','codex','m','idle','now','now');",
+        )
+        .unwrap();
+
+        migrate(&mut db).unwrap();
+        migrate(&mut db).unwrap();
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
+                .unwrap(),
+            15
+        );
+
+        let effort: Option<String> = db
+            .query_row(
+                "SELECT reasoning_effort FROM sessions WHERE id = 's1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(effort, None);
+
+        db.execute(
+            "UPDATE sessions SET reasoning_effort = 'medium' WHERE id = 's1'",
+            [],
+        )
+        .unwrap();
+        let updated: Option<String> = db
+            .query_row(
+                "SELECT reasoning_effort FROM sessions WHERE id = 's1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(updated.as_deref(), Some("medium"));
     }
 }

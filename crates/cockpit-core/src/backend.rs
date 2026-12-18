@@ -1,4 +1,5 @@
 use crate::{
+    config::ToolLimitPolicy,
     permissions::{PermissionOverride, PermissionProfile, SandboxCapabilities},
     timeouts::DeadlineConfig,
 };
@@ -154,6 +155,8 @@ pub struct TurnRequest {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub timeouts: Option<DeadlineConfig>,
+    #[serde(default)]
+    pub tool_limits: Option<ToolLimitPolicy>,
     #[serde(default)]
     pub permission_profile: Option<PermissionProfile>,
     #[serde(default)]
