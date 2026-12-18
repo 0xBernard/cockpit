@@ -177,3 +177,85 @@ fn board_artifact_is_a_session_scoped_snapshot() {
     db.delete_session(&id).unwrap();
     assert!(db.board_artifact(&id, &card).is_err());
 }
+
+#[test]
+fn role_workspace_access_and_permission_profile_roundtrip() {
+    let legacy: Role = serde_json::from_str(
+        r#"{"name":"Reviewer","provider":"codex","model":"gpt-5","instructions":"Review carefully"}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy.workspace_access, RoleWorkspaceAccess::None);
+    assert_eq!(legacy.permission_profile, None);
+    assert_eq!(
+        RoleWorkspaceAccess::from_str_lossy("read_only"),
+        RoleWorkspaceAccess::ReadOnly
+    );
+    assert_eq!(
+        RoleWorkspaceAccess::from_str_lossy("workspace_write"),
+        RoleWorkspaceAccess::WorkspaceWrite
+    );
+    assert_eq!(
+        RoleWorkspaceAccess::from_str_lossy("unknown"),
+        RoleWorkspaceAccess::None
+    );
+
+    let dir = std::env::temp_dir().join(new_id());
+    let f = dir.join("db.sqlite");
+    let db = CockpitDb::open(&f).unwrap();
+    let driver = db
+        .create_session(None, Mode::Work, "swarm", None, None)
+        .unwrap()
+        .id;
+
+    let reviewer = Role {
+        name: "Reviewer".into(),
+        provider: "codex".into(),
+        model: "gpt-5".into(),
+        instructions: "Inspect changes".into(),
+        workspace_access: RoleWorkspaceAccess::ReadOnly,
+        permission_profile: Some("read_only".into()),
+    };
+    let writer = Role {
+        name: "Implementer".into(),
+        provider: "claude".into(),
+        model: "sonnet".into(),
+        instructions: "Edit code".into(),
+        workspace_access: RoleWorkspaceAccess::WorkspaceWrite,
+        permission_profile: Some("workspace_edit_supervised".into()),
+    };
+
+    db.edit_board(
+        &driver,
+        BoardEdit::Role {
+            role: reviewer.clone(),
+        },
+    )
+    .unwrap();
+    db.apply_team(
+        &driver,
+        &[reviewer.clone()],
+        &(None, None),
+        &TeamChanges {
+            driver: None,
+            roles: vec![writer.clone()],
+            remove: vec![],
+        },
+    )
+    .unwrap();
+
+    drop(db);
+    let db = CockpitDb::open(&f).unwrap();
+    let loaded = db.roles(&driver).unwrap();
+    assert_eq!(loaded, vec![writer.clone(), reviewer.clone()]);
+
+    let json = serde_json::to_string(&loaded).unwrap();
+    let parsed: Vec<Role> = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed, loaded);
+
+    let summary = reviewer.summary();
+    assert_eq!(summary["workspace_access"], "read_only");
+    assert_eq!(summary["permission_profile"], "read_only");
+
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
