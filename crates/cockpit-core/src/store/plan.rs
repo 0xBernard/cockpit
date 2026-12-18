@@ -118,7 +118,7 @@ fn draft(t: &Task) -> Result<()> {
 }
 fn assigned(c: &Connection, d: &str, name: &str) -> Result<Option<Role>> {
     c.query_row(
-        "SELECT name,provider,model,instructions FROM board_roles WHERE driver_id=? AND name=?",
+        "SELECT name,provider,model,instructions,workspace_access,permission_profile FROM board_roles WHERE driver_id=? AND name=?",
         params![d, name],
         Role::from_row,
     )
@@ -416,6 +416,8 @@ mod tests {
             provider: "mock".into(),
             model: "test".into(),
             instructions: "Draft".into(),
+            workspace_access: Default::default(),
+            permission_profile: None,
         };
         db.edit_board(&d, BoardEdit::Role { role: role.clone() })
             .unwrap();

@@ -44,21 +44,66 @@ pub enum WikiEdit {
         revision: i64,
     },
 }
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoleWorkspaceAccess {
+    #[default]
+    None,
+    ReadOnly,
+    WorkspaceWrite,
+}
+
+impl RoleWorkspaceAccess {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ReadOnly => "read_only",
+            Self::WorkspaceWrite => "workspace_write",
+        }
+    }
+
+    pub fn from_str_lossy(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "read_only" | "readonly" | "read-only" => Self::ReadOnly,
+            "workspace_write" | "workspace-write" | "write" => Self::WorkspaceWrite,
+            _ => Self::None,
+        }
+    }
+}
+
+fn is_none_workspace_access(access: &RoleWorkspaceAccess) -> bool {
+    *access == RoleWorkspaceAccess::None
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Role {
     pub name: String,
     pub provider: String,
     pub model: String,
     pub instructions: String,
+    #[serde(default, skip_serializing_if = "is_none_workspace_access")]
+    pub workspace_access: RoleWorkspaceAccess,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_profile: Option<String>,
 }
 impl Role {
     pub(super) fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        let workspace_access = r
+            .get::<_, Option<String>>(4)
+            .ok()
+            .flatten()
+            .as_deref()
+            .map(RoleWorkspaceAccess::from_str_lossy)
+            .unwrap_or_default();
+        let permission_profile = r.get::<_, Option<String>>(5).ok().flatten();
         Ok(Self {
             name: r.get(0)?,
             provider: r.get(1)?,
             model: r.get(2)?,
             instructions: r.get(3)?,
+            workspace_access,
+            permission_profile,
         })
     }
 
@@ -71,7 +116,12 @@ impl Role {
             .chars()
             .take(160)
             .collect();
-        serde_json::json!({"name": self.name,"description":description})
+        serde_json::json!({
+            "name": self.name,
+            "description": description,
+            "workspace_access": self.workspace_access,
+            "permission_profile": self.permission_profile,
+        })
     }
 }
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -113,6 +163,11 @@ impl TeamChanges {
             ] {
                 if required(s, limit)? != s {
                     return Err("Remove leading or trailing whitespace from role fields.".into());
+                }
+            }
+            if let Some(profile) = role.permission_profile.as_deref().filter(|s| !s.is_empty()) {
+                if required(profile, 120)? != profile || profile.chars().any(char::is_control) {
+                    return Err("Invalid permission profile name.".into());
                 }
             }
         }
@@ -281,7 +336,7 @@ impl CockpitDb {
     }
 
     fn board_roles(conn: &rusqlite::Connection, id: &str) -> Result<Vec<Role>> {
-        let mut stmt=conn.prepare_cached("SELECT name,provider,model,instructions FROM board_roles WHERE driver_id=?1 ORDER BY name").map_err(db_error)?;
+        let mut stmt=conn.prepare_cached("SELECT name,provider,model,instructions,workspace_access,permission_profile FROM board_roles WHERE driver_id=?1 ORDER BY name").map_err(db_error)?;
         let rows = stmt.query_map([id], Role::from_row).map_err(db_error)?;
         rows.collect::<rusqlite::Result<_>>().map_err(db_error)
     }
@@ -318,9 +373,22 @@ impl CockpitDb {
             .map_err(db_error)?;
         }
         for r in &changes.roles {
+            let permission_profile = r
+                .permission_profile
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             tx.execute(
-                "INSERT OR REPLACE INTO board_roles(driver_id,name,provider,model,instructions) VALUES (?1,?2,?3,?4,?5)",
-                params![id, r.name, r.provider, r.model, r.instructions],
+                "INSERT OR REPLACE INTO board_roles(driver_id,name,provider,model,instructions,workspace_access,permission_profile) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    id,
+                    r.name,
+                    r.provider,
+                    r.model,
+                    r.instructions,
+                    r.workspace_access.as_str(),
+                    permission_profile
+                ],
             )
             .map_err(db_error)?;
         }
@@ -445,14 +513,29 @@ impl CockpitDb {
                     if r.name.trim()=="@driver" || r.name.chars().any(char::is_control) {
                         return Err("Invalid name".into());
                     }
+                    let permission_profile = r
+                        .permission_profile
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| {
+                            if s.chars().any(char::is_control) {
+                                Err("Invalid permission profile name".to_string())
+                            } else {
+                                required(s, 120)
+                            }
+                        })
+                        .transpose()?;
                     conn.execute(
-                        "INSERT OR REPLACE INTO board_roles(driver_id,name,provider,model,instructions) VALUES (?1,?2,?3,?4,?5)",
+                        "INSERT OR REPLACE INTO board_roles(driver_id,name,provider,model,instructions,workspace_access,permission_profile) VALUES (?1,?2,?3,?4,?5,?6,?7)",
                         params![
                             id,
                             required(&r.name, 80)?,
                             required(&r.provider, 120)?,
                             required(&r.model, 512)?,
-                            required(&r.instructions, 1200)?
+                            required(&r.instructions, 1200)?,
+                            r.workspace_access.as_str(),
+                            permission_profile
                         ],
                     )
                 }
