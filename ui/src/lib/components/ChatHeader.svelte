@@ -102,6 +102,16 @@
           <span class="truncate">{cockpit.activeWorkspace.name}</span>
         </span>
       {/if}
+
+      {#if cockpit.activePermissionProfileName || cockpit.activeSession.permission_overrides}
+        <span
+          class="mc-mono hidden shrink-0 items-center gap-1 rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-input)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)] lg:inline-flex"
+          title="Active permission profile{cockpit.activeSession.permission_overrides ? ' (with session overrides)' : ''}"
+        >
+          <Icon name="shield" size={10} class="text-[var(--accent-paper)]" />
+          <span>{cockpit.activePermissionProfileName ?? 'custom'}{cockpit.activeSession.permission_overrides ? '*' : ''}</span>
+        </span>
+      {/if}
     </div>
   </div>
 

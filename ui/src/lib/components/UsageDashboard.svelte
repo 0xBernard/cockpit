@@ -1,11 +1,13 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  onMount(() => cockpit.checkUsageAge());
   import { cockpit } from '$lib/stores/cockpit.svelte';
+  import { transport } from '$lib/transport/client';
+  import type { UnavailableTelemetryPolicy } from '$lib/types/cockpit';
   import GoUsage from './GoUsage.svelte';
   import AccountUsage from './AccountUsage.svelte';
   import {
     computeCacheHitRate,
+    exportMilestoneUsageCsv,
     exportUsageCsv,
     formatCacheRate,
     formatDuration,
@@ -26,6 +28,176 @@
   let windowFilter = $state<WindowFilter>('7d');
   let workspaceFilter = $state<string>('all');
   let roleFilter = $state<RoleFilter>('all');
+
+  // Milestone filters & creation
+  let msProviderFilter = $state('');
+  let msModelFilter = $state('');
+  let msRoleFilter = $state('');
+  let msStageFilter = $state('');
+  let msStatusFilter = $state('');
+  let msIncludeRetries = $state(true);
+  let creatingMilestone = $state(false);
+  let newMilestoneTitle = $state('');
+  let newMilestoneMaxTokens = $state('');
+  let newMilestoneMaxCost = $state('');
+  let newMilestoneMaxElapsed = $state('');
+
+  // Budget edit & extension form
+  let editingBudget = $state(false);
+  let editMaxTokens = $state('');
+  let editMaxCost = $state('');
+  let editMaxElapsed = $state('');
+  let editWarnPct = $state(80);
+  let editStopPct = $state(100);
+  let editTelemetryPolicy = $state<UnavailableTelemetryPolicy>('allow_with_warning');
+  let extAddTokens = $state('');
+  let extAddCost = $state('');
+  let extAddElapsed = $state('');
+  let extReason = $state('');
+
+  onMount(() => {
+    cockpit.checkUsageAge();
+    if (cockpit.isDesktop) {
+      void cockpit.refreshMilestones().then(() => {
+        if (cockpit.selectedMilestoneId) {
+          void reloadMilestone();
+        }
+      });
+    }
+  });
+
+  function currentMilestoneFilter() {
+    return {
+      provider_id: msProviderFilter.trim() || undefined,
+      model_id: msModelFilter.trim() || undefined,
+      role_name: msRoleFilter.trim() || undefined,
+      stage: msStageFilter.trim() || undefined,
+      attempt_status: msStatusFilter || undefined,
+      include_retries: msIncludeRetries
+    };
+  }
+
+  async function reloadMilestone() {
+    if (!cockpit.selectedMilestoneId) return;
+    await cockpit.loadMilestoneDetails(cockpit.selectedMilestoneId, currentMilestoneFilter());
+  }
+
+  function openBudgetEditor() {
+    const b = cockpit.milestoneBudget;
+    editMaxTokens = b?.max_tokens != null ? String(b.max_tokens) : '';
+    editMaxCost = b?.max_cost_usd != null ? String(b.max_cost_usd) : '';
+    editMaxElapsed = b?.max_elapsed_secs != null ? String(b.max_elapsed_secs) : '';
+    editWarnPct = b?.warning_threshold_pct ?? 80;
+    editStopPct = b?.stop_threshold_pct ?? 100;
+    editTelemetryPolicy = b?.unavailable_telemetry_policy ?? 'allow_with_warning';
+    editingBudget = true;
+  }
+
+  function parseOptNum(raw: string): number | null {
+    const t = raw.trim();
+    if (!t) return null;
+    const n = Number(t);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  }
+
+  async function submitCreateMilestone(e: SubmitEvent) {
+    e.preventDefault();
+    const title = newMilestoneTitle.trim();
+    if (!title) return;
+    const maxTokens = parseOptNum(newMilestoneMaxTokens);
+    const maxCost = parseOptNum(newMilestoneMaxCost);
+    const maxElapsed = parseOptNum(newMilestoneMaxElapsed);
+    const hasBudget = maxTokens !== null || maxCost !== null || maxElapsed !== null;
+    const created = await cockpit.createMilestone({
+      title,
+      workspace_id: cockpit.activeWorkspace?.id ?? null,
+      root_session_id: cockpit.activeSession?.id || null,
+      budget: hasBudget
+        ? {
+            max_tokens: maxTokens !== null ? Math.floor(maxTokens) : null,
+            max_cost_usd: maxCost,
+            max_elapsed_secs: maxElapsed !== null ? Math.floor(maxElapsed) : null,
+            warning_threshold_pct: cockpit.budgetDefaults.warning_threshold_pct,
+            stop_threshold_pct: cockpit.budgetDefaults.stop_threshold_pct,
+            unavailable_telemetry_policy: cockpit.budgetDefaults.unavailable_telemetry_policy
+          }
+        : undefined
+    });
+    if (created) {
+      newMilestoneTitle = '';
+      newMilestoneMaxTokens = '';
+      newMilestoneMaxCost = '';
+      newMilestoneMaxElapsed = '';
+      creatingMilestone = false;
+    }
+  }
+
+  async function saveMilestoneBudget(e: SubmitEvent) {
+    e.preventDefault();
+    if (!cockpit.selectedMilestoneId) return;
+    const t = parseOptNum(editMaxTokens);
+    const c = parseOptNum(editMaxCost);
+    const s = parseOptNum(editMaxElapsed);
+    await cockpit.updateMilestoneBudget(cockpit.selectedMilestoneId, {
+      max_tokens: t !== null ? Math.floor(t) : null,
+      max_cost_usd: c,
+      max_elapsed_secs: s !== null ? Math.floor(s) : null,
+      warning_threshold_pct: editWarnPct,
+      stop_threshold_pct: editStopPct,
+      unavailable_telemetry_policy: editTelemetryPolicy
+    });
+    editingBudget = false;
+  }
+
+  async function submitExtensionRequest(e: SubmitEvent) {
+    e.preventDefault();
+    if (!cockpit.selectedMilestoneId) return;
+    const t = parseOptNum(extAddTokens);
+    const c = parseOptNum(extAddCost);
+    const s = parseOptNum(extAddElapsed);
+    await cockpit.requestBudgetExtension(cockpit.selectedMilestoneId, {
+      requested_add_tokens: t !== null ? Math.floor(t) : null,
+      requested_add_cost_usd: c,
+      requested_add_elapsed_secs: s !== null ? Math.floor(s) : null,
+      reason: extReason.trim() || null
+    });
+    extAddTokens = '';
+    extAddCost = '';
+    extAddElapsed = '';
+    extReason = '';
+  }
+
+  async function handleExportMilestone(format: 'csv' | 'json') {
+    const id = cockpit.selectedMilestoneId;
+    if (!id) return;
+    try {
+      const content = await transport.downloadMilestoneUsage(id, format, currentMilestoneFilter());
+      triggerDownload(
+        `cockpit-milestone-${id}.${format}`,
+        content,
+        format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json'
+      );
+    } catch {
+      const report = cockpit.milestoneUsageReport;
+      if (!report) return;
+      triggerDownload(
+        `cockpit-milestone-${id}.${format}`,
+        format === 'csv' ? exportMilestoneUsageCsv(report) : JSON.stringify(report, null, 2),
+        format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json'
+      );
+    }
+  }
+
+  function usagePct(used: number, max: number | null | undefined): number {
+    if (!max || max <= 0) return 0;
+    return Math.min(100, Math.round((used / max) * 100));
+  }
+
+  function barTone(pct: number, exhausted: boolean): string {
+    if (exhausted || pct >= 100) return 'bg-[var(--accent-red)]';
+    if (pct >= 80) return 'bg-[var(--accent-amber)]';
+    return 'bg-[var(--accent-green)]';
+  }
 
   let filtered = $derived.by(() => {
     const now = Date.now();
@@ -358,6 +530,428 @@
               </div>
             {/each}
           </div>
+        </section>
+
+        <!-- Milestones, Usage Breakdown & Budgets -->
+        <section class="col-span-12 space-y-4">
+          <FigurePlate
+            title="Milestones & execution budgets"
+            meta={cockpit.selectedMilestoneId ? `${cockpit.milestones.length} milestones` : 'NO MILESTONE'}
+            class="bg-[var(--bg-canvas)] px-2"
+          >
+            {#snippet right()}
+              <div class="flex flex-wrap items-center gap-2">
+                <select
+                  aria-label="Select milestone"
+                  bind:value={cockpit.selectedMilestoneId}
+                  onchange={() => void reloadMilestone()}
+                  class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-0.5 text-[10.5px] text-[var(--text-primary)] outline-none"
+                >
+                  <option value="">Select milestone</option>
+                  {#each cockpit.milestones as ms (ms.id)}
+                    <option value={ms.id}>{ms.title} ({ms.status})</option>
+                  {/each}
+                </select>
+                <button
+                  type="button"
+                  onclick={() => (creatingMilestone = !creatingMilestone)}
+                  class="mc-label rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-0.5 text-[9.5px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                >
+                  {creatingMilestone ? 'CANCEL' : '+ MILESTONE'}
+                </button>
+                {#if cockpit.selectedMilestoneId}
+                  <button
+                    type="button"
+                    onclick={() => void handleExportMilestone('csv')}
+                    class="mc-label rounded-[var(--radius-ctrl)] border border-[var(--line)] px-2 py-0.5 text-[9.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  >
+                    MS CSV
+                  </button>
+                  <button
+                    type="button"
+                    onclick={() => void handleExportMilestone('json')}
+                    class="mc-label rounded-[var(--radius-ctrl)] border border-[var(--line)] px-2 py-0.5 text-[9.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  >
+                    MS JSON
+                  </button>
+                {/if}
+              </div>
+            {/snippet}
+          </FigurePlate>
+
+          {#if creatingMilestone}
+            <form
+              onsubmit={submitCreateMilestone}
+              class="grid grid-cols-1 gap-3 rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-4 text-xs sm:grid-cols-4"
+            >
+              <label class="sm:col-span-2">
+                <span class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">MILESTONE TITLE</span>
+                <input
+                  type="text"
+                  required
+                  bind:value={newMilestoneTitle}
+                  placeholder="e.g. Wave 3 UI Implementation"
+                  class="w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[var(--text-primary)]"
+                />
+              </label>
+              <label>
+                <span class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">MAX TOKENS</span>
+                <input
+                  type="number"
+                  min="1"
+                  bind:value={newMilestoneMaxTokens}
+                  placeholder="Optional"
+                  class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[var(--text-primary)]"
+                />
+              </label>
+              <label>
+                <span class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">MAX COST ($)</span>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  bind:value={newMilestoneMaxCost}
+                  placeholder="Optional"
+                  class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[var(--text-primary)]"
+                />
+              </label>
+              <label>
+                <span class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">MAX ELAPSED (S)</span>
+                <input
+                  type="number"
+                  min="1"
+                  bind:value={newMilestoneMaxElapsed}
+                  placeholder="Optional"
+                  class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[var(--text-primary)]"
+                />
+              </label>
+              <div class="flex items-end sm:col-span-3">
+                <button
+                  type="submit"
+                  class="rounded-[var(--radius-ctrl)] bg-[var(--btn-primary-bg)] px-3.5 py-1.5 font-semibold text-[var(--btn-primary-text)]"
+                >
+                  Create milestone
+                </button>
+              </div>
+            </form>
+          {/if}
+
+          {#if cockpit.selectedMilestoneId}
+            {@const report = cockpit.milestoneUsageReport}
+            {@const budget = cockpit.milestoneBudget}
+
+            <!-- Budget Card & Extension Approval -->
+            {#if budget}
+              <div class="rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-4 text-xs space-y-3">
+                <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] pb-2">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="mc-label text-[10.5px] text-[var(--text-primary)]">EXECUTION BUDGET</span>
+                    {#if budget.exhausted}
+                      <span class="mc-mono rounded border border-[var(--accent-red-border)] bg-[var(--accent-red-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--accent-red)]">
+                        EXHAUSTED
+                      </span>
+                    {:else if budget.warning_emitted}
+                      <span class="mc-mono rounded border border-[var(--accent-amber-border)] bg-[var(--accent-amber-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--accent-amber-badge)]">
+                        WARNING THRESHOLD
+                      </span>
+                    {/if}
+                    {#if budget.missing_telemetry_count > 0}
+                      <span class="mc-mono rounded border border-[var(--accent-amber-border)] px-1.5 py-0.5 text-[10px] text-[var(--accent-amber-badge)]">
+                        {budget.missing_telemetry_count} MISSING TELEMETRY ({budget.unavailable_telemetry_policy})
+                      </span>
+                    {/if}
+                  </div>
+                  <button
+                    type="button"
+                    onclick={openBudgetEditor}
+                    class="mc-label rounded border border-[var(--line)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  >
+                    EDIT BUDGET
+                  </button>
+                </div>
+
+                {#if editingBudget}
+                  <form onsubmit={saveMilestoneBudget} class="grid grid-cols-2 gap-3 rounded border border-[var(--line)] bg-[var(--bg-canvas)] p-3 sm:grid-cols-3">
+                    <label>Max tokens
+                      <input type="number" min="0" bind:value={editMaxTokens} class="mc-mono mt-1 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1" />
+                    </label>
+                    <label>Max cost ($)
+                      <input type="number" step="0.01" min="0" bind:value={editMaxCost} class="mc-mono mt-1 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1" />
+                    </label>
+                    <label>Max elapsed (s)
+                      <input type="number" min="0" bind:value={editMaxElapsed} class="mc-mono mt-1 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1" />
+                    </label>
+                    <label>Warn (%)
+                      <input type="number" min="1" max="100" bind:value={editWarnPct} class="mc-mono mt-1 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1" />
+                    </label>
+                    <label>Stop (%)
+                      <input type="number" min="1" max="100" bind:value={editStopPct} class="mc-mono mt-1 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1" />
+                    </label>
+                    <label>Missing telemetry
+                      <select bind:value={editTelemetryPolicy} class="mc-mono mt-1 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1">
+                        <option value="allow_with_warning">allow_with_warning</option>
+                        <option value="estimate_conservative">estimate_conservative</option>
+                        <option value="block">block</option>
+                      </select>
+                    </label>
+                    <div class="col-span-2 flex gap-2 sm:col-span-3">
+                      <button type="submit" class="rounded bg-[var(--btn-primary-bg)] px-3 py-1 font-semibold text-[var(--btn-primary-text)]">Save budget</button>
+                      <button type="button" onclick={() => (editingBudget = false)} class="rounded border border-[var(--line)] px-3 py-1">Cancel</button>
+                    </div>
+                  </form>
+                {/if}
+
+                <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                  <!-- Tokens bar -->
+                  <div class="space-y-1">
+                    <div class="mc-mono flex justify-between text-[10.5px]">
+                      <span class="text-[var(--text-muted)]">TOKENS (SPENT + RESV)</span>
+                      <span>
+                        {formatTokens(budget.spent_tokens + budget.active_reserved_tokens)}
+                        {budget.max_tokens ? ` / ${formatTokens(budget.max_tokens)}` : ' / ∞'}
+                      </span>
+                    </div>
+                    <div class="h-1.5 overflow-hidden bg-[var(--track-bg)]">
+                      <div
+                        class="h-full {barTone(usagePct(budget.spent_tokens + budget.active_reserved_tokens, budget.max_tokens), budget.exhausted)}"
+                        style="width: {usagePct(budget.spent_tokens + budget.active_reserved_tokens, budget.max_tokens)}%;"
+                      ></div>
+                    </div>
+                  </div>
+
+                  <!-- Cost bar -->
+                  <div class="space-y-1">
+                    <div class="mc-mono flex justify-between text-[10.5px]">
+                      <span class="text-[var(--text-muted)]">COST (SPENT + RESV)</span>
+                      <span>
+                        {formatUsd(budget.spent_cost_usd + budget.active_reserved_cost_usd)}
+                        {budget.max_cost_usd != null ? ` / ${formatUsd(budget.max_cost_usd)}` : ' / ∞'}
+                      </span>
+                    </div>
+                    <div class="h-1.5 overflow-hidden bg-[var(--track-bg)]">
+                      <div
+                        class="h-full {barTone(usagePct(budget.spent_cost_usd + budget.active_reserved_cost_usd, budget.max_cost_usd), budget.exhausted)}"
+                        style="width: {usagePct(budget.spent_cost_usd + budget.active_reserved_cost_usd, budget.max_cost_usd)}%;"
+                      ></div>
+                    </div>
+                  </div>
+
+                  <!-- Elapsed bar -->
+                  <div class="space-y-1">
+                    <div class="mc-mono flex justify-between text-[10.5px]">
+                      <span class="text-[var(--text-muted)]">ELAPSED TIME</span>
+                      <span>
+                        {formatDuration(budget.elapsed_secs * 1000)}
+                        {budget.max_elapsed_secs ? ` / ${formatDuration(budget.max_elapsed_secs * 1000)}` : ' / ∞'}
+                      </span>
+                    </div>
+                    <div class="h-1.5 overflow-hidden bg-[var(--track-bg)]">
+                      <div
+                        class="h-full {barTone(usagePct(budget.elapsed_secs, budget.max_elapsed_secs), budget.exhausted)}"
+                        style="width: {usagePct(budget.elapsed_secs, budget.max_elapsed_secs)}%;"
+                      ></div>
+                    </div>
+                  </div>
+
+                  <!-- Active Reservations -->
+                  <div class="space-y-1">
+                    <div class="mc-mono flex justify-between text-[10.5px]">
+                      <span class="text-[var(--text-muted)]">ACTIVE RESERVATIONS</span>
+                      <span>{formatTokens(budget.active_reserved_tokens)} · {formatUsd(budget.active_reserved_cost_usd)}</span>
+                    </div>
+                    <div class="mc-mono text-[10px] text-[var(--text-muted)]">
+                      Warn {budget.warning_threshold_pct}% · Stop {budget.stop_threshold_pct}%
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Inline Human Approval Card for Pending Extensions or Exhausted Budget -->
+                {#if budget.pending_extensions.length > 0 || budget.exhausted}
+                  <div class="rounded-lg border border-[var(--accent-amber-border)] bg-[var(--accent-amber-soft)] p-3 space-y-2">
+                    <div class="flex items-center justify-between">
+                      <strong class="text-[var(--accent-amber-badge)]">
+                        {budget.pending_extensions.length > 0
+                          ? `Budget extension approval required (${budget.pending_extensions.length})`
+                          : 'Milestone budget exhausted — request extension'}
+                      </strong>
+                    </div>
+
+                    {#each budget.pending_extensions as ext (ext.id)}
+                      <div class="flex flex-wrap items-center justify-between gap-2 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2">
+                        <div class="mc-mono text-[11px]">
+                          {#if ext.requested_add_tokens != null}<span>+{formatTokens(ext.requested_add_tokens)} tok </span>{/if}
+                          {#if ext.requested_add_cost_usd != null}<span>+{formatUsd(ext.requested_add_cost_usd)} </span>{/if}
+                          {#if ext.requested_add_elapsed_secs != null}<span>+{ext.requested_add_elapsed_secs}s </span>{/if}
+                          {#if ext.reason}<span class="text-[var(--text-secondary)]">· {ext.reason}</span>{/if}
+                        </div>
+                        <div class="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onclick={() => void cockpit.decideBudgetExtension(budget.milestone_id, ext.id, true)}
+                            class="rounded bg-[var(--btn-primary-bg)] px-2.5 py-1 text-[11px] font-semibold text-[var(--btn-primary-text)]"
+                          >
+                            Approve extension
+                          </button>
+                          <button
+                            type="button"
+                            onclick={() => void cockpit.decideBudgetExtension(budget.milestone_id, ext.id, false)}
+                            class="rounded border border-[var(--accent-red-border)] px-2.5 py-1 text-[11px] text-[var(--accent-red)]"
+                          >
+                            Deny
+                          </button>
+                        </div>
+                      </div>
+                    {/each}
+
+                    <form onsubmit={submitExtensionRequest} class="grid grid-cols-2 gap-2 pt-1 sm:grid-cols-5">
+                      <input type="number" min="1" placeholder="+Tokens" bind:value={extAddTokens} class="mc-mono rounded border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11px]" />
+                      <input type="number" step="0.01" min="0" placeholder="+Cost ($)" bind:value={extAddCost} class="mc-mono rounded border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11px]" />
+                      <input type="number" min="1" placeholder="+Secs" bind:value={extAddElapsed} class="mc-mono rounded border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11px]" />
+                      <input type="text" placeholder="Reason" bind:value={extReason} class="rounded border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11px]" />
+                      <button type="submit" class="rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--bg-hover)]">
+                        Request extension
+                      </button>
+                    </form>
+                  </div>
+                {/if}
+              </div>
+            {/if}
+
+            <!-- Filter controls & Breakdown Table -->
+            <div class="rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-surface)] overflow-hidden">
+              <div class="flex flex-wrap items-center gap-2 border-b border-[var(--line)] bg-[var(--bg-code-header)] px-4 py-2.5 text-xs">
+                <input
+                  type="text"
+                  aria-label="Filter by provider"
+                  placeholder="Provider"
+                  bind:value={msProviderFilter}
+                  onchange={() => void reloadMilestone()}
+                  class="mc-mono w-24 rounded border border-[var(--line)] bg-[var(--bg-input)] px-2 py-1 text-[11px]"
+                />
+                <input
+                  type="text"
+                  aria-label="Filter by model"
+                  placeholder="Model"
+                  bind:value={msModelFilter}
+                  onchange={() => void reloadMilestone()}
+                  class="mc-mono w-28 rounded border border-[var(--line)] bg-[var(--bg-input)] px-2 py-1 text-[11px]"
+                />
+                <input
+                  type="text"
+                  aria-label="Filter by role"
+                  placeholder="Role"
+                  bind:value={msRoleFilter}
+                  onchange={() => void reloadMilestone()}
+                  class="mc-mono w-24 rounded border border-[var(--line)] bg-[var(--bg-input)] px-2 py-1 text-[11px]"
+                />
+                <input
+                  type="text"
+                  aria-label="Filter by stage"
+                  placeholder="Stage"
+                  bind:value={msStageFilter}
+                  onchange={() => void reloadMilestone()}
+                  class="mc-mono w-24 rounded border border-[var(--line)] bg-[var(--bg-input)] px-2 py-1 text-[11px]"
+                />
+                <select
+                  aria-label="Filter by attempt status"
+                  bind:value={msStatusFilter}
+                  onchange={() => void reloadMilestone()}
+                  class="mc-mono rounded border border-[var(--line)] bg-[var(--bg-input)] px-2 py-1 text-[11px]"
+                >
+                  <option value="">All statuses</option>
+                  <option value="completed">completed</option>
+                  <option value="failed">failed</option>
+                  <option value="cancelled">cancelled</option>
+                  <option value="timed_out">timed_out</option>
+                </select>
+                <label class="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+                  <input type="checkbox" bind:checked={msIncludeRetries} onchange={() => void reloadMilestone()} />
+                  <span>Include retries</span>
+                </label>
+                {#if report?.totals.missing_usage_calls}
+                  <span class="mc-mono ml-auto rounded border border-[var(--accent-amber-border)] bg-[var(--accent-amber-soft)] px-2 py-0.5 text-[10px] text-[var(--accent-amber-badge)]">
+                    MISSING TELEMETRY: {report.totals.missing_usage_calls} CALL(S)
+                  </span>
+                {/if}
+              </div>
+
+              {#if report}
+                <div class="overflow-x-auto">
+                  <table class="w-full border-collapse text-left text-xs">
+                    <thead>
+                      <tr class="border-b border-[var(--border-strong)] bg-[var(--bg-code-header)] text-[var(--text-muted)]">
+                        <th class="mc-label px-4 py-2">ROLE</th>
+                        <th class="mc-label px-3 py-2">MODEL</th>
+                        <th class="mc-label px-3 py-2 text-right">CALLS</th>
+                        <th class="mc-label px-3 py-2 text-right">INPUT</th>
+                        <th class="mc-label px-3 py-2 text-right">OUTPUT</th>
+                        <th class="mc-label px-3 py-2 text-right">COST</th>
+                        <th class="mc-label px-3 py-2 text-right">DURATION</th>
+                        <th class="mc-label px-4 py-2 text-right">RETRIES</th>
+                      </tr>
+                    </thead>
+                    <tbody class="mc-mono divide-y divide-[var(--line-muted)]">
+                      {#if report.by_role_model.length === 0}
+                        <tr>
+                          <td colspan="8" class="px-4 py-6 text-center font-sans text-[var(--text-muted)]">
+                            No milestone usage entries match the current filters.
+                          </td>
+                        </tr>
+                      {:else}
+                        {#each report.by_role_model as row (`${row.role_name}-${row.provider_id}-${row.model_id}`)}
+                          <tr class="hover:bg-[var(--bg-hover)]">
+                            <td class="px-4 py-2 font-sans font-medium text-[var(--text-primary)]">{row.role_name}</td>
+                            <td class="px-3 py-2">
+                              <div>{shortModelLabel(row.model_id)}</div>
+                              <div class="text-[10px] text-[var(--text-muted)]">{row.provider_id}</div>
+                            </td>
+                            <td class="px-3 py-2 text-right">{row.calls}</td>
+                            <td class="px-3 py-2 text-right">{formatTokens(row.input_tokens)}</td>
+                            <td class="px-3 py-2 text-right">{formatTokens(row.output_tokens)}</td>
+                            <td class="px-3 py-2 text-right">
+                              <div>{formatUsd(row.total_cost_usd)}</div>
+                              <div class="flex flex-wrap justify-end gap-1 text-[9.5px] text-[var(--text-muted)]">
+                                {#if row.measured_cost_usd > 0}
+                                  <span class="text-[var(--accent-green)]">PAYG {formatUsd(row.measured_cost_usd)}</span>
+                                {/if}
+                                {#if row.estimated_cost_usd > 0}
+                                  <span>~EST {formatUsd(row.estimated_cost_usd)}</span>
+                                {/if}
+                                {#if row.subscription_calls > 0}
+                                  <span>SUB:{row.subscription_calls}</span>
+                                {/if}
+                                {#if row.missing_usage_calls > 0}
+                                  <span class="text-[var(--accent-amber-badge)]">MISSING:{row.missing_usage_calls}</span>
+                                {/if}
+                              </div>
+                            </td>
+                            <td class="px-3 py-2 text-right">{formatDuration(row.duration_ms)}</td>
+                            <td class="px-4 py-2 text-right">{row.retries}</td>
+                          </tr>
+                        {/each}
+                      {/if}
+                    </tbody>
+                    <tfoot>
+                      <tr class="mc-mono border-t-2 border-[var(--border-strong)] bg-[var(--bg-code-header)] font-semibold text-[var(--text-primary)]">
+                        <td class="px-4 py-2 font-sans" colspan="2">Milestone Total</td>
+                        <td class="px-3 py-2 text-right">{report.totals.calls}</td>
+                        <td class="px-3 py-2 text-right">{formatTokens(report.totals.input_tokens)}</td>
+                        <td class="px-3 py-2 text-right">{formatTokens(report.totals.output_tokens)}</td>
+                        <td class="px-3 py-2 text-right">
+                          <div>{formatUsd(report.totals.total_cost_usd)}</div>
+                          <div class="text-[9.5px] font-normal text-[var(--text-muted)]">
+                            {formatUsd(report.totals.measured_cost_usd)} measured · {formatUsd(report.totals.estimated_cost_usd)} est
+                          </div>
+                        </td>
+                        <td class="px-3 py-2 text-right">{formatDuration(report.totals.duration_ms)}</td>
+                        <td class="px-4 py-2 text-right">{report.totals.retries}</td>
+                      </tr>
+                    </tfoot>
+                  </table>
+                </div>
+              {/if}
+            </div>
+          {/if}
         </section>
 
         <!-- Turn Telemetry -->

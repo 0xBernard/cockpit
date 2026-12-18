@@ -1,4 +1,9 @@
-import type { MessageUsage, UsageEvent } from '$lib/types/cockpit';
+import type {
+  MessageUsage,
+  MilestoneBillingMode,
+  MilestoneUsageReport,
+  UsageEvent
+} from '$lib/types/cockpit';
 
 export function formatTokens(n: number | null | undefined): string {
   if (n === null || n === undefined) return '—';
@@ -156,6 +161,71 @@ export function exportUsageCsv(events: UsageEvent[]): string {
       .join(',')
   );
   return [headers.join(','), ...rows].join('\n');
+}
+
+export function exportMilestoneUsageCsv(report: MilestoneUsageReport): string {
+  const headers = [
+    'milestone_id',
+    'milestone_title',
+    'created_at',
+    'provider_id',
+    'model_id',
+    'role_name',
+    'stage',
+    'attempt_status',
+    'is_retry',
+    'billing_mode',
+    'usage_available',
+    'input_tokens',
+    'output_tokens',
+    'cache_read_tokens',
+    'cache_write_tokens',
+    'reasoning_tokens',
+    'estimated_cost_usd',
+    'duration_ms'
+  ];
+  const rows = report.entries.map((e) =>
+    [
+      e.milestone_id,
+      report.milestone.title,
+      e.created_at,
+      e.provider_id,
+      e.model_id,
+      e.role_name,
+      e.stage,
+      e.attempt_status,
+      e.is_retry,
+      e.billing_mode,
+      e.usage_available,
+      e.input_tokens ?? '',
+      e.output_tokens ?? '',
+      e.cache_read_tokens ?? '',
+      e.cache_write_tokens ?? '',
+      e.reasoning_tokens ?? '',
+      e.estimated_cost_usd ?? '',
+      e.duration_ms
+    ]
+      .map((cell) => `"${String(cell).replace(/"/g, '""')}"`)
+      .join(',')
+  );
+  return [headers.join(','), ...rows].join('\n');
+}
+
+export function formatBillingSourceLabel(
+  billingMode: MilestoneBillingMode,
+  usageAvailable: boolean
+): { label: string; isMissing: boolean; isEstimated: boolean } {
+  if (!usageAvailable || billingMode === 'unavailable') {
+    return { label: 'MISSING TELEMETRY', isMissing: true, isEstimated: false };
+  }
+  switch (billingMode) {
+    case 'measured_payg':
+      return { label: 'MEASURED PAYG', isMissing: false, isEstimated: false };
+    case 'subscription':
+      return { label: 'SUBSCRIPTION (EST)', isMissing: false, isEstimated: true };
+    case 'local':
+      return { label: 'LOCAL', isMissing: false, isEstimated: false };
+  }
 }
 
 export function triggerDownload(filename: string, content: string, mimeType: string): void {

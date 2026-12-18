@@ -1,15 +1,29 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import { cockpit } from '$lib/stores/cockpit.svelte';
-  import { transport, type ConsultPolicy, type ConsultDecision, type ConsultActual } from '$lib/transport/client';
+  import { ConsultTimeoutError, transport, type ConsultPolicy, type ConsultDecision, type ConsultActual } from '$lib/transport/client';
+  import type { RoleWorkspaceAccess } from '$lib/types/cockpit';
 
   let { draft = $bindable(), blocked }: { draft: string; blocked: boolean } = $props();
   type Answer = { label: string; text?: string; error?: string; include: boolean;
-    decision?: ConsultDecision; actual?: ConsultActual; sessionId?: string };
+    decision?: ConsultDecision; actual?: ConsultActual; sessionId?: string;
+    timeout_kind?: string | null; timeout_source?: string | null; partial_output?: string | null };
   type Target = { key: string; provider: string; model: string; label: string };
   let policy = $state<ConsultPolicy>('continue');
   let agent = $state('');
+  let workspaceAccess = $state<RoleWorkspaceAccess>('none');
+  let workspaceRoot = $state('');
+  let permissionProfile = $state('');
+  let freshContext = $state(false);
+  let excludeImplementerConclusions = $state(false);
   let open = $state(false);
+
+  const PROFILE_KEYS = $derived.by(() => {
+    const keys = Object.keys(cockpit.permissionProfiles);
+    return keys.length > 0
+      ? keys
+      : ['read_only', 'workspace_edit_supervised', 'workspace_full', 'yolo'];
+  });
   let previews = $state<Record<string, ConsultDecision | string>>({});
   let dialog: HTMLDialogElement;
   let query = $state('');
@@ -30,8 +44,19 @@
   onDestroy(() => controller?.abort());
 
   function request(t: Target) {
-    return { driver_id: cockpit.activeSession.id, provider_id: t.provider, model_id: t.model,
-      user_text: question.trim(), session_policy: policy, agent: agent.trim() || 'default' };
+    return {
+      driver_id: cockpit.activeSession.id,
+      provider_id: t.provider,
+      model_id: t.model,
+      user_text: question.trim(),
+      session_policy: freshContext ? ('fresh' as ConsultPolicy) : policy,
+      agent: agent.trim() || 'default',
+      workspace_access: workspaceAccess,
+      workspace_root: workspaceAccess !== 'none' && workspaceRoot.trim() ? workspaceRoot.trim() : null,
+      permission_profile: permissionProfile || null,
+      fresh_context: freshContext,
+      exclude_implementer_conclusions: excludeImplementerConclusions
+    };
   }
 
   $effect(() => {
@@ -73,7 +98,20 @@
         const result = await cockpit.consult(request(target), run.signal);
         Object.assign(answers[i], result);
       } catch (error) {
-        answers[i].error = run.signal.aborted ? 'Stopped' : String(error);
+        if (run.signal.aborted) {
+          answers[i].error = 'Stopped';
+        } else if (error instanceof ConsultTimeoutError) {
+          const p = error.payload;
+          answers[i].error = error.message;
+          answers[i].timeout_kind = p.timeout_kind ?? null;
+          answers[i].timeout_source = p.timeout_source ?? null;
+          answers[i].partial_output = p.partial_output ?? p.answer ?? null;
+          answers[i].decision = p.decision;
+          answers[i].actual = p.actual;
+          answers[i].sessionId = p.session?.id;
+        } else {
+          answers[i].error = String(error);
+        }
       }
     }));
     controller = null;
@@ -117,6 +155,42 @@
     <label>Adviser name
       <input bind:value={agent} disabled={!!controller} maxlength="40"
         class="mt-1 w-full rounded-lg border border-[var(--border-strong)] bg-transparent p-2" />
+    </label>
+    <label>Workspace access
+      <select bind:value={workspaceAccess} disabled={!!controller}
+        class="mt-1 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2">
+        <option value="none">None (prompt only)</option>
+        <option value="read_only">Read-only workspace</option>
+        <option value="workspace_write">Workspace write</option>
+      </select>
+    </label>
+    <label>Permission profile
+      <select bind:value={permissionProfile} disabled={!!controller}
+        class="mt-1 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2">
+        <option value="">Auto</option>
+        {#each PROFILE_KEYS as key (key)}
+          <option value={key}>{key}</option>
+        {/each}
+      </select>
+    </label>
+    {#if workspaceAccess !== 'none'}
+      <label class="col-span-2">Workspace / worktree root
+        <select bind:value={workspaceRoot} disabled={!!controller}
+          class="mt-1 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2">
+          <option value="">Active session workspace ({cockpit.activeWorkspace?.name ?? 'default'})</option>
+          {#each cockpit.workspaces as ws (ws.id)}
+            <option value={ws.root_path}>{ws.name} ({ws.root_path})</option>
+          {/each}
+        </select>
+      </label>
+    {/if}
+    <label class="flex items-center gap-2">
+      <input type="checkbox" bind:checked={freshContext} disabled={!!controller} />
+      <span>Fresh isolated context</span>
+    </label>
+    <label class="flex items-center gap-2">
+      <input type="checkbox" bind:checked={excludeImplementerConclusions} disabled={!!controller} />
+      <span>Exclude implementer conclusions</span>
     </label>
   </div>
   <input type="search" aria-label="Filter models" bind:value={query}
@@ -171,9 +245,19 @@
   </div>
   {#each answers as answer}
     <div class="mt-3 rounded-lg border border-[var(--border-subtle)] p-3">
-      <label class="flex items-center gap-2 font-medium">
+      <label class="flex flex-wrap items-center gap-2 font-medium">
         <input type="checkbox" disabled={!answer.text} bind:checked={answer.include} />
-        {answer.label}
+        <span>{answer.label}</span>
+        {#if workspaceAccess !== 'none'}
+          <span class="mc-mono rounded border border-[var(--line)] bg-[var(--bg-input)] px-1.5 py-0.5 text-[10px] uppercase text-[var(--text-secondary)]">
+            {workspaceAccess}
+          </span>
+        {/if}
+        {#if answer.timeout_kind}
+          <span class="mc-mono rounded border border-[var(--accent-red-border)] bg-[var(--accent-red-soft)] px-1.5 py-0.5 text-[10px] uppercase text-[var(--accent-red)]">
+            {answer.timeout_kind} timeout{answer.timeout_source ? ` · ${answer.timeout_source}` : ''}
+          </span>
+        {/if}
       </label>
       {#if answer.actual && answer.decision}
         {@const a = answer.actual}
@@ -187,7 +271,14 @@
           <summary class="cursor-pointer">Routing decision</summary>{forecast(answer.decision)}
         </details>
       {/if}
-      <p class="mt-2 max-h-44 overflow-auto text-xs whitespace-pre-wrap break-words text-[var(--text-secondary)]">{answer.error ?? answer.text ?? 'Waiting…'}</p>
+      {#if answer.error}
+        <p class="mt-2 text-xs font-medium text-[var(--accent-red)]">{answer.error}</p>
+      {/if}
+      {#if answer.partial_output || answer.text || !answer.error}
+        <p class="mt-2 max-h-44 overflow-auto text-xs whitespace-pre-wrap break-words text-[var(--text-secondary)]">
+          {answer.text ?? answer.partial_output ?? 'Waiting…'}
+        </p>
+      {/if}
     </div>
   {/each}
   {#if answers.length}

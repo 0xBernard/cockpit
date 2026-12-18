@@ -6,6 +6,7 @@
   import SwarmStatus from './SwarmStatus.svelte';
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import { transport, type Board, type BoardCard, type BoardRole } from '$lib/transport/client';
+  import type { RoleWorkspaceAccess } from '$lib/types/cockpit';
   import { formatRelativeTime } from '$lib/utils/format';
 
   let {session}: {session:string} = $props();
@@ -41,7 +42,15 @@
   let name = $state('');
   let target = $state('');
   let instructions = $state('');
+  let roleWorkspaceAccess = $state<RoleWorkspaceAccess>('none');
+  let rolePermissionProfile = $state('');
   let saving = $state(false);
+  const PROFILE_KEYS = $derived.by(() => {
+    const keys = Object.keys(cockpit.permissionProfiles);
+    return keys.length > 0
+      ? keys
+      : ['read_only', 'workspace_edit_supervised', 'workspace_full', 'yolo'];
+  });
   let running = $state<string[]>([]);
   let modelOptions = $derived(cockpit.providers.filter(p => p.enabled).flatMap(p =>
     p.models.map(m => ({id: JSON.stringify([p.id,m.model_id]), provider:p.id, model:m.model_id, label:p.name + ' / ' + m.display_name}))));
@@ -94,12 +103,21 @@
     name = r?.name ?? '';
     target = r ? JSON.stringify([r.provider,r.model]) : '';
     instructions = r?.instructions ?? '';
+    roleWorkspaceAccess = r?.workspace_access ?? 'none';
+    rolePermissionProfile = r?.permission_profile ?? '';
     editor = true;
   }
   async function saveRole() {
     const t = modelOptions.find(m=>m.id === target);
     if (!t) return;
-    if (await refresh({action:'role',role:{name:name.trim(),provider:t.provider,model:t.model,instructions}})) {
+    if (await refresh({action:'role',role:{
+      name:name.trim(),
+      provider:t.provider,
+      model:t.model,
+      instructions,
+      workspace_access: roleWorkspaceAccess,
+      permission_profile: rolePermissionProfile || null
+    }})) {
       assigned = name.trim();
       editor = false;
     }
@@ -111,7 +129,9 @@
     problem = '';
     try {
       await cockpit.consult({driver_id:session,provider_id:r.provider,model_id:r.model,agent:r.name,
-        user_text:prompt.trim(),session_policy:'continue'},new AbortController().signal);
+        user_text:prompt.trim(),session_policy:'continue',
+        workspace_access: r.workspace_access,
+        permission_profile: r.permission_profile ?? null},new AbortController().signal);
       if (noteId) await refresh({action:'remove_note',id:noteId});
       else if (task === prompt) task = '';
     } catch(error) {problem = String(error);}
@@ -146,7 +166,15 @@
     <div class="flex flex-wrap items-center gap-2">
       <strong>Roles</strong>
       {#each board?.roles ?? [] as role (role.name)}
-        <button class:active={role.name===assigned} title={role.instructions} onclick={() => assigned=role.name}>{role.name} · {role.model}</button>
+        <button class:active={role.name===assigned} title={role.instructions} onclick={() => assigned=role.name}>
+          {role.name} · {role.model}
+          {#if role.workspace_access && role.workspace_access !== 'none'}
+            <span class="mc-mono ml-1 text-[10px] opacity-80">[{role.workspace_access}]</span>
+          {/if}
+          {#if role.permission_profile}
+            <span class="mc-mono ml-1 text-[10px] opacity-70">({role.permission_profile})</span>
+          {/if}
+        </button>
       {/each}
       <button disabled={!cockpit.isDesktop} onclick={() => editRole()}>+ Assign role</button>
       <button disabled={!cockpit.isDesktop || saving || configure !== undefined || board?.status === 'streaming'} onclick={() => configure = ''}>Auto-configure</button>
@@ -177,6 +205,21 @@
           <option value="">Choose a model</option>
           {#each modelOptions as m}<option value={m.id}>{m.label}</option>{/each}
         </select>
+        <label class="grid gap-1 text-xs">Workspace access
+          <select bind:value={roleWorkspaceAccess}>
+            <option value="none">None (prompt only)</option>
+            <option value="read_only">Read-only workspace</option>
+            <option value="workspace_write">Workspace write</option>
+          </select>
+        </label>
+        <label class="grid gap-1 text-xs">Permission profile
+          <select bind:value={rolePermissionProfile}>
+            <option value="">Default</option>
+            {#each PROFILE_KEYS as pKey (pKey)}
+              <option value={pKey}>{pKey}</option>
+            {/each}
+          </select>
+        </label>
         <label class="grid gap-1 text-xs sm:col-span-2">Role instructions<textarea maxlength="1200" rows="2" bind:value={instructions}></textarea></label>
         <div class="flex flex-wrap gap-2 sm:col-span-2">
           <button class="active" disabled={saving || !name.trim() || !instructions.trim() || !target} onclick={saveRole}>{existing ? 'Update role' : 'Save role'}</button>
@@ -195,7 +238,7 @@
       }}>Add note</button>
       <button class="active" disabled={!selected || running.includes(assigned) || !task.trim()} onclick={() => send(task)}>Ask {assigned || 'selected role'}</button>
     </div>
-    <SwarmStatus expanded />
+    <SwarmStatus expanded {board} />
     {#if board?.artifacts}
       <BoardPlan bind:this={planner} {session} {board} {assigned} {saving} {refresh} />
     {/if}

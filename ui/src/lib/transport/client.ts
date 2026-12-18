@@ -6,19 +6,38 @@ import type {
   AttachmentItem,
   BackendCapabilities,
   BackendHealth,
+  BudgetExtensionRequest,
+  ContinuationPolicy,
+  ContinuationPolicyInput,
+  DaemonDelegationEvent,
+  DaemonNotificationEvent,
+  DeadlineConfig,
+  DelegationNode,
   GateDecisionPayload,
   InstructionDoc,
+  MilestoneBudgetInput,
+  MilestoneBudgetSummary,
+  MilestoneSummary,
+  MilestoneUsageReport,
   Mode,
   ModelSpec,
+  PermissionOverride,
+  PermissionProfile,
   ProviderProfile,
   ProviderQuota,
   ReasoningEffort,
+  RoleWorkspaceAccess,
+  SessionPermissionOverrideRecord,
+  SessionPermissionsResponse,
   SkillSummary,
+  TimeoutKind,
+  TimeoutsConfig,
   TriggerDef,
   TriggerDetail,
   TriggerSummary,
   TriggerTickOutcome,
   TurnEvent,
+  VerifierCoverage,
   WorkflowDefinition,
   WorkflowDetail,
   WorkflowRun,
@@ -44,6 +63,29 @@ export class GateConflictError extends Error {
     super(message);
     this.name = 'GateConflictError';
     this.run = run;
+  }
+}
+
+export interface ConsultTimeoutPayload {
+  error?: { code?: string; message?: string };
+  failure?: string | null;
+  timeout_kind?: TimeoutKind | string | null;
+  timeout_source?: string | null;
+  partial_output?: string | null;
+  answer?: string | null;
+  decision?: ConsultDecision;
+  actual?: ConsultActual;
+  session?: RustSessionRecord;
+  message_id?: string;
+}
+
+export class ConsultTimeoutError extends Error {
+  readonly payload: ConsultTimeoutPayload;
+
+  constructor(message: string, payload: ConsultTimeoutPayload) {
+    super(message);
+    this.name = 'ConsultTimeoutError';
+    this.payload = payload;
   }
 }
 
@@ -146,6 +188,9 @@ export interface RustSessionRecord {
   id: string;
   workspace_id: string | null;
   mode: Mode;
+  approval_policy?: ApprovalPolicy;
+  permission_profile?: string | null;
+  permission_overrides?: SessionPermissionOverrideRecord | null;
   title: string;
   active_provider: string | null;
   active_model: string | null;
@@ -168,6 +213,7 @@ export interface RustProviderBootstrap {
   api_key_env: string | null;
   api_key_file: string | null;
   default_effort: string | null;
+  timeouts?: DeadlineConfig | null;
   capabilities: BackendCapabilities | null;
   model_catalog: string[];
   credits_balance_usd: number | null;
@@ -198,6 +244,11 @@ export interface BootstrapPayload {
   workflow_runs: WorkflowRun[];
   skill_dirs: string[];
   skills: SkillSummary[];
+  timeouts?: TimeoutsConfig;
+  permission_profiles?: Record<string, PermissionProfile>;
+  default_permission_profile?: string | null;
+  continuation?: ContinuationPolicyInput;
+  budgets?: MilestoneBudgetInput;
 }
 
 export type RustWorkflowEvent =
@@ -224,7 +275,14 @@ export type TeamPreview = {
   expected: BoardRole[];
   changes: { driver: TeamModel | null; roles: BoardRole[]; remove: string[] };
 };
-export type BoardRole = { name: string; provider: string; model: string; instructions: string };
+export type BoardRole = {
+  name: string;
+  provider: string;
+  model: string;
+  instructions: string;
+  workspace_access?: RoleWorkspaceAccess;
+  permission_profile?: string | null;
+};
 export type BoardCard = { id: string; prompt: string; agent: string | null; session_id: string | null;
   provider: string | null; model: string | null; status: string; answer: string | null;
   created_at: string; cache_read: number | null; first_text_ms: number | null };
@@ -236,7 +294,18 @@ export type PlanTask = {
 };
 export type BoardSnapshot = {body:string; agent:string|null; model:string|null; provider:string|null; saved_at:string};
 export type BoardArtifact = {version?:number; card_id:string; title:string; agent:string|null; provider:string|null; model:string|null; saved_at:string};
-export type Board = { tasks?:PlanTask[]; artifacts?:BoardArtifact[]; acp_roles?:boolean; roles: BoardRole[]; cards: BoardCard[]; status: string };
+export type Board = {
+  tasks?:PlanTask[];
+  artifacts?:BoardArtifact[];
+  acp_roles?:boolean;
+  roles: BoardRole[];
+  cards: BoardCard[];
+  status: string;
+  coordinator?: string | null;
+  delegations?: DelegationNode[];
+  continuation?: ContinuationPolicy | null;
+  verifier_coverage?: VerifierCoverage | null;
+};
 export interface ConsultRequest {
   driver_id: string;
   provider_id: string;
@@ -244,6 +313,14 @@ export interface ConsultRequest {
   agent: string;
   session_policy: ConsultPolicy;
   user_text: string;
+  workspace_access?: RoleWorkspaceAccess;
+  workspace_root?: string | null;
+  permission_profile?: string | null;
+  fresh_context?: boolean;
+  exclude_implementer_conclusions?: boolean;
+  timeouts?: DeadlineConfig | null;
+  milestone_id?: string | null;
+  delegation_id?: string | null;
 }
 export interface ConsultDecision {
   action: 'resume' | 'compact' | 'fresh';
@@ -277,6 +354,10 @@ export interface SendTurnParams {
   reasoningEffort: ReasoningEffort;
   userText: string;
   attachments: AttachmentItem[];
+  timeouts?: DeadlineConfig | null;
+  permissionProfile?: string | null;
+  permissionOverrides?: PermissionOverride | null;
+  milestoneId?: string | null;
 }
 
 export interface StreamController {
@@ -303,6 +384,8 @@ export class CockpitTransport {
   private connectionPromise: Promise<DaemonConnection | null> | null = null;
   private turnListeners = new Set<(env: TurnEventEnvelope) => void>();
   private workflowListeners = new Set<(ev: RustWorkflowEvent) => void>();
+  private delegationListeners = new Set<(ev: DaemonDelegationEvent) => void>();
+  private notificationListeners = new Set<(ev: DaemonNotificationEvent) => void>();
   private resyncListeners = new Set<() => void>();
   private statusListeners = new Set<(status: DaemonConnectionStatus) => void>();
 
@@ -397,6 +480,13 @@ export class CockpitTransport {
       if (resp.status === 409 && obj?.run && typeof obj.run === 'object') {
         throw new GateConflictError(message, obj.run as WorkflowRun);
       }
+      if (
+        resp.status === 504 &&
+        obj &&
+        ('timeout_kind' in obj || 'partial_output' in obj || errObj?.code === 'consult_timeout')
+      ) {
+        throw new ConsultTimeoutError(message, obj as ConsultTimeoutPayload);
+      }
       throw new Error(message);
     }
 
@@ -414,6 +504,8 @@ export class CockpitTransport {
     if (
       this.turnListeners.size === 0 &&
       this.workflowListeners.size === 0 &&
+      this.delegationListeners.size === 0 &&
+      this.notificationListeners.size === 0 &&
       this.resyncListeners.size === 0 &&
       this.statusListeners.size === 0
     ) {
@@ -500,6 +592,8 @@ export class CockpitTransport {
     if (
       this.turnListeners.size === 0 &&
       this.workflowListeners.size === 0 &&
+      this.delegationListeners.size === 0 &&
+      this.notificationListeners.size === 0 &&
       this.resyncListeners.size === 0 &&
       this.statusListeners.size === 0
     ) {
@@ -558,6 +652,18 @@ export class CockpitTransport {
         if (payload && typeof payload === 'object' && 'type' in payload) {
           for (const listener of this.workflowListeners) {
             listener(payload as RustWorkflowEvent);
+          }
+        }
+      } else if (currentEvent === 'delegation') {
+        if (payload && typeof payload === 'object' && 'delegation' in payload) {
+          for (const listener of this.delegationListeners) {
+            listener(payload as DaemonDelegationEvent);
+          }
+        }
+      } else if (currentEvent === 'notification') {
+        if (payload && typeof payload === 'object' && 'kind' in payload && 'title' in payload) {
+          for (const listener of this.notificationListeners) {
+            listener(payload as DaemonNotificationEvent);
           }
         }
       }
@@ -642,6 +748,26 @@ export class CockpitTransport {
     this.ensureSseLoop();
     return () => {
       this.statusListeners.delete(onStatus);
+      this.maybeStopSseLoop();
+    };
+  }
+
+  subscribeDelegationEvents(onEvent: (event: DaemonDelegationEvent) => void): () => void {
+    if (!this.isDesktop) return () => {};
+    this.delegationListeners.add(onEvent);
+    this.ensureSseLoop();
+    return () => {
+      this.delegationListeners.delete(onEvent);
+      this.maybeStopSseLoop();
+    };
+  }
+
+  subscribeNotificationEvents(onEvent: (event: DaemonNotificationEvent) => void): () => void {
+    if (!this.isDesktop) return () => {};
+    this.notificationListeners.add(onEvent);
+    this.ensureSseLoop();
+    return () => {
+      this.notificationListeners.delete(onEvent);
       this.maybeStopSseLoop();
     };
   }
@@ -806,29 +932,44 @@ export class CockpitTransport {
   }
 
   async consult(request: ConsultRequest, signal: AbortSignal) {
-    return this.requestJson<{ session: RustSessionRecord; failure: string | null;
-      message_id: string; decision: ConsultDecision; actual: ConsultActual }>(
+    return this.requestJson<{
+      session: RustSessionRecord;
+      failure: string | null;
+      message_id: string;
+      decision: ConsultDecision;
+      actual: ConsultActual;
+      answer?: string | null;
+      timeout_kind?: TimeoutKind | string | null;
+      timeout_source?: string | null;
+      partial_output?: string | null;
+    }>(
       'POST', '/api/consult', request, signal
     );
   }
 
   async sendDesktopTurn(params: SendTurnParams): Promise<SendTurnAck> {
+    const body: Record<string, unknown> = {
+      provider_id: params.providerId,
+      model_id: params.modelId,
+      mode: params.mode,
+      approval_policy: params.approvalPolicy,
+      user_text: params.userText,
+      reasoning_effort: params.reasoningEffort,
+      attachments: params.attachments.map((a) => ({
+        path: a.path,
+        media_type: a.media_type ?? null,
+        display_name: a.name
+      }))
+    };
+    if (params.timeouts !== undefined) body.timeouts = params.timeouts;
+    if (params.permissionProfile !== undefined) body.permission_profile = params.permissionProfile;
+    if (params.permissionOverrides !== undefined) body.permission_overrides = params.permissionOverrides;
+    if (params.milestoneId !== undefined) body.milestone_id = params.milestoneId;
+
     return await this.requestJson<SendTurnAck>(
       'POST',
       `/api/sessions/${encodeURIComponent(params.sessionId)}/turns`,
-      {
-        provider_id: params.providerId,
-        model_id: params.modelId,
-        mode: params.mode,
-        approval_policy: params.approvalPolicy,
-        user_text: params.userText,
-        reasoning_effort: params.reasoningEffort,
-        attachments: params.attachments.map((a) => ({
-          path: a.path,
-          media_type: a.media_type ?? null,
-          display_name: a.name
-        }))
-      },
+      body,
       AbortSignal.timeout(30000)
     );
   }
@@ -912,6 +1053,7 @@ export class CockpitTransport {
       credits_balance_usd?: number | null;
       input_price_per_mtok?: number | null;
       output_price_per_mtok?: number | null;
+      timeouts?: DeadlineConfig | null;
     }
   ): Promise<void> {
     if (!this.isDesktop) return;
@@ -1190,6 +1332,241 @@ export class CockpitTransport {
     if (!resp.ok) return null;
     const blob = await resp.blob();
     return URL.createObjectURL(blob);
+  }
+
+  async updateTimeouts(timeouts: TimeoutsConfig): Promise<TimeoutsConfig> {
+    return await this.requestJson<TimeoutsConfig>('PUT', '/api/config/timeouts', timeouts);
+  }
+
+  async getCapabilities(): Promise<{ providers: Record<string, BackendCapabilities> }> {
+    return await this.requestJson<{ providers: Record<string, BackendCapabilities> }>('GET', '/api/capabilities');
+  }
+
+  async listPermissionProfiles(): Promise<{
+    profiles: Record<string, PermissionProfile>;
+    default_profile: string | null;
+  }> {
+    return await this.requestJson('GET', '/api/permissions/profiles');
+  }
+
+  async savePermissionProfiles(payload: {
+    profiles?: Record<string, PermissionProfile>;
+    delete?: string[];
+    default_profile?: string | null;
+  }): Promise<{
+    profiles: Record<string, PermissionProfile>;
+    default_profile: string | null;
+  }> {
+    return await this.requestJson('PUT', '/api/permissions/profiles', payload);
+  }
+
+  async getSessionPermissions(sessionId: string): Promise<SessionPermissionsResponse> {
+    return await this.requestJson(
+      'GET',
+      `/api/sessions/${encodeURIComponent(sessionId)}/permissions`
+    );
+  }
+
+  async updateSessionPermissions(
+    sessionId: string,
+    patch: { profile_name?: string | null; overrides?: PermissionOverride | null }
+  ): Promise<SessionPermissionsResponse> {
+    return await this.requestJson(
+      'PUT',
+      `/api/sessions/${encodeURIComponent(sessionId)}/permissions`,
+      patch
+    );
+  }
+
+  async clearSessionPermissions(sessionId: string): Promise<SessionPermissionsResponse> {
+    return await this.requestJson(
+      'DELETE',
+      `/api/sessions/${encodeURIComponent(sessionId)}/permissions`
+    );
+  }
+
+  async listDelegations(filter?: {
+    parent_session_id?: string;
+    milestone_id?: string;
+    parent_delegation_id?: string;
+    status?: string;
+  }): Promise<DelegationNode[]> {
+    if (!this.isDesktop) return [];
+    const params = new URLSearchParams();
+    if (filter?.parent_session_id) params.set('parent_session_id', filter.parent_session_id);
+    if (filter?.milestone_id) params.set('milestone_id', filter.milestone_id);
+    if (filter?.parent_delegation_id) params.set('parent_delegation_id', filter.parent_delegation_id);
+    if (filter?.status) params.set('status', filter.status);
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    return await this.requestJson<DelegationNode[]>('GET', `/api/delegations${qs}`);
+  }
+
+  async cancelDelegation(id: string): Promise<{ cancelled: DelegationNode[] }> {
+    return await this.requestJson<{ cancelled: DelegationNode[] }>(
+      'POST',
+      `/api/delegations/${encodeURIComponent(id)}/cancel`
+    );
+  }
+
+  async getContinuationPolicy(sessionId: string): Promise<ContinuationPolicy> {
+    return await this.requestJson<ContinuationPolicy>(
+      'GET',
+      `/api/sessions/${encodeURIComponent(sessionId)}/continuation`
+    );
+  }
+
+  async updateContinuationPolicy(
+    sessionId: string,
+    policy: ContinuationPolicyInput
+  ): Promise<ContinuationPolicy> {
+    return await this.requestJson<ContinuationPolicy>(
+      'PUT',
+      `/api/sessions/${encodeURIComponent(sessionId)}/continuation`,
+      policy
+    );
+  }
+
+  async listMilestones(workspaceId?: string | null): Promise<MilestoneSummary[]> {
+    if (!this.isDesktop) return [];
+    const qs = workspaceId ? `?workspace_id=${encodeURIComponent(workspaceId)}` : '';
+    return await this.requestJson<MilestoneSummary[]>('GET', `/api/milestones${qs}`);
+  }
+
+  async createMilestone(payload: {
+    workspace_id?: string | null;
+    root_session_id?: string | null;
+    title: string;
+    budget?: MilestoneBudgetInput;
+  }): Promise<MilestoneSummary> {
+    return await this.requestJson<MilestoneSummary>('POST', '/api/milestones', payload);
+  }
+
+  private buildMilestoneUsageQuery(filter?: {
+    provider_id?: string;
+    model_id?: string;
+    role_name?: string;
+    stage?: string;
+    attempt_status?: string;
+    include_retries?: boolean;
+  }): URLSearchParams {
+    const params = new URLSearchParams();
+    if (filter?.provider_id) params.set('provider_id', filter.provider_id);
+    if (filter?.model_id) params.set('model_id', filter.model_id);
+    if (filter?.role_name) params.set('role_name', filter.role_name);
+    if (filter?.stage) params.set('stage', filter.stage);
+    if (filter?.attempt_status) params.set('attempt_status', filter.attempt_status);
+    if (filter?.include_retries !== undefined) {
+      params.set('include_retries', String(filter.include_retries));
+    }
+    return params;
+  }
+
+  async getMilestoneUsage(
+    milestoneId: string,
+    filter?: {
+      provider_id?: string;
+      model_id?: string;
+      role_name?: string;
+      stage?: string;
+      attempt_status?: string;
+      include_retries?: boolean;
+    }
+  ): Promise<MilestoneUsageReport> {
+    const params = this.buildMilestoneUsageQuery(filter);
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    return await this.requestJson<MilestoneUsageReport>(
+      'GET',
+      `/api/milestones/${encodeURIComponent(milestoneId)}/usage${qs}`
+    );
+  }
+
+  exportMilestoneUsageUrl(
+    baseUrl: string,
+    milestoneId: string,
+    format: 'csv' | 'json',
+    filter?: {
+      provider_id?: string;
+      model_id?: string;
+      role_name?: string;
+      stage?: string;
+      attempt_status?: string;
+      include_retries?: boolean;
+    }
+  ): string {
+    const params = this.buildMilestoneUsageQuery(filter);
+    params.set('format', format);
+    return `${baseUrl.replace(/\/+$/, '')}/api/milestones/${encodeURIComponent(milestoneId)}/usage/export?${params.toString()}`;
+  }
+
+  async downloadMilestoneUsage(
+    milestoneId: string,
+    format: 'csv' | 'json',
+    filter?: {
+      provider_id?: string;
+      model_id?: string;
+      role_name?: string;
+      stage?: string;
+      attempt_status?: string;
+      include_retries?: boolean;
+    }
+  ): Promise<string> {
+    const conn = await this.getConnection();
+    if (!conn) throw new Error('Cockpit daemon connection is not available.');
+    const url = this.exportMilestoneUsageUrl(conn.base_url, milestoneId, format, filter);
+    const resp = await fetch(url, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${conn.token}` }
+    });
+    if (!resp.ok) {
+      throw new Error(`Export failed with HTTP ${resp.status}`);
+    }
+    return await resp.text();
+  }
+
+  async getMilestoneBudget(milestoneId: string): Promise<MilestoneBudgetSummary> {
+    return await this.requestJson<MilestoneBudgetSummary>(
+      'GET',
+      `/api/milestones/${encodeURIComponent(milestoneId)}/budget`
+    );
+  }
+
+  async updateMilestoneBudget(
+    milestoneId: string,
+    budget: MilestoneBudgetInput
+  ): Promise<MilestoneBudgetSummary> {
+    return await this.requestJson<MilestoneBudgetSummary>(
+      'PUT',
+      `/api/milestones/${encodeURIComponent(milestoneId)}/budget`,
+      budget
+    );
+  }
+
+  async requestBudgetExtension(
+    milestoneId: string,
+    payload: {
+      requested_add_tokens?: number | null;
+      requested_add_cost_usd?: number | null;
+      requested_add_elapsed_secs?: number | null;
+      reason?: string | null;
+    }
+  ): Promise<BudgetExtensionRequest> {
+    return await this.requestJson<BudgetExtensionRequest>(
+      'POST',
+      `/api/milestones/${encodeURIComponent(milestoneId)}/budget/extend`,
+      payload
+    );
+  }
+
+  async decideBudgetExtension(
+    milestoneId: string,
+    extensionId: string,
+    approved: boolean
+  ): Promise<{ extension: BudgetExtensionRequest; budget: MilestoneBudgetSummary | null }> {
+    return await this.requestJson<{ extension: BudgetExtensionRequest; budget: MilestoneBudgetSummary | null }>(
+      'POST',
+      `/api/milestones/${encodeURIComponent(milestoneId)}/budget/extensions/${encodeURIComponent(extensionId)}`,
+      { approved }
+    );
   }
 
   async abortWorkflowRun(runId: string, note?: string | null): Promise<WorkflowRun> {
