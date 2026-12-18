@@ -1,6 +1,12 @@
 <script lang="ts">
   import type { BoardRole } from '$lib/transport/client';
-  import { setSwarmFlag, swarmOptions, toggleRole } from '$lib/utils/swarmRoles';
+  import {
+    setSwarmFlag,
+    setSwarmRequireStatus,
+    setSwarmValueOption,
+    swarmOptions,
+    toggleRole
+  } from '$lib/utils/swarmRoles';
   let {roles, command=$bindable(), driver}: {roles:BoardRole[]; command:string; driver:string} = $props();
   const options=$derived(swarmOptions(command));
   const stages=['coordinator','worker','verifier'] as const;
@@ -44,6 +50,54 @@
         onchange={(e) => (command = setSwarmFlag(command, 'read-only', e.currentTarget.checked))}
       />
       <span>Read-only swarm</span>
+    </label>
+    <label class="inline-flex items-center gap-1.5">
+      <span>Max tool rounds</span>
+      <input
+        type="number"
+        min="1"
+        placeholder="Default"
+        value={options.flags.maxToolRounds ?? ''}
+        onchange={(e) => {
+          const raw = e.currentTarget.value.trim();
+          const n = Math.floor(Number(raw));
+          command = setSwarmValueOption(
+            command,
+            'max-tool-rounds',
+            raw && Number.isFinite(n) && n >= 1 ? String(n) : null
+          );
+        }}
+        class="mc-mono w-16 rounded border border-[var(--border-strong)] bg-[var(--bg-input)] px-1.5 py-0.5 text-[11px] text-[var(--text-primary)] outline-none"
+      />
+    </label>
+    <label class="inline-flex items-center gap-1.5">
+      <span>On tool limit</span>
+      <select
+        value={options.flags.onToolLimit ?? ''}
+        onchange={(e) =>
+          (command = setSwarmValueOption(command, 'on-tool-limit', e.currentTarget.value || null))}
+        class="mc-mono rounded border border-[var(--border-strong)] bg-[var(--bg-input)] px-1.5 py-0.5 text-[11px] text-[var(--text-primary)] outline-none"
+      >
+        <option value="">Default</option>
+        <option value="final_synthesis">final_synthesis</option>
+        <option value="fail">fail</option>
+        <option value="warn_only">warn_only</option>
+      </select>
+    </label>
+    <label class="inline-flex items-center gap-1.5">
+      <span>Worker status</span>
+      <select
+        value={options.flags.requireStatus === null ? '' : options.flags.requireStatus ? 'require' : 'no-require'}
+        onchange={(e) => {
+          const v = e.currentTarget.value;
+          command = setSwarmRequireStatus(command, v === 'require' ? true : v === 'no-require' ? false : null);
+        }}
+        class="mc-mono rounded border border-[var(--border-strong)] bg-[var(--bg-input)] px-1.5 py-0.5 text-[11px] text-[var(--text-primary)] outline-none"
+      >
+        <option value="">Default</option>
+        <option value="require">Require explicit</option>
+        <option value="no-require">Do not require</option>
+      </select>
     </label>
   </div>
   <p class="mt-1 text-xs text-[var(--text-secondary)]">Each column uses only the roles you check. Leave a column empty for automatic selection.</p>

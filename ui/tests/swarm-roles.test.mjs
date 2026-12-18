@@ -6,6 +6,7 @@ const {
   swarmOptions,
   toggleRole,
   setSwarmFlag,
+  setSwarmRequireStatus,
   setSwarmValueOption
 } = await server.ssrLoadModule('/src/lib/utils/swarmRoles.ts');
 
@@ -49,4 +50,29 @@ test('coordinator, independent review, permission-profile, max-depth, and milest
   assert.equal(parsed.flags.maxDepth, 3);
   assert.equal(parsed.flags.milestone, 'ms-1');
   assert.equal(parsed.task, 'Build feature');
+});
+
+test('max-tool-rounds, on-tool-limit, and require-status / no-require-status options parse and format cleanly', () => {
+  let cmd = '/swarm --worker Dev Run bounded task --max-tool-rounds 99';
+  cmd = setSwarmValueOption(cmd, 'max-tool-rounds', '12');
+  cmd = setSwarmValueOption(cmd, 'on-tool-limit', 'final_synthesis');
+  cmd = setSwarmRequireStatus(cmd, true);
+
+  let parsed = swarmOptions(cmd);
+  assert.equal(parsed.flags.maxToolRounds, 12);
+  assert.equal(parsed.flags.onToolLimit, 'final_synthesis');
+  assert.equal(parsed.flags.requireStatus, true);
+  assert.equal(parsed.task, 'Run bounded task --max-tool-rounds 99');
+
+  // Switching to --no-require-status replaces --require-status cleanly
+  cmd = setSwarmRequireStatus(cmd, false);
+  cmd = setSwarmValueOption(cmd, 'on-tool-limit', 'fail');
+  parsed = swarmOptions(cmd);
+  assert.equal(parsed.flags.requireStatus, false);
+  assert.equal(parsed.flags.onToolLimit, 'fail');
+  assert.ok(!cmd.slice(0, cmd.indexOf('Run bounded task')).includes('--require-status'));
+
+  // Clearing require-status removes both flags
+  cmd = setSwarmRequireStatus(cmd, null);
+  assert.equal(swarmOptions(cmd).flags.requireStatus, null);
 });

@@ -1,13 +1,21 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import { cockpit } from '$lib/stores/cockpit.svelte';
-  import { ConsultTimeoutError, transport, type ConsultPolicy, type ConsultDecision, type ConsultActual } from '$lib/transport/client';
+  import {
+    ConsultTimeoutError,
+    ConsultToolLimitError,
+    transport,
+    type ConsultPolicy,
+    type ConsultDecision,
+    type ConsultActual
+  } from '$lib/transport/client';
   import type { RoleWorkspaceAccess } from '$lib/types/cockpit';
 
   let { draft = $bindable(), blocked }: { draft: string; blocked: boolean } = $props();
   type Answer = { label: string; text?: string; error?: string; include: boolean;
     decision?: ConsultDecision; actual?: ConsultActual; sessionId?: string;
-    timeout_kind?: string | null; timeout_source?: string | null; partial_output?: string | null };
+    timeout_kind?: string | null; timeout_source?: string | null; partial_output?: string | null;
+    tool_limit_reached?: boolean; stop_reason?: string | null };
   type Target = { key: string; provider: string; model: string; label: string };
   let policy = $state<ConsultPolicy>('continue');
   let agent = $state('');
@@ -105,6 +113,22 @@
           answers[i].error = error.message;
           answers[i].timeout_kind = p.timeout_kind ?? null;
           answers[i].timeout_source = p.timeout_source ?? null;
+          answers[i].partial_output = p.partial_output ?? p.answer ?? null;
+          answers[i].decision = p.decision;
+          answers[i].actual = p.actual;
+          answers[i].sessionId = p.session?.id;
+        } else if (error instanceof ConsultToolLimitError) {
+          const p = error.payload;
+          answers[i].error = error.message;
+          answers[i].tool_limit_reached = true;
+          answers[i].stop_reason = p.stop_reason ?? null;
+          const reply = p.message_id
+            ? p.session?.messages?.find((m) => m.id === p.message_id)
+            : undefined;
+          const preserved = reply?.content_md || p.answer || p.partial_output || null;
+          if (preserved && p.stop_reason === 'tool_round_limit_synthesized') {
+            answers[i].text = preserved;
+          }
           answers[i].partial_output = p.partial_output ?? p.answer ?? null;
           answers[i].decision = p.decision;
           answers[i].actual = p.actual;
@@ -244,7 +268,14 @@
     {/if}
   </div>
   {#each answers as answer}
-    <div class="mt-3 rounded-lg border border-[var(--border-subtle)] p-3">
+    {@const isToolLimited = Boolean(
+      answer.tool_limit_reached ||
+        answer.stop_reason === 'tool_round_limit_synthesized' ||
+        answer.stop_reason === 'tool_round_limit'
+    )}
+    <div class="mt-3 rounded-lg border p-3 {isToolLimited
+      ? 'border-[var(--accent-amber-border)] bg-[var(--accent-amber-soft)]/25'
+      : 'border-[var(--border-subtle)]'}">
       <label class="flex flex-wrap items-center gap-2 font-medium">
         <input type="checkbox" disabled={!answer.text} bind:checked={answer.include} />
         <span>{answer.label}</span>
@@ -256,6 +287,11 @@
         {#if answer.timeout_kind}
           <span class="mc-mono rounded border border-[var(--accent-red-border)] bg-[var(--accent-red-soft)] px-1.5 py-0.5 text-[10px] uppercase text-[var(--accent-red)]">
             {answer.timeout_kind} timeout{answer.timeout_source ? ` · ${answer.timeout_source}` : ''}
+          </span>
+        {/if}
+        {#if isToolLimited}
+          <span class="mc-mono rounded border border-[var(--accent-amber-border)] bg-[var(--accent-amber-soft)] px-1.5 py-0.5 text-[10px] uppercase text-[var(--accent-amber-badge)]">
+            tool_limit_reached{answer.stop_reason === 'tool_round_limit_synthesized' ? ' · tool_round_limit_synthesized' : ''}
           </span>
         {/if}
       </label>
@@ -272,7 +308,11 @@
         </details>
       {/if}
       {#if answer.error}
-        <p class="mt-2 text-xs font-medium text-[var(--accent-red)]">{answer.error}</p>
+        <p class="mt-2 text-xs font-medium {isToolLimited ? 'text-[var(--accent-amber-badge)]' : 'text-[var(--accent-red)]'}">{answer.error}</p>
+      {:else if isToolLimited}
+        <p class="mt-2 text-xs font-medium text-[var(--accent-amber-badge)]">
+          Tool call limit reached; partial synthesis preserved (tools disabled).
+        </p>
       {/if}
       {#if answer.partial_output || answer.text || !answer.error}
         <p class="mt-2 max-h-44 overflow-auto text-xs whitespace-pre-wrap break-words text-[var(--text-secondary)]">

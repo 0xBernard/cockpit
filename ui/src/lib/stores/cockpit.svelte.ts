@@ -3,6 +3,7 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import {
   ConsultTimeoutError,
+  ConsultToolLimitError,
   GateConflictError,
   transport,
   type BootstrapPayload,
@@ -49,10 +50,12 @@ import type {
   TimeoutsConfig,
   ToastNotice,
   ToolInvocation,
+  ToolLimitsConfig,
   TriggerSummary,
   TurnEvent,
   UsageEvent,
   WikiPage,
+  WorkerStatus,
   WorkflowRun,
   WorkflowStepRun,
   WorkflowSummary,
@@ -65,6 +68,56 @@ import { findWorkflow } from '$lib/utils/workflows';
 const ANTIGRAVITY_PAUSED = "Antigravity is issuing 429's, please switch to a different provider or take a break.";
 const STORAGE_THEME_KEY = 'cockpit.theme.v1';
 const STORAGE_DESKTOP_NOTIFY_KEY = 'cockpit.desktop_notifications.v1';
+const STORAGE_PREFERRED_EFFORT_KEY = 'cockpit.preferredEffort';
+const EFFORT_ORDER: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh'];
+const VALID_EFFORTS = new Set<string>(EFFORT_ORDER);
+
+function validEffort(raw: unknown): ReasoningEffort | null {
+  return typeof raw === 'string' && VALID_EFFORTS.has(raw) ? (raw as ReasoningEffort) : null;
+}
+
+function readPreferredEffort(): ReasoningEffort | null {
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return null;
+  try {
+    return validEffort(window.localStorage.getItem(STORAGE_PREFERRED_EFFORT_KEY));
+  } catch {
+    return null;
+  }
+}
+
+function writePreferredEffort(effort: ReasoningEffort) {
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return;
+  try {
+    window.localStorage.setItem(STORAGE_PREFERRED_EFFORT_KEY, effort);
+  } catch {
+    // Ignore storage write errors.
+  }
+}
+
+function closestEffort(target: ReasoningEffort, supported: ReasoningEffort[]): ReasoningEffort {
+  const targetIdx = EFFORT_ORDER.indexOf(target);
+  let best = supported[0];
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (const level of supported) {
+    const idx = EFFORT_ORDER.indexOf(level);
+    const dist = targetIdx >= 0 && idx >= 0 ? Math.abs(idx - targetIdx) : Number.POSITIVE_INFINITY;
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = level;
+    }
+  }
+  return best;
+}
+
+const DEFAULT_TOOL_LIMITS: ToolLimitsConfig = {
+  default_max_rounds: 32,
+  board_consultation_max_rounds: 24,
+  swarm_worker_max_rounds: 40,
+  swarm_verifier_max_rounds: 32,
+  on_limit: 'final_synthesis',
+  require_explicit_worker_status: true,
+  providers: {}
+};
 
 const DEFAULT_TIMEOUTS: TimeoutsConfig = {
   acp_prompt: { inactivity_secs: 180, total_secs: 600 },
@@ -138,6 +191,7 @@ function mapRustMessage(m: RustMessageRecord): Message {
     role: m.role,
     provider_id: m.provider_id,
     model_id: m.model_id,
+    reasoning_effort: validEffort(m.reasoning_effort) ?? undefined,
     content_md: m.content_md,
     reasoning_md: m.reasoning_md,
     attachments,
@@ -157,7 +211,11 @@ function mapRustMessage(m: RustMessageRecord): Message {
       target_mode: t.args_json?.mode === 'work' ? 'work' : 'readonly',
       target_provider: t.target_provider ?? (typeof t.args_json?.provider === 'string' ? t.args_json.provider : undefined),
       target_model: t.target_model ?? (typeof t.args_json?.model === 'string' ? t.args_json.model : undefined),
-      target_provider_session_id: t.target_provider_session_id ?? undefined
+      target_provider_session_id: t.target_provider_session_id ?? undefined,
+      worker_status: typeof t.args_json?.status === 'string' ? (t.args_json.status as WorkerStatus) : undefined,
+      missing_prerequisites: Array.isArray(t.args_json?.missing_prerequisites)
+        ? t.args_json.missing_prerequisites.filter((x): x is string => typeof x === 'string')
+        : undefined
     })),
     warnings: [],
     usage: m.usage
@@ -172,11 +230,29 @@ function mapRustMessage(m: RustMessageRecord): Message {
         }
       : null,
     stop_reason: m.stop_reason,
+    tool_limit_reached: Boolean(
+      m.tool_limit_reached ||
+        m.stop_reason === 'tool_round_limit_synthesized' ||
+        m.stop_reason === 'tool_round_limit'
+    ),
     created_at: m.created_at
   };
 }
 
-function mapRustSession(s: RustSessionRecord): Session {
+export function mapRustSession(
+  s: RustSessionRecord,
+  existing?: Session,
+  providers?: ProviderProfile[]
+): Session {
+  const providerDefaultEffort = validEffort(
+    providers?.find((p) => p.id === s.active_provider)?.default_effort
+  );
+  const resolvedEffort =
+    validEffort(s.reasoning_effort) ??
+    validEffort(existing?.reasoning_effort) ??
+    readPreferredEffort() ??
+    providerDefaultEffort ??
+    'medium';
   return {
     id: s.id,
     workspace_id: s.workspace_id,
@@ -187,7 +263,7 @@ function mapRustSession(s: RustSessionRecord): Session {
     title: s.title,
     active_provider: s.active_provider ?? '',
     active_model: s.active_model ?? '',
-    reasoning_effort: 'high',
+    reasoning_effort: resolvedEffort,
     status: s.status,
     created_at: s.created_at,
     updated_at: s.updated_at,
@@ -199,7 +275,7 @@ function mapRustSession(s: RustSessionRecord): Session {
 class CockpitStore {
   private readonly emptySession: Session = {
     id: '', workspace_id: null, mode: 'chat', title: 'New chat', approval_policy: 'manual',
-    active_provider: '', active_model: '', reasoning_effort: 'high', status: 'idle',
+    active_provider: '', active_model: '', reasoning_effort: 'medium', status: 'idle',
     created_at: '', updated_at: '', messages: [], bindings: []
   };
 
@@ -281,6 +357,7 @@ class CockpitStore {
   defaultApprovalPolicy = $state<ApprovalPolicy>('manual');
   desktopNotificationsEnabled = $state(true);
   timeouts = $state<TimeoutsConfig>({ ...DEFAULT_TIMEOUTS, providers: {} });
+  toolLimits = $state<ToolLimitsConfig>({ ...DEFAULT_TOOL_LIMITS, providers: {} });
   permissionProfiles = $state<Record<string, PermissionProfile>>({});
   defaultPermissionProfile = $state<string | null>(null);
   continuationDefaults = $state<ContinuationPolicyInput>({ ...DEFAULT_CONTINUATION });
@@ -575,7 +652,8 @@ class CockpitStore {
         display_name: m.display_name,
         context_window: m.context_window,
         supports_reasoning: Boolean(m.supports_reasoning),
-        supports_attachments: bp.capabilities?.supports_attachments ?? true
+        supports_attachments: bp.capabilities?.supports_attachments ?? true,
+        ...(m.effort_levels?.length ? { effort_levels: m.effort_levels } : {})
       }));
       const isHttp = bp.transport === 'openai_compat';
       const directChatGpt = bp.transport === 'chatgpt_plan';
@@ -618,6 +696,7 @@ class CockpitStore {
         input_price_per_mtok: bp.input_price_per_mtok ?? null,
         output_price_per_mtok: bp.output_price_per_mtok ?? null,
         timeouts: bp.timeouts ?? null,
+        tool_limits: bp.tool_limits ?? null,
         capabilities: bp.capabilities ?? {
           supports_resume: !isHttp && !directChatGpt,
           supports_streaming: true,
@@ -690,6 +769,13 @@ class CockpitStore {
         providers: data.timeouts.providers ?? {}
       };
     }
+    if (data.tool_limits) {
+      this.toolLimits = {
+        ...DEFAULT_TOOL_LIMITS,
+        ...data.tool_limits,
+        providers: data.tool_limits.providers ?? {}
+      };
+    }
     if (data.permission_profiles) {
       this.permissionProfiles = data.permission_profiles;
     }
@@ -709,7 +795,10 @@ class CockpitStore {
       if (!data.sessions.some(s => s.id === id)) this.composerDrafts.delete(id);
     }
     if (data.sessions.length > 0) {
-      this.sessions = data.sessions.map(mapRustSession);
+      const existingById = new Map(this.sessions.map((s) => [s.id, s]));
+      this.sessions = data.sessions.map((s) =>
+        mapRustSession(s, existingById.get(s.id), this.providers)
+      );
       if (!preserveSelection && this.daemonMode === 'remote') {
         const last = localStorage.getItem('cockpit.session:' + this.daemonHost);
         this.activeSessionId = this.sessions.find(s => s.id === last)?.id
@@ -722,15 +811,18 @@ class CockpitStore {
     } else {
       this.sessions = [];
       this.activeSessionId = '';
+      const initialEffort =
+        readPreferredEffort() ?? validEffort(fallbackProv?.default_effort) ?? 'medium';
       const created = await transport.createSession({
         workspace_id: null,
         mode: 'chat',
         title: 'New chat',
         active_provider: fallbackProv?.id ?? null,
-        active_model: fallbackProv?.models[0]?.model_id ?? null
+        active_model: fallbackProv?.models[0]?.model_id ?? null,
+        reasoning_effort: initialEffort
       });
       if (created) {
-        const mapped = mapRustSession(created);
+        const mapped = mapRustSession(created, undefined, this.providers);
         this.sessions = [mapped];
         this.activeSessionId = mapped.id;
       }
@@ -1017,6 +1109,8 @@ class CockpitStore {
       ? preferredProv?.models.find(m => m.model_id === ws.default_model)
       : undefined)?.model_id ?? preferredProv?.models[0]?.model_id ?? '';
     const title = mode === 'work' ? `New ${ws?.name ?? 'work'} session` : 'New chat';
+    const initialEffort =
+      readPreferredEffort() ?? validEffort(preferredProv?.default_effort) ?? 'medium';
 
     let newSession: Session;
     if (this.isDesktop) {
@@ -1025,12 +1119,13 @@ class CockpitStore {
         mode,
         title,
         active_provider: providerId || null,
-        active_model: modelId || null
+        active_model: modelId || null,
+        reasoning_effort: initialEffort
       });
       if (created) {
-        newSession = mapRustSession(created);
+        newSession = mapRustSession(created, undefined, this.providers);
         newSession.approval_policy = this.defaultApprovalPolicy;
-        newSession.reasoning_effort = preferredProv?.default_effort ?? 'high';
+        newSession.reasoning_effort = validEffort(created.reasoning_effort) ?? initialEffort;
       } else {
         return;
       }
@@ -1044,7 +1139,7 @@ class CockpitStore {
         title,
         active_provider: providerId,
         active_model: modelId,
-        reasoning_effort: preferredProv?.default_effort ?? 'high',
+        reasoning_effort: initialEffort,
         status: 'idle',
         created_at: nowIso,
         updated_at: nowIso,
@@ -1221,6 +1316,17 @@ class CockpitStore {
       this.pushToast('Saved timeout deadlines.', 'success');
     } catch (error) {
       this.pushToast(`Could not save timeouts: ${String(error)}`, 'error');
+    }
+  }
+
+  async saveToolLimits(next: ToolLimitsConfig) {
+    this.toolLimits = next;
+    if (!this.isDesktop) return;
+    try {
+      this.toolLimits = await transport.updateToolLimits(next);
+      this.pushToast('Saved tool call limits.', 'success');
+    } catch (error) {
+      this.pushToast(`Could not save tool limits: ${String(error)}`, 'error');
     }
   }
 
@@ -1451,12 +1557,23 @@ class CockpitStore {
     if (!session || !targetProvider) return false;
     const prevProvider = session.active_provider;
     const prevModel = session.active_model;
+    const prevEffort = session.reasoning_effort;
     session.active_provider = providerId;
     session.active_model = modelId;
+    const targetModel = this.getModel(providerId, modelId);
     if (effort) {
       session.reasoning_effort = effort;
-    } else if (targetProvider.default_effort) {
-      session.reasoning_effort = targetProvider.default_effort;
+    } else if (targetModel?.effort_levels && targetModel.effort_levels.length > 0) {
+      if (!targetModel.effort_levels.includes(session.reasoning_effort)) {
+        const provDefault = validEffort(targetProvider.default_effort);
+        session.reasoning_effort =
+          provDefault && targetModel.effort_levels.includes(provDefault)
+            ? provDefault
+            : closestEffort(session.reasoning_effort, targetModel.effort_levels);
+      }
+    }
+    if (this.isDesktop && session.id && session.reasoning_effort !== prevEffort) {
+      void transport.updateSessionEffort(session.id, session.reasoning_effort).catch(() => {});
     }
 
     if ((prevProvider !== providerId || prevModel !== modelId) && session.messages.length > 0) {
@@ -1502,26 +1619,62 @@ class CockpitStore {
   }
 
   setReasoningEffort(effort: ReasoningEffort) {
+    writePreferredEffort(effort);
     const session = this.activeSession;
-    if (!session) return;
+    if (!session || !session.id) return;
     session.reasoning_effort = effort;
+    if (this.isDesktop) {
+      void transport.updateSessionEffort(session.id, effort).catch((error) => {
+        this.pushToast(`Could not save reasoning effort: ${String(error)}`, 'error');
+      });
+    }
   }
 
   async consult(request: ConsultRequest, signal: AbortSignal) {
     try {
       const res = await transport.consult(request, signal);
-      const { session, failure, message_id, decision, actual, answer, timeout_kind, timeout_source, partial_output } = res;
+      const {
+        session,
+        failure,
+        message_id,
+        decision,
+        actual,
+        answer,
+        timeout_kind,
+        timeout_source,
+        partial_output,
+        tool_limit_reached,
+        stop_reason
+      } = res;
       const reply = session.messages.find((m) => m.id === message_id);
-      this.sessions = [mapRustSession(session), ...this.sessions.filter((s) => s.id !== session.id)];
+      const existing = this.sessions.find((s) => s.id === session.id);
+      this.sessions = [
+        mapRustSession(session, existing, this.providers),
+        ...this.sessions.filter((s) => s.id !== session.id)
+      ];
       const usage = reply?.usage;
       if (usage && !this.usageEvents.some((u) => u.id === usage.id)) {
         this.usageEvents.unshift(usage);
         if (this.quotas.some(q => q.provider_id === usage.provider_id && q.provider_id === 'opencode-go')) void this.refreshQuotas('visible');
       }
       if (failure?.includes(ANTIGRAVITY_PAUSED)) this.pauseAntigravity();
+      const effectiveStopReason = stop_reason ?? reply?.stop_reason ?? null;
+      const isToolLimited = Boolean(
+        tool_limit_reached ||
+          reply?.tool_limit_reached ||
+          effectiveStopReason === 'tool_round_limit_synthesized' ||
+          effectiveStopReason === 'tool_round_limit'
+      );
       if (failure || (!reply && !answer)) {
         if (timeout_kind) {
           throw new ConsultTimeoutError(failure || 'Consultation timed out', res);
+        }
+        if (isToolLimited) {
+          throw new ConsultToolLimitError(failure || 'Tool call limit reached', {
+            ...res,
+            tool_limit_reached: true,
+            stop_reason: effectiveStopReason
+          });
         }
         throw new Error(failure || 'No answer returned');
       }
@@ -1532,13 +1685,19 @@ class CockpitStore {
         sessionId: session.id,
         timeout_kind: timeout_kind ?? null,
         timeout_source: timeout_source ?? null,
-        partial_output: partial_output ?? null
+        partial_output: partial_output ?? null,
+        tool_limit_reached: isToolLimited,
+        stop_reason: effectiveStopReason
       };
     } catch (error) {
-      if (error instanceof ConsultTimeoutError) {
+      if (error instanceof ConsultTimeoutError || error instanceof ConsultToolLimitError) {
         const p = error.payload;
         if (p.session) {
-          this.sessions = [mapRustSession(p.session), ...this.sessions.filter((s) => s.id !== p.session!.id)];
+          const existing = this.sessions.find((s) => s.id === p.session!.id);
+          this.sessions = [
+            mapRustSession(p.session, existing, this.providers),
+            ...this.sessions.filter((s) => s.id !== p.session!.id)
+          ];
           const reply = p.message_id ? p.session.messages.find((m) => m.id === p.message_id) : undefined;
           const usage = reply?.usage;
           if (usage && !this.usageEvents.some((u) => u.id === usage.id)) {
@@ -1838,12 +1997,18 @@ class CockpitStore {
 
       case 'warning': {
         msg.warnings.push({ code: event.code, message: event.message });
+        if (event.code === 'tool_limit_reached' || event.code === 'tool_round_limit_synthesized' || event.code === 'tool_round_limit') {
+          msg.tool_limit_reached = true;
+        }
         break;
       }
 
       case 'turn_complete': {
         for (const inv of msg.tool_invocations) if (inv.status === 'running') inv.status = 'error';
         msg.stop_reason = event.stop_reason;
+        if (event.stop_reason === 'tool_round_limit_synthesized' || event.stop_reason === 'tool_round_limit') {
+          msg.tool_limit_reached = true;
+        }
         if (this.quotas.some(q => q.provider_id === provider.id && q.provider_id === 'opencode-go')) {
           void this.refreshQuotas('visible');
         }
@@ -1890,7 +2055,14 @@ class CockpitStore {
         if (event.partial_output && !msg.content_md) {
           msg.content_md = event.partial_output;
         }
-        msg.stop_reason = inferredTimeoutKind ? 'timeout' : 'error';
+        msg.stop_reason = inferredTimeoutKind
+          ? 'timeout'
+          : event.code === 'tool_round_limit' || event.code === 'tool_limit_reached'
+            ? 'tool_round_limit'
+            : 'error';
+        if (event.code === 'tool_round_limit' || event.code === 'tool_limit_reached') {
+          msg.tool_limit_reached = true;
+        }
         this.turnStartTimes.delete(msg.id);
         this.isolatedTurnMessageIds.delete(msg.id);
         if (this.pendingTurns.has(session.id) || session.messages.at(-1)?.id !== msg.id) break;
@@ -2254,6 +2426,7 @@ class CockpitStore {
         | 'input_price_per_mtok'
         | 'output_price_per_mtok'
         | 'timeouts'
+        | 'tool_limits'
       >
     >
   ) {
@@ -2281,12 +2454,13 @@ class CockpitStore {
       base_url: patch.base_url,
       api_key_env: patch.api_key_env,
       api_key_file: patch.api_key_file,
-      default_effort: patch.default_effort,
+      default_effort: 'default_effort' in patch ? (patch.default_effort ?? '') : undefined,
       model_catalog: patch.model_catalog,
       credits_balance_usd: patch.credits_balance_usd,
       input_price_per_mtok: patch.input_price_per_mtok,
       output_price_per_mtok: patch.output_price_per_mtok,
-      timeouts: patch.timeouts
+      timeouts: patch.timeouts,
+      tool_limits: patch.tool_limits
     });
     if (this.isDesktop && provider.enabled) {
       await this.checkProviderHealth(providerId);
@@ -2680,7 +2854,7 @@ class CockpitStore {
     switch (ev.type) {
       case 'session_created': {
         if (!this.sessions.some((s) => s.id === ev.session.id)) {
-          this.sessions.unshift(mapRustSession(ev.session));
+          this.sessions.unshift(mapRustSession(ev.session, undefined, this.providers));
         }
         break;
       }

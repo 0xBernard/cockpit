@@ -26,6 +26,19 @@
   let provider = $derived(cockpit.getProvider(message.provider_id));
   let model = $derived(cockpit.getModel(message.provider_id, message.model_id));
   let renderedHtml = $derived(renderMarkdown(message.content_md));
+  let isToolLimited = $derived(
+    Boolean(
+      message.tool_limit_reached ||
+        message.stop_reason === 'tool_round_limit_synthesized' ||
+        message.stop_reason === 'tool_round_limit' ||
+        message.warnings.some(
+          (w) =>
+            w.code === 'tool_limit_reached' ||
+            w.code === 'tool_round_limit_synthesized' ||
+            w.code === 'tool_round_limit'
+        )
+    )
+  );
   let cacheRate = $derived(
     message.usage
       ? computeCacheHitRate(message.usage.input_tokens, message.usage.cache_read_tokens)
@@ -168,7 +181,9 @@
         <span
           class="mc-lamp {isStreaming
             ? 'mc-lamp-live animate-pulse-dot'
-            : `prov-dot-${provider?.accent ?? 'gemini'}`}"
+            : isToolLimited
+              ? 'bg-[var(--accent-amber)]'
+              : `prov-dot-${provider?.accent ?? 'gemini'}`}"
         ></span>
         <span class="font-semibold text-[var(--text-primary)]">
           {provider?.name ?? message.provider_id ?? 'ASSISTANT'}
@@ -187,6 +202,11 @@
           <span class="text-[var(--text-muted)]">·</span>
           <span class="text-[var(--text-muted)]">
             {message.transport_kind}
+          </span>
+        {/if}
+        {#if isToolLimited}
+          <span class="rounded-[var(--radius-ctrl)] border border-[var(--accent-amber-border)] bg-[var(--accent-amber-soft)] px-1.5 py-0 text-[9.5px] font-semibold text-[var(--accent-amber-badge)]">
+            TOOL LIMIT
           </span>
         {/if}
       </div>
@@ -220,6 +240,33 @@
         {#if message.content_md || message.reasoning_md || message.usage}
           <span class="mc-mono text-[10.5px] text-[var(--text-secondary)]">
             Partial output &amp; usage preserved
+          </span>
+        {/if}
+      </div>
+    {/if}
+
+    <!-- Tool Limit Reached Banner -->
+    {#if isToolLimited}
+      <div
+        class="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-ctrl)] border border-[var(--accent-amber-border)] bg-[var(--accent-amber-soft)] px-3 py-2 text-xs text-[var(--accent-amber-badge)]"
+        role="status"
+      >
+        <div class="flex items-center gap-2">
+          <Icon name="alert" size={13} />
+          <span class="mc-mono font-semibold uppercase">
+            tool_limit_reached
+          </span>
+          {#if message.stop_reason === 'tool_round_limit_synthesized'}
+            <span class="mc-mono text-[11px] text-[var(--text-primary)]">
+              (tool_round_limit_synthesized · tools disabled)
+            </span>
+          {/if}
+        </div>
+        {#if message.content_md || message.reasoning_md || message.usage}
+          <span class="mc-mono text-[10.5px] text-[var(--text-secondary)]">
+            {message.stop_reason === 'tool_round_limit_synthesized'
+              ? 'Synthesized partial findings preserved'
+              : 'Partial output & usage preserved'}
           </span>
         {/if}
       </div>
