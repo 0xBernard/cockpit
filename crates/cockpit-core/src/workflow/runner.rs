@@ -28,14 +28,21 @@ use super::{
     WorkflowEvent, WorkflowEventSink,
 };
 use crate::{
+    accounting::{AttemptStatus, MilestoneBillingMode, NewMilestoneUsageEntry},
+    budget::BudgetReservationOutcome,
     config::{resolve_workspace_env, Config, ProviderConfig},
+    delegation::{DelegationCompletion, DelegationKind, DelegationStatus, NewDelegation},
+    permissions::{
+        check_enforcement, PermissionOverride, PermissionProfile, SandboxCapabilities,
+    },
     store::{new_id, now_iso, sha256_hex, SessionMeta, WorkflowRunRecord, WorkspaceRecord},
+    timeouts::{ActivityWatchdog, DeadlineConfig, TimeoutKind, TimeoutSource},
     worktree::{
         ResolvedWorktreePlan, WorktreeCleanupOptions, WorktreeCleanupOutcome, WorktreeManager,
         WorktreeSpec,
     },
     BackendRegistry, CockpitDb, Mode, SandboxPolicy, TurnEvent, TurnEventEnvelope, TurnExecutor,
-    TurnFinalStatus,
+    TurnFinalStatus, UsageGranularity,
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -336,6 +343,16 @@ impl PipelineRunner {
         &self,
         req: StartWorkflowRequest,
     ) -> Result<StartRunResult, WorkflowError> {
+        self.start_run_with_orchestration(req, None, None, None)
+    }
+
+    pub fn start_run_with_orchestration(
+        &self,
+        req: StartWorkflowRequest,
+        milestone_id: Option<String>,
+        permission_profile: Option<String>,
+        timeouts: Option<DeadlineConfig>,
+    ) -> Result<StartRunResult, WorkflowError> {
         let ws_root = self.lookup_request_workspace_root(&req);
         let (mut def, scope) = self
             .scoped_definition(&req.workflow_id, ws_root.as_deref())?
@@ -355,7 +372,16 @@ impl PipelineRunner {
                 WorkflowError::InvalidState(msg)
             });
         }
-        self.start_with_definition(&mut def, req)
+        self.start_with_definition(
+            &mut def,
+            req,
+            RunOrchContext {
+                milestone_id,
+                delegation_id: None,
+                permission_profile,
+                timeouts,
+            },
+        )
     }
 
     pub fn start_custom_definition(
@@ -363,7 +389,8 @@ impl PipelineRunner {
         mut def: WorkflowDefinition,
         req: StartWorkflowRequest,
     ) -> Result<WorkflowRunRecord, WorkflowError> {
-        self.start_with_definition(&mut def, req).map(|r| r.run)
+        self.start_with_definition(&mut def, req, RunOrchContext::default())
+            .map(|r| r.run)
     }
 
     pub fn start_custom_definition_idempotent(
@@ -371,13 +398,14 @@ impl PipelineRunner {
         mut def: WorkflowDefinition,
         req: StartWorkflowRequest,
     ) -> Result<StartRunResult, WorkflowError> {
-        self.start_with_definition(&mut def, req)
+        self.start_with_definition(&mut def, req, RunOrchContext::default())
     }
 
     fn start_with_definition(
         &self,
         def: &mut WorkflowDefinition,
         req: StartWorkflowRequest,
+        mut orch: RunOrchContext,
     ) -> Result<StartRunResult, WorkflowError> {
         // Check the exact parsed definition we will execute before any session,
         // worktree, run or provider turn can be created. Never reload it by ID.
@@ -796,6 +824,46 @@ impl PipelineRunner {
                 "Failed to create run_dir: {e}"
             )));
         }
+
+        if let Some(ref mid) = orch.milestone_id {
+            match self.db.reserve_budget_capacity(
+                mid,
+                orch.delegation_id.as_deref(),
+                &format!("workflow_run:{run_id}:admission"),
+                0,
+                0.0,
+            ) {
+                Ok(BudgetReservationOutcome::Allowed { reservation_id, .. }) => {
+                    let _ = self.db.release_budget_reservation(&reservation_id);
+                }
+                Ok(BudgetReservationOutcome::Blocked { reason }) => {
+                    rollback_wt(&provisioned_run_wt);
+                    return Err(WorkflowError::InvalidState(reason));
+                }
+                Err(e) => {
+                    rollback_wt(&provisioned_run_wt);
+                    return Err(WorkflowError::Storage(e.to_string()));
+                }
+            }
+        }
+
+        if orch.delegation_id.is_none() {
+            if let Ok(del) = self.db.create_delegation(NewDelegation {
+                id: None,
+                milestone_id: orch.milestone_id.clone(),
+                parent_session_id: Some(session_id.clone()),
+                parent_delegation_id: None,
+                child_session_id: Some(session_id.clone()),
+                kind: DelegationKind::WorkflowRun,
+                role_name: Some(def.id.clone()),
+                stage: Some("workflow".into()),
+                depth: 0,
+                status: DelegationStatus::Running,
+            }) {
+                orch.delegation_id = Some(del.id);
+            }
+        }
+
         let run_meta_json = serde_json::json!({
             "run_id": run_id,
             "workflow_id": def.id,
@@ -807,6 +875,7 @@ impl PipelineRunner {
             "approved_plan_md": clean_plan,
             "trigger_dedupe_key": clean_dedupe,
             "expected_definition_sha256": req.expected_definition_sha256,
+            "orchestration": orch,
         });
         if let Ok(meta_bytes) = serde_json::to_vec_pretty(&run_meta_json) {
             if let Err(e) = write_file_atomic(&run_dir.join("run.json"), &meta_bytes) {
@@ -1297,9 +1366,11 @@ impl PipelineRunner {
                     .map_err(|e| WorkflowError::Storage(e.to_string()))?
                     .unwrap();
 
-                self.sink.on_workflow_event(WorkflowEvent::RunUpdated {
+                let _ = self.sink.on_workflow_event(WorkflowEvent::RunUpdated {
                     run: updated.clone(),
                 });
+                let orch = load_orch_context(&run_dir);
+                update_workflow_delegation(&self.db, orch.delegation_id.as_deref(), DelegationStatus::Running, None, None);
 
                 self.spawn_driver(
                     updated.clone(),
@@ -1375,6 +1446,14 @@ impl PipelineRunner {
                     .unwrap();
 
                 if finished {
+                    let orch = load_orch_context(&run_dir);
+                    update_workflow_delegation(
+                        &self.db,
+                        orch.delegation_id.as_deref(),
+                        DelegationStatus::Completed,
+                        Some("Workflow completed at gate".into()),
+                        None,
+                    );
                     cleanup_run_worktree_on_terminal_sync(
                         &self.db,
                         &self.worktrees,
@@ -1393,6 +1472,14 @@ impl PipelineRunner {
                 });
 
                 if !finished {
+                    let orch = load_orch_context(&run_dir);
+                    update_workflow_delegation(
+                        &self.db,
+                        orch.delegation_id.as_deref(),
+                        DelegationStatus::Running,
+                        None,
+                        None,
+                    );
                     let feedback = match clean_note {
                         Some(n) => StepFeedback::HumanRevision {
                             note: n,
@@ -1515,6 +1602,15 @@ impl PipelineRunner {
             // An abort won the race with resume.
             return Ok(updated);
         }
+
+        let orch = load_orch_context(&resume_run_dir);
+        update_workflow_delegation(
+            &self.db,
+            orch.delegation_id.as_deref(),
+            DelegationStatus::Running,
+            None,
+            None,
+        );
 
         self.sink.on_workflow_event(WorkflowEvent::RunUpdated {
             run: updated.clone(),
@@ -1642,6 +1738,20 @@ impl PipelineRunner {
                 }
             }
         }
+
+        let run_dir_abort = aborted
+            .run_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| run_dir_for(&self.data_dir, &aborted.id));
+        let orch = load_orch_context(&run_dir_abort);
+        update_workflow_delegation(
+            &self.db,
+            orch.delegation_id.as_deref(),
+            DelegationStatus::Cancelled,
+            None,
+            note.map(String::from),
+        );
 
         self.sink.on_workflow_event(WorkflowEvent::RunUpdated {
             run: aborted.clone(),
@@ -2058,6 +2168,7 @@ impl PipelineRunner {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| run_dir_for(&data_dir, &run_id));
             let _ = std::fs::create_dir_all(run_dir.join("steps"));
+            let orch = load_orch_context(&run_dir);
 
             let mut step_idx = initial_run.current_step_idx;
             let mut pending_feedback = initial_feedback;
@@ -2213,6 +2324,13 @@ impl PipelineRunner {
                             None,
                         );
                         if let Ok(Some(parked)) = db.get_workflow_run(&run_id) {
+                            update_workflow_delegation(
+                                &db,
+                                orch.delegation_id.as_deref(),
+                                DelegationStatus::Paused,
+                                None,
+                                None,
+                            );
                             sink.on_workflow_event(WorkflowEvent::GateAwaitingDecision {
                                 run: parked,
                                 gate: gate_rec,
@@ -2421,12 +2539,166 @@ impl PipelineRunner {
                             &workspace_root,
                         );
 
+                        let (step_profile, step_overrides, has_explicit_policy) = {
+                            let cfg = config.read().unwrap();
+                            match resolve_step_permissions(
+                                &cfg,
+                                &db,
+                                &session_id,
+                                &workspace,
+                                &home_dir,
+                                orch.permission_profile.as_deref(),
+                                *sandbox,
+                            ) {
+                                Ok(res) => res,
+                                Err(err_msg) => {
+                                    let _ = db.fail_workflow_skill(&step_rec.id, None, &err_msg);
+                                    let _ = db.set_workflow_run_state(
+                                        &run_id,
+                                        "interrupted",
+                                        step_idx,
+                                        None,
+                                        None,
+                                    );
+                                    update_workflow_delegation(
+                                        &db,
+                                        orch.delegation_id.as_deref(),
+                                        DelegationStatus::Failed,
+                                        None,
+                                        Some(err_msg),
+                                    );
+                                    if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
+                                        sink.on_workflow_event(WorkflowEvent::RunUpdated { run: r });
+                                    }
+                                    return;
+                                }
+                            }
+                        };
+
+                        let backend_caps = backend.capabilities();
+                        let enforce_strict = has_explicit_policy
+                            || !backend_caps.sandbox.limitations.is_empty()
+                            || backend_caps.sandbox != SandboxCapabilities::default();
+                        if enforce_strict {
+                            let effective_for_check = match step_overrides {
+                                Some(ref ovr) => step_profile.with_overrides(ovr),
+                                None => step_profile.clone(),
+                            };
+                            if let Err(gaps) =
+                                check_enforcement(&effective_for_check, &backend_caps.sandbox)
+                            {
+                                let err_msg = format!(
+                                    "Strict permission enforcement failed for profile '{}': {}",
+                                    effective_for_check.name,
+                                    gaps.join("; ")
+                                );
+                                let _ = db.fail_workflow_skill(&step_rec.id, None, &err_msg);
+                                let _ = db.set_workflow_run_state(
+                                    &run_id,
+                                    "interrupted",
+                                    step_idx,
+                                    None,
+                                    None,
+                                );
+                                update_workflow_delegation(
+                                    &db,
+                                    orch.delegation_id.as_deref(),
+                                    DelegationStatus::Failed,
+                                    None,
+                                    Some(err_msg),
+                                );
+                                if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
+                                    sink.on_workflow_event(WorkflowEvent::RunUpdated { run: r });
+                                }
+                                return;
+                            }
+                        }
+
+                        let step_reservation_id = if let Some(ref mid) = orch.milestone_id {
+                            match db.reserve_budget_capacity(
+                                mid,
+                                orch.delegation_id.as_deref(),
+                                &format!("workflow:{run_id}:{id}:{attempt}"),
+                                0,
+                                0.0,
+                            ) {
+                                Ok(BudgetReservationOutcome::Allowed {
+                                    reservation_id, ..
+                                }) => Some(reservation_id),
+                                Ok(BudgetReservationOutcome::Blocked { reason }) => {
+                                    let _ = db.fail_workflow_skill(&step_rec.id, None, &reason);
+                                    let _ = db.set_workflow_run_state(
+                                        &run_id,
+                                        "interrupted",
+                                        step_idx,
+                                        None,
+                                        None,
+                                    );
+                                    update_workflow_delegation(
+                                        &db,
+                                        orch.delegation_id.as_deref(),
+                                        DelegationStatus::Failed,
+                                        None,
+                                        Some(reason),
+                                    );
+                                    if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
+                                        sink.on_workflow_event(WorkflowEvent::RunUpdated { run: r });
+                                    }
+                                    return;
+                                }
+                                Err(err) => {
+                                    let _ = db.fail_workflow_skill(
+                                        &step_rec.id,
+                                        None,
+                                        &err.to_string(),
+                                    );
+                                    return;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+
+                        let step_deadline = {
+                            let cfg = config.read().unwrap();
+                            let p_timeouts = cfg
+                                .providers
+                                .get(&eff_provider)
+                                .and_then(|p| p.timeouts.as_ref());
+                            let base = cfg.timeouts.resolve_deadline(
+                                &TimeoutSource::WorkflowStep,
+                                orch.timeouts.as_ref(),
+                                p_timeouts,
+                            );
+                            if orch.timeouts.is_some() {
+                                base.merge_with_fallback(&DeadlineConfig::new(None, Some(*timeout_secs)))
+                            } else if *timeout_secs != 600 || base.total_secs.is_none() {
+                                DeadlineConfig::new(base.inactivity_secs, Some(*timeout_secs))
+                            } else {
+                                base
+                            }
+                        };
+                        let watchdog = Arc::new(ActivityWatchdog::from_deadline(&step_deadline));
+
+                        turn_input.timeouts = Some(step_deadline);
+                        turn_input.permission_profile = Some(step_profile);
+                        turn_input.permission_overrides = step_overrides;
+                        turn_input.milestone_id = orch.milestone_id.clone();
+                        turn_input.delegation_id = orch.delegation_id.clone();
+                        turn_input.role_name = Some("workflow".into());
+                        turn_input.stage = Some(id.clone());
+
                         let warns_unsandboxed_readonly = *sandbox == SandboxPolicy::ReadOnly
-                            && !backend.capabilities().supports_readonly_sandbox;
+                            && !backend_caps.supports_readonly_sandbox;
+                        let usage_granularity = backend_caps.usage_granularity;
+                        let step_began = std::time::Instant::now();
 
                         let mut started = match turns.start_turn(backend, turn_input) {
                             Ok(s) => s,
                             Err(err) => {
+                                if let Some(ref res_id) = step_reservation_id {
+                                    let _ = db.release_budget_reservation(res_id);
+                                }
                                 let _ = db.fail_workflow_skill(
                                     &step_rec.id,
                                     None,
@@ -2492,33 +2764,61 @@ impl PipelineRunner {
                         }
 
                         let sink_for_events = sink.clone();
+                        let watchdog_for_events = watchdog.clone();
                         let events_forwarder = tokio::spawn(async move {
                             let mut diagnostic = None;
+                            let mut latest_usage: Option<StepUsageSnapshot> = None;
                             while let Some(mut env) = started.events.recv().await {
+                                match &env.event {
+                                    TurnEvent::TextDelta { .. }
+                                    | TurnEvent::ReasoningDelta { .. }
+                                    | TurnEvent::ToolCallStart { .. }
+                                    | TurnEvent::ToolCallResult { .. } => {
+                                        watchdog_for_events.record_progress();
+                                    }
+                                    TurnEvent::UsageReport {
+                                        input,
+                                        output,
+                                        cache_read,
+                                        cache_write,
+                                        reasoning,
+                                        ..
+                                    } => {
+                                        watchdog_for_events.record_progress();
+                                        latest_usage = Some(StepUsageSnapshot {
+                                            input: *input,
+                                            output: *output,
+                                            cache_read: *cache_read,
+                                            cache_write: *cache_write,
+                                            reasoning: *reasoning,
+                                        });
+                                    }
+                                    _ => {}
+                                }
                                 if let Some(detail) = diagnostics::sanitize(&mut env.event) {
                                     diagnostic = Some(detail);
                                 }
                                 sink_for_events.on_turn_event(env);
                             }
-                            diagnostic
+                            (diagnostic, latest_usage)
                         });
 
                         enum SkillWait {
                             Done(Option<crate::TurnOutcome>),
-                            TimedOut,
+                            TimedOut(TimeoutKind),
                             Cancelled,
                         }
 
                         let wait = tokio::select! {
                             res = &mut started.completion => SkillWait::Done(res.ok()),
-                            _ = tokio::time::sleep(Duration::from_secs(*timeout_secs)) => {
+                            kind = watchdog.wait_expired() => {
                                 turns.cancel_turn(&session_id, &started.assistant_message.id);
                                 let _ = tokio::time::timeout(
                                     Duration::from_secs(2),
                                     &mut started.completion,
                                 )
                                 .await;
-                                SkillWait::TimedOut
+                                SkillWait::TimedOut(kind)
                             }
                             _ = wait_cancelled(&mut cancel_rx) => {
                                 turns.cancel_turn(&session_id, &started.assistant_message.id);
@@ -2526,17 +2826,87 @@ impl PipelineRunner {
                                 SkillWait::Cancelled
                             }
                         };
-                        let diagnostic = events_forwarder.await.ok().flatten();
+                        let (diagnostic, latest_usage) = events_forwarder.await.unwrap_or((None, None));
+                        let step_duration_ms = step_began.elapsed().as_millis() as u64;
 
                         if matches!(wait, SkillWait::Cancelled) || *cancel_rx.borrow() {
+                            if let Some(ref mid) = orch.milestone_id {
+                                let cfg_ro = config.read().unwrap().clone();
+                                let cost = record_step_milestone_usage(
+                                    &db,
+                                    &cfg_ro,
+                                    mid,
+                                    orch.delegation_id.as_deref(),
+                                    &session_id,
+                                    Some(&started.assistant_message.id),
+                                    &eff_provider,
+                                    &eff_model,
+                                    id,
+                                    AttemptStatus::Cancelled,
+                                    attempt > 1,
+                                    latest_usage.as_ref(),
+                                    usage_granularity,
+                                    step_duration_ms,
+                                );
+                                if let Some(ref res_id) = step_reservation_id {
+                                    if latest_usage.is_none() {
+                                        let _ = db.release_budget_reservation(res_id);
+                                    } else {
+                                        let total_tok = latest_usage.as_ref().map(|u| u.total_tokens());
+                                        let _ = db.settle_budget_reservation(
+                                            res_id,
+                                            total_tok,
+                                            cost,
+                                            true,
+                                        );
+                                    }
+                                }
+                            }
+                            update_workflow_delegation(
+                                &db,
+                                orch.delegation_id.as_deref(),
+                                DelegationStatus::Cancelled,
+                                None,
+                                Some("Workflow cancelled".into()),
+                            );
                             if let Ok(Some(aborted)) = db.abort_workflow_run_in_db(&run_id, None) {
                                 sink.on_workflow_event(WorkflowEvent::RunUpdated { run: aborted });
                             }
                             return;
                         }
 
-                        if matches!(wait, SkillWait::TimedOut) {
-                            let timeout_msg = diagnostics::timeout(*timeout_secs);
+                        if let SkillWait::TimedOut(kind) = wait {
+                            let timeout_msg = diagnostics::timeout(
+                                step_deadline.total_secs.or(step_deadline.inactivity_secs).unwrap_or(*timeout_secs),
+                            );
+                            if let Some(ref mid) = orch.milestone_id {
+                                let cfg_ro = config.read().unwrap().clone();
+                                let cost = record_step_milestone_usage(
+                                    &db,
+                                    &cfg_ro,
+                                    mid,
+                                    orch.delegation_id.as_deref(),
+                                    &session_id,
+                                    Some(&started.assistant_message.id),
+                                    &eff_provider,
+                                    &eff_model,
+                                    id,
+                                    AttemptStatus::TimedOut,
+                                    attempt > 1,
+                                    latest_usage.as_ref(),
+                                    usage_granularity,
+                                    step_duration_ms,
+                                );
+                                if let Some(ref res_id) = step_reservation_id {
+                                    let total_tok = latest_usage.as_ref().map(|u| u.total_tokens());
+                                    let _ = db.settle_budget_reservation(
+                                        res_id,
+                                        total_tok,
+                                        cost,
+                                        latest_usage.is_some(),
+                                    );
+                                }
+                            }
                             let _ = db.finish_workflow_step_check(
                                 &step_rec.id,
                                 "failed",
@@ -2544,6 +2914,13 @@ impl PipelineRunner {
                                 &timeout_msg,
                             );
                             if *side_effecting {
+                                update_workflow_delegation(
+                                    &db,
+                                    orch.delegation_id.as_deref(),
+                                    DelegationStatus::Paused,
+                                    None,
+                                    Some(timeout_msg.clone()),
+                                );
                                 park_escalation_gate(
                                     &db,
                                     &sink,
@@ -2561,6 +2938,23 @@ impl PipelineRunner {
                                     Some(&timeout_msg),
                                 );
                             } else {
+                                if let Some(del_id) = orch.delegation_id.as_deref() {
+                                    let _ = db.update_delegation_status(
+                                        del_id,
+                                        DelegationCompletion {
+                                            status: DelegationStatus::TimedOut,
+                                            timeout_kind: Some(kind.as_str().into()),
+                                            timeout_source: Some(TimeoutSource::WorkflowStep.as_tag()),
+                                            partial_output: db
+                                                .get_message_content(&started.assistant_message.id)
+                                                .ok()
+                                                .flatten()
+                                                .filter(|s| !s.is_empty()),
+                                            result_summary: None,
+                                            error_message: Some(timeout_msg.clone()),
+                                        },
+                                    );
+                                }
                                 let _ = db.set_workflow_run_state(
                                     &run_id,
                                     "interrupted",
@@ -2587,6 +2981,9 @@ impl PipelineRunner {
                         }
 
                         let SkillWait::Done(Some(outcome)) = wait else {
+                            if let Some(ref res_id) = step_reservation_id {
+                                let _ = db.release_budget_reservation(res_id);
+                            }
                             let _ = db.fail_workflow_skill(
                                 &step_rec.id,
                                 None,
@@ -2598,6 +2995,13 @@ impl PipelineRunner {
                                 step_idx,
                                 None,
                                 None,
+                            );
+                            update_workflow_delegation(
+                                &db,
+                                orch.delegation_id.as_deref(),
+                                DelegationStatus::Failed,
+                                None,
+                                Some("Turn outcome missing".into()),
                             );
                             run_failure_hook_async(
                                 &def,
@@ -2615,6 +3019,44 @@ impl PipelineRunner {
                             }
                             return;
                         };
+
+                        if let Some(ref mid) = orch.milestone_id {
+                            let step_attempt_status = if outcome.timeout_kind.is_some() {
+                                AttemptStatus::TimedOut
+                            } else {
+                                match outcome.status {
+                                    TurnFinalStatus::Completed => AttemptStatus::Completed,
+                                    TurnFinalStatus::Cancelled => AttemptStatus::Cancelled,
+                                    TurnFinalStatus::Failed => AttemptStatus::Failed,
+                                }
+                            };
+                            let cfg_ro = config.read().unwrap().clone();
+                            let cost = record_step_milestone_usage(
+                                &db,
+                                &cfg_ro,
+                                mid,
+                                orch.delegation_id.as_deref(),
+                                &session_id,
+                                Some(&started.assistant_message.id),
+                                &eff_provider,
+                                &eff_model,
+                                id,
+                                step_attempt_status,
+                                attempt > 1,
+                                latest_usage.as_ref(),
+                                usage_granularity,
+                                step_duration_ms,
+                            );
+                            if let Some(ref res_id) = step_reservation_id {
+                                let total_tok = latest_usage.as_ref().map(|u| u.total_tokens());
+                                let _ = db.settle_budget_reservation(
+                                    res_id,
+                                    total_tok,
+                                    cost,
+                                    latest_usage.is_some(),
+                                );
+                            }
+                        }
 
                         match outcome.status {
                             TurnFinalStatus::Completed => {
@@ -3458,6 +3900,13 @@ impl PipelineRunner {
             let now = now_iso();
             let _ =
                 db.set_workflow_run_state(&run_id, "completed", def.steps.len(), None, Some(&now));
+            update_workflow_delegation(
+                &db,
+                orch.delegation_id.as_deref(),
+                DelegationStatus::Completed,
+                Some("Workflow completed".into()),
+                None,
+            );
             if let Ok(Some(completed)) = db.get_workflow_run(&run_id) {
                 sink.on_workflow_event(WorkflowEvent::RunUpdated { run: completed });
             }
@@ -3906,4 +4355,209 @@ pub(crate) fn count_failed_steps_since_last_gate(
         }
     }
     count
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct RunOrchContext {
+    #[serde(default)]
+    milestone_id: Option<String>,
+    #[serde(default)]
+    delegation_id: Option<String>,
+    #[serde(default)]
+    permission_profile: Option<String>,
+    #[serde(default)]
+    timeouts: Option<DeadlineConfig>,
+}
+
+#[derive(Clone, Debug)]
+struct StepUsageSnapshot {
+    input: Option<u64>,
+    output: Option<u64>,
+    cache_read: Option<u64>,
+    cache_write: Option<u64>,
+    reasoning: Option<u64>,
+}
+
+impl StepUsageSnapshot {
+    fn total_tokens(&self) -> u64 {
+        self.input
+            .unwrap_or(0)
+            .saturating_add(self.output.unwrap_or(0))
+            .saturating_add(self.cache_read.unwrap_or(0))
+            .saturating_add(self.cache_write.unwrap_or(0))
+            .saturating_add(self.reasoning.unwrap_or(0))
+    }
+}
+
+fn load_orch_context(run_dir: &Path) -> RunOrchContext {
+    let Ok(raw) = std::fs::read_to_string(run_dir.join("run.json")) else {
+        return RunOrchContext::default();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return RunOrchContext::default();
+    };
+    val.get("orchestration")
+        .and_then(|v| serde_json::from_value::<RunOrchContext>(v.clone()).ok())
+        .unwrap_or_default()
+}
+
+fn update_workflow_delegation(
+    db: &CockpitDb,
+    delegation_id: Option<&str>,
+    status: DelegationStatus,
+    result_summary: Option<String>,
+    error_message: Option<String>,
+) {
+    let Some(del_id) = delegation_id else {
+        return;
+    };
+    let _ = db.update_delegation_status(
+        del_id,
+        DelegationCompletion {
+            status,
+            timeout_kind: None,
+            timeout_source: None,
+            partial_output: None,
+            result_summary,
+            error_message,
+        },
+    );
+}
+
+fn resolve_step_permissions(
+    cfg: &Config,
+    db: &CockpitDb,
+    session_id: &str,
+    workspace: &WorkspaceRecord,
+    _home_dir: &Path,
+    explicit_profile: Option<&str>,
+    step_sandbox: SandboxPolicy,
+) -> Result<(PermissionProfile, Option<PermissionOverride>, bool), String> {
+    let ws_profile = cfg
+        .workspaces
+        .get(&workspace.id)
+        .or_else(|| cfg.workspaces.get(&workspace.name))
+        .and_then(|w| w.permission_profile.clone());
+    let session_rec = db
+        .get_session_permission_override_record(session_id)
+        .map_err(|e| e.to_string())?;
+    let chosen_name = explicit_profile
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            session_rec
+                .as_ref()
+                .and_then(|r| r.profile_name.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        })
+        .or_else(|| ws_profile.clone());
+    let has_explicit = explicit_profile.is_some() || session_rec.is_some() || ws_profile.is_some();
+
+    let profiles = cfg.effective_permission_profiles();
+    let mut profile = if let Some(ref name) = chosen_name {
+        profiles
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("Unknown permission profile '{name}'."))?
+    } else {
+        cfg.resolve_permission_profile(None)
+    };
+
+    if step_sandbox == SandboxPolicy::ReadOnly {
+        let ro = PermissionProfile::read_only();
+        profile.workspace_write = profile.workspace_write.strictest(ro.workspace_write);
+        profile.workspace_delete_move = profile
+            .workspace_delete_move
+            .strictest(ro.workspace_delete_move);
+        profile.out_of_workspace = profile.out_of_workspace.strictest(ro.out_of_workspace);
+        profile.shell = profile.shell.strictest(ro.shell);
+        profile.network = profile.network.strictest(ro.network);
+        profile.external_mcp = profile.external_mcp.strictest(ro.external_mcp);
+        profile.git_write = profile.git_write.strictest(ro.git_write);
+        profile.strict_enforcement = true;
+    }
+
+    Ok((profile, session_rec.map(|r| r.overrides), has_explicit))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_step_milestone_usage(
+    db: &CockpitDb,
+    cfg: &Config,
+    milestone_id: &str,
+    delegation_id: Option<&str>,
+    session_id: &str,
+    message_id: Option<&str>,
+    provider_id: &str,
+    model_id: &str,
+    step_id: &str,
+    attempt_status: AttemptStatus,
+    is_retry: bool,
+    usage: Option<&StepUsageSnapshot>,
+    granularity: UsageGranularity,
+    duration_ms: u64,
+) -> Option<f64> {
+    let pcfg = cfg.providers.get(provider_id);
+    let has_tokens = usage.is_some_and(|u| {
+        u.input.is_some()
+            || u.output.is_some()
+            || u.cache_read.is_some()
+            || u.cache_write.is_some()
+            || u.reasoning.is_some()
+    });
+    let usage_available = granularity != UsageGranularity::None && has_tokens;
+    let billing_mode = if !usage_available {
+        MilestoneBillingMode::Unavailable
+    } else {
+        match pcfg.map(|p| p.resolved_billing_mode()) {
+            Some("payg") => MilestoneBillingMode::MeasuredPayg,
+            Some("local") => MilestoneBillingMode::Local,
+            _ => MilestoneBillingMode::Subscription,
+        }
+    };
+    let estimated_cost_usd = match billing_mode {
+        MilestoneBillingMode::Local => Some(0.0),
+        MilestoneBillingMode::MeasuredPayg | MilestoneBillingMode::Subscription => {
+            if let (Some(u), Some(p)) = (usage, pcfg) {
+                match (p.input_price_per_mtok, p.output_price_per_mtok) {
+                    (Some(in_p), Some(out_p)) => Some(
+                        (u.input.unwrap_or(0) as f64 * in_p
+                            + u.output.unwrap_or(0) as f64 * out_p)
+                            / 1_000_000.0,
+                    ),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        MilestoneBillingMode::Unavailable => None,
+    };
+    let _ = db.record_milestone_usage(NewMilestoneUsageEntry {
+        id: None,
+        milestone_id: milestone_id.to_string(),
+        delegation_id: delegation_id.map(String::from),
+        parent_delegation_id: None,
+        session_id: Some(session_id.to_string()),
+        message_id: message_id.map(String::from),
+        provider_id: provider_id.to_string(),
+        model_id: model_id.to_string(),
+        role_name: format!("workflow:{step_id}"),
+        stage: "workflow".into(),
+        attempt_status,
+        is_retry,
+        billing_mode,
+        usage_available,
+        input_tokens: usage.and_then(|u| u.input),
+        output_tokens: usage.and_then(|u| u.output),
+        cache_read_tokens: usage.and_then(|u| u.cache_read),
+        cache_write_tokens: usage.and_then(|u| u.cache_write),
+        reasoning_tokens: usage.and_then(|u| u.reasoning),
+        estimated_cost_usd,
+        duration_ms,
+    });
+    estimated_cost_usd
 }

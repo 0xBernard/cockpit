@@ -40,6 +40,7 @@ pub struct DaemonState {
     pub turns: Arc<TurnExecutor>,
     pub workflows: Arc<PipelineRunner>,
     pub local_runs: Arc<Controller>,
+    pub sink: Arc<DaemonEventSink>,
     pub events_tx: broadcast::Sender<DaemonBroadcastEvent>,
     pub shutdown_tx: watch::Sender<bool>,
     pub token: Arc<String>,
@@ -80,7 +81,7 @@ impl DaemonState {
             )
             .with_data_dir(data_dir.clone())
             .with_worktree_manager(worktrees.clone())
-            .with_event_sink(sink),
+            .with_event_sink(sink.clone()),
         );
 
         let local_runs = Controller::new(db.clone(), workflows.clone(), config.clone());
@@ -97,6 +98,7 @@ impl DaemonState {
             turns,
             workflows,
             local_runs,
+            sink,
             events_tx,
             shutdown_tx,
             token: Arc::new(token),
@@ -164,6 +166,7 @@ impl RunningDaemon {
         db.recover_plan_tasks()?;
         db.recover_assignments().map_err(|e| e.to_string())?;
         let _ = db.recover_interrupted_workflow_runs();
+        let _ = db.recover_interrupted_delegations();
 
         let bind_str = options
             .bind_addr

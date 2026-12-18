@@ -1,7 +1,11 @@
 use super::*;
+use crate::webhooks::{NotificationEvent, NotificationKind, NotificationSeverity};
 use cockpit_core::{
-    store::knowledge::Role,
+    delegation::{DelegationKind, DelegationStatus, NewDelegation},
+    permissions::PermissionProfile,
+    store::knowledge::{Role, RoleWorkspaceAccess},
     team::{Job, Worker},
+    timeouts::TimeoutSource,
 };
 use serde_json::Value;
 type Outcome<T> = std::result::Result<T, String>;
@@ -9,11 +13,16 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 pub(super) struct Assignment {
     state: Arc<DaemonState>,
     driver: String,
     run: String,
     name: String,
+    reservation_id: Option<String>,
     active: bool,
 }
 // This is also the on-disk payload for resuming one assignment. Job.worker
@@ -25,6 +34,14 @@ pub(super) struct Call {
     pub provider: String,
     pub model: String,
     pub role: Option<Role>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub milestone_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_delegation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub delegation_depth: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_profile: Option<PermissionProfile>,
 }
 
 impl Call {
@@ -37,11 +54,56 @@ impl Call {
     ) -> Outcome<impl std::future::Future<Output = Outcome<String>>> {
         let guard = if let Some(w) = &self.worker {
             let payload = serde_json::to_string(&self).map_err(err)?;
-            if !state
+            let outcome = state
                 .db
-                .begin_assignment(&driver, &w.run, &self.job.name, &payload, wake)
-                .map_err(err)?
-            {
+                .begin_assignment_with_budget(
+                    &driver,
+                    &w.run,
+                    &self.job.name,
+                    &payload,
+                    wake,
+                    self.milestone_id.as_deref(),
+                    self.parent_delegation_id.as_deref(),
+                    0,
+                    0.0,
+                )
+                .map_err(err)?;
+            if let Some(warning) = outcome.warning {
+                state.sink.emit_notification(
+                    NotificationEvent::new(
+                        NotificationKind::BudgetWarning,
+                        NotificationSeverity::Warning,
+                        "Milestone budget warning",
+                        warning,
+                    )
+                    .with_context(
+                        Some(driver.clone()),
+                        self.parent_delegation_id.clone(),
+                        self.milestone_id.clone(),
+                    ),
+                );
+            }
+            if !outcome.allowed {
+                if let Some(reason) = outcome.blocked_reason {
+                    if reason.to_ascii_lowercase().contains("budget")
+                        || reason.to_ascii_lowercase().contains("exhausted")
+                    {
+                        state.sink.emit_notification(
+                            NotificationEvent::new(
+                                NotificationKind::BudgetExhausted,
+                                NotificationSeverity::Error,
+                                "Milestone budget exhausted",
+                                reason.clone(),
+                            )
+                            .with_context(
+                                Some(driver.clone()),
+                                self.parent_delegation_id.clone(),
+                                self.milestone_id.clone(),
+                            ),
+                        );
+                    }
+                    return Err(reason);
+                }
                 return Err("Budget consumed or assignment unavailable".into());
             }
             Some(Assignment {
@@ -49,11 +111,76 @@ impl Call {
                 driver: driver.clone(),
                 run: w.run.clone(),
                 name: self.job.name.clone(),
+                reservation_id: outcome.reservation_id,
                 active: true,
             })
         } else {
             None
         };
+        let is_verifier = !self.job.checks.is_empty();
+        let is_coord_plan = self.job.name == "coordinator_plan";
+        let is_coord_synth = self.job.name == "coordinator_synthesis";
+        let timeout_source = if is_verifier {
+            TimeoutSource::SwarmVerifier
+        } else if is_coord_plan || is_coord_synth {
+            TimeoutSource::SwarmPlanning
+        } else if self.worker.is_some() {
+            TimeoutSource::SwarmWorker
+        } else {
+            TimeoutSource::BoardConsultation
+        };
+        let stage = if is_verifier {
+            if self.job.task.contains("Recheck corrections") {
+                "recheck"
+            } else {
+                "review"
+            }
+        } else if is_coord_plan {
+            "planning"
+        } else if is_coord_synth {
+            "synthesis"
+        } else if self.worker.is_some() {
+            if self.job.task.contains("Correct confirmed issues") {
+                "correction"
+            } else {
+                "implementation"
+            }
+        } else {
+            "consultation"
+        };
+        let is_retry = matches!(stage, "recheck" | "correction");
+        let independent_verifier = self
+            .worker
+            .as_ref()
+            .is_some_and(|w| w.independent_review && is_verifier);
+        let workspace_access = self.worker.as_ref().map(|w| {
+            if w.root.is_none() {
+                RoleWorkspaceAccess::None
+            } else if w.readonly {
+                RoleWorkspaceAccess::ReadOnly
+            } else {
+                RoleWorkspaceAccess::WorkspaceWrite
+            }
+        });
+        let workspace_root = self
+            .worker
+            .as_ref()
+            .and_then(|w| w.root.as_ref().map(|p| p.display().to_string()));
+        let role_perm = self
+            .role
+            .as_ref()
+            .and_then(|r| r.permission_profile.clone());
+
+        let ctx = ConsultInvocationContext {
+            parent_profile: self.parent_profile,
+            parent_delegation_id: self.parent_delegation_id,
+            delegation_depth: self.delegation_depth,
+            timeout_source: Some(timeout_source),
+            stage: Some(stage.into()),
+            is_retry,
+            force_no_continuation: self.worker.is_some(),
+        };
+
         Ok(async move {
             let body = ConsultBody {
                 driver_id: Some(driver),
@@ -69,9 +196,17 @@ impl Call {
                 provider_id: self.provider,
                 model_id: self.model,
                 user_text: self.job.task,
+                workspace_access,
+                workspace_root,
+                permission_profile: role_perm,
+                fresh_context: independent_verifier,
+                exclude_implementer_conclusions: independent_verifier,
+                timeouts: None,
+                milestone_id: self.milestone_id,
+                delegation_id: None,
             };
             adviser_reply(
-                consult_inner(state, body, self.role.as_ref(), self.worker, None),
+                consult_inner(state, body, self.role.as_ref(), self.worker, None, ctx),
                 guard,
             )
             .await
@@ -103,13 +238,25 @@ impl Assignment {
             "failed"
         };
         let actual = &data["actual"];
-        let used = actual["input_tokens"]
-            .as_u64()
+        let input_tokens = actual["input_tokens"].as_u64();
+        let output_tokens = actual["output_tokens"].as_u64();
+        let used = input_tokens
             .unwrap_or(0)
-            .saturating_add(actual["output_tokens"].as_u64().unwrap_or(0));
+            .saturating_add(output_tokens.unwrap_or(0));
+        let usage_available = input_tokens.is_some() || output_tokens.is_some();
+        let actual_cost = actual["estimated_cost_usd"].as_f64();
         self.state
             .db
-            .end_assignment(&self.driver, &self.run, &self.name, status, used)
+            .end_assignment_with_budget(
+                &self.driver,
+                &self.run,
+                &self.name,
+                status,
+                used,
+                self.reservation_id.as_deref(),
+                actual_cost,
+                usage_available,
+            )
             .map_err(err)?;
         self.active = false;
         Ok(())
@@ -118,10 +265,16 @@ impl Assignment {
 impl Drop for Assignment {
     fn drop(&mut self) {
         if self.active {
-            let _ =
-                self.state
-                    .db
-                    .end_assignment(&self.driver, &self.run, &self.name, "interrupted", 0);
+            let _ = self.state.db.end_assignment_with_budget(
+                &self.driver,
+                &self.run,
+                &self.name,
+                "interrupted",
+                0,
+                self.reservation_id.as_deref(),
+                None,
+                false,
+            );
         }
     }
 }
@@ -180,7 +333,10 @@ async fn execute(state: Arc<DaemonState>, id: String, action: Action) -> Outcome
         .map_err(err)?
         .ok_or("Session missing")?;
     match action {
-        Action::Progress => return db.progress(&id).map_err(err),
+        Action::Progress => {
+            let raw = db.progress(&id).map_err(err)?;
+            return Ok(augment_board_or_progress(&state, &id, raw));
+        }
         Action::Branch => {
             return Ok(
                 json!({"id":db.branch(&id,16,0).map_err(|_|"Branch an idle session outside an isolated checkout")?}),
@@ -197,11 +353,47 @@ async fn execute(state: Arc<DaemonState>, id: String, action: Action) -> Outcome
             {
                 return Err("Invalid swarm task or limits".into());
             }
+            let milestone_id = turn.milestone_id.clone();
             let child = db
                 .branch(&id, workers, tokens)
                 .map_err(|_| "Use an idle source session outside an isolated checkout")?;
-            let r = send_turn(State(state.clone()), Path(child.clone()), Json(turn)).await;
+            let bg_del = db
+                .create_delegation(NewDelegation {
+                    id: None,
+                    milestone_id: milestone_id.clone(),
+                    parent_session_id: Some(id.clone()),
+                    parent_delegation_id: None,
+                    child_session_id: Some(child.clone()),
+                    kind: DelegationKind::Swarm,
+                    role_name: Some("background_swarm".into()),
+                    stage: Some("swarm".into()),
+                    depth: 0,
+                    status: DelegationStatus::Running,
+                })
+                .ok();
+            if let Some(ref del) = bg_del {
+                state.sink.emit_delegation("created", del.clone());
+            }
+            let r = send_turn_with_parent_delegation(
+                state.clone(),
+                child.clone(),
+                turn,
+                bg_del.as_ref().map(|d| d.id.clone()),
+            )
+            .await;
             if !r.status().is_success() {
+                if let Some(del) = bg_del {
+                    if let Ok(Some(updated)) = db.update_delegation_status(
+                        &del.id,
+                        cockpit_core::delegation::DelegationCompletion {
+                            status: DelegationStatus::Failed,
+                            error_message: Some("Background swarm failed to start".into()),
+                            ..Default::default()
+                        },
+                    ) {
+                        state.sink.emit_delegation("failed", updated);
+                    }
+                }
                 let b = axum::body::to_bytes(r.into_body(), 65536)
                     .await
                     .map_err(err)?;

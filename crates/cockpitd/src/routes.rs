@@ -2,7 +2,7 @@ use crate::{
     auth::{require_bearer_auth, AuthToken},
     webhooks::{
         open_gate_envelope_from_record, open_gate_envelope_from_run, DaemonBroadcastEvent,
-        OpenGateEnvelope,
+        NotificationEvent, NotificationKind, NotificationSeverity, OpenGateEnvelope,
     },
     DaemonState,
 };
@@ -19,11 +19,27 @@ use axum::{
     Json, Router,
 };
 use cockpit_core::{
-    config::{is_builtin_provider, resolve_workspace_env, validate_env_map, ProviderConfig},
+    accounting::{
+        export_milestone_usage_csv, export_milestone_usage_json, AttemptStatus,
+        MilestoneBillingMode, MilestoneUsageFilter, NewMilestoneUsageEntry,
+    },
+    budget::{BudgetReservationOutcome, MilestoneBudgetInput},
+    config::{
+        is_builtin_provider, resolve_workspace_env, validate_env_map, BudgetDefaultsConfig,
+        Config, ContinuationDefaultsConfig, ProviderConfig, WorkspaceOverrideConfig,
+    },
+    delegation::{
+        ContinuationDecision, ContinuationPolicyInput, ContinuationPolicyRecord,
+        DelegationCompletion, DelegationFilter, DelegationKind, DelegationRecord,
+        DelegationStatus, NewDelegation,
+    },
+    permissions::{check_enforcement, PermissionOverride, PermissionProfile, PolicyAction},
     store::{
-        new_id, now_iso, MessageRecord, SessionRecord, UsageEventRecord, WorkflowRunRecord,
+        approvals::SessionPermissionOverrideRecord, knowledge::RoleWorkspaceAccess, new_id,
+        now_iso, CockpitDb, MessageRecord, SessionRecord, UsageEventRecord, WorkflowRunRecord,
         WorkspaceRecord,
     },
+    timeouts::{ActivityWatchdog, DeadlineConfig, TimeoutKind, TimeoutSource, TimeoutsConfig},
     workflow::{
         artifacts::{resolve_run_artifact_path, run_dir_for, validate_safe_rel_path},
         default_workflows_dir, find_standalone_trigger_file, find_workflow_file, load_triggers,
@@ -31,8 +47,8 @@ use cockpit_core::{
     },
     ApprovalPolicy, Attachment, BackendCapabilities, BackendHealth, BackendRegistry, GateAnswer,
     InstructionDoc, Mode, ModelSpec, ProviderQuota, SessionWorktreeRequest, SkillSummary,
-    StandaloneTriggerDef, StartWorkflowRequest, TriggerDef, TurnInput, WorkflowDefinition,
-    WorkflowError, WorkflowSummary, WorkflowValidationIssue, WorkspaceSnapshot,
+    StandaloneTriggerDef, StartWorkflowRequest, TriggerDef, TurnEvent, TurnInput, UsageGranularity,
+    WorkflowDefinition, WorkflowError, WorkflowSummary, WorkflowValidationIssue, WorkspaceSnapshot,
     WorktreeCleanupOptions, WorktreeCleanupOutcome, WorktreeManager, WorktreeOrphanRecord,
     WorktreeRunOverride, WorktreeStatusView,
 };
@@ -71,15 +87,25 @@ pub struct ProviderBootstrap {
     pub credits_balance_usd: Option<f64>,
     pub input_price_per_mtok: Option<f64>,
     pub output_price_per_mtok: Option<f64>,
+    pub timeouts: Option<DeadlineConfig>,
     pub capabilities: Option<BackendCapabilities>,
     pub health: BackendHealth,
     pub models: Vec<ModelSpec>,
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct SessionView {
+    #[serde(flatten)]
+    pub session: SessionRecord,
+    pub approval_policy: ApprovalPolicy,
+    pub permission_profile: Option<String>,
+    pub permission_overrides: Option<SessionPermissionOverrideRecord>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct BootstrapPayload {
     pub workspaces: Vec<WorkspaceRecord>,
-    pub sessions: Vec<SessionRecord>,
+    pub sessions: Vec<SessionView>,
     pub usage_events: Vec<UsageEventRecord>,
     pub providers: Vec<ProviderBootstrap>,
     pub quotas: Vec<ProviderQuota>,
@@ -87,6 +113,11 @@ pub struct BootstrapPayload {
     pub workflow_runs: Vec<WorkflowRunRecord>,
     pub skill_dirs: Vec<String>,
     pub skills: Vec<SkillSummary>,
+    pub timeouts: TimeoutsConfig,
+    pub permission_profiles: BTreeMap<String, PermissionProfile>,
+    pub default_permission_profile: Option<String>,
+    pub continuation: ContinuationDefaultsConfig,
+    pub budgets: BudgetDefaultsConfig,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -292,6 +323,12 @@ struct StartRunBody {
     payload: Option<serde_json::Value>,
     #[serde(default)]
     worktree: Option<WorktreeRunOverride>,
+    #[serde(default)]
+    milestone_id: Option<String>,
+    #[serde(default)]
+    permission_profile: Option<String>,
+    #[serde(default)]
+    timeouts: Option<DeadlineConfig>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -345,6 +382,22 @@ struct SendTurnBody {
     reasoning_effort: Option<String>,
     #[serde(default)]
     attachments: Option<Vec<Attachment>>,
+    #[serde(default)]
+    timeouts: Option<DeadlineConfig>,
+    #[serde(default)]
+    permission_profile: Option<String>,
+    #[serde(default)]
+    permission_overrides: Option<PermissionOverride>,
+    #[serde(default)]
+    milestone_id: Option<String>,
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::deserialize(deserializer)?))
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -362,6 +415,8 @@ struct ProviderConfigPatch {
     credits_balance_usd: Option<f64>,
     input_price_per_mtok: Option<f64>,
     output_price_per_mtok: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    timeouts: Option<Option<DeadlineConfig>>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -574,7 +629,17 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/sessions", post(create_session))
         .route(
             "/api/sessions/{id}",
-            patch(patch_session).delete(delete_session),
+            get(get_session).patch(patch_session).delete(delete_session),
+        )
+        .route(
+            "/api/sessions/{id}/permissions",
+            get(get_session_permissions)
+                .put(put_session_permissions)
+                .delete(delete_session_permissions),
+        )
+        .route(
+            "/api/sessions/{id}/continuation",
+            get(get_session_continuation).put(put_session_continuation),
         )
         .route("/api/sessions/{id}/worktree", post(attach_session_worktree))
         .route(
@@ -609,6 +674,31 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             patch(update_provider_config).delete(remove_provider),
         )
         .route("/api/config/skill-dirs", put(update_skill_dirs))
+        .route("/api/config/timeouts", put(update_timeouts_config))
+        .route(
+            "/api/permissions/profiles",
+            get(list_permission_profiles).put(update_permission_profiles),
+        )
+        .route("/api/delegations", get(list_delegations))
+        .route("/api/delegations/{id}/cancel", post(cancel_delegation))
+        .route("/api/milestones", get(list_milestones).post(create_milestone))
+        .route("/api/milestones/{id}/usage", get(get_milestone_usage))
+        .route(
+            "/api/milestones/{id}/usage/export",
+            get(export_milestone_usage),
+        )
+        .route(
+            "/api/milestones/{id}/budget",
+            get(get_milestone_budget).put(put_milestone_budget),
+        )
+        .route(
+            "/api/milestones/{id}/budget/extend",
+            post(request_milestone_budget_extension),
+        )
+        .route(
+            "/api/milestones/{id}/budget/extensions/{ext_id}",
+            post(decide_milestone_budget_extension),
+        )
         // SSE event stream
         .route("/api/events", get(events_sse))
         .route_layer(middleware::from_fn_with_state(
@@ -632,7 +722,24 @@ async fn get_health(State(state): State<Arc<DaemonState>>) -> impl IntoResponse 
     }))
 }
 
-async fn get_capabilities() -> impl IntoResponse {
+async fn get_capabilities(State(state): State<Arc<DaemonState>>) -> impl IntoResponse {
+    let provider_ids: Vec<String> = {
+        let cfg = state.config.read().unwrap();
+        cfg.providers.keys().cloned().collect()
+    };
+    let mut providers = BTreeMap::new();
+    {
+        let reg = state.registry.read().unwrap();
+        for id in provider_ids {
+            if let Some(b) = reg.get(&id) {
+                providers.insert(id, b.capabilities());
+            }
+        }
+        for b in reg.list() {
+            let id = b.id().0;
+            providers.entry(id).or_insert_with(|| b.capabilities());
+        }
+    }
     Json(json!({
         "version": DAEMON_VERSION,
         "capabilities": {
@@ -648,7 +755,8 @@ async fn get_capabilities() -> impl IntoResponse {
             "workspace_env": true,
             "workspace_workflows": true,
             "workflow_stacks_v1": true,
-        }
+        },
+        "providers": providers,
     }))
 }
 
@@ -1229,7 +1337,16 @@ async fn start_run(
     };
 
     let workflows = state.workflows.clone();
-    let res = match tokio::task::spawn_blocking(move || workflows.start_run_idempotent(req)).await {
+    let res = match tokio::task::spawn_blocking(move || {
+        workflows.start_run_with_orchestration(
+            req,
+            body.milestone_id,
+            body.permission_profile,
+            body.timeouts,
+        )
+    })
+    .await
+    {
         Ok(r) => r,
         Err(e) => {
             return error_response(
@@ -1749,6 +1866,7 @@ async fn get_bootstrap(State(state): State<Arc<DaemonState>>) -> Response {
             credits_balance_usd: pcfg.credits_balance_usd,
             input_price_per_mtok: pcfg.input_price_per_mtok,
             output_price_per_mtok: pcfg.output_price_per_mtok,
+            timeouts: pcfg.timeouts,
             capabilities,
             health,
             models,
@@ -1759,7 +1877,7 @@ async fn get_bootstrap(State(state): State<Arc<DaemonState>>) -> Response {
     let quotas = state.quotas.snapshot(&cfg);
     // Provider probes may take seconds. Read the transcript afterwards so a
     // reconnect during a completed turn observes the final SQLite state.
-    let sessions = match state.db.list_sessions() {
+    let raw_sessions = match state.db.list_sessions() {
         Ok(v) => v,
         Err(e) => {
             return error_response(
@@ -1769,6 +1887,10 @@ async fn get_bootstrap(State(state): State<Arc<DaemonState>>) -> Response {
             )
         }
     };
+    let sessions = raw_sessions
+        .into_iter()
+        .map(|s| build_session_view(&state, &cfg, s))
+        .collect();
     let usage_events = match state.db.list_usage_events() {
         Ok(v) => v,
         Err(e) => {
@@ -1798,6 +1920,11 @@ async fn get_bootstrap(State(state): State<Arc<DaemonState>>) -> Response {
         .collect();
     let first_ws_root = workspaces.first().map(|w| PathBuf::from(&w.root_path));
     let skills = state.workflows.list_skills(first_ws_root.as_deref());
+    let permission_profiles = cfg.effective_permission_profiles();
+    let default_permission_profile = cfg
+        .default_permission_profile
+        .clone()
+        .or_else(|| Some("workspace_edit_supervised".into()));
 
     Json(BootstrapPayload {
         workspaces,
@@ -1809,8 +1936,38 @@ async fn get_bootstrap(State(state): State<Arc<DaemonState>>) -> Response {
         workflow_runs,
         skill_dirs,
         skills,
+        timeouts: cfg.timeouts,
+        permission_profiles,
+        default_permission_profile,
+        continuation: cfg.continuation,
+        budgets: cfg.budgets,
     })
     .into_response()
+}
+
+async fn get_session(
+    State(state): State<Arc<DaemonState>>,
+    Path(session_id): Path<String>,
+) -> Response {
+    let session = match state.db.get_session(&session_id) {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Session '{session_id}' not found."),
+            )
+        }
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
+    };
+    let cfg = state.config.read().unwrap().clone();
+    Json(build_session_view(&state, &cfg, session)).into_response()
 }
 
 async fn create_session(
@@ -1826,7 +1983,11 @@ async fn create_session(
             body.active_provider.as_deref(),
             body.active_model.as_deref(),
         ) {
-            Ok(session) => (StatusCode::CREATED, Json(session)).into_response(),
+            Ok(session) => {
+                let cfg = state.config.read().unwrap().clone();
+                (StatusCode::CREATED, Json(build_session_view(&state, &cfg, session)))
+                    .into_response()
+            }
             Err(e) => error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "storage_error",
@@ -2005,7 +2166,8 @@ async fn create_session(
     session.worktree_branch = prov.branch;
     session.worktree_base_ref = Some(base_ref);
     session.worktree_status = Some("active".into());
-    (StatusCode::CREATED, Json(session)).into_response()
+    let cfg = state.config.read().unwrap().clone();
+    (StatusCode::CREATED, Json(build_session_view(&state, &cfg, session))).into_response()
 }
 
 async fn attach_session_worktree(
@@ -2483,7 +2645,7 @@ async fn edit_plan(
             }
         });
     }
-    local_response(state.db.board(&driver))
+    board_response(&state, &driver)
 }
 
 async fn run_plan_task(
@@ -2501,9 +2663,24 @@ async fn run_plan_task(
         provider_id: job.role.provider.clone(),
         model_id: job.role.model.clone(),
         user_text: job.prompt.clone(),
+        workspace_access: Some(job.role.workspace_access),
+        workspace_root: None,
+        permission_profile: job.role.permission_profile.clone(),
+        fresh_context: true,
+        exclude_implementer_conclusions: false,
+        timeouts: None,
+        milestone_id: None,
+        delegation_id: None,
     };
     adviser_reply(
-        consult_inner(state, body, Some(&job.role), None, Some(&job.id)),
+        consult_inner(
+            state,
+            body,
+            Some(&job.role),
+            None,
+            Some(&job.id),
+            ConsultInvocationContext::default(),
+        ),
         None,
     )
     .await
@@ -2550,15 +2727,31 @@ async fn read_board_artifact(
     local_response(state.db.board_artifact(&id, &card))
 }
 
+fn board_response(state: &DaemonState, id: &str) -> Response {
+    match state.db.board(id) {
+        Ok(board) => {
+            let val = serde_json::to_value(&board).unwrap_or(serde_json::Value::Null);
+            Json(augment_board_or_progress(state, id, val)).into_response()
+        }
+        Err(error) => error_response(StatusCode::BAD_REQUEST, "invalid_edit", error),
+    }
+}
+
 async fn read_board(State(state): State<Arc<DaemonState>>, Path(id): Path<String>) -> Response {
-    local_response(state.db.board(&id))
+    board_response(&state, &id)
 }
 async fn edit_board(
     State(state): State<Arc<DaemonState>>,
     Path(id): Path<String>,
     Json(edit): Json<cockpit_core::store::knowledge::BoardEdit>,
 ) -> Response {
-    local_response(state.db.edit_board(&id, edit))
+    match state.db.edit_board(&id, edit) {
+        Ok(board) => {
+            let val = serde_json::to_value(&board).unwrap_or(serde_json::Value::Null);
+            Json(augment_board_or_progress(&state, &id, val)).into_response()
+        }
+        Err(error) => error_response(StatusCode::BAD_REQUEST, "invalid_edit", error),
+    }
 }
 
 #[derive(Deserialize)]
@@ -2576,6 +2769,33 @@ struct ConsultBody {
     provider_id: String,
     model_id: String,
     user_text: String,
+    #[serde(default)]
+    workspace_access: Option<RoleWorkspaceAccess>,
+    #[serde(default)]
+    workspace_root: Option<String>,
+    #[serde(default)]
+    permission_profile: Option<String>,
+    #[serde(default)]
+    fresh_context: bool,
+    #[serde(default)]
+    exclude_implementer_conclusions: bool,
+    #[serde(default)]
+    timeouts: Option<DeadlineConfig>,
+    #[serde(default)]
+    milestone_id: Option<String>,
+    #[serde(default)]
+    delegation_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct ConsultInvocationContext {
+    pub parent_profile: Option<PermissionProfile>,
+    pub parent_delegation_id: Option<String>,
+    pub delegation_depth: u32,
+    pub timeout_source: Option<TimeoutSource>,
+    pub stage: Option<String>,
+    pub is_retry: bool,
+    pub force_no_continuation: bool,
 }
 
 // A disconnected client or deadline must only cancel this specific turn.
@@ -2603,6 +2823,10 @@ struct DriverTeam {
     driver: String,
     roles: Vec<cockpit_core::store::knowledge::Role>,
     primary: (String, String),
+    parent_profile: PermissionProfile,
+    milestone_id: Option<String>,
+    parent_delegation_id: Option<String>,
+    delegation_depth: u32,
 }
 
 impl cockpit_core::team::Adviser for DriverTeam {
@@ -2639,6 +2863,10 @@ impl cockpit_core::team::Adviser for DriverTeam {
                 role: role.cloned(),
                 worker: job.worker.take(),
                 job,
+                milestone_id: self.milestone_id.clone(),
+                parent_delegation_id: self.parent_delegation_id.clone(),
+                delegation_depth: self.delegation_depth + 1,
+                parent_profile: Some(self.parent_profile.clone()),
             };
             Ok(call
                 .prepare(self.state.clone(), self.driver.clone(), false)?
@@ -2653,11 +2881,47 @@ fn worker_context(agent: &str, worker: &cockpit_core::team::Worker) -> String {
         (_, true) => "Read only. Use available baseline files and supplied diffs. Never edit.",
         (_, false) => "Edit only your Git worktree. No branch switches, merges, pushes or changes to other checkouts. Leave edits for manual review.",
     };
-    format!("You are {agent}. Own task only. No delegation. {access} Report only observed evidence and gaps. Other assignments are context only:\n{}\n\n",worker.board)
+    let mut text = format!("You are {agent}. Own task only. No delegation. {access} Report only observed evidence and gaps. Other assignments are context only:\n{}\n\n",worker.board);
+    if !worker.worktree_targets.is_empty()
+        || !worker.approved_checks.is_empty()
+        || worker.independent_review
+    {
+        if worker.independent_review {
+            text.push_str("Independent verification mode: form conclusions directly from the worktrees and acceptance criteria.\n");
+        }
+        if !worker.approved_checks.is_empty() {
+            text.push_str(&format!("Approved checks: {}\n", json!(worker.approved_checks)));
+        }
+        if !worker.worktree_targets.is_empty() {
+            let summaries: Vec<_> = worker
+                .worktree_targets
+                .iter()
+                .map(|t| {
+                    json!({
+                        "worker_name": t.worker_name,
+                        "worktree_path": t.worktree_path,
+                        "branch": t.branch,
+                        "base_commit": t.base_commit,
+                    })
+                })
+                .collect();
+            text.push_str(&format!("Worktree targets: {}\n", json!(summaries)));
+        }
+        text.push('\n');
+    }
+    text
 }
 
 async fn consult(State(state): State<Arc<DaemonState>>, Json(body): Json<ConsultBody>) -> Response {
-    consult_inner(state, body, None, None, None).await
+    consult_inner(
+        state,
+        body,
+        None,
+        None,
+        None,
+        ConsultInvocationContext::default(),
+    )
+    .await
 }
 
 async fn consult_inner(
@@ -2666,18 +2930,27 @@ async fn consult_inner(
     expected: Option<&cockpit_core::store::knowledge::Role>,
     worker: Option<cockpit_core::team::Worker>,
     plan_task: Option<&str>,
+    ctx: ConsultInvocationContext,
 ) -> Response {
     use cockpit_core::store::{consultations::Thread, sha256_hex};
     let ConsultBody {
         driver_id,
         thread,
         agent,
-        session_policy,
+        mut session_policy,
         preview,
         reply_only,
         provider_id,
         model_id,
-        user_text,
+        mut user_text,
+        workspace_access,
+        workspace_root,
+        permission_profile: req_permission_profile,
+        fresh_context,
+        exclude_implementer_conclusions,
+        timeouts: req_timeouts,
+        milestone_id: req_milestone_id,
+        delegation_id: req_delegation_id,
     } = body;
     if model_id.trim().is_empty() || user_text.trim().is_empty() {
         return error_response(
@@ -2701,9 +2974,45 @@ async fn consult_inner(
             "Invalid adviser name or conversation scope",
         );
     }
+    if fresh_context || exclude_implementer_conclusions {
+        session_policy = cockpit_core::store::consultations::Policy::Fresh;
+    }
+    if exclude_implementer_conclusions {
+        user_text = strip_implementer_conclusions(&user_text);
+    }
+
+    let cfg_snapshot = state.config.read().unwrap().clone();
+    let Some(provider_cfg) = cfg_snapshot.providers.get(&provider_id).filter(|p| p.enabled) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "provider_disabled",
+            "Unknown or disabled provider",
+        );
+    };
+    let Some(backend) = state.registry.read().unwrap().get(&provider_id) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "provider_unavailable",
+            "Provider unavailable",
+        );
+    };
+
     let mut adviser_context = String::new();
     let mut scope = serde_json::Value::Null;
+    let mut effective_workspace_access = workspace_access.unwrap_or(RoleWorkspaceAccess::None);
+    let mut child_profile: Option<PermissionProfile> = None;
+    let mut child_overrides: Option<PermissionOverride> = None;
+    let mut resolved_role_name: Option<String> = None;
+
     if let Some(ref parent) = driver_id {
+        let Ok(Some(parent_meta)) = state.db.get_session_meta(parent) else {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "driver_missing",
+                "Driver session not found",
+            );
+        };
+        let parent_mode = parent_meta.mode.clone();
         let Ok(wiki) = state.db.wiki(parent) else {
             return error_response(
                 StatusCode::NOT_FOUND,
@@ -2738,59 +3047,218 @@ async fn consult_inner(
                     "Choose the model assigned to this role or another adviser name.",
                 );
             }
+            resolved_role_name = Some(r.name.clone());
             adviser_context = format!("Assigned role: {}\n{}\n\n", r.name, r.instructions);
         }
+
+        if let Some(w) = &worker {
+            effective_workspace_access = if w.root.is_none() {
+                RoleWorkspaceAccess::None
+            } else if w.readonly {
+                RoleWorkspaceAccess::ReadOnly
+            } else {
+                RoleWorkspaceAccess::WorkspaceWrite
+            };
+        } else if workspace_access.is_none() {
+            effective_workspace_access = role
+                .map(|r| r.workspace_access)
+                .unwrap_or(RoleWorkspaceAccess::None);
+        }
+
+        let parent_profile = if let Some(ref p) = ctx.parent_profile {
+            p.clone()
+        } else {
+            match resolve_session_permissions(&cfg_snapshot, &state.db, parent, None, None) {
+                Ok((p, ovr, _)) => {
+                    child_overrides = ovr;
+                    p
+                }
+                Err((status, code, msg)) => return error_response(status, code, msg),
+            }
+        };
+
+        if effective_workspace_access == RoleWorkspaceAccess::WorkspaceWrite
+            && (parent_profile.workspace_write == PolicyAction::Deny || parent_mode == "chat")
+        {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "permission_escalation_denied",
+                "Child assignment cannot escalate to workspace_write from a read-only or chat parent session.",
+            );
+        }
+
+        let requested_profile_name = req_permission_profile
+            .as_deref()
+            .or_else(|| role.and_then(|r| r.permission_profile.as_deref()));
+        let base_child = if let Some(name) = requested_profile_name.map(str::trim).filter(|s| !s.is_empty()) {
+            let profiles = cfg_snapshot.effective_permission_profiles();
+            let Some(found) = profiles.get(name) else {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "unknown_permission_profile",
+                    format!("Unknown permission profile '{name}'."),
+                );
+            };
+            found.clone()
+        } else if effective_workspace_access == RoleWorkspaceAccess::WorkspaceWrite {
+            parent_profile.clone()
+        } else {
+            PermissionProfile::read_only()
+        };
+
+        let mut clamped = clamp_child_permission_profile(&parent_profile, &base_child);
+        if effective_workspace_access != RoleWorkspaceAccess::WorkspaceWrite {
+            clamped = clamp_child_permission_profile(&PermissionProfile::read_only(), &clamped);
+        }
+        child_profile = Some(clamped);
+
         scope = json!([wiki.workspace_id, wiki.enabled && wiki.advisers, role]);
         if let Some(id) = plan_task {
             scope = json!([scope, "plan", id]);
         }
         if let Some(w) = &worker {
-            scope = json!([scope, w.run, w.root, w.readonly]);
+            scope = json!([scope, w.run, w.root, w.readonly, w.independent_review]);
             adviser_context.push_str(&worker_context(&agent, w));
         }
-        adviser_context.push_str(&wiki.recall(&user_text, true));
-    }
-    let (transport, profile, tuning) = {
-        let config = state.config.read().unwrap();
-        let Some(provider) = config.providers.get(&provider_id).filter(|p| p.enabled) else {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "provider_disabled",
-                "Unknown or disabled provider",
+        if exclude_implementer_conclusions {
+            adviser_context.push_str(
+                "Independent review mode: implementer narrative conclusions have been withheld. Assess only directly observed files, diffs, and objective evidence.\n\n",
             );
+        } else {
+            adviser_context.push_str(&wiki.recall(&user_text, true));
+        }
+    } else if effective_workspace_access != RoleWorkspaceAccess::None {
+        let base = if let Some(name) = req_permission_profile.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let profiles = cfg_snapshot.effective_permission_profiles();
+            let Some(found) = profiles.get(name) else {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "unknown_permission_profile",
+                    format!("Unknown permission profile '{name}'."),
+                );
+            };
+            found.clone()
+        } else if effective_workspace_access == RoleWorkspaceAccess::ReadOnly {
+            PermissionProfile::read_only()
+        } else {
+            cfg_snapshot.resolve_permission_profile(None)
         };
-        let profile = sha256_hex(
-            json!([
-                provider_id,
-                model_id,
-                provider.transport,
-                provider.base_url,
-                provider.binary,
-                provider.api_key_env,
-                provider.api_key_file,
-                provider.auth_source,
-                provider.default_effort,
-                provider.permission_mode,
-                provider.allowed_tools
-            ])
-            .to_string()
-            .as_bytes(),
-        );
-        let tuning = config
-            .consultation
-            .get(&format!("{provider_id}:{model_id}"))
-            .or_else(|| config.consultation.get(&provider_id))
-            .cloned()
-            .unwrap_or_default();
-        (provider.transport.clone(), profile, tuning)
+        let clamped = if effective_workspace_access == RoleWorkspaceAccess::ReadOnly {
+            clamp_child_permission_profile(&PermissionProfile::read_only(), &base)
+        } else {
+            base
+        };
+        child_profile = Some(clamped);
+    }
+
+    let validated_workspace_root = if effective_workspace_access != RoleWorkspaceAccess::None {
+        let requested = workspace_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| worker.as_ref().and_then(|w| w.root.as_ref().map(|p| p.display().to_string())));
+        let root_path = match validate_workspace_root_path(
+            &state,
+            driver_id.as_deref(),
+            requested.as_deref(),
+            worker.as_ref(),
+        ) {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
+        if let Some(w) = &worker {
+            for target in &w.worktree_targets {
+                let t_str = target.worktree_path.display().to_string();
+                if let Err(resp) = validate_workspace_root_path(
+                    &state,
+                    driver_id.as_deref(),
+                    Some(&t_str),
+                    Some(w),
+                ) {
+                    return resp;
+                }
+            }
+        }
+        if effective_workspace_access == RoleWorkspaceAccess::ReadOnly
+            && !backend.capabilities().supports_readonly_sandbox
+        {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "readonly_sandbox_unsupported",
+                format!(
+                    "Provider '{provider_id}' does not support read-only sandbox enforcement."
+                ),
+            );
+        }
+        if let Some(ref prof) = child_profile {
+            let eff = match child_overrides {
+                Some(ref ovr) => prof.with_overrides(ovr),
+                None => prof.clone(),
+            };
+            if let Err(gaps) = check_enforcement(&eff, &backend.capabilities().sandbox) {
+                return error_response(
+                    StatusCode::FORBIDDEN,
+                    "sandbox_enforcement_failed",
+                    format!(
+                        "Strict permission enforcement failed for profile '{}': {}",
+                        eff.name,
+                        gaps.join("; ")
+                    ),
+                );
+            }
+        }
+        Some(root_path)
+    } else {
+        if let Some(ref prof) = child_profile {
+            if let Err(gaps) = check_enforcement(prof, &backend.capabilities().sandbox) {
+                return error_response(
+                    StatusCode::FORBIDDEN,
+                    "sandbox_enforcement_failed",
+                    format!(
+                        "Strict permission enforcement failed for profile '{}': {}",
+                        prof.name,
+                        gaps.join("; ")
+                    ),
+                );
+            }
+        }
+        None
     };
-    let Some(backend) = state.registry.read().unwrap().get(&provider_id) else {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "provider_unavailable",
-            "Provider unavailable",
-        );
-    };
+
+    if effective_workspace_access != RoleWorkspaceAccess::None {
+        scope = json!([
+            scope,
+            effective_workspace_access.as_str(),
+            validated_workspace_root.as_ref().map(|p| p.display().to_string())
+        ]);
+    }
+
+    let transport = provider_cfg.transport.clone();
+    let profile = sha256_hex(
+        json!([
+            provider_id,
+            model_id,
+            provider_cfg.transport,
+            provider_cfg.base_url,
+            provider_cfg.binary,
+            provider_cfg.api_key_env,
+            provider_cfg.api_key_file,
+            provider_cfg.auth_source,
+            provider_cfg.default_effort,
+            provider_cfg.permission_mode,
+            provider_cfg.allowed_tools
+        ])
+        .to_string()
+        .as_bytes(),
+    );
+    let tuning = cfg_snapshot
+        .consultation
+        .get(&format!("{provider_id}:{model_id}"))
+        .or_else(|| cfg_snapshot.consultation.get(&provider_id))
+        .cloned()
+        .unwrap_or_default();
+
     // Unscoped calls remain independent. An external client can carry the returned
     // opaque thread token across bridge restarts instead of sharing a global alias.
     let external = driver_id.is_none().then(|| thread.unwrap_or_else(new_id));
@@ -2810,7 +3278,7 @@ async fn consult_inner(
     let adviser = Thread {
         key,
         profile,
-        driver_id,
+        driver_id: driver_id.clone(),
         transport: transport.clone(),
         provider: provider_id.clone(),
         model: model_id.clone(),
@@ -2826,6 +3294,35 @@ async fn consult_inner(
     if preview {
         return Json(json!({"decision":decision})).into_response();
     }
+
+    let timeout_source = ctx.timeout_source.clone().unwrap_or_else(|| {
+        if worker.is_some() {
+            TimeoutSource::SwarmWorker
+        } else {
+            TimeoutSource::BoardConsultation
+        }
+    });
+    let deadline = cfg_snapshot.timeouts.resolve_deadline(
+        &timeout_source,
+        req_timeouts.as_ref(),
+        provider_cfg.timeouts.as_ref(),
+    );
+    let watchdog = Arc::new(ActivityWatchdog::from_deadline(&deadline));
+
+    let delegation_kind = match timeout_source {
+        TimeoutSource::SwarmVerifier => DelegationKind::SwarmVerifier,
+        TimeoutSource::SwarmWorker => DelegationKind::SwarmWorker,
+        TimeoutSource::SwarmPlanning => DelegationKind::Swarm,
+        _ => DelegationKind::Consultation,
+    };
+    let stage_name = ctx.stage.clone().unwrap_or_else(|| match delegation_kind {
+        DelegationKind::SwarmVerifier => "review".into(),
+        DelegationKind::SwarmWorker => "implementation".into(),
+        DelegationKind::Swarm => "planning".into(),
+        _ => "consultation".into(),
+    });
+    let role_for_accounting = resolved_role_name.clone().unwrap_or_else(|| agent.clone());
+
     let session_id = if decision.action == "resume" {
         decision.previous_session_id.clone().unwrap()
     } else {
@@ -2849,43 +3346,121 @@ async fn consult_inner(
             }
         }
     };
+
+    let should_track_delegation =
+        adviser.driver_id.is_some() || ctx.parent_delegation_id.is_some() || req_delegation_id.is_some();
+    let delegation_record = if should_track_delegation {
+        let new_del = NewDelegation {
+            id: req_delegation_id,
+            milestone_id: req_milestone_id.clone(),
+            parent_session_id: adviser.driver_id.clone(),
+            parent_delegation_id: ctx.parent_delegation_id.clone(),
+            child_session_id: Some(session_id.clone()),
+            kind: delegation_kind,
+            role_name: Some(role_for_accounting.clone()),
+            stage: Some(stage_name.clone()),
+            depth: ctx.delegation_depth,
+            status: DelegationStatus::Running,
+        };
+        match state.db.create_delegation(new_del) {
+            Ok(rec) => {
+                state.sink.emit_delegation("created", rec.clone());
+                Some(rec)
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    // Reserve budget for standalone milestone consultations (worker/verifier reservations happen in collaboration::Call).
+    let reservation_id = if worker.is_none() {
+        if let Some(ref mid) = req_milestone_id {
+            match reserve_milestone_budget(
+                &state,
+                mid,
+                delegation_record.as_ref().map(|d| d.id.as_str()),
+                adviser.driver_id.as_deref(),
+                &format!("consult:{session_id}:{agent}"),
+            ) {
+                Ok(res_id) => res_id,
+                Err(resp) => {
+                    if let Some(ref del) = delegation_record {
+                        if let Ok(Some(updated)) = state.db.update_delegation_status(
+                            &del.id,
+                            DelegationCompletion {
+                                status: DelegationStatus::Failed,
+                                error_message: Some("Milestone budget exhausted".into()),
+                                ..Default::default()
+                            },
+                        ) {
+                            state.sink.emit_delegation("failed", updated);
+                        }
+                    }
+                    return resp;
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let mut input = TurnInput::new(
         &session_id,
-        provider_id,
-        transport,
-        model_id,
+        provider_id.clone(),
+        transport.clone(),
+        model_id.clone(),
         Mode::Chat,
         plan.prompt,
     );
-    if let Some(w) = &worker {
-        if let Some(root) = w
-            .root
-            .as_ref()
-            .filter(|_| !w.readonly || backend.capabilities().supports_readonly_sandbox)
-        {
-            input.mode = Mode::Work;
-            input.workspace_root_override = Some(root.clone());
-            input.sandbox_policy = Some(if w.readonly {
-                cockpit_core::SandboxPolicy::ReadOnly
-            } else {
-                cockpit_core::SandboxPolicy::WorkspaceWrite
-            });
-        }
+    if let Some(ws_root) = validated_workspace_root {
+        input.mode = Mode::Work;
+        input.workspace_root_override = Some(ws_root);
+        input.sandbox_policy = Some(match effective_workspace_access {
+            RoleWorkspaceAccess::WorkspaceWrite => cockpit_core::SandboxPolicy::WorkspaceWrite,
+            _ => cockpit_core::SandboxPolicy::ReadOnly,
+        });
     }
     input.is_subagent = true;
     input.adviser_context = adviser_context;
+    input.timeouts = Some(deadline);
+    input.permission_profile = child_profile;
+    input.permission_overrides = child_overrides;
+    input.milestone_id = req_milestone_id.clone();
+    input.delegation_id = delegation_record.as_ref().map(|d| d.id.clone());
+    input.delegation_depth = ctx.delegation_depth;
+    input.role_name = Some(role_for_accounting.clone());
+    input.stage = Some(stage_name.clone());
     input.env.insert("COCKPIT_CONSULT".into(), "1".into());
+
     let began = std::time::Instant::now();
     let mut first_text_ms = None;
     let mut stale = false;
-    let mut started = match state.turns.start_turn(backend, input) {
+    let mut started = match state.turns.start_turn(backend.clone(), input) {
         Ok(turn) => turn,
         Err(e) => {
+            if let Some(ref res_id) = reservation_id {
+                let _ = state.db.release_budget_reservation(res_id);
+            }
+            if let Some(ref del) = delegation_record {
+                if let Ok(Some(updated)) = state.db.update_delegation_status(
+                    &del.id,
+                    DelegationCompletion {
+                        status: DelegationStatus::Failed,
+                        error_message: Some(e.to_string()),
+                        ..Default::default()
+                    },
+                ) {
+                    state.sink.emit_delegation("failed", updated);
+                }
+            }
             return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "turn_start_error",
                 e.to_string(),
-            )
+            );
         }
     };
     let _guard = ConsultGuard(
@@ -2904,50 +3479,249 @@ async fn consult_inner(
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "board_error", err);
         }
     }
-    let result = tokio::time::timeout(
-        Duration::from_secs(if worker.is_some() { 900 } else { 180 }),
-        async {
-            // Drain the bounded channel while awaiting durable completion.
-            while let Some(env) = started.events.recv().await {
-                match env.event {
-                    cockpit_core::TurnEvent::TextDelta { text } if !text.is_empty() => {
-                        first_text_ms.get_or_insert(began.elapsed().as_millis() as u64);
+
+    let mut timed_out_kind: Option<TimeoutKind> = None;
+    let mut latest_usage: Option<TurnUsageSnapshot> = None;
+    let mut streamed_partial = String::new();
+    loop {
+        tokio::select! {
+            kind = watchdog.wait_expired() => {
+                timed_out_kind = Some(kind);
+                state.turns.cancel_turn(&session_id, &started.assistant_message.id);
+                break;
+            }
+            maybe_env = started.events.recv() => {
+                let Some(env) = maybe_env else {
+                    break;
+                };
+                match &env.event {
+                    TurnEvent::TextDelta { text } => {
+                        watchdog.record_progress();
+                        if !text.is_empty() {
+                            first_text_ms.get_or_insert(began.elapsed().as_millis() as u64);
+                            streamed_partial.push_str(text);
+                        }
                     }
-                    cockpit_core::TurnEvent::Warning { code, .. }
-                        if code == "stale_acp_session" =>
-                    {
-                        stale = true
+                    TurnEvent::ReasoningDelta { .. }
+                    | TurnEvent::ToolCallStart { .. }
+                    | TurnEvent::ToolCallResult { .. } => {
+                        watchdog.record_progress();
+                    }
+                    TurnEvent::UsageReport {
+                        input,
+                        output,
+                        cache_read,
+                        cache_write,
+                        reasoning,
+                        ..
+                    } => {
+                        watchdog.record_progress();
+                        latest_usage = Some(TurnUsageSnapshot {
+                            input: *input,
+                            output: *output,
+                            cache_read: *cache_read,
+                            cache_write: *cache_write,
+                            reasoning: *reasoning,
+                        });
+                    }
+                    TurnEvent::ToolApprovalsChanged => {
+                        let has_pending = state
+                            .turns
+                            .pending_approvals()
+                            .iter()
+                            .any(|a| a.session_id == session_id);
+                        if has_pending && !watchdog.is_inactivity_paused() {
+                            watchdog.pause_inactivity();
+                        } else if !has_pending && watchdog.is_inactivity_paused() {
+                            watchdog.resume_inactivity();
+                        }
+                    }
+                    TurnEvent::Warning { code, .. } if code == "stale_acp_session" => {
+                        stale = true;
                     }
                     _ => {}
                 }
             }
-            started.completion.await
-        },
-    )
-    .await;
-    let outcome = match result {
-        Ok(Ok(outcome)) => outcome,
-        Ok(Err(_)) => {
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "turn_lost", "Turn lost")
         }
-        Err(_) => {
-            return error_response(
-                StatusCode::GATEWAY_TIMEOUT,
-                "consult_timeout",
-                "Consultation timed out",
-            )
+    }
+
+    let outcome_opt = if timed_out_kind.is_some() {
+        tokio::time::timeout(Duration::from_secs(3), started.completion)
+            .await
+            .ok()
+            .and_then(Result::ok)
+    } else {
+        match started.completion.await {
+            Ok(o) => Some(o),
+            Err(_) => {
+                if let Some(ref res_id) = reservation_id {
+                    let _ = state.db.release_budget_reservation(res_id);
+                }
+                if let Some(ref del) = delegation_record {
+                    if let Ok(Some(updated)) = state.db.update_delegation_status(
+                        &del.id,
+                        DelegationCompletion {
+                            status: DelegationStatus::Failed,
+                            error_message: Some("Turn lost".into()),
+                            ..Default::default()
+                        },
+                    ) {
+                        state.sink.emit_delegation("failed", updated);
+                    }
+                }
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, "turn_lost", "Turn lost");
+            }
         }
     };
+
+    let elapsed_ms = began.elapsed().as_millis() as u64;
+    let effective_timeout_kind = timed_out_kind.or_else(|| outcome_opt.as_ref().and_then(|o| o.timeout_kind));
+    let effective_timeout_source = effective_timeout_kind.map(|_| {
+        outcome_opt
+            .as_ref()
+            .and_then(|o| o.timeout_source.clone())
+            .unwrap_or_else(|| timeout_source.as_tag())
+    });
+
+    let record_opt = state.db.get_session(&session_id).ok().flatten();
+    let msg_opt = record_opt
+        .as_ref()
+        .and_then(|r| r.messages.iter().find(|m| m.id == started.assistant_message.id));
+
+    let msg_usage = msg_opt.and_then(|m| m.usage.as_ref()).map(|u| TurnUsageSnapshot {
+        input: u.input_tokens,
+        output: u.output_tokens,
+        cache_read: u.cache_read_tokens,
+        cache_write: u.cache_write_tokens,
+        reasoning: u.reasoning_tokens,
+    });
+    let final_usage = msg_usage.or(latest_usage);
+    let partial_or_final_text = msg_opt
+        .map(|m| m.content_md.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            outcome_opt
+                .as_ref()
+                .map(|o| o.content_md.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(streamed_partial);
+
+    let actual = json!({
+        "resumed": false,
+        "first_text_ms": first_text_ms,
+        "cache_read_tokens": final_usage.as_ref().and_then(|u| u.cache_read),
+        "cache_write_tokens": final_usage.as_ref().and_then(|u| u.cache_write),
+        "reasoning_tokens": final_usage.as_ref().and_then(|u| u.reasoning),
+        "output_tokens": final_usage.as_ref().and_then(|u| u.output),
+        "input_tokens": final_usage.as_ref().and_then(|u| u.input),
+        "latency_ms": elapsed_ms,
+    });
+
+    if let Some(kind) = effective_timeout_kind {
+        let src_tag = effective_timeout_source
+            .clone()
+            .unwrap_or_else(|| timeout_source.as_tag());
+        let timeout_err_msg = format!("{} timed out ({} timeout)", src_tag, kind.as_str());
+        if let Some(ref mid) = req_milestone_id {
+            let cost = record_turn_milestone_usage(
+                &state,
+                mid,
+                delegation_record.as_ref().map(|d| d.id.as_str()),
+                ctx.parent_delegation_id.as_deref(),
+                &session_id,
+                Some(&started.assistant_message.id),
+                &provider_id,
+                &model_id,
+                &role_for_accounting,
+                &stage_name,
+                AttemptStatus::TimedOut,
+                ctx.is_retry,
+                final_usage.as_ref(),
+                backend.capabilities().usage_granularity,
+                elapsed_ms,
+            );
+            if let Some(ref res_id) = reservation_id {
+                let total_tok = final_usage.as_ref().map(|u| u.total_tokens());
+                let _ = state.db.settle_budget_reservation(
+                    res_id,
+                    total_tok,
+                    cost,
+                    final_usage.is_some(),
+                );
+            }
+        }
+        if let Some(ref del) = delegation_record {
+            if let Ok(Some(updated)) = state.db.update_delegation_status(
+                &del.id,
+                DelegationCompletion {
+                    status: DelegationStatus::TimedOut,
+                    timeout_kind: Some(kind.as_str().into()),
+                    timeout_source: Some(src_tag.clone()),
+                    partial_output: (!partial_or_final_text.is_empty())
+                        .then_some(partial_or_final_text.clone()),
+                    result_summary: None,
+                    error_message: Some(timeout_err_msg.clone()),
+                },
+            ) {
+                state.sink.emit_delegation("timed_out", updated.clone());
+                state.sink.emit_notification(
+                    NotificationEvent::new(
+                        NotificationKind::Failure,
+                        NotificationSeverity::Error,
+                        format!("{} timed out", role_for_accounting),
+                        timeout_err_msg.clone(),
+                    )
+                    .with_context(
+                        adviser.driver_id.clone().or_else(|| Some(session_id.clone())),
+                        Some(updated.id.clone()),
+                        req_milestone_id.clone(),
+                    ),
+                );
+                if !ctx.force_no_continuation {
+                    try_trigger_continuation(state.clone(), &updated, false);
+                }
+            }
+        }
+        let mut timeout_payload = json!({
+            "error": {
+                "code": "consult_timeout",
+                "message": timeout_err_msg,
+            },
+            "timeout_kind": kind.as_str(),
+            "timeout_source": src_tag,
+            "message_id": started.assistant_message.id,
+            "session_id": session_id,
+            "failure": timeout_err_msg,
+            "decision": decision,
+            "actual": actual,
+            "thread": external,
+            "partial_output": partial_or_final_text,
+            "answer": partial_or_final_text,
+        });
+        if !reply_only {
+            if let Some(rec) = record_opt {
+                timeout_payload["session"] = json!(rec);
+            }
+        }
+        return (StatusCode::GATEWAY_TIMEOUT, Json(timeout_payload)).into_response();
+    }
+
+    let outcome = outcome_opt.expect("non-timeout must have outcome");
     let failure = match outcome.status {
         cockpit_core::TurnFinalStatus::Completed if !outcome.content_md.trim().is_empty() => None,
         cockpit_core::TurnFinalStatus::Cancelled => Some("Consultation cancelled".to_string()),
         _ => Some(
             outcome
                 .error_message
+                .clone()
                 .unwrap_or_else(|| "No answer returned".into()),
         ),
     };
-    let Ok(Some(record)) = state.db.get_session(&session_id) else {
+    let Some(record) = record_opt else {
+        if let Some(ref res_id) = reservation_id {
+            let _ = state.db.release_budget_reservation(res_id);
+        }
         return error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "storage_error",
@@ -2959,6 +3733,9 @@ async fn consult_inner(
         .iter()
         .find(|m| m.id == started.assistant_message.id)
     else {
+        if let Some(ref res_id) = reservation_id {
+            let _ = state.db.release_budget_reservation(res_id);
+        }
         return error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "storage_error",
@@ -2981,14 +3758,113 @@ async fn consult_inner(
             );
         }
     }
-    let actual = json!({"resumed":resumed, "first_text_ms":first_text_ms,
-        "cache_read_tokens":message.usage.as_ref().and_then(|u|u.cache_read_tokens),
-        "output_tokens":message.usage.as_ref().and_then(|u|u.output_tokens),
-        "input_tokens":message.usage.as_ref().and_then(|u|u.input_tokens),
-        "latency_ms":began.elapsed().as_millis() as u64});
+
+    if let Some(ref mid) = req_milestone_id {
+        let attempt_status = match outcome.status {
+            cockpit_core::TurnFinalStatus::Completed if failure.is_none() => AttemptStatus::Completed,
+            cockpit_core::TurnFinalStatus::Cancelled => AttemptStatus::Cancelled,
+            _ => AttemptStatus::Failed,
+        };
+        let cost = record_turn_milestone_usage(
+            &state,
+            mid,
+            delegation_record.as_ref().map(|d| d.id.as_str()),
+            ctx.parent_delegation_id.as_deref(),
+            &session_id,
+            Some(&message.id),
+            &provider_id,
+            &model_id,
+            &role_for_accounting,
+            &stage_name,
+            attempt_status,
+            ctx.is_retry,
+            final_usage.as_ref(),
+            backend.capabilities().usage_granularity,
+            elapsed_ms,
+        );
+        if let Some(ref res_id) = reservation_id {
+            if attempt_status == AttemptStatus::Cancelled && final_usage.is_none() {
+                let _ = state.db.release_budget_reservation(res_id);
+            } else {
+                let total_tok = final_usage.as_ref().map(|u| u.total_tokens());
+                let _ = state.db.settle_budget_reservation(
+                    res_id,
+                    total_tok,
+                    cost,
+                    final_usage.is_some(),
+                );
+            }
+        }
+    }
+
+    if let Some(ref del) = delegation_record {
+        let del_status = match outcome.status {
+            cockpit_core::TurnFinalStatus::Completed if failure.is_none() => {
+                DelegationStatus::Completed
+            }
+            cockpit_core::TurnFinalStatus::Cancelled => DelegationStatus::Cancelled,
+            _ => DelegationStatus::Failed,
+        };
+        let action = del_status.as_str();
+        let summary_text = if failure.is_none() {
+            Some(truncate_summary(&message.content_md, 1500))
+        } else {
+            None
+        };
+        if let Ok(Some(updated)) = state.db.update_delegation_status(
+            &del.id,
+            DelegationCompletion {
+                status: del_status,
+                timeout_kind: None,
+                timeout_source: None,
+                partial_output: (failure.is_some() && !message.content_md.is_empty())
+                    .then(|| message.content_md.clone()),
+                result_summary: summary_text,
+                error_message: failure.clone(),
+            },
+        ) {
+            state.sink.emit_delegation(action, updated.clone());
+            if worker.is_none() {
+                let (n_kind, n_sev, n_title, n_body) = if failure.is_none() {
+                    (
+                        NotificationKind::Completion,
+                        NotificationSeverity::Info,
+                        format!("Consultation '{agent}' completed"),
+                        truncate_summary(&message.content_md, 240),
+                    )
+                } else {
+                    (
+                        NotificationKind::Failure,
+                        NotificationSeverity::Error,
+                        format!("Consultation '{agent}' failed"),
+                        failure.clone().unwrap_or_default(),
+                    )
+                };
+                state.sink.emit_notification(
+                    NotificationEvent::new(n_kind, n_sev, n_title, n_body).with_context(
+                        adviser.driver_id.clone().or_else(|| Some(session_id.clone())),
+                        Some(updated.id.clone()),
+                        req_milestone_id.clone(),
+                    ),
+                );
+            }
+            if !ctx.force_no_continuation {
+                try_trigger_continuation(state.clone(), &updated, false);
+            }
+        }
+    }
+
+    let mut actual_final = actual;
+    actual_final["resumed"] = json!(resumed);
     let mut result = json!({
-        "message_id":message.id, "session_id":session_id, "failure":failure,
-        "decision":decision, "actual":actual, "thread":external
+        "message_id": message.id,
+        "session_id": session_id,
+        "failure": failure,
+        "decision": decision,
+        "actual": actual_final,
+        "thread": external,
+        "timeout_kind": serde_json::Value::Null,
+        "timeout_source": serde_json::Value::Null,
     });
     if reply_only {
         result["answer"] = json!(message.content_md);
@@ -3050,6 +3926,15 @@ async fn send_turn(
     Path(session_id): Path<String>,
     Json(body): Json<SendTurnBody>,
 ) -> Response {
+    send_turn_with_parent_delegation(state, session_id, body, None).await
+}
+
+async fn send_turn_with_parent_delegation(
+    state: Arc<DaemonState>,
+    session_id: String,
+    body: SendTurnBody,
+    parent_delegation_id: Option<String>,
+) -> Response {
     match state.db.has_blocking_workflow_run(&session_id) {
         Ok(true) => {
             return error_response(
@@ -3068,13 +3953,9 @@ async fn send_turn(
         }
     }
 
-    let is_enabled = {
-        let cfg = state.config.read().unwrap();
-        cfg.providers
-            .get(&body.provider_id)
-            .map(|p| p.enabled)
-            .unwrap_or(true)
-    };
+    let cfg_snapshot = state.config.read().unwrap().clone();
+    let provider_cfg = cfg_snapshot.providers.get(&body.provider_id).cloned();
+    let is_enabled = provider_cfg.as_ref().map(|p| p.enabled).unwrap_or(true);
     if !is_enabled {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -3097,13 +3978,10 @@ async fn send_turn(
         }
     };
 
-    let transport_kind = {
-        let cfg = state.config.read().unwrap();
-        cfg.providers
-            .get(&body.provider_id)
-            .map(|p| p.transport.clone())
-            .unwrap_or_else(|| body.provider_id.clone())
-    };
+    let transport_kind = provider_cfg
+        .as_ref()
+        .map(|p| p.transport.clone())
+        .unwrap_or_else(|| body.provider_id.clone());
 
     let has_active_binding = state
         .db
@@ -3117,11 +3995,72 @@ async fn send_turn(
         .flatten()
         .is_some();
 
+    let (mut effective_profile, effective_overrides, _) = match resolve_session_permissions(
+        &cfg_snapshot,
+        &state.db,
+        &session_id,
+        body.permission_profile.as_deref(),
+        body.permission_overrides.as_ref(),
+    ) {
+        Ok(v) => v,
+        Err((status, code, msg)) => return error_response(status, code, msg),
+    };
+    if body.approval_policy == ApprovalPolicy::Yolo
+        && body.permission_profile.is_none()
+        && state
+            .db
+            .get_session_permission_override(&session_id)
+            .ok()
+            .flatten()
+            .is_none()
+    {
+        effective_profile = cfg_snapshot.resolve_permission_profile(Some("yolo"));
+    }
+
+    let mut effective_ws_root: Option<PathBuf> = None;
+    let mut session_env: BTreeMap<String, String> = BTreeMap::new();
+    if let Ok(Some(meta)) = state.db.get_session_meta(&session_id) {
+        if let Some(ws_id) = meta.workspace_id.as_deref() {
+            if let Ok(Some(ws)) = state.db.get_workspace(ws_id) {
+                let active_wt = meta
+                    .worktree_path
+                    .as_deref()
+                    .filter(|_| meta.worktree_status.as_deref() != Some("cleaned"));
+                let effective_root = active_wt
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(&ws.root_path));
+                effective_ws_root = Some(effective_root.clone());
+                let mut env = resolve_workspace_env(
+                    &cfg_snapshot,
+                    &ws,
+                    &state.home_dir,
+                    &state.data_dir,
+                    &effective_root,
+                );
+                env.insert(
+                    "COCKPIT_WORKSPACE_ROOT".into(),
+                    effective_root.display().to_string(),
+                );
+                env.insert("COCKPIT_BASE_REPO_ROOT".into(), ws.root_path.clone());
+                if let Some(wt_path) = active_wt {
+                    env.insert("COCKPIT_WORKTREE_PATH".into(), wt_path.to_string());
+                    if let Some(ref b) = meta.worktree_branch {
+                        env.insert("COCKPIT_WORKTREE_BRANCH".into(), b.clone());
+                    }
+                    if let Some(ref base) = meta.worktree_base_ref {
+                        env.insert("COCKPIT_WORKTREE_BASE_REF".into(), base.clone());
+                    }
+                }
+                session_env = env;
+            }
+        }
+    }
+
     let mut input = TurnInput::new(
         session_id.clone(),
-        body.provider_id,
+        body.provider_id.clone(),
         transport_kind.clone(),
-        body.model_id,
+        body.model_id.clone(),
         body.mode,
         body.user_text,
     );
@@ -3134,12 +4073,25 @@ async fn send_turn(
             .env
             .insert("COCKPIT_DRIVER_SESSION_ID".into(), session_id.clone());
     }
+    input.env.extend(session_env);
     input.catch_up = true;
     input.interactive = true;
+
+    let provider_timeouts = provider_cfg.as_ref().and_then(|p| p.timeouts.as_ref());
+    let resolved_deadline = cfg_snapshot.timeouts.resolve_provider_deadline(
+        &body.provider_id,
+        provider_timeouts,
+        body.timeouts.as_ref(),
+    );
+    input.timeouts = Some(resolved_deadline);
+
+    let mut resolved_milestone_id = body.milestone_id.clone();
     let swarm = cockpit_core::team::command(&input.user_text).map(str::to_owned);
     let acp = swarm.is_none()
         && input.transport_kind == "agy_acp"
         && state.db.acp_roles(&session_id).unwrap_or(false);
+    let mut swarm_delegation: Option<DelegationRecord> = None;
+
     if acp
         || swarm.is_some()
         || matches!(
@@ -3164,21 +4116,34 @@ async fn send_turn(
             }
         }
         if swarm.is_some() || !roles.is_empty() {
+            let wt_root = cfg_snapshot
+                .worktrees
+                .resolve_root_dir(&state.data_dir, &state.home_dir);
+            let mut team_placeholder_del_id = None;
+            if swarm.is_some() {
+                team_placeholder_del_id = Some(new_id());
+            }
             let driver = Arc::new(DriverTeam {
                 acp,
                 primary: (input.provider_id.clone(), input.model_id.clone()),
                 state: state.clone(),
                 driver: session_id.clone(),
                 roles,
+                parent_profile: effective_profile.clone(),
+                milestone_id: resolved_milestone_id.clone(),
+                parent_delegation_id: team_placeholder_del_id
+                    .clone()
+                    .or_else(|| parent_delegation_id.clone()),
+                delegation_depth: 0,
             });
             let mut team = cockpit_core::team::Team::new(&driver.roles, swarm, driver.clone());
+            team.timeouts = cfg_snapshot.timeouts.clone();
+            team.isolation = Some((state.worktrees.clone(), wt_root));
+            team.workspace_root = effective_ws_root.clone();
+            team.permission_profile = Some(effective_profile.name.clone());
+            team.milestone_id = resolved_milestone_id.clone();
+
             if team.swarm.is_some() {
-                let root = state
-                    .config
-                    .read()
-                    .unwrap()
-                    .worktrees
-                    .resolve_root_dir(&state.data_dir, &state.home_dir);
                 let Ok((limit, _)) = state.db.limits(&session_id) else {
                     return error_response(StatusCode::CONFLICT, "budget", "Budget unavailable");
                 };
@@ -3188,58 +4153,174 @@ async fn send_turn(
                     Ok(false) => {}
                     Err(e) => return error_response(StatusCode::BAD_REQUEST, "swarm_setup", e),
                 }
-                team.isolation = Some((state.worktrees.clone(), root));
+                if let Some(ref swarm_prof_name) = team.permission_profile {
+                    let profiles = cfg_snapshot.effective_permission_profiles();
+                    let Some(swarm_prof) = profiles.get(swarm_prof_name) else {
+                        return error_response(
+                            StatusCode::BAD_REQUEST,
+                            "unknown_permission_profile",
+                            format!("Unknown permission profile '{swarm_prof_name}'."),
+                        );
+                    };
+                    effective_profile =
+                        clamp_child_permission_profile(&effective_profile, swarm_prof);
+                }
+                if team.readonly {
+                    effective_profile = clamp_child_permission_profile(
+                        &PermissionProfile::read_only(),
+                        &effective_profile,
+                    );
+                }
+                if team.milestone_id.is_some() {
+                    resolved_milestone_id = team.milestone_id.clone();
+                }
                 if let Ok(history) = state.db.driver_history(&session_id, 0, i64::MAX) {
-                    let recent:Vec<_>=history.iter().rev().take(8).rev().map(|m|json!({"role":m.role,"content":m.content.chars().take(2000).collect::<String>()})).collect();
+                    let recent: Vec<_> = history
+                        .iter()
+                        .rev()
+                        .take(8)
+                        .rev()
+                        .map(|m| {
+                            json!({"role":m.role,"content":m.content.chars().take(2000).collect::<String>()})
+                        })
+                        .collect();
                     team.recent = json!(recent).to_string();
+                }
+                let del_id = team_placeholder_del_id.unwrap_or_else(new_id);
+                if let Ok(del) = state.db.create_delegation(NewDelegation {
+                    id: Some(del_id.clone()),
+                    milestone_id: resolved_milestone_id.clone(),
+                    parent_session_id: Some(session_id.clone()),
+                    parent_delegation_id: parent_delegation_id.clone(),
+                    child_session_id: Some(session_id.clone()),
+                    kind: DelegationKind::Swarm,
+                    role_name: team.coordinator.clone(),
+                    stage: Some("swarm".into()),
+                    depth: team.delegation_depth,
+                    status: DelegationStatus::Running,
+                }) {
+                    state.sink.emit_delegation("created", del.clone());
+                    swarm_delegation = Some(del);
+                }
+                // Recreate driver Arc with updated milestone/profile if --milestone or --permission-profile changed them.
+                if team.milestone_id != driver.milestone_id
+                    || effective_profile.name != driver.parent_profile.name
+                {
+                    let updated_driver = Arc::new(DriverTeam {
+                        acp: driver.acp,
+                        state: driver.state.clone(),
+                        driver: driver.driver.clone(),
+                        roles: driver.roles.clone(),
+                        primary: driver.primary.clone(),
+                        parent_profile: effective_profile.clone(),
+                        milestone_id: resolved_milestone_id.clone(),
+                        parent_delegation_id: swarm_delegation
+                            .as_ref()
+                            .map(|d| d.id.clone())
+                            .or_else(|| parent_delegation_id.clone()),
+                        delegation_depth: team.delegation_depth,
+                    });
+                    let roles_for_rebuild = updated_driver.roles.clone();
+                    let mut rebuilt = cockpit_core::team::Team::new(
+                        &roles_for_rebuild,
+                        team.swarm.clone(),
+                        updated_driver,
+                    );
+                    rebuilt.recent = team.recent;
+                    rebuilt.worker_limit = team.worker_limit;
+                    rebuilt.isolation = team.isolation;
+                    rebuilt.coordinator = team.coordinator;
+                    rebuilt.independent_review = team.independent_review;
+                    rebuilt.permission_profile = Some(effective_profile.name.clone());
+                    rebuilt.milestone_id = resolved_milestone_id.clone();
+                    rebuilt.delegation_depth = team.delegation_depth;
+                    rebuilt.max_delegation_depth = team.max_delegation_depth;
+                    rebuilt.timeouts = team.timeouts;
+                    rebuilt.readonly = team.readonly;
+                    rebuilt.workspace_root = team.workspace_root;
+                    let _ = rebuilt.configure_swarm();
+                    team = rebuilt;
                 }
             }
             input.team = Some(team);
         }
     }
-    input.reasoning_effort = body.reasoning_effort;
-    input.attachments = body.attachments.unwrap_or_default();
 
-    let mut effective_ws_root: Option<PathBuf> = None;
-    if let Ok(Some(meta)) = state.db.get_session_meta(&session_id) {
-        if let Some(ws_id) = meta.workspace_id.as_deref() {
-            if let Ok(Some(ws)) = state.db.get_workspace(ws_id) {
-                let active_wt = meta
-                    .worktree_path
-                    .as_deref()
-                    .filter(|_| meta.worktree_status.as_deref() != Some("cleaned"));
-                let effective_root = active_wt
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from(&ws.root_path));
-                effective_ws_root = Some(effective_root.clone());
-                let mut env = {
-                    let cfg = state.config.read().unwrap();
-                    resolve_workspace_env(
-                        &cfg,
-                        &ws,
-                        &state.home_dir,
-                        &state.data_dir,
-                        &effective_root,
-                    )
-                };
-                env.insert(
-                    "COCKPIT_WORKSPACE_ROOT".into(),
-                    effective_root.display().to_string(),
-                );
-                env.insert("COCKPIT_BASE_REPO_ROOT".into(), ws.root_path.clone());
-                if let Some(wt_path) = active_wt {
-                    env.insert("COCKPIT_WORKTREE_PATH".into(), wt_path.to_string());
-                    if let Some(ref b) = meta.worktree_branch {
-                        env.insert("COCKPIT_WORKTREE_BRANCH".into(), b.clone());
-                    }
-                    if let Some(ref base) = meta.worktree_base_ref {
-                        env.insert("COCKPIT_WORKTREE_BASE_REF".into(), base.clone());
-                    }
-                }
-                input.env.extend(env);
+    let profile_for_enforcement = match effective_overrides {
+        Some(ref ovr) => effective_profile.with_overrides(ovr),
+        None => effective_profile.clone(),
+    };
+    if let Err(gaps) = check_enforcement(&profile_for_enforcement, &backend.capabilities().sandbox) {
+        if let Some(ref del) = swarm_delegation {
+            if let Ok(Some(updated)) = state.db.update_delegation_status(
+                &del.id,
+                DelegationCompletion {
+                    status: DelegationStatus::Failed,
+                    error_message: Some(gaps.join("; ")),
+                    ..Default::default()
+                },
+            ) {
+                state.sink.emit_delegation("failed", updated);
             }
         }
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "sandbox_enforcement_failed",
+            format!(
+                "Strict permission enforcement failed for profile '{}': {}",
+                profile_for_enforcement.name,
+                gaps.join("; ")
+            ),
+        );
     }
+
+    let reservation_id = if let Some(ref mid) = resolved_milestone_id {
+        match reserve_milestone_budget(
+            &state,
+            mid,
+            swarm_delegation
+                .as_ref()
+                .map(|d| d.id.as_str())
+                .or(parent_delegation_id.as_deref()),
+            Some(&session_id),
+            &format!("turn:{session_id}"),
+        ) {
+            Ok(id) => id,
+            Err(resp) => {
+                if let Some(ref del) = swarm_delegation {
+                    if let Ok(Some(updated)) = state.db.update_delegation_status(
+                        &del.id,
+                        DelegationCompletion {
+                            status: DelegationStatus::Failed,
+                            error_message: Some("Milestone budget exhausted".into()),
+                            ..Default::default()
+                        },
+                    ) {
+                        state.sink.emit_delegation("failed", updated);
+                    }
+                }
+                return resp;
+            }
+        }
+    } else {
+        None
+    };
+
+    input.permission_profile = Some(effective_profile);
+    input.permission_overrides = effective_overrides;
+    input.milestone_id = resolved_milestone_id.clone();
+    input.delegation_id = swarm_delegation
+        .as_ref()
+        .map(|d| d.id.clone())
+        .or_else(|| parent_delegation_id.clone());
+    input.role_name = Some("driver".into());
+    input.stage = Some(if swarm_delegation.is_some() {
+        "synthesis".into()
+    } else {
+        "driver".into()
+    });
+    input.reasoning_effort = body.reasoning_effort;
+    input.attachments = body.attachments.unwrap_or_default();
 
     // Inject global instructions + per-project LLM wiki on fresh provider sessions (and stateless HTTP APIs)
     // so every backend shares the same context while keeping provider prompt caches intact on resume.
@@ -3252,9 +4333,25 @@ async fn send_turn(
         input.seed_prefix = cockpit_core::assemble_workspace_context(&state.home_dir, ws_root);
     }
 
+    let usage_granularity = backend.capabilities().usage_granularity;
     let mut started = match state.turns.start_turn(backend, input) {
         Ok(s) => s,
         Err(err) => {
+            if let Some(ref res_id) = reservation_id {
+                let _ = state.db.release_budget_reservation(res_id);
+            }
+            if let Some(ref del) = swarm_delegation {
+                if let Ok(Some(updated)) = state.db.update_delegation_status(
+                    &del.id,
+                    DelegationCompletion {
+                        status: DelegationStatus::Failed,
+                        error_message: Some(err.to_string()),
+                        ..Default::default()
+                    },
+                ) {
+                    state.sink.emit_delegation("failed", updated);
+                }
+            }
             let status = match err {
                 cockpit_core::TurnStartError::SessionNotFound(_) => StatusCode::NOT_FOUND,
                 cockpit_core::TurnStartError::SessionBusy(_) => StatusCode::CONFLICT,
@@ -3264,10 +4361,197 @@ async fn send_turn(
         }
     };
 
-    let events_tx = state.events_tx.clone();
+    let state_bg = state.clone();
+    let session_id_bg = session_id.clone();
+    let provider_id_bg = body.provider_id;
+    let model_id_bg = body.model_id;
+    let began = std::time::Instant::now();
     tokio::spawn(async move {
+        let mut latest_usage: Option<TurnUsageSnapshot> = None;
         while let Some(env) = started.events.recv().await {
-            let _ = events_tx.send(DaemonBroadcastEvent::TurnEvent(env));
+            match &env.event {
+                TurnEvent::UsageReport {
+                    input,
+                    output,
+                    cache_read,
+                    cache_write,
+                    reasoning,
+                    ..
+                } => {
+                    latest_usage = Some(TurnUsageSnapshot {
+                        input: *input,
+                        output: *output,
+                        cache_read: *cache_read,
+                        cache_write: *cache_write,
+                        reasoning: *reasoning,
+                    });
+                }
+                TurnEvent::ToolApprovalsChanged => {
+                    if state_bg
+                        .turns
+                        .pending_approvals()
+                        .iter()
+                        .any(|a| a.session_id == session_id_bg)
+                    {
+                        state_bg.sink.emit_notification(
+                            NotificationEvent::new(
+                                NotificationKind::ApprovalRequest,
+                                NotificationSeverity::Warning,
+                                "Tool approval requested",
+                                "A tool execution is waiting for your approval.",
+                            )
+                            .with_context(
+                                Some(session_id_bg.clone()),
+                                swarm_delegation
+                                    .as_ref()
+                                    .map(|d| d.id.clone())
+                                    .or_else(|| parent_delegation_id.clone()),
+                                resolved_milestone_id.clone(),
+                            ),
+                        );
+                    }
+                }
+                _ => {}
+            }
+            let _ = state_bg
+                .events_tx
+                .send(DaemonBroadcastEvent::TurnEvent(env));
+        }
+
+        let elapsed_ms = began.elapsed().as_millis() as u64;
+        if let Ok(outcome) = started.completion.await {
+            let attempt_status = if outcome.timeout_kind.is_some() {
+                AttemptStatus::TimedOut
+            } else {
+                match outcome.status {
+                    cockpit_core::TurnFinalStatus::Completed => AttemptStatus::Completed,
+                    cockpit_core::TurnFinalStatus::Cancelled => AttemptStatus::Cancelled,
+                    cockpit_core::TurnFinalStatus::Failed => AttemptStatus::Failed,
+                }
+            };
+            if let Some(ref mid) = resolved_milestone_id {
+                let stage = if swarm_delegation.is_some() {
+                    "synthesis"
+                } else {
+                    "driver"
+                };
+                let cost = record_turn_milestone_usage(
+                    &state_bg,
+                    mid,
+                    swarm_delegation
+                        .as_ref()
+                        .map(|d| d.id.as_str())
+                        .or(parent_delegation_id.as_deref()),
+                    parent_delegation_id.as_deref(),
+                    &session_id_bg,
+                    Some(&outcome.message_id),
+                    &provider_id_bg,
+                    &model_id_bg,
+                    "driver",
+                    stage,
+                    attempt_status,
+                    false,
+                    latest_usage.as_ref(),
+                    usage_granularity,
+                    elapsed_ms,
+                );
+                if let Some(ref res_id) = reservation_id {
+                    if attempt_status == AttemptStatus::Cancelled && latest_usage.is_none() {
+                        let _ = state_bg.db.release_budget_reservation(res_id);
+                    } else {
+                        let total_tok = latest_usage.as_ref().map(|u| u.total_tokens());
+                        let _ = state_bg.db.settle_budget_reservation(
+                            res_id,
+                            total_tok,
+                            cost,
+                            latest_usage.is_some(),
+                        );
+                    }
+                }
+            }
+
+            let del_status = if outcome.timeout_kind.is_some() {
+                DelegationStatus::TimedOut
+            } else {
+                match outcome.status {
+                    cockpit_core::TurnFinalStatus::Completed => DelegationStatus::Completed,
+                    cockpit_core::TurnFinalStatus::Cancelled => DelegationStatus::Cancelled,
+                    cockpit_core::TurnFinalStatus::Failed => DelegationStatus::Failed,
+                }
+            };
+            let completion = DelegationCompletion {
+                status: del_status,
+                timeout_kind: outcome.timeout_kind.map(|k| k.as_str().into()),
+                timeout_source: outcome.timeout_source.clone(),
+                partial_output: (del_status != DelegationStatus::Completed
+                    && !outcome.content_md.is_empty())
+                .then(|| outcome.content_md.clone()),
+                result_summary: (del_status == DelegationStatus::Completed)
+                    .then(|| truncate_summary(&outcome.content_md, 1500)),
+                error_message: outcome.error_message.clone(),
+            };
+
+            if let Some(ref del) = swarm_delegation {
+                if let Ok(Some(updated)) =
+                    state_bg.db.update_delegation_status(&del.id, completion.clone())
+                {
+                    state_bg
+                        .sink
+                        .emit_delegation(del_status.as_str(), updated.clone());
+                    if parent_delegation_id.is_none() {
+                        try_trigger_continuation(state_bg.clone(), &updated, false);
+                    }
+                }
+            }
+            if let Some(ref bg_del_id) = parent_delegation_id {
+                if let Ok(Some(updated)) = state_bg.db.update_delegation_status(bg_del_id, completion)
+                {
+                    state_bg
+                        .sink
+                        .emit_delegation(del_status.as_str(), updated.clone());
+                    try_trigger_continuation(state_bg.clone(), &updated, false);
+                }
+            }
+
+            if outcome.status == cockpit_core::TurnFinalStatus::Failed
+                || swarm_delegation.is_some()
+                || parent_delegation_id.is_some()
+            {
+                let (kind, sev, title, body_text) = match outcome.status {
+                    cockpit_core::TurnFinalStatus::Completed => (
+                        NotificationKind::Completion,
+                        NotificationSeverity::Info,
+                        "Swarm turn completed".to_string(),
+                        truncate_summary(&outcome.content_md, 240),
+                    ),
+                    cockpit_core::TurnFinalStatus::Cancelled => (
+                        NotificationKind::Failure,
+                        NotificationSeverity::Warning,
+                        "Turn cancelled".to_string(),
+                        "Execution was cancelled.".to_string(),
+                    ),
+                    cockpit_core::TurnFinalStatus::Failed => (
+                        NotificationKind::Failure,
+                        NotificationSeverity::Error,
+                        "Turn failed".to_string(),
+                        outcome
+                            .error_message
+                            .unwrap_or_else(|| "Turn execution failed".into()),
+                    ),
+                };
+                state_bg.sink.emit_notification(
+                    NotificationEvent::new(kind, sev, title, body_text).with_context(
+                        Some(session_id_bg),
+                        swarm_delegation
+                            .as_ref()
+                            .map(|d| d.id.clone())
+                            .or(parent_delegation_id),
+                        resolved_milestone_id,
+                    ),
+                );
+            }
+        } else if let Some(ref res_id) = reservation_id {
+            let _ = state_bg.db.release_budget_reservation(res_id);
         }
     });
 
@@ -3823,6 +5107,9 @@ async fn update_provider_config(
                 Some(out_price)
             };
         }
+        if let Some(t) = patch.timeouts {
+            entry.timeouts = t.filter(|d| !d.is_empty());
+        }
         cfg.clone()
     };
 
@@ -3936,6 +5223,16 @@ async fn events_sse(
                                 return Some((Ok(ev), (rx, shutdown_rx)));
                             }
                         }
+                        Ok(DaemonBroadcastEvent::DelegationEvent(dev)) => {
+                            if let Ok(ev) = Event::default().event("delegation").json_data(&dev) {
+                                return Some((Ok(ev), (rx, shutdown_rx)));
+                            }
+                        }
+                        Ok(DaemonBroadcastEvent::NotificationEvent(nev)) => {
+                            if let Ok(ev) = Event::default().event("notification").json_data(&nev) {
+                                return Some((Ok(ev), (rx, shutdown_rx)));
+                            }
+                        }
                         Err(RecvError::Lagged(skipped)) => {
                             if let Ok(ev) = Event::default()
                                 .event("resync_required")
@@ -3956,4 +5253,1712 @@ async fn events_sse(
             .interval(Duration::from_secs(15))
             .text("keepalive"),
     )
+}
+
+// ============================================================================
+// Orchestration Helpers & Endpoints (Features 1-9)
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct TurnUsageSnapshot {
+    input: Option<u64>,
+    output: Option<u64>,
+    cache_read: Option<u64>,
+    cache_write: Option<u64>,
+    reasoning: Option<u64>,
+}
+
+impl TurnUsageSnapshot {
+    fn total_tokens(&self) -> u64 {
+        self.input
+            .unwrap_or(0)
+            .saturating_add(self.output.unwrap_or(0))
+            .saturating_add(self.cache_read.unwrap_or(0))
+            .saturating_add(self.cache_write.unwrap_or(0))
+            .saturating_add(self.reasoning.unwrap_or(0))
+    }
+}
+
+fn truncate_summary(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut s: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
+
+fn normalize_path_for_compare(path: &StdPath) -> String {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = canonical.to_string_lossy().replace('\\', "/");
+    let s = s.strip_prefix("//?/").unwrap_or(&s);
+    let trimmed = s.trim_end_matches('/');
+    #[cfg(windows)]
+    {
+        trimmed.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        trimmed.to_string()
+    }
+}
+
+fn resolve_workspace_override_profile(
+    cfg: &Config,
+    ws: &WorkspaceRecord,
+    home_dir: &StdPath,
+) -> Option<String> {
+    let ws_norm = normalize_path_for_compare(StdPath::new(&ws.root_path));
+    let mut exact_match: Option<&WorkspaceOverrideConfig> = None;
+    let mut name_match: Option<&WorkspaceOverrideConfig> = None;
+    for (key, entry) in &cfg.workspaces {
+        if key == &ws.id {
+            exact_match = Some(entry);
+            break;
+        }
+        if let Some(ref cfg_root) = entry.root_path {
+            let expanded = if cfg_root == StdPath::new("~") {
+                home_dir.to_path_buf()
+            } else {
+                cfg_root.clone()
+            };
+            if normalize_path_for_compare(&expanded) == ws_norm {
+                exact_match = Some(entry);
+                break;
+            }
+        }
+        if (key.contains('/') || key.contains('\\'))
+            && normalize_path_for_compare(StdPath::new(key)) == ws_norm
+        {
+            exact_match = Some(entry);
+            break;
+        }
+        if key == &ws.name && name_match.is_none() {
+            name_match = Some(entry);
+        }
+    }
+    exact_match
+        .or(name_match)
+        .and_then(|e| e.permission_profile.clone())
+}
+
+fn resolve_session_permissions(
+    cfg: &Config,
+    db: &CockpitDb,
+    session_id: &str,
+    explicit_profile: Option<&str>,
+    explicit_override: Option<&PermissionOverride>,
+) -> Result<
+    (
+        PermissionProfile,
+        Option<PermissionOverride>,
+        Option<SessionPermissionOverrideRecord>,
+    ),
+    (StatusCode, &'static str, String),
+> {
+    let meta = db
+        .get_session_meta(session_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "storage_error", e.to_string()))?;
+    let ws_profile = meta
+        .as_ref()
+        .and_then(|m| m.workspace_id.as_deref())
+        .and_then(|ws_id| db.get_workspace(ws_id).ok().flatten())
+        .and_then(|ws| resolve_workspace_override_profile(cfg, &ws, StdPath::new(".")));
+    let session_rec = db
+        .get_session_permission_override_record(session_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "storage_error", e.to_string()))?;
+
+    let profiles = cfg.effective_permission_profiles();
+    let chosen_name = explicit_profile
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            session_rec
+                .as_ref()
+                .and_then(|r| r.profile_name.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        })
+        .or(ws_profile);
+
+    let base_profile = if let Some(ref name) = chosen_name {
+        profiles.get(name).cloned().ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "unknown_permission_profile",
+                format!("Unknown permission profile '{name}'."),
+            )
+        })?
+    } else {
+        cfg.resolve_permission_profile(None)
+    };
+
+    let merged_override = match (
+        session_rec.as_ref().map(|r| &r.overrides),
+        explicit_override,
+    ) {
+        (None, None) => None,
+        (Some(s), None) => Some(s.clone()),
+        (None, Some(e)) => Some(e.clone()),
+        (Some(s), Some(e)) => {
+            let mut m = s.clone();
+            if let Some(v) = e.workspace_read {
+                m.workspace_read = Some(v);
+            }
+            if let Some(v) = e.workspace_write {
+                m.workspace_write = Some(v);
+            }
+            if let Some(v) = e.workspace_delete_move {
+                m.workspace_delete_move = Some(v);
+            }
+            if let Some(v) = e.out_of_workspace {
+                m.out_of_workspace = Some(v);
+            }
+            if let Some(v) = e.shell {
+                m.shell = Some(v);
+            }
+            if let Some(v) = e.network {
+                m.network = Some(v);
+            }
+            if let Some(v) = e.external_mcp {
+                m.external_mcp = Some(v);
+            }
+            if let Some(v) = e.git_read {
+                m.git_read = Some(v);
+            }
+            if let Some(v) = e.git_write {
+                m.git_write = Some(v);
+            }
+            for c in &e.extra_allowed_commands {
+                if !m.extra_allowed_commands.contains(c) {
+                    m.extra_allowed_commands.push(c.clone());
+                }
+            }
+            for p in &e.extra_protected_paths {
+                if !m.extra_protected_paths.contains(p) {
+                    m.extra_protected_paths.push(p.clone());
+                }
+            }
+            Some(m)
+        }
+    };
+
+    Ok((base_profile, merged_override, session_rec))
+}
+
+fn clamp_child_permission_profile(
+    parent: &PermissionProfile,
+    child: &PermissionProfile,
+) -> PermissionProfile {
+    let mut protected_paths = parent.protected_paths.clone();
+    for p in &child.protected_paths {
+        if !protected_paths.contains(p) {
+            protected_paths.push(p.clone());
+        }
+    }
+    let allowed_commands = match parent.shell {
+        PolicyAction::Deny => Vec::new(),
+        PolicyAction::Allow => child.allowed_commands.clone(),
+        PolicyAction::Ask => child
+            .allowed_commands
+            .iter()
+            .filter(|cmd| parent.allowed_commands.contains(cmd))
+            .cloned()
+            .collect(),
+    };
+    PermissionProfile {
+        name: child.name.clone(),
+        description: child.description.clone(),
+        workspace_read: parent.workspace_read.strictest(child.workspace_read),
+        workspace_write: parent.workspace_write.strictest(child.workspace_write),
+        workspace_delete_move: parent
+            .workspace_delete_move
+            .strictest(child.workspace_delete_move),
+        out_of_workspace: parent.out_of_workspace.strictest(child.out_of_workspace),
+        shell: parent.shell.strictest(child.shell),
+        network: parent.network.strictest(child.network),
+        external_mcp: parent.external_mcp.strictest(child.external_mcp),
+        git_read: parent.git_read.strictest(child.git_read),
+        git_write: parent.git_write.strictest(child.git_write),
+        allowed_commands,
+        protected_paths,
+        strict_enforcement: parent.strict_enforcement || child.strict_enforcement,
+    }
+}
+
+fn build_session_view(state: &DaemonState, cfg: &Config, session: SessionRecord) -> SessionView {
+    let ovr = state
+        .db
+        .get_session_permission_override_record(&session.id)
+        .ok()
+        .flatten();
+    let ws_profile = session
+        .workspace_id
+        .as_deref()
+        .and_then(|ws_id| state.db.get_workspace(ws_id).ok().flatten())
+        .and_then(|ws| resolve_workspace_override_profile(cfg, &ws, &state.home_dir));
+    let effective_profile_name = ovr
+        .as_ref()
+        .and_then(|r| r.profile_name.clone())
+        .or(ws_profile)
+        .or_else(|| cfg.default_permission_profile.clone())
+        .or_else(|| Some("workspace_edit_supervised".into()));
+    let approval_policy = if effective_profile_name.as_deref() == Some("yolo") {
+        ApprovalPolicy::Yolo
+    } else {
+        ApprovalPolicy::Manual
+    };
+    SessionView {
+        session,
+        approval_policy,
+        permission_profile: effective_profile_name,
+        permission_overrides: ovr,
+    }
+}
+
+fn validate_workspace_root_path(
+    state: &DaemonState,
+    driver_id: Option<&str>,
+    requested_root: Option<&str>,
+    worker: Option<&cockpit_core::team::Worker>,
+) -> Result<PathBuf, Response> {
+    let candidate = if let Some(raw) = requested_root.map(str::trim).filter(|s| !s.is_empty()) {
+        PathBuf::from(raw)
+    } else if let Some(parent_id) = driver_id {
+        let meta = state
+            .db
+            .get_session_meta(parent_id)
+            .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, "storage_error", e.to_string()))?
+            .ok_or_else(|| error_response(StatusCode::NOT_FOUND, "driver_missing", "Driver session not found"))?;
+        if let Some(wt_path) = meta
+            .worktree_path
+            .as_deref()
+            .filter(|_| meta.worktree_status.as_deref() != Some("cleaned"))
+        {
+            PathBuf::from(wt_path)
+        } else if let Some(ws_id) = meta.workspace_id.as_deref() {
+            let ws = state
+                .db
+                .get_workspace(ws_id)
+                .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, "storage_error", e.to_string()))?
+                .ok_or_else(|| error_response(StatusCode::NOT_FOUND, "workspace_missing", "Workspace not found"))?;
+            PathBuf::from(ws.root_path)
+        } else {
+            return Err(error_response(
+                StatusCode::BAD_REQUEST,
+                "workspace_required",
+                "Driver session has no workspace or worktree attached for workspace-enabled consultation.",
+            ));
+        }
+    } else {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "workspace_required",
+            "workspace_root is required for workspace-enabled consultation without a driver session.",
+        ));
+    };
+
+    if !candidate.is_dir() {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_workspace_root",
+            format!(
+                "Workspace root '{}' does not exist or is not a directory.",
+                candidate.display()
+            ),
+        ));
+    }
+
+    let cand_norm = normalize_path_for_compare(&candidate);
+    let mut allowed = Vec::new();
+    if let Ok(workspaces) = state.db.list_workspaces() {
+        for ws in workspaces {
+            allowed.push(normalize_path_for_compare(StdPath::new(&ws.root_path)));
+        }
+    }
+    if let Ok(wt_sessions) = state.db.list_session_worktrees() {
+        for wt in wt_sessions {
+            if wt.worktree_status != "cleaned" {
+                allowed.push(normalize_path_for_compare(StdPath::new(&wt.worktree_path)));
+            }
+        }
+    }
+    if let Ok(wt_runs) = state.db.list_run_worktrees() {
+        for wt in wt_runs {
+            if wt.worktree_status != "cleaned" {
+                allowed.push(normalize_path_for_compare(StdPath::new(&wt.worktree_path)));
+            }
+        }
+    }
+    if let Some(w) = worker {
+        if let Some(ref r) = w.root {
+            allowed.push(normalize_path_for_compare(r));
+        }
+        for target in &w.worktree_targets {
+            allowed.push(normalize_path_for_compare(&target.worktree_path));
+        }
+    }
+
+    let swarm_wt_prefix = {
+        let cfg = state.config.read().unwrap();
+        let wt_root = cfg.worktrees.resolve_root_dir(&state.data_dir, &state.home_dir);
+        normalize_path_for_compare(&wt_root.join("swarms"))
+    };
+
+    let matches_known = allowed.iter().any(|a| a == &cand_norm)
+        || (cand_norm.starts_with(&swarm_wt_prefix) && cand_norm.len() > swarm_wt_prefix.len());
+    if !matches_known {
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "invalid_workspace_root",
+            "Requested workspace_root does not match any registered workspace or active worktree.",
+        ));
+    }
+
+    Ok(candidate)
+}
+
+fn strip_implementer_conclusions(text: &str) -> String {
+    let mut kept = Vec::new();
+    let mut skipping_section = false;
+    for line in text.lines() {
+        let lower = line.trim().to_ascii_lowercase();
+        if lower.starts_with("## implementer conclusion")
+            || lower.starts_with("### implementer conclusion")
+            || lower.starts_with("implementer conclusion:")
+            || lower.starts_with("implementer summary:")
+        {
+            skipping_section = true;
+            continue;
+        }
+        if skipping_section {
+            if line.trim_start().starts_with('#') {
+                skipping_section = false;
+            } else {
+                continue;
+            }
+        }
+        if lower.contains("\"test_results\"") {
+            continue;
+        }
+        kept.push(line);
+    }
+    let out = kept.join("\n").trim().to_string();
+    if out.is_empty() {
+        "Perform an independent review from direct workspace and diff inspection.".to_string()
+    } else {
+        out
+    }
+}
+
+pub(super) fn augment_board_or_progress(
+    state: &DaemonState,
+    session_id: &str,
+    mut value: serde_json::Value,
+) -> serde_json::Value {
+    let delegations = state
+        .db
+        .list_delegations(DelegationFilter {
+            parent_session_id: Some(session_id.to_string()),
+            ..Default::default()
+        })
+        .unwrap_or_default();
+    let coordinator = delegations
+        .iter()
+        .rev()
+        .find(|d| d.kind == DelegationKind::Swarm)
+        .and_then(|d| d.role_name.clone());
+    let continuation = state
+        .db
+        .get_continuation_policy(session_id)
+        .ok()
+        .flatten();
+    let verifier_coverage = compute_verifier_coverage(state, session_id);
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("coordinator".into(), json!(coordinator));
+        obj.insert("delegations".into(), json!(delegations));
+        obj.insert("continuation".into(), json!(continuation));
+        obj.insert("verifier_coverage".into(), json!(verifier_coverage));
+    }
+    value
+}
+
+fn compute_verifier_coverage(state: &DaemonState, session_id: &str) -> Option<serde_json::Value> {
+    let session = state.db.get_session(session_id).ok().flatten()?;
+    let mut inspected_files: Vec<String> = Vec::new();
+    let mut omitted_files: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut complete = true;
+    let mut found_verifier = false;
+
+    for msg in session.messages.iter().rev() {
+        let mut msg_had_verifier = false;
+        for inv in &msg.tool_invocations {
+            if !inv.tool_name.starts_with("swarm/@") {
+                continue;
+            }
+            let is_verifier = inv
+                .args_json
+                .get("checks")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty());
+            if !is_verifier {
+                continue;
+            }
+            msg_had_verifier = true;
+            found_verifier = true;
+            if inv.is_error {
+                complete = false;
+                warnings.push(format!("{} reported an error", inv.tool_name));
+            }
+            if let Some(ref raw) = inv.result_text {
+                let cleaned = raw
+                    .trim()
+                    .trim_start_matches("```json")
+                    .trim_start_matches("```")
+                    .trim_end_matches("```")
+                    .trim();
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(cleaned) {
+                    if let Some(cov) = parsed.get("coverage") {
+                        if cov["complete"].as_bool() == Some(false) {
+                            complete = false;
+                        }
+                        if let Some(reason) = cov["reason"].as_str().filter(|s| !s.trim().is_empty()) {
+                            warnings.push(reason.to_string());
+                        }
+                        if let Some(arr) = cov["inspected_files"].as_array() {
+                            for item in arr.iter().filter_map(|v| v.as_str()) {
+                                if !inspected_files.contains(&item.to_string()) {
+                                    inspected_files.push(item.to_string());
+                                }
+                            }
+                        }
+                        if let Some(arr) = cov["omitted_files"].as_array() {
+                            for item in arr.iter().filter_map(|v| v.as_str()) {
+                                if !omitted_files.contains(&item.to_string()) {
+                                    omitted_files.push(item.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if msg_had_verifier {
+            break;
+        }
+    }
+
+    if !found_verifier {
+        return None;
+    }
+    if !omitted_files.is_empty() {
+        complete = false;
+    }
+    Some(json!({
+        "complete": complete,
+        "inspected_files": inspected_files,
+        "omitted_files": omitted_files,
+        "warnings": warnings,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_turn_milestone_usage(
+    state: &DaemonState,
+    milestone_id: &str,
+    delegation_id: Option<&str>,
+    parent_delegation_id: Option<&str>,
+    session_id: &str,
+    message_id: Option<&str>,
+    provider_id: &str,
+    model_id: &str,
+    role_name: &str,
+    stage: &str,
+    attempt_status: AttemptStatus,
+    is_retry: bool,
+    usage: Option<&TurnUsageSnapshot>,
+    granularity: UsageGranularity,
+    duration_ms: u64,
+) -> Option<f64> {
+    let pcfg = state.config.read().unwrap().providers.get(provider_id).cloned();
+    let has_tokens = usage.is_some_and(|u| {
+        u.input.is_some()
+            || u.output.is_some()
+            || u.cache_read.is_some()
+            || u.cache_write.is_some()
+            || u.reasoning.is_some()
+    });
+    let usage_available = granularity != UsageGranularity::None && has_tokens;
+    let billing_mode = if !usage_available {
+        MilestoneBillingMode::Unavailable
+    } else {
+        match pcfg.as_ref().map(|p| p.resolved_billing_mode()) {
+            Some("payg") => MilestoneBillingMode::MeasuredPayg,
+            Some("local") => MilestoneBillingMode::Local,
+            _ => MilestoneBillingMode::Subscription,
+        }
+    };
+    let estimated_cost_usd = match billing_mode {
+        MilestoneBillingMode::Local => Some(0.0),
+        MilestoneBillingMode::MeasuredPayg | MilestoneBillingMode::Subscription => {
+            if let (Some(u), Some(p)) = (usage, pcfg.as_ref()) {
+                match (p.input_price_per_mtok, p.output_price_per_mtok) {
+                    (Some(in_p), Some(out_p)) => Some(
+                        (u.input.unwrap_or(0) as f64 * in_p
+                            + u.output.unwrap_or(0) as f64 * out_p)
+                            / 1_000_000.0,
+                    ),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        MilestoneBillingMode::Unavailable => None,
+    };
+    let _ = state.db.record_milestone_usage(NewMilestoneUsageEntry {
+        id: None,
+        milestone_id: milestone_id.to_string(),
+        delegation_id: delegation_id.map(String::from),
+        parent_delegation_id: parent_delegation_id.map(String::from),
+        session_id: Some(session_id.to_string()),
+        message_id: message_id.map(String::from),
+        provider_id: provider_id.to_string(),
+        model_id: model_id.to_string(),
+        role_name: role_name.to_string(),
+        stage: stage.to_string(),
+        attempt_status,
+        is_retry,
+        billing_mode,
+        usage_available,
+        input_tokens: usage.and_then(|u| u.input),
+        output_tokens: usage.and_then(|u| u.output),
+        cache_read_tokens: usage.and_then(|u| u.cache_read),
+        cache_write_tokens: usage.and_then(|u| u.cache_write),
+        reasoning_tokens: usage.and_then(|u| u.reasoning),
+        estimated_cost_usd,
+        duration_ms,
+    });
+    estimated_cost_usd
+}
+
+fn reserve_milestone_budget(
+    state: &DaemonState,
+    milestone_id: &str,
+    delegation_id: Option<&str>,
+    session_id: Option<&str>,
+    label: &str,
+) -> Result<Option<String>, Response> {
+    match state
+        .db
+        .reserve_budget_capacity(milestone_id, delegation_id, label, 0, 0.0)
+    {
+        Ok(BudgetReservationOutcome::Allowed {
+            reservation_id,
+            warning,
+            ..
+        }) => {
+            if let Some(w) = warning {
+                state.sink.emit_notification(
+                    NotificationEvent::new(
+                        NotificationKind::BudgetWarning,
+                        NotificationSeverity::Warning,
+                        "Milestone budget warning",
+                        w,
+                    )
+                    .with_context(
+                        session_id.map(String::from),
+                        delegation_id.map(String::from),
+                        Some(milestone_id.to_string()),
+                    ),
+                );
+            }
+            Ok(Some(reservation_id))
+        }
+        Ok(BudgetReservationOutcome::Blocked { reason }) => {
+            state.sink.emit_notification(
+                NotificationEvent::new(
+                    NotificationKind::BudgetExhausted,
+                    NotificationSeverity::Error,
+                    "Milestone budget exhausted",
+                    reason.clone(),
+                )
+                .with_context(
+                    session_id.map(String::from),
+                    delegation_id.map(String::from),
+                    Some(milestone_id.to_string()),
+                ),
+            );
+            Err(error_response(
+                StatusCode::PAYMENT_REQUIRED,
+                "budget_exhausted",
+                reason,
+            ))
+        }
+        Err(e) => Err(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "budget_error",
+            e.to_string(),
+        )),
+    }
+}
+
+fn try_trigger_continuation(
+    state: Arc<DaemonState>,
+    delegation: &DelegationRecord,
+    requires_human_decision: bool,
+) {
+    let Ok(decision) = state
+        .db
+        .try_claim_continuation(&delegation.id, requires_human_decision)
+    else {
+        return;
+    };
+    match decision {
+        ContinuationDecision::Continue {
+            delegation_id,
+            parent_session_id,
+            iteration,
+            summary,
+            partial_output,
+        } => {
+            let del_clone = delegation.clone();
+            tokio::spawn(async move {
+                // Give a closing parent turn a brief window to finish releasing its active slot.
+                for _ in 0..10 {
+                    if state.turns.active_turn_id(&parent_session_id).is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                if state.turns.active_turn_id(&parent_session_id).is_some() {
+                    return;
+                }
+                let Ok(Some(meta)) = state.db.get_session_meta(&parent_session_id) else {
+                    return;
+                };
+                let cfg = state.config.read().unwrap().clone();
+                let provider_id = meta.active_provider.unwrap_or_else(|| {
+                    cfg.providers
+                        .iter()
+                        .find(|(_, p)| p.enabled)
+                        .map(|(k, _)| k.clone())
+                        .unwrap_or_else(|| "codex".into())
+                });
+                let model_id = meta
+                    .active_model
+                    .unwrap_or_else(|| "default".into());
+                let mode = if meta.mode == "work" {
+                    Mode::Work
+                } else {
+                    Mode::Chat
+                };
+                let prompt = format!(
+                    "[Automated Continuation #{iteration} for delegation {delegation_id}]\nResult summary:\n{}\n{}",
+                    summary.as_deref().unwrap_or("(no summary)"),
+                    partial_output
+                        .as_deref()
+                        .filter(|p| !p.is_empty())
+                        .map(|p| format!("\nPartial output:\n{p}"))
+                        .unwrap_or_default()
+                );
+                state.sink.emit_delegation("continued", del_clone.clone());
+                let body = SendTurnBody {
+                    provider_id,
+                    model_id,
+                    mode,
+                    approval_policy: ApprovalPolicy::Manual,
+                    user_text: prompt,
+                    reasoning_effort: None,
+                    attachments: None,
+                    timeouts: None,
+                    permission_profile: None,
+                    permission_overrides: None,
+                    milestone_id: del_clone.milestone_id.clone(),
+                };
+                let _ = send_turn_with_parent_delegation(state, parent_session_id, body, None).await;
+            });
+        }
+        ContinuationDecision::Pause { reason } => {
+            state.sink.emit_notification(
+                NotificationEvent::new(
+                    NotificationKind::ApprovalRequest,
+                    NotificationSeverity::Warning,
+                    "Automated continuation paused",
+                    reason,
+                )
+                .with_context(
+                    delegation.parent_session_id.clone(),
+                    Some(delegation.id.clone()),
+                    delegation.milestone_id.clone(),
+                ),
+            );
+        }
+        ContinuationDecision::Skip { .. } => {}
+    }
+}
+
+async fn update_timeouts_config(
+    State(state): State<Arc<DaemonState>>,
+    Json(body): Json<TimeoutsConfig>,
+) -> Response {
+    let updated_cfg = {
+        let mut cfg = state.config.write().unwrap();
+        cfg.timeouts = body;
+        cfg.clone()
+    };
+    if let Err(e) = updated_cfg.save(&state.config_path) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "config_save_failed",
+            e.to_string(),
+        );
+    }
+    Json(updated_cfg.timeouts).into_response()
+}
+
+#[derive(Deserialize)]
+struct UpdatePermissionProfilesBody {
+    #[serde(default)]
+    profiles: Option<BTreeMap<String, PermissionProfile>>,
+    #[serde(default)]
+    delete: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    default_profile: Option<Option<String>>,
+}
+
+async fn list_permission_profiles(State(state): State<Arc<DaemonState>>) -> Response {
+    let cfg = state.config.read().unwrap();
+    Json(json!({
+        "profiles": cfg.effective_permission_profiles(),
+        "default_profile": cfg
+            .default_permission_profile
+            .clone()
+            .or_else(|| Some("workspace_edit_supervised".into())),
+    }))
+    .into_response()
+}
+
+async fn update_permission_profiles(
+    State(state): State<Arc<DaemonState>>,
+    Json(body): Json<UpdatePermissionProfilesBody>,
+) -> Response {
+    let builtins = PermissionProfile::builtins();
+    for name in &body.delete {
+        if builtins.contains_key(name) {
+            let is_overridden = state
+                .config
+                .read()
+                .unwrap()
+                .permission_profiles
+                .contains_key(name);
+            if !is_overridden {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "builtin_profile",
+                    format!("Built-in permission profile '{name}' cannot be deleted."),
+                );
+            }
+        }
+    }
+    if let Some(ref profiles) = body.profiles {
+        for name in profiles.keys() {
+            let trimmed = name.trim();
+            if trimmed.is_empty() || trimmed.len() > 120 || trimmed.chars().any(char::is_control) {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_profile_name",
+                    format!("Invalid permission profile name '{name}'."),
+                );
+            }
+        }
+    }
+
+    let updated_cfg = {
+        let mut cfg = state.config.write().unwrap();
+        let prev = cfg.clone();
+        for name in &body.delete {
+            cfg.permission_profiles.remove(name);
+        }
+        if let Some(profiles) = body.profiles {
+            for (name, mut profile) in profiles {
+                let clean = name.trim().to_string();
+                profile.name = clean.clone();
+                cfg.permission_profiles.insert(clean, profile);
+            }
+        }
+        if let Some(def_opt) = body.default_profile {
+            if let Some(ref def_name) = def_opt {
+                let clean = def_name.trim();
+                let effective = cfg.effective_permission_profiles();
+                if !clean.is_empty() && !effective.contains_key(clean) {
+                    *cfg = prev;
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "unknown_permission_profile",
+                        format!("Default profile '{clean}' does not exist."),
+                    );
+                }
+                cfg.default_permission_profile = (!clean.is_empty()).then(|| clean.to_string());
+            } else {
+                cfg.default_permission_profile = None;
+            }
+        }
+        cfg.clone()
+    };
+
+    if let Err(e) = updated_cfg.save(&state.config_path) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "config_save_failed",
+            e.to_string(),
+        );
+    }
+
+    Json(json!({
+        "profiles": updated_cfg.effective_permission_profiles(),
+        "default_profile": updated_cfg
+            .default_permission_profile
+            .clone()
+            .or_else(|| Some("workspace_edit_supervised".into())),
+    }))
+    .into_response()
+}
+
+fn build_session_permissions_response(
+    state: &DaemonState,
+    cfg: &Config,
+    session_id: &str,
+) -> Response {
+    match resolve_session_permissions(cfg, &state.db, session_id, None, None) {
+        Ok((profile, _, rec)) => {
+            let effective = match rec.as_ref() {
+                Some(r) => profile.with_overrides(&r.overrides),
+                None => profile,
+            };
+            Json(json!({
+                "session_id": session_id,
+                "profile_name": rec.as_ref().and_then(|r| r.profile_name.clone()),
+                "effective_profile": effective,
+                "overrides": rec.as_ref().map(|r| &r.overrides),
+                "updated_at": rec.as_ref().map(|r| r.updated_at.clone()),
+            }))
+            .into_response()
+        }
+        Err((status, code, msg)) => error_response(status, code, msg),
+    }
+}
+
+async fn get_session_permissions(
+    State(state): State<Arc<DaemonState>>,
+    Path(session_id): Path<String>,
+) -> Response {
+    match state.db.get_session_meta(&session_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Session '{session_id}' not found."),
+            )
+        }
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
+    }
+    let cfg = state.config.read().unwrap().clone();
+    build_session_permissions_response(&state, &cfg, &session_id)
+}
+
+#[derive(Deserialize)]
+struct PutSessionPermissionsBody {
+    #[serde(default)]
+    profile_name: Option<String>,
+    #[serde(default)]
+    overrides: Option<PermissionOverride>,
+}
+
+async fn put_session_permissions(
+    State(state): State<Arc<DaemonState>>,
+    Path(session_id): Path<String>,
+    Json(body): Json<PutSessionPermissionsBody>,
+) -> Response {
+    match state.db.get_session_meta(&session_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Session '{session_id}' not found."),
+            )
+        }
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
+    }
+    let cfg = state.config.read().unwrap().clone();
+    let clean_profile = body
+        .profile_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    if let Some(ref name) = clean_profile {
+        if !cfg.effective_permission_profiles().contains_key(name) {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "unknown_permission_profile",
+                format!("Unknown permission profile '{name}'."),
+            );
+        }
+    }
+    let overrides = body.overrides.unwrap_or_default();
+    if let Err(e) = state.db.set_session_permission_override(
+        &session_id,
+        clean_profile.as_deref(),
+        &overrides,
+    ) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_error",
+            e.to_string(),
+        );
+    }
+    build_session_permissions_response(&state, &cfg, &session_id)
+}
+
+async fn delete_session_permissions(
+    State(state): State<Arc<DaemonState>>,
+    Path(session_id): Path<String>,
+) -> Response {
+    match state.db.get_session_meta(&session_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Session '{session_id}' not found."),
+            )
+        }
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
+    }
+    if let Err(e) = state.db.clear_session_permission_override(&session_id) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_error",
+            e.to_string(),
+        );
+    }
+    let cfg = state.config.read().unwrap().clone();
+    build_session_permissions_response(&state, &cfg, &session_id)
+}
+
+#[derive(Deserialize)]
+struct DelegationsQuery {
+    parent_session_id: Option<String>,
+    milestone_id: Option<String>,
+    parent_delegation_id: Option<String>,
+    status: Option<String>,
+}
+
+async fn list_delegations(
+    State(state): State<Arc<DaemonState>>,
+    Query(query): Query<DelegationsQuery>,
+) -> Response {
+    let status = match query.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match raw {
+            "queued" => Some(DelegationStatus::Queued),
+            "running" => Some(DelegationStatus::Running),
+            "completed" => Some(DelegationStatus::Completed),
+            "failed" => Some(DelegationStatus::Failed),
+            "cancelled" => Some(DelegationStatus::Cancelled),
+            "timed_out" => Some(DelegationStatus::TimedOut),
+            "paused" => Some(DelegationStatus::Paused),
+            _ => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_status",
+                    format!("Unsupported delegation status '{raw}'."),
+                )
+            }
+        },
+        None => None,
+    };
+    let filter = DelegationFilter {
+        parent_session_id: query
+            .parent_session_id
+            .filter(|s| !s.trim().is_empty()),
+        milestone_id: query.milestone_id.filter(|s| !s.trim().is_empty()),
+        parent_delegation_id: query
+            .parent_delegation_id
+            .filter(|s| !s.trim().is_empty()),
+        status,
+    };
+    match state.db.list_delegations(filter) {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_error",
+            e.to_string(),
+        ),
+    }
+}
+
+async fn cancel_delegation(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.db.get_delegation(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Delegation '{id}' not found."),
+            )
+        }
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
+    }
+    let cancelled = match state.db.cancel_delegation_tree(&id) {
+        Ok(v) => v,
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
+    };
+    for del in &cancelled {
+        if let Some(ref child_sid) = del.child_session_id {
+            state.turns.cancel_session(child_sid);
+            if del.kind == DelegationKind::WorkflowRun {
+                state.workflows.stop_session_for_delete(child_sid).await;
+            }
+        }
+        if let (Some(ref parent_sid), Some(ref role)) = (&del.parent_session_id, &del.role_name) {
+            if matches!(
+                del.kind,
+                DelegationKind::SwarmWorker | DelegationKind::SwarmVerifier
+            ) {
+                let worker_name = role.trim_start_matches('@');
+                if let Ok(prog) = state.db.progress(parent_sid) {
+                    if let Some(tasks) = prog.get("tasks").and_then(|v| v.as_array()) {
+                        for t in tasks {
+                            if t["name"].as_str() == Some(worker_name)
+                                && t["status"].as_str() == Some("running")
+                            {
+                                if let Some(run_id) = t["run"].as_str() {
+                                    let _ = state.db.end_assignment(
+                                        parent_sid,
+                                        run_id,
+                                        worker_name,
+                                        "stopping",
+                                        0,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        state.sink.emit_delegation("cancelled", del.clone());
+    }
+    Json(json!({ "cancelled": cancelled })).into_response()
+}
+
+async fn get_session_continuation(
+    State(state): State<Arc<DaemonState>>,
+    Path(session_id): Path<String>,
+) -> Response {
+    match state.db.get_session_meta(&session_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Session '{session_id}' not found."),
+            )
+        }
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
+    }
+    match state.db.get_continuation_policy(&session_id) {
+        Ok(Some(rec)) => Json(rec).into_response(),
+        Ok(None) => {
+            let defaults = state.config.read().unwrap().continuation.clone();
+            Json(ContinuationPolicyRecord {
+                session_id,
+                enabled: defaults.enabled,
+                max_iterations: defaults.max_iterations,
+                max_duration_secs: defaults.max_duration_secs,
+                max_tokens: defaults.max_tokens,
+                max_cost_usd: defaults.max_cost_usd,
+                max_consecutive_failures: defaults.max_consecutive_failures,
+                pause_on_human_decision: defaults.pause_on_human_decision,
+                iterations_used: 0,
+                consecutive_failures: 0,
+                started_at: None,
+                updated_at: now_iso(),
+            })
+            .into_response()
+        }
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_error",
+            e.to_string(),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct PutContinuationBody {
+    enabled: bool,
+    max_iterations: u32,
+    max_duration_secs: u64,
+    max_tokens: Option<u64>,
+    max_cost_usd: Option<f64>,
+    max_consecutive_failures: u32,
+    pause_on_human_decision: bool,
+}
+
+impl Default for PutContinuationBody {
+    fn default() -> Self {
+        let d = ContinuationPolicyInput::default();
+        Self {
+            enabled: d.enabled,
+            max_iterations: d.max_iterations,
+            max_duration_secs: d.max_duration_secs,
+            max_tokens: d.max_tokens,
+            max_cost_usd: d.max_cost_usd,
+            max_consecutive_failures: d.max_consecutive_failures,
+            pause_on_human_decision: d.pause_on_human_decision,
+        }
+    }
+}
+
+async fn put_session_continuation(
+    State(state): State<Arc<DaemonState>>,
+    Path(session_id): Path<String>,
+    Json(body): Json<PutContinuationBody>,
+) -> Response {
+    match state.db.get_session_meta(&session_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Session '{session_id}' not found."),
+            )
+        }
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
+    }
+    let input = ContinuationPolicyInput {
+        enabled: body.enabled,
+        max_iterations: body.max_iterations,
+        max_duration_secs: body.max_duration_secs,
+        max_tokens: body.max_tokens,
+        max_cost_usd: body.max_cost_usd,
+        max_consecutive_failures: body.max_consecutive_failures,
+        pause_on_human_decision: body.pause_on_human_decision,
+    };
+    match state.db.upsert_continuation_policy(&session_id, input) {
+        Ok(rec) => Json(rec).into_response(),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_error",
+            e.to_string(),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct MilestonesQuery {
+    workspace_id: Option<String>,
+}
+
+async fn list_milestones(
+    State(state): State<Arc<DaemonState>>,
+    Query(query): Query<MilestonesQuery>,
+) -> Response {
+    let ws = query
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match state.db.list_milestones(ws) {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_error",
+            e.to_string(),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateMilestoneBody {
+    #[serde(default)]
+    workspace_id: Option<String>,
+    #[serde(default)]
+    root_session_id: Option<String>,
+    title: String,
+    #[serde(default)]
+    budget: Option<MilestoneBudgetInput>,
+}
+
+async fn create_milestone(
+    State(state): State<Arc<DaemonState>>,
+    Json(body): Json<CreateMilestoneBody>,
+) -> Response {
+    let title = body.title.trim();
+    if title.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_milestone",
+            "Milestone title is required.",
+        );
+    }
+    let milestone = match state.db.create_milestone(
+        body.workspace_id.as_deref().filter(|s| !s.trim().is_empty()),
+        body.root_session_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty()),
+        title,
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
+    };
+    let budget_to_apply = body.budget.or_else(|| {
+        let cfg = state.config.read().unwrap();
+        if cfg.budgets.max_tokens.is_some()
+            || cfg.budgets.max_cost_usd.is_some()
+            || cfg.budgets.max_elapsed_secs.is_some()
+        {
+            Some(MilestoneBudgetInput::from(&cfg.budgets))
+        } else {
+            None
+        }
+    });
+    if let Some(budget) = budget_to_apply {
+        if let Err(e) = state.db.set_milestone_budget(&milestone.id, budget) {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            );
+        }
+    }
+    (StatusCode::CREATED, Json(milestone)).into_response()
+}
+
+#[derive(Deserialize)]
+struct MilestoneUsageQuery {
+    provider_id: Option<String>,
+    model_id: Option<String>,
+    role_name: Option<String>,
+    stage: Option<String>,
+    attempt_status: Option<String>,
+    include_retries: Option<bool>,
+    format: Option<String>,
+}
+
+fn parse_usage_filter(query: &MilestoneUsageQuery) -> Result<MilestoneUsageFilter, Response> {
+    let attempt_status = match query
+        .attempt_status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some("completed") => Some(AttemptStatus::Completed),
+        Some("failed") => Some(AttemptStatus::Failed),
+        Some("cancelled") => Some(AttemptStatus::Cancelled),
+        Some("timed_out") => Some(AttemptStatus::TimedOut),
+        Some(other) => {
+            return Err(error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_attempt_status",
+                format!("Unsupported attempt_status '{other}'."),
+            ))
+        }
+        None => None,
+    };
+    Ok(MilestoneUsageFilter {
+        provider_id: query
+            .provider_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from),
+        model_id: query
+            .model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from),
+        role_name: query
+            .role_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from),
+        stage: query
+            .stage
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from),
+        attempt_status,
+        include_retries: query.include_retries,
+    })
+}
+
+async fn get_milestone_usage(
+    State(state): State<Arc<DaemonState>>,
+    Path(milestone_id): Path<String>,
+    Query(query): Query<MilestoneUsageQuery>,
+) -> Response {
+    let filter = match parse_usage_filter(&query) {
+        Ok(f) => f,
+        Err(resp) => return resp,
+    };
+    match state.db.milestone_usage_report(&milestone_id, &filter) {
+        Ok(Some(report)) => Json(report).into_response(),
+        Ok(None) => error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("Milestone '{milestone_id}' not found."),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_error",
+            e.to_string(),
+        ),
+    }
+}
+
+async fn export_milestone_usage(
+    State(state): State<Arc<DaemonState>>,
+    Path(milestone_id): Path<String>,
+    Query(query): Query<MilestoneUsageQuery>,
+) -> Response {
+    let fmt = query
+        .format
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("json")
+        .to_ascii_lowercase();
+    if !matches!(fmt.as_str(), "csv" | "json") {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_format",
+            "Export format must be 'csv' or 'json'.",
+        );
+    }
+    let filter = match parse_usage_filter(&query) {
+        Ok(f) => f,
+        Err(resp) => return resp,
+    };
+    let report = match state.db.milestone_usage_report(&milestone_id, &filter) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Milestone '{milestone_id}' not found."),
+            )
+        }
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
+    };
+    if fmt == "csv" {
+        let csv = export_milestone_usage_csv(&report);
+        (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"milestone-{milestone_id}-usage.csv\""),
+                ),
+            ],
+            csv,
+        )
+            .into_response()
+    } else {
+        let json_str = export_milestone_usage_json(&report);
+        (
+            StatusCode::OK,
+            [
+                (
+                    header::CONTENT_TYPE,
+                    "application/json; charset=utf-8".to_string(),
+                ),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"milestone-{milestone_id}-usage.json\""),
+                ),
+            ],
+            json_str,
+        )
+            .into_response()
+    }
+}
+
+async fn get_milestone_budget(
+    State(state): State<Arc<DaemonState>>,
+    Path(milestone_id): Path<String>,
+) -> Response {
+    let milestone = match state.db.get_milestone(&milestone_id) {
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Milestone '{milestone_id}' not found."),
+            )
+        }
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
+    };
+    match state.db.get_milestone_budget(&milestone.id) {
+        Ok(Some(summary)) => Json(summary).into_response(),
+        Ok(None) => {
+            let defaults = MilestoneBudgetInput::from(&state.config.read().unwrap().budgets);
+            let report = state
+                .db
+                .milestone_usage_report(&milestone.id, &Default::default())
+                .ok()
+                .flatten();
+            let spent_tokens = report.as_ref().map(|r| r.totals.total_tokens).unwrap_or(0);
+            let spent_cost_usd = report.as_ref().map(|r| r.totals.total_cost_usd).unwrap_or(0.0);
+            let missing = report
+                .as_ref()
+                .map(|r| r.totals.missing_usage_calls)
+                .unwrap_or(0);
+            Json(cockpit_core::budget::BudgetSummary {
+                milestone_id: milestone.id,
+                inherited_from_milestone_id: None,
+                max_tokens: None,
+                max_cost_usd: None,
+                max_elapsed_secs: None,
+                warning_threshold_pct: defaults.warning_threshold_pct,
+                stop_threshold_pct: defaults.stop_threshold_pct,
+                unavailable_telemetry_policy: defaults.unavailable_telemetry_policy,
+                spent_tokens,
+                spent_cost_usd,
+                elapsed_secs: 0,
+                active_reserved_tokens: 0,
+                active_reserved_cost_usd: 0.0,
+                pending_extensions: Vec::new(),
+                exhausted: false,
+                warning_emitted: false,
+                missing_telemetry_count: missing,
+                started_at: None,
+                updated_at: milestone.updated_at,
+            })
+            .into_response()
+        }
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_error",
+            e.to_string(),
+        ),
+    }
+}
+
+async fn put_milestone_budget(
+    State(state): State<Arc<DaemonState>>,
+    Path(milestone_id): Path<String>,
+    Json(body): Json<MilestoneBudgetInput>,
+) -> Response {
+    match state.db.get_milestone(&milestone_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Milestone '{milestone_id}' not found."),
+            )
+        }
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
+    }
+    if let Err(e) = state.db.set_milestone_budget(&milestone_id, body) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_error",
+            e.to_string(),
+        );
+    }
+    match state.db.get_milestone_budget(&milestone_id) {
+        Ok(Some(summary)) => Json(summary).into_response(),
+        Ok(None) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_error",
+            "Budget missing after save.",
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_error",
+            e.to_string(),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct RequestBudgetExtensionBody {
+    #[serde(default)]
+    requested_add_tokens: Option<u64>,
+    #[serde(default)]
+    requested_add_cost_usd: Option<f64>,
+    #[serde(default)]
+    requested_add_elapsed_secs: Option<u64>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn request_milestone_budget_extension(
+    State(state): State<Arc<DaemonState>>,
+    Path(milestone_id): Path<String>,
+    Json(body): Json<RequestBudgetExtensionBody>,
+) -> Response {
+    match state.db.get_milestone(&milestone_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Milestone '{milestone_id}' not found."),
+            )
+        }
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
+    }
+    match state.db.request_budget_extension(
+        &milestone_id,
+        body.requested_add_tokens,
+        body.requested_add_cost_usd,
+        body.requested_add_elapsed_secs,
+        body.reason.as_deref(),
+    ) {
+        Ok(ext) => {
+            state.sink.emit_notification(
+                NotificationEvent::new(
+                    NotificationKind::ApprovalRequest,
+                    NotificationSeverity::Warning,
+                    "Budget extension requested",
+                    body.reason
+                        .unwrap_or_else(|| "Milestone budget extension requires approval.".into()),
+                )
+                .with_context(None, None, Some(milestone_id)),
+            );
+            (StatusCode::CREATED, Json(ext)).into_response()
+        }
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_error",
+            e.to_string(),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct DecideBudgetExtensionBody {
+    approved: bool,
+}
+
+async fn decide_milestone_budget_extension(
+    State(state): State<Arc<DaemonState>>,
+    Path((milestone_id, ext_id)): Path<(String, String)>,
+    Json(body): Json<DecideBudgetExtensionBody>,
+) -> Response {
+    let ext = match state.db.decide_budget_extension(&ext_id, body.approved) {
+        Ok(Some(e)) if e.milestone_id == milestone_id => e,
+        Ok(Some(_)) | Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Budget extension '{ext_id}' not found for milestone '{milestone_id}'."),
+            )
+        }
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
+    };
+    let budget = state.db.get_milestone_budget(&milestone_id).ok().flatten();
+    Json(json!({
+        "extension": ext,
+        "budget": budget,
+    }))
+    .into_response()
 }

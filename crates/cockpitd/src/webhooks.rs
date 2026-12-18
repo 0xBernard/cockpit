@@ -1,11 +1,12 @@
 use crate::lock::now_iso_utc;
 use cockpit_core::{
     config::{Config, WebhookConfig},
-    store::{OpenGateRecord, WorkflowRunRecord, WorkflowStepRunRecord},
+    delegation::DelegationRecord,
+    store::{new_id, OpenGateRecord, WorkflowRunRecord, WorkflowStepRunRecord},
     CockpitDb, GateEditDraft, GateImage, GateLink, GatePayload, GatePickOption, GateTriageItem,
     TurnEventEnvelope, WorkflowEvent, WorkflowEventSink,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
@@ -14,10 +15,98 @@ use std::{
 };
 use tokio::sync::broadcast;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationKind {
+    Completion,
+    Failure,
+    ApprovalRequest,
+    BudgetWarning,
+    BudgetExhausted,
+}
+
+impl NotificationKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Completion => "completion",
+            Self::Failure => "failure",
+            Self::ApprovalRequest => "approval_request",
+            Self::BudgetWarning => "budget_warning",
+            Self::BudgetExhausted => "budget_exhausted",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationSeverity {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NotificationEvent {
+    pub id: String,
+    pub kind: NotificationKind,
+    pub severity: NotificationSeverity,
+    pub title: String,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub milestone_id: Option<String>,
+    pub timestamp: String,
+}
+
+impl NotificationEvent {
+    pub fn new(
+        kind: NotificationKind,
+        severity: NotificationSeverity,
+        title: impl Into<String>,
+        body: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: new_id(),
+            kind,
+            severity,
+            title: title.into(),
+            body: body.into(),
+            session_id: None,
+            delegation_id: None,
+            milestone_id: None,
+            timestamp: now_iso_utc(),
+        }
+    }
+
+    pub fn with_context(
+        mut self,
+        session_id: Option<String>,
+        delegation_id: Option<String>,
+        milestone_id: Option<String>,
+    ) -> Self {
+        self.session_id = session_id;
+        self.delegation_id = delegation_id;
+        self.milestone_id = milestone_id;
+        self
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DelegationEvent {
+    pub action: String,
+    pub delegation: DelegationRecord,
+    pub timestamp: String,
+}
+
 #[derive(Clone, Debug)]
 pub enum DaemonBroadcastEvent {
     TurnEvent(TurnEventEnvelope),
     WorkflowEvent(WorkflowEvent),
+    DelegationEvent(DelegationEvent),
+    NotificationEvent(NotificationEvent),
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -246,7 +335,12 @@ impl DaemonEventSink {
         }
     }
 
-    fn dispatch_webhooks(&self, event_name: &'static str, payload: Value) {
+    fn dispatch_webhooks_tagged(
+        &self,
+        event_name: &'static str,
+        extra_match: Option<&'static str>,
+        payload: Value,
+    ) {
         let webhooks: Vec<WebhookConfig> = self
             .config
             .read()
@@ -256,7 +350,10 @@ impl DaemonEventSink {
             .iter()
             .filter(|w| {
                 !w.url.trim().is_empty()
-                    && (w.events.is_empty() || w.events.iter().any(|e| e == event_name))
+                    && (w.events.is_empty()
+                        || w.events
+                            .iter()
+                            .any(|e| e == event_name || extra_match.is_some_and(|m| e == m)))
             })
             .cloned()
             .collect();
@@ -276,6 +373,41 @@ impl DaemonEventSink {
             }
         }
     }
+
+    fn dispatch_webhooks(&self, event_name: &'static str, payload: Value) {
+        self.dispatch_webhooks_tagged(event_name, None, payload);
+    }
+
+    pub fn emit_delegation(&self, action: impl Into<String>, delegation: DelegationRecord) {
+        let event = DelegationEvent {
+            action: action.into(),
+            delegation,
+            timestamp: now_iso_utc(),
+        };
+        let _ = self
+            .events_tx
+            .send(DaemonBroadcastEvent::DelegationEvent(event.clone()));
+        let payload = json!({
+            "event": "delegation",
+            "timestamp": event.timestamp,
+            "action": event.action,
+            "delegation": event.delegation,
+        });
+        self.dispatch_webhooks("delegation", payload);
+    }
+
+    pub fn emit_notification(&self, event: NotificationEvent) {
+        let _ = self
+            .events_tx
+            .send(DaemonBroadcastEvent::NotificationEvent(event.clone()));
+        let kind_tag = event.kind.as_str();
+        let payload = json!({
+            "event": "notification",
+            "timestamp": event.timestamp,
+            "notification": event,
+        });
+        self.dispatch_webhooks_tagged("notification", Some(kind_tag), payload);
+    }
 }
 
 impl WorkflowEventSink for DaemonEventSink {
@@ -294,6 +426,15 @@ impl WorkflowEventSink for DaemonEventSink {
                     .map(|w| w.name)
                     .unwrap_or_else(|| run.workspace_id.clone());
                 let envelope = open_gate_envelope_from_run(&run, &gate, ws_name);
+                let notif = NotificationEvent::new(
+                    NotificationKind::ApprovalRequest,
+                    NotificationSeverity::Warning,
+                    format!("Gate awaiting decision: {}", gate.step_title),
+                    envelope.summary.clone(),
+                )
+                .with_context(Some(run.session_id.clone()), None, None);
+                self.emit_notification(notif);
+
                 let payload = json!({
                     "event": "gate_waiting",
                     "timestamp": now_iso_utc(),
@@ -306,25 +447,49 @@ impl WorkflowEventSink for DaemonEventSink {
                 self.dispatch_webhooks("gate_waiting", payload);
             }
             WorkflowEvent::RunUpdated { run }
-                if matches!(run.status.as_str(), "completed" | "aborted") =>
+                if matches!(run.status.as_str(), "completed" | "aborted" | "interrupted") =>
             {
-                let should_notify = self
+                let key = format!("{}:{}", run.id, run.status);
+                let should_notify_notif = self
                     .notified_finished_runs
                     .lock()
-                    .map(|mut set| set.insert(run.id.clone()))
+                    .map(|mut set| set.insert(key))
                     .unwrap_or(false);
-                if should_notify {
-                    let payload = json!({
-                        "event": "run_finished",
-                        "timestamp": now_iso_utc(),
-                        "run_id": run.id,
-                        "workflow_id": run.workflow_id,
-                        "workflow_title": run.workflow_title,
-                        "workspace_id": run.workspace_id,
-                        "status": run.status,
-                        "completed_at": run.completed_at,
-                    });
-                    self.dispatch_webhooks("run_finished", payload);
+                if should_notify_notif {
+                    let (kind, severity) = if run.status == "completed" {
+                        (NotificationKind::Completion, NotificationSeverity::Info)
+                    } else {
+                        (NotificationKind::Failure, NotificationSeverity::Error)
+                    };
+                    let notif = NotificationEvent::new(
+                        kind,
+                        severity,
+                        format!("Workflow '{}' {}", run.workflow_title, run.status),
+                        truncate_chars(run.user_goal.trim(), 240),
+                    )
+                    .with_context(Some(run.session_id.clone()), None, None);
+                    self.emit_notification(notif);
+                }
+
+                if matches!(run.status.as_str(), "completed" | "aborted") {
+                    let should_notify = self
+                        .notified_finished_runs
+                        .lock()
+                        .map(|mut set| set.insert(run.id.clone()))
+                        .unwrap_or(false);
+                    if should_notify {
+                        let payload = json!({
+                            "event": "run_finished",
+                            "timestamp": now_iso_utc(),
+                            "run_id": run.id,
+                            "workflow_id": run.workflow_id,
+                            "workflow_title": run.workflow_title,
+                            "workspace_id": run.workspace_id,
+                            "status": run.status,
+                            "completed_at": run.completed_at,
+                        });
+                        self.dispatch_webhooks("run_finished", payload);
+                    }
                 }
             }
             _ => {}

@@ -72,7 +72,7 @@ impl Backend for StubBackend {
             supports_tool_disable: true,
             supports_readonly_sandbox: true,
             usage_granularity: UsageGranularity::ExactTokens,
-            sandbox: Default::default(),
+            sandbox: cockpit_core::SandboxCapabilities::full(),
         }
     }
 
@@ -126,9 +126,17 @@ impl Backend for StubBackend {
                             req.sandbox_policy,
                             Some(cockpit_core::SandboxPolicy::ReadOnly)
                         );
+                        let is_worktree = root.join(".git").is_file();
+                        let expected = if req.user_text.contains("Recheck corrections against")
+                            && is_worktree
+                        {
+                            "worker change"
+                        } else {
+                            "api test"
+                        };
                         assert_eq!(
                             fs::read_to_string(root.join("README.md")).unwrap().trim(),
-                            "api test"
+                            expected
                         );
                     }
                 }
@@ -1158,7 +1166,7 @@ impl Backend for SequenceBackend {
             supports_tool_disable: true,
             supports_readonly_sandbox: true,
             usage_granularity: UsageGranularity::ExactTokens,
-            sandbox: Default::default(),
+            sandbox: cockpit_core::SandboxCapabilities::full(),
         }
     }
 
@@ -1726,7 +1734,7 @@ impl Backend for RecordingStubBackend {
             supports_tool_disable: true,
             supports_readonly_sandbox: true,
             usage_granularity: UsageGranularity::None,
-            sandbox: Default::default(),
+            sandbox: cockpit_core::SandboxCapabilities::full(),
         }
     }
     fn health_check(&self) -> BackendFuture<'_, BackendHealth> {
@@ -3178,3 +3186,5 @@ mod approval;
 mod manual;
 #[path = "api/local_runs.rs"]
 mod local_runs;
+#[path = "api/orchestration.rs"]
+mod orchestration;

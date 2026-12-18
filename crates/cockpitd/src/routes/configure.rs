@@ -245,14 +245,28 @@ pub(super) async fn configure(
     Json(body): Json<Request>,
 ) -> Response {
     match body {
-        Request::Preview { planner, goal } => local_response(
-            tokio::time::timeout(
-                Duration::from_secs(120),
-                propose(&state, &id, &goal, planner),
+        Request::Preview { planner, goal } => {
+            let timeout_dur = {
+                let cfg = state.config.read().unwrap();
+                let prov = cfg
+                    .providers
+                    .get(&planner.provider)
+                    .and_then(|p| p.timeouts.as_ref());
+                cfg.timeouts
+                    .resolve_deadline(
+                        &cockpit_core::timeouts::TimeoutSource::SwarmPlanning,
+                        None,
+                        prov,
+                    )
+                    .total_duration()
+                    .unwrap_or_else(|| Duration::from_secs(120))
+            };
+            local_response(
+                tokio::time::timeout(timeout_dur, propose(&state, &id, &goal, planner))
+                    .await
+                    .unwrap_or_else(|_| Err("Team planning timed out. No settings changed.".into())),
             )
-            .await
-            .unwrap_or_else(|_| Err("Team planning timed out. No settings changed.".into())),
-        ),
+        }
         Request::Apply { preview } => local_response(apply(&state, &id, preview).await),
     }
 }
