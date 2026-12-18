@@ -91,10 +91,45 @@
         <p class="py-2"><strong>Switch driver</strong> · {preview.changes.driver.provider} / {preview.changes.driver.model}</p>
       {/if}
       {#each preview.changes.roles as role (role.name)}
-        <div class="space-y-1 break-words py-2">
-          <span class="text-[var(--accent-blue)]">{preview.expected.some(r => r.name === role.name) ? 'Update' : 'Add'}</span>
-          <strong>{role.name}</strong> · {role.provider} / {role.model}
+        <div class="space-y-1.5 break-words py-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="text-[var(--accent-blue)]">{preview.expected.some(r => r.name === role.name) ? 'Update' : 'Add'}</span>
+            <strong>{role.name}</strong> · {role.provider} / {role.model}
+          </div>
           <p class="whitespace-pre-wrap text-[var(--text-secondary)]">{role.instructions}</p>
+          <div class="flex flex-wrap items-center gap-3 text-xs">
+            <label class="flex items-center gap-1.5">
+              <span>Workspace access</span>
+              <select
+                aria-label={`Workspace access for ${role.name}`}
+                value={role.workspace_access ?? 'none'}
+                onchange={(e) => {
+                  role.workspace_access = e.currentTarget.value as 'none' | 'read_only' | 'workspace_write';
+                }}
+                class="rounded border border-[var(--border-strong)] bg-[var(--bg-input)] px-1.5 py-0.5 text-xs"
+              >
+                <option value="none">none</option>
+                <option value="read_only">read_only</option>
+                <option value="workspace_write">workspace_write</option>
+              </select>
+            </label>
+            <label class="flex items-center gap-1.5">
+              <span>Profile</span>
+              <select
+                aria-label={`Permission profile for ${role.name}`}
+                value={role.permission_profile ?? ''}
+                onchange={(e) => {
+                  role.permission_profile = e.currentTarget.value || null;
+                }}
+                class="rounded border border-[var(--border-strong)] bg-[var(--bg-input)] px-1.5 py-0.5 text-xs"
+              >
+                <option value="">Default</option>
+                {#each Object.keys(cockpit.permissionProfiles).length ? Object.keys(cockpit.permissionProfiles) : ['read_only', 'workspace_edit_supervised', 'workspace_full', 'yolo'] as pKey}
+                  <option value={pKey}>{pKey}</option>
+                {/each}
+              </select>
+            </label>
+          </div>
         </div>
       {/each}
       {#each preview.changes.remove as name}

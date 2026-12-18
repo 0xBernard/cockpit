@@ -1,8 +1,10 @@
 <script lang="ts">
   import { cockpit } from '$lib/stores/cockpit.svelte';
+  import type { Board } from '$lib/transport/client';
+  import type { DelegationNode } from '$lib/types/cockpit';
   import { formatDuration } from '$lib/utils/format';
 
-  let { expanded = false }: { expanded?: boolean } = $props();
+  let { expanded = false, board = undefined }: { expanded?: boolean; board?: Board } = $props();
   type Assignment = { name: string; role: string; task: string; checks: string[] };
   const session = $derived(cockpit.activeSession);
   const message = $derived(session.messages.findLast(m => m.tool_invocations.some(t => t.tool_name === 'swarm_plan')));
@@ -19,24 +21,148 @@
     !jobs.length ? 'Planning' : calls.length > jobs.length ? 'Corrections' :
     calls.some(c => Array.isArray(c.args_json.checks) && c.args_json.checks.length) && busy.length ? 'Verification' :
     busy.length || calls.length < jobs.length ? 'Working' : 'Reporting');
+
+  const delegations = $derived.by((): DelegationNode[] => {
+    const list = board?.delegations ?? cockpit.delegations.filter(
+      (d) => d.parent_session_id === session.id || d.child_session_id === session.id
+    );
+    return [...list].sort((a, b) => a.depth - b.depth || a.created_at.localeCompare(b.created_at));
+  });
+
+  const orderedDelegations = $derived.by((): Array<{ node: DelegationNode; indent: number }> => {
+    const byParent = new Map<string | null, DelegationNode[]>();
+    const ids = new Set(delegations.map((d) => d.id));
+    for (const d of delegations) {
+      const parent = d.parent_delegation_id && ids.has(d.parent_delegation_id) ? d.parent_delegation_id : null;
+      const group = byParent.get(parent) ?? [];
+      group.push(d);
+      byParent.set(parent, group);
+    }
+    const out: Array<{ node: DelegationNode; indent: number }> = [];
+    const visit = (parentId: string | null, indent: number) => {
+      for (const node of byParent.get(parentId) ?? []) {
+        out.push({ node, indent });
+        visit(node.id, indent + 1);
+      }
+    };
+    visit(null, 0);
+    return out;
+  });
+
+  const continuation = $derived(board?.continuation ?? cockpit.sessionContinuations[session.id] ?? null);
+  const coverage = $derived(board?.verifier_coverage ?? null);
+  const hasActiveDelegation = $derived(
+    delegations.some((d) => d.status === 'queued' || d.status === 'running' || d.status === 'paused')
+  );
+
+  function isDelegationActive(d: DelegationNode): boolean {
+    return d.status === 'queued' || d.status === 'running' || d.status === 'paused';
+  }
 </script>
 
-{#if plan && (expanded || live)}
+{#if (plan && (expanded || live)) || (expanded && (delegations.length > 0 || coverage || continuation?.enabled))}
   <section class="mb-2 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3 text-xs">
     <div class="flex flex-wrap items-center gap-3">
-      <strong class="text-[var(--accent-blue)]">Swarm · {status}</strong>
+      <strong class="text-[var(--accent-blue)]">Swarm · {plan ? status : hasActiveDelegation ? 'Delegated' : 'History'}</strong>
+      {#if board?.coordinator}
+        <span class="mc-mono rounded border border-[var(--border-strong)] bg-[var(--bg-input)] px-1.5 py-0.5 text-[10px]">
+          Coordinator: @{board.coordinator}
+        </span>
+      {/if}
       {#if jobs.length}
         <span>{jobs.filter(j => !j.checks.length).length} workers · {jobs.filter(j => j.checks.length).length} verifiers</span>
         <span>{busy.length} active</span>
       {/if}
       {#if errors.length}<span class="text-[var(--accent-amber)]">{errors.length} failed</span>{/if}
+      {#if continuation?.enabled}
+        <span class="mc-mono rounded border border-[var(--line)] bg-[var(--bg-input)] px-1.5 py-0.5 text-[10px]">
+          Auto-continue {continuation.iterations_used}/{continuation.max_iterations}
+          {continuation.consecutive_failures > 0 ? ` (${continuation.consecutive_failures} err)` : ''}
+        </span>
+      {/if}
       {#if !expanded}
         <button class="ml-auto text-[var(--accent-blue)]" onclick={() => cockpit.boardRequest = session.id}>Open board ↗</button>
       {:else if live}
         <button class="ml-auto text-[var(--accent-red)]" onclick={() => cockpit.cancelTurn()}>Stop swarm</button>
       {/if}
     </div>
-    {#if expanded}
+
+    {#if coverage}
+      <div class="mt-2 rounded-lg border px-2.5 py-1.5 {coverage.complete && !coverage.omitted_files.length
+        ? 'border-[var(--accent-green-border)] bg-[var(--accent-green-soft)] text-[var(--accent-green)]'
+        : 'border-[var(--accent-amber-border)] bg-[var(--accent-amber-soft)] text-[var(--accent-amber-badge)]'}">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <strong>Verifier coverage: {coverage.complete ? 'Complete' : 'Incomplete'}</strong>
+          <span class="mc-mono text-[10.5px]">
+            {coverage.inspected_files.length} inspected · {coverage.omitted_files.length} omitted
+          </span>
+        </div>
+        {#if coverage.omitted_files.length > 0}
+          <p class="mt-1 text-[11px]">
+            Omitted files: <span class="mc-mono">{coverage.omitted_files.slice(0, 8).join(', ')}{coverage.omitted_files.length > 8 ? ` (+${coverage.omitted_files.length - 8} more)` : ''}</span>
+          </p>
+        {/if}
+        {#if coverage.reason}
+          <p class="mt-0.5 text-[11px]">{coverage.reason}</p>
+        {/if}
+        {#if coverage.warnings?.length}
+          <ul class="mt-1 list-disc pl-4 text-[11px]">
+            {#each coverage.warnings as w}
+              <li>{w}</li>
+            {/each}
+          </ul>
+        {/if}
+      </div>
+    {/if}
+
+    {#if expanded && orderedDelegations.length > 0}
+      <div class="mt-3 space-y-1.5 border-t border-[var(--line)] pt-2">
+        <div class="mc-label text-[10px] text-[var(--text-muted)]">DELEGATION TREE ({orderedDelegations.length})</div>
+        {#each orderedDelegations as { node, indent } (node.id)}
+          <div
+            class="flex flex-wrap items-center justify-between gap-2 rounded border border-[var(--line)] bg-[var(--bg-canvas)] px-2.5 py-1.5"
+            style="margin-left: {Math.min(indent, 4) * 14}px;"
+          >
+            <div class="min-w-0 flex-1 space-y-0.5">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="mc-mono font-semibold">{node.role_name || node.kind}</span>
+                {#if node.stage}
+                  <span class="mc-mono rounded border border-[var(--line)] px-1 text-[10px] text-[var(--text-muted)]">{node.stage}</span>
+                {/if}
+                <span class="mc-mono text-[10px] uppercase {node.status === 'completed'
+                  ? 'text-[var(--accent-green)]'
+                  : node.status === 'failed' || node.status === 'timed_out'
+                    ? 'text-[var(--accent-red)]'
+                    : 'text-[var(--accent-blue)]'}">
+                  {node.status}
+                </span>
+                {#if node.timeout_kind}
+                  <span class="mc-mono text-[10px] text-[var(--accent-red)]">
+                    [{node.timeout_kind}{node.timeout_source ? `: ${node.timeout_source}` : ''}]
+                  </span>
+                {/if}
+              </div>
+              {#if node.error_message || node.result_summary || node.partial_output}
+                <p class="truncate text-[11px] text-[var(--text-secondary)]">
+                  {node.error_message || node.result_summary || node.partial_output}
+                </p>
+              {/if}
+            </div>
+            {#if isDelegationActive(node)}
+              <button
+                type="button"
+                onclick={() => void cockpit.cancelDelegation(node.id)}
+                class="rounded border border-[var(--accent-red-border)] px-2 py-0.5 text-[11px] text-[var(--accent-red)] hover:bg-[var(--accent-red-soft)]"
+              >
+                Cancel
+              </button>
+            {/if}
+          </div>
+        {/each}
+      </div>
+    {/if}
+
+    {#if expanded && jobs.length > 0}
       <div class="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
         {#each jobs as job (job.name)}
           {@const turns = calls.filter(c => c.tool_name === 'swarm/@' + job.name)}

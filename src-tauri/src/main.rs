@@ -44,6 +44,106 @@ fn get_daemon_connection(state: State<'_, DaemonRuntime>) -> DaemonConnection {
     state.connection.clone()
 }
 
+#[cfg(windows)]
+mod win_notify {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use windows_sys::Win32::{
+        Foundation::HWND,
+        UI::{
+            Shell::{
+                Shell_NotifyIconW, NIIF_INFO, NIF_ICON, NIF_INFO, NIF_TIP, NIM_ADD, NIM_DELETE,
+                NIM_MODIFY, NOTIFYICONDATAW,
+            },
+            WindowsAndMessaging::{LoadIconW, IDI_APPLICATION},
+        },
+    };
+
+    const TRAY_ICON_ID: u32 = 1;
+    static ICON_ADDED: AtomicBool = AtomicBool::new(false);
+    static LAST_HWND: AtomicUsize = AtomicUsize::new(0);
+
+    fn write_utf16<const N: usize>(dest: &mut [u16; N], text: &str) {
+        dest.fill(0);
+        if N == 0 {
+            return;
+        }
+        let mut idx = 0usize;
+        for unit in text.encode_utf16() {
+            if idx + 1 >= N {
+                break;
+            }
+            dest[idx] = unit;
+            idx += 1;
+        }
+        dest[idx] = 0;
+    }
+
+    pub fn show(hwnd_raw: *mut core::ffi::c_void, title: &str, body: &str) -> Result<(), String> {
+        let hwnd = hwnd_raw as HWND;
+        LAST_HWND.store(hwnd as usize, Ordering::Relaxed);
+
+        let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = TRAY_ICON_ID;
+        nid.uFlags = NIF_INFO | NIF_TIP | NIF_ICON;
+        nid.dwInfoFlags = NIIF_INFO;
+        nid.hIcon = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
+        write_utf16(&mut nid.szTip, "Cockpit");
+        write_utf16(&mut nid.szInfoTitle, title);
+        write_utf16(&mut nid.szInfo, body);
+
+        let ok = unsafe {
+            if ICON_ADDED.load(Ordering::Relaxed) {
+                Shell_NotifyIconW(NIM_MODIFY, &nid) != 0
+                    || Shell_NotifyIconW(NIM_ADD, &nid) != 0
+            } else {
+                Shell_NotifyIconW(NIM_ADD, &nid) != 0
+                    || Shell_NotifyIconW(NIM_MODIFY, &nid) != 0
+            }
+        };
+
+        if ok {
+            ICON_ADDED.store(true, Ordering::Relaxed);
+            Ok(())
+        } else {
+            Err("Shell_NotifyIconW failed to display desktop notification.".into())
+        }
+    }
+
+    pub fn cleanup() {
+        if !ICON_ADDED.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let hwnd_addr = LAST_HWND.swap(0, Ordering::Relaxed);
+        if hwnd_addr == 0 {
+            return;
+        }
+        let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd_addr as HWND;
+        nid.uID = TRAY_ICON_ID;
+        unsafe {
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+    }
+}
+
+#[tauri::command]
+fn notify_desktop(window: tauri::WebviewWindow, title: String, body: String) -> Result<(), String> {
+    let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
+    #[cfg(windows)]
+    {
+        let hwnd = window.hwnd().map_err(|e| e.to_string())?;
+        win_notify::show(hwnd.0 as *mut core::ffi::c_void, &title, &body)?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (title, body);
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn chatgpt_account(state: State<'_, DaemonRuntime>, action: String) -> Result<(), String> {
     if !matches!(state.connection.mode.as_str(), "local_spawned" | "local_attached") {
@@ -414,13 +514,16 @@ fn main() {
             provider_install::login_cli,
             updates::prepare_update,
             updates::install_update,
-            get_daemon_connection
+            get_daemon_connection,
+            notify_desktop
         ])
         .build(tauri::generate_context!())
         .expect("failed to build Cockpit desktop shell");
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
+            #[cfg(windows)]
+            win_notify::cleanup();
             if let Some(runtime) = app_handle.try_state::<DaemonRuntime>() {
                 shutdown_spawned_child(&runtime);
             }

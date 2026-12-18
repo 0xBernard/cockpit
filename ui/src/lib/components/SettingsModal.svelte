@@ -1,6 +1,6 @@
 <script lang="ts">
   import { cockpit } from '$lib/stores/cockpit.svelte';
-  import type { ApprovalPolicy, ThemePreference } from '$lib/types/cockpit';
+  import type { ApprovalPolicy, DeadlineConfig, ThemePreference, TimeoutsConfig } from '$lib/types/cockpit';
   import CornerTicks from './CornerTicks.svelte';
   import FigurePlate from './FigurePlate.svelte';
   import Icon from './Icon.svelte';
@@ -10,6 +10,63 @@
   let { hasDraft }: { hasDraft: boolean } = $props();
   let copiedConfig = $state(false);
   let newSkillDir = $state('');
+  let savingTimeouts = $state(false);
+  let draftTimeouts = $state<TimeoutsConfig>(structuredClone($state.snapshot(cockpit.timeouts)));
+
+  $effect(() => {
+    draftTimeouts = structuredClone($state.snapshot(cockpit.timeouts));
+  });
+
+  const PROFILE_KEYS = $derived.by(() => {
+    const keys = Object.keys(cockpit.permissionProfiles);
+    return keys.length > 0
+      ? keys
+      : ['read_only', 'workspace_edit_supervised', 'workspace_full', 'yolo'];
+  });
+
+  const selectedDefaultProfile = $derived.by(() => {
+    const name = cockpit.defaultPermissionProfile;
+    return name ? cockpit.permissionProfiles[name] ?? null : null;
+  });
+
+  const TIMEOUT_STAGES: Array<{ key: keyof Omit<TimeoutsConfig, 'providers'>; label: string }> = [
+    { key: 'acp_prompt', label: 'ACP Prompt' },
+    { key: 'board_consultation', label: 'Board Consultation' },
+    { key: 'swarm_planning', label: 'Swarm Planning' },
+    { key: 'swarm_worker', label: 'Swarm Worker' },
+    { key: 'swarm_verifier', label: 'Swarm Verifier' },
+    { key: 'provider_default', label: 'Provider Default' }
+  ];
+
+  function parseOptionalSecs(raw: string): number | null {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const n = Math.floor(Number(trimmed));
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  }
+
+  function updateStageDeadline(
+    stage: keyof Omit<TimeoutsConfig, 'providers'>,
+    field: keyof DeadlineConfig,
+    raw: string
+  ) {
+    draftTimeouts = {
+      ...draftTimeouts,
+      [stage]: {
+        ...draftTimeouts[stage],
+        [field]: parseOptionalSecs(raw)
+      }
+    };
+  }
+
+  async function saveTimeouts() {
+    savingTimeouts = true;
+    try {
+      await cockpit.updateTimeouts(draftTimeouts);
+    } finally {
+      savingTimeouts = false;
+    }
+  }
 
   function submitSkillDir(e: SubmitEvent) {
     e.preventDefault();
@@ -20,9 +77,45 @@
 
   let configTomlPreview = $derived.by(() => {
     const blocks: string[] = [];
+    if (cockpit.defaultPermissionProfile) {
+      blocks.push(`default_permission_profile = "${cockpit.defaultPermissionProfile}"`);
+    }
     if (cockpit.skillDirs.length > 0) {
       const dirs = cockpit.skillDirs.map((d) => `"${d.replace(/\\/g, '\\\\')}"`).join(', ');
       blocks.push(`skill_dirs = [${dirs}]`);
+    }
+    const timeoutLines = ['[timeouts]'];
+    for (const s of TIMEOUT_STAGES) {
+      const d = draftTimeouts[s.key];
+      const parts: string[] = [];
+      if (d?.inactivity_secs != null) parts.push(`inactivity_secs = ${d.inactivity_secs}`);
+      if (d?.total_secs != null) parts.push(`total_secs = ${d.total_secs}`);
+      if (parts.length) {
+        timeoutLines.push(`${s.key} = { ${parts.join(', ')} }`);
+      }
+    }
+    if (timeoutLines.length > 1) {
+      blocks.push(timeoutLines.join('\n'));
+    }
+    if (
+      cockpit.budgetDefaults.max_tokens != null ||
+      cockpit.budgetDefaults.max_cost_usd != null ||
+      cockpit.budgetDefaults.max_elapsed_secs != null
+    ) {
+      const bLines = ['[budgets]'];
+      if (cockpit.budgetDefaults.max_tokens != null) {
+        bLines.push(`max_tokens = ${cockpit.budgetDefaults.max_tokens}`);
+      }
+      if (cockpit.budgetDefaults.max_cost_usd != null) {
+        bLines.push(`max_cost_usd = ${cockpit.budgetDefaults.max_cost_usd}`);
+      }
+      if (cockpit.budgetDefaults.max_elapsed_secs != null) {
+        bLines.push(`max_elapsed_secs = ${cockpit.budgetDefaults.max_elapsed_secs}`);
+      }
+      bLines.push(`warning_threshold_pct = ${cockpit.budgetDefaults.warning_threshold_pct}`);
+      bLines.push(`stop_threshold_pct = ${cockpit.budgetDefaults.stop_threshold_pct}`);
+      bLines.push(`unavailable_telemetry_policy = "${cockpit.budgetDefaults.unavailable_telemetry_policy}"`);
+      blocks.push(bLines.join('\n'));
     }
     for (const p of cockpit.providers) {
       const lines = [`[providers.${p.id}]`, `transport = "${p.transport}"`];
@@ -36,6 +129,12 @@
       if (p.default_effort) lines.push(`default_effort = "${p.default_effort}"`);
       if (p.credits_balance_usd !== null && p.credits_balance_usd !== undefined) {
         lines.push(`credits_balance_usd = ${p.credits_balance_usd}`);
+      }
+      if (p.timeouts && (p.timeouts.inactivity_secs != null || p.timeouts.total_secs != null)) {
+        const tp: string[] = [];
+        if (p.timeouts.inactivity_secs != null) tp.push(`inactivity_secs = ${p.timeouts.inactivity_secs}`);
+        if (p.timeouts.total_secs != null) tp.push(`total_secs = ${p.timeouts.total_secs}`);
+        lines.push(`timeouts = { ${tp.join(', ')} }`);
       }
       blocks.push(lines.join('\n'));
     }
@@ -165,6 +264,142 @@
           <button type="button" class="mt-3 text-xs text-[var(--accent-blue)] hover:underline"
             onclick={() => cockpit.clearApprovals()}>Clear saved tool approvals for this chat</button>
         {/if}
+
+        <div class="mt-3 border-t border-[var(--line-muted)] pt-3">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <span class="nasa-title text-[14px] text-[var(--text-primary)]">Default permission profile</span>
+              <p class="text-[11px] text-[var(--text-secondary)]">Enforced fail-closed when strict enforcement is active.</p>
+            </div>
+            <select
+              aria-label="Default permission profile"
+              value={cockpit.defaultPermissionProfile ?? ''}
+              onchange={(e) =>
+                void cockpit.savePermissionProfiles({
+                  default_profile: e.currentTarget.value || null
+                })}
+              class="mc-mono border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none"
+            >
+              <option value="">Auto (mode-based)</option>
+              {#each PROFILE_KEYS as key (key)}
+                <option value={key}>{key}</option>
+              {/each}
+            </select>
+          </div>
+          {#if selectedDefaultProfile}
+            <div class="mt-2 rounded border border-[var(--line)] bg-[var(--bg-canvas)] p-2 text-[11px]">
+              <p class="text-[var(--text-secondary)]">{selectedDefaultProfile.description}</p>
+              <div class="mc-mono mt-1.5 flex flex-wrap gap-1.5 text-[10px]">
+                <span>READ:{selectedDefaultProfile.workspace_read.toUpperCase()}</span>
+                <span>WRITE:{selectedDefaultProfile.workspace_write.toUpperCase()}</span>
+                <span>DEL:{selectedDefaultProfile.workspace_delete_move.toUpperCase()}</span>
+                <span>SHELL:{selectedDefaultProfile.shell.toUpperCase()}</span>
+                <span>NET:{selectedDefaultProfile.network.toUpperCase()}</span>
+                <span>MCP:{selectedDefaultProfile.external_mcp.toUpperCase()}</span>
+                <span>GIT-W:{selectedDefaultProfile.git_write.toUpperCase()}</span>
+                <span>{selectedDefaultProfile.strict_enforcement ? 'STRICT' : 'PERMISSIVE'}</span>
+              </div>
+            </div>
+          {/if}
+        </div>
+      </section>
+
+      <!-- Desktop Notifications -->
+      <section>
+        <FigurePlate
+          title="Desktop notifications"
+          meta={cockpit.desktopNotificationsEnabled ? 'ENABLED' : 'MUTED'}
+        />
+        <div class="mt-3 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <span class="nasa-title text-[14px] text-[var(--text-primary)]">Native OS alerts</span>
+            <p class="text-[11px] text-[var(--text-secondary)]">
+              Notify when unfocused on completions, timeouts, tool approvals, gates, and budget limits.
+            </p>
+          </div>
+          <label class="inline-flex cursor-pointer items-center gap-2 border border-[var(--border-strong)] bg-[var(--bg-input)] px-3 py-1.5 text-[12px]">
+            <input
+              type="checkbox"
+              checked={cockpit.desktopNotificationsEnabled}
+              onchange={(e) => cockpit.setDesktopNotifications(e.currentTarget.checked)}
+              class="accent-[var(--accent-blue)]"
+            />
+            <span>{cockpit.desktopNotificationsEnabled ? 'On' : 'Off'}</span>
+          </label>
+        </div>
+      </section>
+
+      <!-- Timeouts -->
+      <section>
+        <FigurePlate title="Timeouts" meta="INACTIVITY & TOTAL (SECS)">
+          {#snippet right()}
+            <button
+              type="button"
+              disabled={savingTimeouts}
+              onclick={saveTimeouts}
+              class="border border-[var(--border-strong)] bg-[var(--btn-primary-bg)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--btn-primary-text)] disabled:opacity-40"
+            >
+              {savingTimeouts ? 'Saving…' : 'Save deadlines'}
+            </button>
+          {/snippet}
+        </FigurePlate>
+        <div class="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
+          {#each TIMEOUT_STAGES as stage (stage.key)}
+            <div class="border border-[var(--line)] bg-[var(--bg-canvas)] p-2">
+              <div class="mc-label text-[10px] text-[var(--text-secondary)]">{stage.label}</div>
+              <div class="mt-1.5 grid grid-cols-2 gap-2">
+                <label class="text-[10.5px] text-[var(--text-muted)]">
+                  Inactivity (s)
+                  <input
+                    type="number"
+                    min="0"
+                    value={draftTimeouts[stage.key]?.inactivity_secs ?? ''}
+                    onchange={(e) => updateStageDeadline(stage.key, 'inactivity_secs', e.currentTarget.value)}
+                    class="mc-mono mt-0.5 w-full border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none"
+                  />
+                </label>
+                <label class="text-[10.5px] text-[var(--text-muted)]">
+                  Total (s)
+                  <input
+                    type="number"
+                    min="0"
+                    value={draftTimeouts[stage.key]?.total_secs ?? ''}
+                    onchange={(e) => updateStageDeadline(stage.key, 'total_secs', e.currentTarget.value)}
+                    class="mc-mono mt-0.5 w-full border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none"
+                  />
+                </label>
+              </div>
+            </div>
+          {/each}
+        </div>
+      </section>
+
+      <!-- Budget & Continuation Defaults -->
+      <section>
+        <FigurePlate
+          title="Budgets & continuation"
+          meta={cockpit.continuationDefaults.enabled ? 'AUTO-CONTINUE ON' : 'MANUAL'}
+        />
+        <div class="mt-2.5 grid grid-cols-2 gap-2 text-[11.5px] text-[var(--text-secondary)]">
+          <div class="border border-[var(--line)] bg-[var(--bg-canvas)] p-2">
+            <div class="mc-label text-[10px] text-[var(--text-muted)]">DEFAULT BUDGETS</div>
+            <div class="mc-mono mt-1 space-y-0.5">
+              <div>Tokens: {cockpit.budgetDefaults.max_tokens ?? 'Unlimited'}</div>
+              <div>Cost: {cockpit.budgetDefaults.max_cost_usd != null ? `$${cockpit.budgetDefaults.max_cost_usd}` : 'Unlimited'}</div>
+              <div>Warn / Stop: {cockpit.budgetDefaults.warning_threshold_pct}% / {cockpit.budgetDefaults.stop_threshold_pct}%</div>
+              <div>Missing telemetry: {cockpit.budgetDefaults.unavailable_telemetry_policy}</div>
+            </div>
+          </div>
+          <div class="border border-[var(--line)] bg-[var(--bg-canvas)] p-2">
+            <div class="mc-label text-[10px] text-[var(--text-muted)]">CONTINUATION DEFAULTS</div>
+            <div class="mc-mono mt-1 space-y-0.5">
+              <div>Max iterations: {cockpit.continuationDefaults.max_iterations}</div>
+              <div>Max duration: {cockpit.continuationDefaults.max_duration_secs}s</div>
+              <div>Max consecutive errors: {cockpit.continuationDefaults.max_consecutive_failures}</div>
+              <div>Pause on gate: {cockpit.continuationDefaults.pause_on_human_decision ? 'Yes' : 'No'}</div>
+            </div>
+          </div>
+        </div>
       </section>
 
       <!-- Skill Directories -->

@@ -6,7 +6,11 @@
   import SwarmStatus from './SwarmStatus.svelte';
   import ContextPreview from './ContextPreview.svelte';
   import { cockpit } from '$lib/stores/cockpit.svelte';
-  import type { AttachmentItem } from '$lib/types/cockpit';
+  import type {
+    AttachmentItem,
+    PermissionOverride,
+    PolicyAction
+  } from '$lib/types/cockpit';
   import { formatCacheRate, formatTokens } from '$lib/utils/format';
   import Icon from './Icon.svelte';
   import ModelSelector from './ModelSelector.svelte';
@@ -26,6 +30,42 @@
   let fileInputEl = $state<HTMLInputElement | null>(null);
   let isDragging = $state(false);
   let mentionIndex = $state(0);
+  let permPickerOpen = $state(false);
+
+  const PROFILE_KEYS = $derived.by(() => {
+    const keys = Object.keys(cockpit.permissionProfiles);
+    return keys.length > 0
+      ? keys
+      : ['read_only', 'workspace_edit_supervised', 'workspace_full', 'yolo'];
+  });
+
+  const OVERRIDE_FIELDS: Array<{ key: 'shell' | 'network' | 'git_write' | 'workspace_delete_move' | 'external_mcp'; label: string }> = [
+    { key: 'shell', label: 'Shell' },
+    { key: 'network', label: 'Network' },
+    { key: 'git_write', label: 'Git write' },
+    { key: 'workspace_delete_move', label: 'Delete/move' },
+    { key: 'external_mcp', label: 'External MCP' }
+  ];
+
+  async function updateOverrideField(
+    key: 'shell' | 'network' | 'git_write' | 'workspace_delete_move' | 'external_mcp',
+    val: string
+  ) {
+    const session = cockpit.activeSession;
+    if (!session.id) return;
+    const prev = session.permission_overrides?.overrides ?? {};
+    const next: PermissionOverride = { ...prev };
+    if (val === '') {
+      delete next[key];
+    } else {
+      next[key] = val as PolicyAction;
+    }
+    await cockpit.setSessionPermissions(
+      session.id,
+      session.permission_profile ?? null,
+      next
+    );
+  }
 
   let isStreaming = $derived(cockpit.activeSession.status === 'streaming');
   let blockingWorkflow = $derived(
@@ -427,6 +467,90 @@
 
         <div class="flex items-center gap-2">
           {#if cockpit.activeSession.mode === 'work'}
+            <div class="relative">
+              <button
+                type="button"
+                aria-expanded={permPickerOpen}
+                class="flex items-center gap-1 whitespace-nowrap rounded-[var(--radius-ctrl)] border px-2 py-1.5 text-[11.5px] font-medium transition-colors duration-100 ease-out {cockpit.activeSession.permission_overrides
+                  ? 'border-[var(--accent-paper-border)] bg-[var(--accent-paper-soft)] text-[var(--accent-paper)]'
+                  : 'border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-interactive)] hover:text-[var(--text-primary)]'}"
+                onclick={() => (permPickerOpen = !permPickerOpen)}
+                title="Session permission profile and overrides"
+              >
+                <Icon name="shield" size={11} />
+                <span class="mc-mono max-w-[110px] truncate">
+                  {cockpit.activeSession.permission_profile ?? cockpit.defaultPermissionProfile ?? 'auto'}
+                </span>
+                {#if cockpit.activeSession.permission_overrides}
+                  <span class="mc-mono text-[10px]">*</span>
+                {/if}
+              </button>
+
+              {#if permPickerOpen}
+                <div
+                  class="absolute right-0 bottom-full z-30 mb-1.5 w-72 rounded-[var(--radius-dialog)] border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-3 text-xs shadow-lg"
+                  role="dialog"
+                  aria-label="Session permissions"
+                >
+                  <div class="mb-2 flex items-center justify-between">
+                    <span class="mc-label text-[10px] text-[var(--text-muted)]">SESSION PERMISSIONS</span>
+                    <button
+                      type="button"
+                      class="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      onclick={() => (permPickerOpen = false)}
+                    >
+                      Close
+                    </button>
+                  </div>
+                  <label class="block text-[11px] text-[var(--text-secondary)]">
+                    Profile
+                    <select
+                      value={cockpit.activeSession.permission_profile ?? ''}
+                      onchange={(e) =>
+                        void cockpit.setSessionPermissions(
+                          cockpit.activeSession.id,
+                          e.currentTarget.value || null
+                        )}
+                      class="mc-mono mt-1 w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)]"
+                    >
+                      <option value="">Default ({cockpit.defaultPermissionProfile ?? 'auto'})</option>
+                      {#each PROFILE_KEYS as key (key)}
+                        <option value={key}>{key}</option>
+                      {/each}
+                    </select>
+                  </label>
+                  <div class="mt-2.5 space-y-1.5 border-t border-[var(--line)] pt-2">
+                    <div class="mc-label text-[9.5px] text-[var(--text-muted)]">SESSION OVERRIDES</div>
+                    {#each OVERRIDE_FIELDS as field (field.key)}
+                      <div class="flex items-center justify-between gap-2 text-[11px]">
+                        <span class="text-[var(--text-secondary)]">{field.label}</span>
+                        <select
+                          aria-label={`Override ${field.label}`}
+                          value={cockpit.activeSession.permission_overrides?.overrides?.[field.key] ?? ''}
+                          onchange={(e) => void updateOverrideField(field.key, e.currentTarget.value)}
+                          class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-input)] px-1.5 py-0.5 text-[11px] text-[var(--text-primary)]"
+                        >
+                          <option value="">Inherit</option>
+                          <option value="allow">Allow</option>
+                          <option value="ask">Ask</option>
+                          <option value="deny">Deny</option>
+                        </select>
+                      </div>
+                    {/each}
+                  </div>
+                  {#if cockpit.activeSession.permission_profile || cockpit.activeSession.permission_overrides}
+                    <button
+                      type="button"
+                      onclick={() => void cockpit.clearSessionPermissions(cockpit.activeSession.id)}
+                      class="mt-2.5 w-full rounded-[var(--radius-ctrl)] border border-[var(--line)] py-1 text-[11px] text-[var(--accent-red)] hover:bg-[var(--bg-hover)]"
+                    >
+                      Reset session permissions
+                    </button>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+
             <button
               type="button"
               class="flex w-[88px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-[var(--radius-ctrl)] border py-1.5 text-[12px] font-medium transition-colors duration-100 ease-out {cockpit.activeSession

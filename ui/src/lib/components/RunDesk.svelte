@@ -1,11 +1,19 @@
 <script lang="ts">
   import SwarmRoles from './SwarmRoles.svelte';
-  import { swarmOptions } from '$lib/utils/swarmRoles';
+  import { setSwarmFlag, swarmOptions } from '$lib/utils/swarmRoles';
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import { transport, type Board } from '$lib/transport/client';
+  import type { ContinuationPolicyInput } from '$lib/types/cockpit';
   let { session, board, close, reload }: {session:string; board:Board; close:()=>void; reload:()=>Promise<boolean>} = $props();
   type Task = {provider:string; total:number; run:string; name:string; model:string; task:string; status:string; used:number; limit:number; updated:string};
-  type Progress = {branches:{id:string; title:string; status:string}[]; presets:string[]; tasks:Task[]; changes:{id:string; branch:string}[]};
+  type Progress = {
+    branches:{id:string; title:string; status:string}[];
+    presets:string[];
+    tasks:Task[];
+    changes:{id:string; branch:string}[];
+    coordinator?: string | null;
+    continuation?: ContinuationPolicyInput | null;
+  };
   type Review = {target?:string; patch?:string; head?:string; approval?:string; undo?:boolean; integrated?:string; reverted?:string};
   let progress = $state<Progress>();
   let preview = $state<Review>();
@@ -20,6 +28,12 @@
   let workers = $state(4);
   let tokens = $state(100000);
   let readonly = $state(true);
+  let contEnabled = $state(cockpit.continuationDefaults.enabled);
+  let contMaxIter = $state(cockpit.continuationDefaults.max_iterations);
+  let contMaxDur = $state(cockpit.continuationDefaults.max_duration_secs);
+  let contMaxFailures = $state(cockpit.continuationDefaults.max_consecutive_failures);
+  let contPauseOnDecision = $state(cockpit.continuationDefaults.pause_on_human_decision);
+  let contLoadedSession = '';
   let selected = $state('');
   let preset = $state('');
   let instruction = $state('');
@@ -39,6 +53,18 @@
       if (!stopped) timer = setTimeout(poll, 2000);
     }
     void poll();
+    if (contLoadedSession !== id) {
+      contLoadedSession = id;
+      void cockpit.loadContinuationPolicy(id).then((pol) => {
+        if (pol && contLoadedSession === id) {
+          contEnabled = pol.enabled;
+          contMaxIter = pol.max_iterations;
+          contMaxDur = pol.max_duration_secs;
+          contMaxFailures = pol.max_consecutive_failures;
+          contPauseOnDecision = pol.pause_on_human_decision;
+        }
+      });
+    }
     return () => { stopped = true; clearTimeout(timer); };
   });
   async function act(fn:()=>Promise<void>) {
@@ -56,9 +82,10 @@
   }
   function branch(background:boolean) {
     void act(async () => {
+      const cmd = setSwarmFlag(routing, 'read-only', readonly);
       const {id} = await api<{id:string}>(background ? {
         action:'background',workers,tokens,turn:{provider_id:active.active_provider,model_id:active.active_model,
-          mode:active.mode,user_text:routing + (readonly ? '--read-only ' : '') + '-- ' + prompt.trim()}
+          mode:active.mode,user_text:cmd.trimEnd() + ' -- ' + prompt.trim()}
       } : {action:'branch'});
       if (background) { prompt = ''; routing = '/swarm '; await cockpit.resyncFromDaemon(); }
       else await openSession(id);
@@ -105,6 +132,42 @@
       <label><input type="checkbox" bind:checked={readonly} disabled={active.mode==='chat'}/> Read only</label>
       {#if !readonly && active.mode==='work'}<p>Pending diffs shared with review providers</p>{/if}
       <button disabled={busy || missing || !prompt.trim() || !active.active_model || !active.active_provider || active.status==='streaming'} onclick={()=>branch(true)}>Start in background</button>
+    </div>
+  </details>
+  <details>
+    <summary>Session continuation policy ({contEnabled ? 'Enabled' : 'Disabled'})</summary>
+    <div class="grid gap-2 sm:grid-cols-2">
+      <label class="flex items-center gap-2 sm:col-span-2">
+        <input type="checkbox" bind:checked={contEnabled} />
+        <span>Auto-continue driver after background delegations</span>
+      </label>
+      <label>Max iterations <input type="number" min="1" bind:value={contMaxIter} /></label>
+      <label>Max duration (secs) <input type="number" min="10" bind:value={contMaxDur} /></label>
+      <label>Max consecutive failures <input type="number" min="1" bind:value={contMaxFailures} /></label>
+      <label class="flex items-center gap-2">
+        <input type="checkbox" bind:checked={contPauseOnDecision} />
+        <span>Pause on human decision</span>
+      </label>
+      <div class="sm:col-span-2">
+        <button
+          type="button"
+          disabled={busy}
+          onclick={() =>
+            void act(() =>
+              cockpit.updateContinuationPolicy(session, {
+                enabled: contEnabled,
+                max_iterations: contMaxIter,
+                max_duration_secs: contMaxDur,
+                max_tokens: cockpit.continuationDefaults.max_tokens,
+                max_cost_usd: cockpit.continuationDefaults.max_cost_usd,
+                max_consecutive_failures: contMaxFailures,
+                pause_on_human_decision: contPauseOnDecision
+              })
+            )}
+        >
+          Save continuation policy
+        </button>
+      </div>
     </div>
   </details>
   <details>

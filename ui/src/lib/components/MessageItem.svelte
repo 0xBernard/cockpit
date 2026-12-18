@@ -200,6 +200,31 @@
       </time>
     </div>
 
+    <!-- Timeout & Partial Preservation Banner -->
+    {#if message.timeout_kind || message.stop_reason === 'timeout' || message.warnings.some((w) => w.code.includes('timeout'))}
+      <div
+        class="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-ctrl)] border border-[var(--accent-red-border)] bg-[var(--accent-red-soft)] px-3 py-2 text-xs text-[var(--accent-red)]"
+        role="status"
+      >
+        <div class="flex items-center gap-2">
+          <Icon name="alert" size={13} />
+          <span class="mc-mono font-semibold uppercase">
+            {message.timeout_kind ? `${message.timeout_kind} timeout` : 'timeout'}
+          </span>
+          {#if message.timeout_source}
+            <span class="mc-mono text-[11px] text-[var(--text-secondary)]">
+              ({message.timeout_source})
+            </span>
+          {/if}
+        </div>
+        {#if message.content_md || message.reasoning_md || message.usage}
+          <span class="mc-mono text-[10.5px] text-[var(--text-secondary)]">
+            Partial output &amp; usage preserved
+          </span>
+        {/if}
+      </div>
+    {/if}
+
     <!-- Non-fatal warning banners -->
     {#if message.warnings.length > 0}
       <div class="mb-3 space-y-1.5">

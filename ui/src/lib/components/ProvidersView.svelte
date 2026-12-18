@@ -99,6 +99,8 @@
   let draftCredits = $state('');
   let draftInPrice = $state('');
   let draftOutPrice = $state('');
+  let draftInactivitySecs = $state('');
+  let draftTotalSecs = $state('');
   let savingNew = $state(false);
 
   function slugify(text: string): string {
@@ -123,6 +125,8 @@
     draftCredits = '';
     draftInPrice = '';
     draftOutPrice = '';
+    draftInactivitySecs = '';
+    draftTotalSecs = '';
   }
 
   function resetDraft() {
@@ -139,6 +143,15 @@
     draftCredits = '';
     draftInPrice = '';
     draftOutPrice = '';
+    draftInactivitySecs = '';
+    draftTotalSecs = '';
+  }
+
+  function parseOptionalInt(raw: string): number | null {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const n = Math.floor(Number(trimmed));
+    return Number.isFinite(n) && n >= 0 ? n : null;
   }
 
   function parseOptionalNumber(raw: string): number | null {
@@ -177,7 +190,14 @@
           .filter(Boolean),
         credits_balance_usd: draftBilling === 'payg' ? parseOptionalNumber(draftCredits) : null,
         input_price_per_mtok: draftBilling === 'payg' ? parseOptionalNumber(draftInPrice) : null,
-        output_price_per_mtok: draftBilling === 'payg' ? parseOptionalNumber(draftOutPrice) : null
+        output_price_per_mtok: draftBilling === 'payg' ? parseOptionalNumber(draftOutPrice) : null,
+        timeouts:
+          parseOptionalInt(draftInactivitySecs) !== null || parseOptionalInt(draftTotalSecs) !== null
+            ? {
+                inactivity_secs: parseOptionalInt(draftInactivitySecs),
+                total_secs: parseOptionalInt(draftTotalSecs)
+              }
+            : null
       });
       if (ok) {
         resetDraft();
@@ -473,6 +493,33 @@
                     />
                   </div>
                 {/if}
+              </div>
+
+              <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label for="new-prov-inactivity" class="mc-label mb-1 block text-[10.5px] text-[var(--text-muted)]">
+                    Inactivity timeout (secs, optional)
+                  </label>
+                  <input
+                    id="new-prov-inactivity"
+                    type="number"
+                    min="0"
+                    bind:value={draftInactivitySecs}
+                    class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                  />
+                </div>
+                <div>
+                  <label for="new-prov-total" class="mc-label mb-1 block text-[10.5px] text-[var(--text-muted)]">
+                    Total timeout (secs, optional)
+                  </label>
+                  <input
+                    id="new-prov-total"
+                    type="number"
+                    min="0"
+                    bind:value={draftTotalSecs}
+                    class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                  />
+                </div>
               </div>
 
               <div class="flex items-center justify-end gap-2 border-t border-[var(--line)] pt-3">
@@ -794,6 +841,59 @@
                   </div>
                 {/if}
 
+                <!-- Per-provider timeout deadlines -->
+                <div class="rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-input)] p-2.5 space-y-1.5">
+                  <div class="mc-label text-[10px] text-[var(--text-secondary)]">TIMEOUT DEADLINES (SECS)</div>
+                  <div class="grid grid-cols-2 gap-2">
+                    <div>
+                      <label for="timeout-inact-{provider.id}" class="mc-mono mb-0.5 block text-[9.5px] uppercase text-[var(--text-muted)]">
+                        Inactivity (s)
+                      </label>
+                      <input
+                        id="timeout-inact-{provider.id}"
+                        type="number"
+                        min="0"
+                        placeholder="Default"
+                        value={provider.timeouts?.inactivity_secs ?? ''}
+                        onchange={(e) => {
+                          const nextInact = parseOptionalInt(e.currentTarget.value);
+                          const nextTotal = provider.timeouts?.total_secs ?? null;
+                          cockpit.updateProviderConfig(provider.id, {
+                            timeouts:
+                              nextInact === null && nextTotal === null
+                                ? null
+                                : { inactivity_secs: nextInact, total_secs: nextTotal }
+                          });
+                        }}
+                        class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                      />
+                    </div>
+                    <div>
+                      <label for="timeout-total-{provider.id}" class="mc-mono mb-0.5 block text-[9.5px] uppercase text-[var(--text-muted)]">
+                        Total (s)
+                      </label>
+                      <input
+                        id="timeout-total-{provider.id}"
+                        type="number"
+                        min="0"
+                        placeholder="Default"
+                        value={provider.timeouts?.total_secs ?? ''}
+                        onchange={(e) => {
+                          const nextTotal = parseOptionalInt(e.currentTarget.value);
+                          const nextInact = provider.timeouts?.inactivity_secs ?? null;
+                          cockpit.updateProviderConfig(provider.id, {
+                            timeouts:
+                              nextInact === null && nextTotal === null
+                                ? null
+                                : { inactivity_secs: nextInact, total_secs: nextTotal }
+                          });
+                        }}
+                        class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                      />
+                    </div>
+                  </div>
+                </div>
+
                 <!-- Capabilities matrix -->
                 <div class="flex flex-wrap gap-1.5 pt-1">
                   {#each [
@@ -802,7 +902,17 @@
                     ['TOOLS', provider.capabilities.supports_native_tools],
                     ['MCP', provider.capabilities.supports_mcp_injection],
                     ['ATTACH', provider.capabilities.supports_attachments],
-                    ['TOOL-OFF', provider.capabilities.supports_tool_disable]
+                    ['TOOL-OFF', provider.capabilities.supports_tool_disable],
+                    ['RO-SANDBOX', provider.capabilities.supports_readonly_sandbox],
+                    ...(provider.capabilities.sandbox
+                      ? ([
+                          ['FS-BOUND', provider.capabilities.sandbox.enforces_filesystem_boundary],
+                          ['NET-ISO', provider.capabilities.sandbox.enforces_network_isolation],
+                          ['GIT-LOCK', provider.capabilities.sandbox.enforces_git_restrictions],
+                          ['SHELL-ALLOW', provider.capabilities.sandbox.enforces_shell_allowlist],
+                          ['PATH-GUARD', provider.capabilities.sandbox.enforces_protected_paths]
+                        ] as Array<[string, boolean]>)
+                      : [])
                   ] as [label, enabled] (label)}
                     <span
                       class="mc-mono rounded-[var(--radius-ctrl)] border px-2 py-0.5 text-[10px] tracking-[0.04em] {enabled
@@ -813,6 +923,17 @@
                     </span>
                   {/each}
                 </div>
+
+                {#if provider.capabilities.sandbox?.limitations?.length}
+                  <div class="rounded-[var(--radius-ctrl)] border border-[var(--accent-amber-border)] bg-[var(--accent-amber-soft)] px-2.5 py-2 text-[11px] text-[var(--accent-amber-badge)]">
+                    <div class="mc-label mb-1 text-[9.5px] font-semibold">SANDBOX LIMITATIONS</div>
+                    <ul class="list-disc space-y-0.5 pl-4">
+                      {#each provider.capabilities.sandbox.limitations as lim}
+                        <li>{lim}</li>
+                      {/each}
+                    </ul>
+                  </div>
+                {/if}
               </div>
             </div>
 

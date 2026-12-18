@@ -1,5 +1,5 @@
 import { watchUsage, type RefreshMode } from './usageRefresh';
-import { invoke } from '@tauri-apps/api/core';
+import { invoke, isTauri } from '@tauri-apps/api/core';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import {
   GateConflictError,
@@ -20,11 +20,23 @@ import type {
   ApprovalPolicy,
   AttachmentItem,
   BillingMode,
+  ContinuationPolicy,
+  ContinuationPolicyInput,
+  DaemonDelegationEvent,
+  DaemonNotificationEvent,
+  DeadlineConfig,
+  DelegationNode,
   GateDecisionPayload,
   InstructionDoc,
   Message,
+  MilestoneBudgetInput,
+  MilestoneBudgetSummary,
+  MilestoneSummary,
+  MilestoneUsageReport,
   Mode,
   ModelSpec,
+  PermissionOverride,
+  PermissionProfile,
   ProviderProfile,
   ProviderQuota,
   ReasoningEffort,
@@ -33,6 +45,7 @@ import type {
   SessionBinding,
   SkillSummary,
   ThemePreference,
+  TimeoutsConfig,
   ToastNotice,
   ToolInvocation,
   TriggerSummary,
@@ -50,6 +63,36 @@ import { findWorkflow } from '$lib/utils/workflows';
 
 const ANTIGRAVITY_PAUSED = "Antigravity is issuing 429's, please switch to a different provider or take a break.";
 const STORAGE_THEME_KEY = 'cockpit.theme.v1';
+const STORAGE_DESKTOP_NOTIFY_KEY = 'cockpit.desktop_notifications.v1';
+
+const DEFAULT_TIMEOUTS: TimeoutsConfig = {
+  acp_prompt: { inactivity_secs: 180, total_secs: 600 },
+  board_consultation: { inactivity_secs: 90, total_secs: 180 },
+  swarm_planning: { inactivity_secs: 60, total_secs: 90 },
+  swarm_worker: { inactivity_secs: 300, total_secs: 900 },
+  swarm_verifier: { inactivity_secs: 300, total_secs: 900 },
+  provider_default: { inactivity_secs: 300, total_secs: 900 },
+  providers: {}
+};
+
+const DEFAULT_CONTINUATION: ContinuationPolicyInput = {
+  enabled: false,
+  max_iterations: 5,
+  max_duration_secs: 3600,
+  max_tokens: null,
+  max_cost_usd: null,
+  max_consecutive_failures: 2,
+  pause_on_human_decision: true
+};
+
+const DEFAULT_BUDGETS: MilestoneBudgetInput = {
+  max_tokens: null,
+  max_cost_usd: null,
+  max_elapsed_secs: null,
+  warning_threshold_pct: 80,
+  stop_threshold_pct: 100,
+  unavailable_telemetry_policy: 'allow_with_warning'
+};
 
 type ComposerDraft = { text: string; attachments: AttachmentItem[] };
 
@@ -137,7 +180,9 @@ function mapRustSession(s: RustSessionRecord): Session {
     id: s.id,
     workspace_id: s.workspace_id,
     mode: s.mode,
-    approval_policy: 'manual',
+    approval_policy: s.approval_policy ?? 'manual',
+    permission_profile: s.permission_profile ?? s.permission_overrides?.profile_name ?? null,
+    permission_overrides: s.permission_overrides ?? null,
     title: s.title,
     active_provider: s.active_provider ?? '',
     active_model: s.active_model ?? '',
@@ -233,6 +278,19 @@ class CockpitStore {
 
   theme = $state<ThemePreference>('dark');
   defaultApprovalPolicy = $state<ApprovalPolicy>('manual');
+  desktopNotificationsEnabled = $state(true);
+  timeouts = $state<TimeoutsConfig>({ ...DEFAULT_TIMEOUTS, providers: {} });
+  permissionProfiles = $state<Record<string, PermissionProfile>>({});
+  defaultPermissionProfile = $state<string | null>(null);
+  continuationDefaults = $state<ContinuationPolicyInput>({ ...DEFAULT_CONTINUATION });
+  budgetDefaults = $state<MilestoneBudgetInput>({ ...DEFAULT_BUDGETS });
+  delegations = $state<DelegationNode[]>([]);
+  milestones = $state<MilestoneSummary[]>([]);
+  selectedMilestoneId = $state<string>('');
+  milestoneUsageReport = $state<MilestoneUsageReport | null>(null);
+  milestoneBudget = $state<MilestoneBudgetSummary | null>(null);
+  sessionContinuations = $state<Record<string, ContinuationPolicy>>({});
+  notifications = $state<DaemonNotificationEvent[]>([]);
 
   isDesktop = $state(transport.isDesktop);
   daemonStatus = $state<DaemonConnectionStatus>(transport.isDesktop ? 'disconnected' : 'connected');
@@ -257,6 +315,8 @@ class CockpitStore {
   private isolatedTurnMessageIds = new Set<string>();
   private unlistenTurns: (() => void) | null = null;
   private unlistenWorkflows: (() => void) | null = null;
+  private unlistenDelegations: (() => void) | null = null;
+  private unlistenNotifications: (() => void) | null = null;
   private unlistenResync: (() => void) | null = null;
   private unlistenStatus: (() => void) | null = null;
   private resyncInFlight = false;
@@ -448,7 +508,51 @@ class CockpitStore {
     if (saved === 'dark' || saved === 'light' || saved === 'system') {
       this.theme = saved;
     }
+    const savedNotify = window.localStorage.getItem(STORAGE_DESKTOP_NOTIFY_KEY);
+    if (savedNotify === 'false' || savedNotify === '0') {
+      this.desktopNotificationsEnabled = false;
+    } else if (savedNotify === 'true' || savedNotify === '1') {
+      this.desktopNotificationsEnabled = true;
+    }
     this.applyTheme();
+  }
+
+  setDesktopNotifications(enabled: boolean) {
+    this.desktopNotificationsEnabled = enabled;
+    if (typeof window !== 'undefined' && typeof window.localStorage !== 'undefined') {
+      window.localStorage.setItem(STORAGE_DESKTOP_NOTIFY_KEY, enabled ? 'true' : 'false');
+    }
+  }
+
+  async notifyDesktop(title: string, body: string, opts?: { alwaysNotify?: boolean }) {
+    if (!this.desktopNotificationsEnabled) return;
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    const unfocused = !document.hasFocus() || document.visibilityState !== 'visible';
+    if (!opts?.alwaysNotify && !unfocused) return;
+
+    if (isTauri()) {
+      try {
+        await invoke('notify_desktop', { title, body });
+      } catch {
+        // Ignore notification errors if window is unavailable.
+      }
+      return;
+    }
+
+    if ('Notification' in window) {
+      if (window.Notification.permission === 'granted') {
+        new window.Notification(title, { body });
+      } else if (window.Notification.permission === 'default') {
+        try {
+          const perm = await window.Notification.requestPermission();
+          if (perm === 'granted') {
+            new window.Notification(title, { body });
+          }
+        } catch {
+          // Ignore permission prompt failures.
+        }
+      }
+    }
   }
 
   private async hydrateFromBootstrap(data: BootstrapPayload, preserveSelection: boolean) {
@@ -512,6 +616,7 @@ class CockpitStore {
         credits_balance_usd: bp.credits_balance_usd ?? null,
         input_price_per_mtok: bp.input_price_per_mtok ?? null,
         output_price_per_mtok: bp.output_price_per_mtok ?? null,
+        timeouts: bp.timeouts ?? null,
         capabilities: bp.capabilities ?? {
           supports_resume: !isHttp && !directChatGpt,
           supports_streaming: true,
@@ -576,6 +681,25 @@ class CockpitStore {
     }
     if (data.skills && this.activeView !== 'workflows' && !this.workflowPickerOpen) {
       this.skills = data.skills;
+    }
+    if (data.timeouts) {
+      this.timeouts = {
+        ...DEFAULT_TIMEOUTS,
+        ...data.timeouts,
+        providers: data.timeouts.providers ?? {}
+      };
+    }
+    if (data.permission_profiles) {
+      this.permissionProfiles = data.permission_profiles;
+    }
+    if (data.default_permission_profile !== undefined) {
+      this.defaultPermissionProfile = data.default_permission_profile ?? null;
+    }
+    if (data.continuation) {
+      this.continuationDefaults = data.continuation;
+    }
+    if (data.budgets) {
+      this.budgetDefaults = data.budgets;
     }
 
     // Hydrate persisted SQLite sessions (or create one fresh persisted chat)
@@ -658,6 +782,8 @@ class CockpitStore {
         const initialWsId = this.activeSession?.workspace_id ?? this.workspaces[0]?.id;
         if (initialWsId) void this.refreshWorkspaceSnapshot(initialWsId);
         this.setupOpen = !!this.liveProviderIds.length && !localStorage.getItem('cockpit.setup.v1');
+        void this.refreshMilestones();
+        void this.refreshDelegations();
       }
       // Streaming text is finalized in SQLite at turn completion. Replace
       // partial deltas with the authoritative transcript after reattachment.
@@ -711,9 +837,18 @@ class CockpitStore {
       this.applyWorkflowEvent(ev);
     });
 
+    this.unlistenDelegations = transport.subscribeDelegationEvents((ev) => {
+      this.applyDelegationEvent(ev);
+    });
+
+    this.unlistenNotifications = transport.subscribeNotificationEvents((ev) => {
+      this.applyNotificationEvent(ev);
+    });
+
     this.unlistenTurns = await transport.subscribeTurnEvents((env) => {
       if (env.event.type === 'tool_approvals_changed') {
         void this.refreshApprovals();
+        void this.notifyDesktop('Approval needed', 'A tool action requires your decision.');
         return;
       }
       if (env.event.type === 'turn_error' && env.event.message.includes(ANTIGRAVITY_PAUSED)) {
@@ -761,6 +896,10 @@ class CockpitStore {
       this.unlistenTurns = null;
       this.unlistenWorkflows?.();
       this.unlistenWorkflows = null;
+      this.unlistenDelegations?.();
+      this.unlistenDelegations = null;
+      this.unlistenNotifications?.();
+      this.unlistenNotifications = null;
       this.unlistenResync?.();
       this.unlistenResync = null;
       this.unlistenStatus?.();
@@ -983,6 +1122,303 @@ class CockpitStore {
     session.approval_policy = policy;
   }
 
+  get activePermissionProfileName(): string | null {
+    const session = this.activeSession;
+    return session?.permission_profile ?? session?.permission_overrides?.profile_name ?? this.defaultPermissionProfile;
+  }
+
+  get activePermissionProfile(): PermissionProfile | null {
+    const name = this.activePermissionProfileName;
+    if (!name) return null;
+    return this.permissionProfiles[name] ?? null;
+  }
+
+  async setSessionPermissions(
+    sessionId: string,
+    profileName: string | null,
+    overrides?: PermissionOverride | null
+  ) {
+    const session = this.sessions.find((s) => s.id === sessionId);
+    if (!session) return;
+    if (!this.isDesktop) {
+      session.permission_profile = profileName;
+      if (overrides !== undefined) {
+        session.permission_overrides = overrides
+          ? {
+              session_id: sessionId,
+              profile_name: profileName,
+              overrides,
+              updated_at: new Date().toISOString()
+            }
+          : null;
+      }
+      return;
+    }
+    try {
+      const res = await transport.updateSessionPermissions(sessionId, {
+        profile_name: profileName,
+        overrides: overrides === undefined ? (session.permission_overrides?.overrides ?? null) : overrides
+      });
+      session.permission_profile = res.profile_name;
+      session.permission_overrides = res.overrides
+        ? {
+            session_id: sessionId,
+            profile_name: res.profile_name,
+            overrides: res.overrides,
+            updated_at: res.updated_at ?? new Date().toISOString()
+          }
+        : null;
+    } catch (error) {
+      this.pushToast(`Could not update session permissions: ${String(error)}`, 'error');
+    }
+  }
+
+  async clearSessionPermissions(sessionId: string) {
+    const session = this.sessions.find((s) => s.id === sessionId);
+    if (!session) return;
+    if (this.isDesktop) {
+      try {
+        await transport.clearSessionPermissions(sessionId);
+      } catch (error) {
+        this.pushToast(`Could not clear session permissions: ${String(error)}`, 'error');
+        return;
+      }
+    }
+    session.permission_profile = null;
+    session.permission_overrides = null;
+  }
+
+  async savePermissionProfiles(payload: {
+    profiles?: Record<string, PermissionProfile>;
+    delete?: string[];
+    default_profile?: string | null;
+  }) {
+    if (!this.isDesktop) {
+      if (payload.profiles) {
+        this.permissionProfiles = { ...this.permissionProfiles, ...payload.profiles };
+      }
+      if (payload.default_profile !== undefined) {
+        this.defaultPermissionProfile = payload.default_profile;
+      }
+      return;
+    }
+    try {
+      const res = await transport.savePermissionProfiles(payload);
+      this.permissionProfiles = res.profiles;
+      this.defaultPermissionProfile = res.default_profile;
+      this.pushToast('Saved permission profile settings.', 'success');
+    } catch (error) {
+      this.pushToast(`Could not save permission profiles: ${String(error)}`, 'error');
+    }
+  }
+
+  async updateTimeouts(next: TimeoutsConfig) {
+    this.timeouts = next;
+    if (!this.isDesktop) return;
+    try {
+      this.timeouts = await transport.updateTimeouts(next);
+      this.pushToast('Saved timeout deadlines.', 'success');
+    } catch (error) {
+      this.pushToast(`Could not save timeouts: ${String(error)}`, 'error');
+    }
+  }
+
+  private applyDelegationEvent(ev: DaemonDelegationEvent) {
+    const idx = this.delegations.findIndex((d) => d.id === ev.delegation.id);
+    if (idx >= 0) {
+      this.delegations[idx] = ev.delegation;
+    } else {
+      this.delegations = [ev.delegation, ...this.delegations];
+    }
+    if (ev.delegation.status === 'failed' || ev.delegation.status === 'timed_out') {
+      const role = ev.delegation.role_name || ev.delegation.kind;
+      void this.notifyDesktop(
+        ev.delegation.status === 'timed_out' ? `Delegation timed out: ${role}` : `Delegation failed: ${role}`,
+        ev.delegation.error_message || ev.delegation.partial_output || 'Background delegation stopped.'
+      );
+    }
+  }
+
+  private applyNotificationEvent(ev: DaemonNotificationEvent) {
+    this.notifications = [ev, ...this.notifications].slice(0, 50);
+    const tone: ToastNotice['tone'] =
+      ev.severity === 'error'
+        ? 'error'
+        : ev.severity === 'warning'
+          ? 'warning'
+          : ev.kind === 'completion'
+            ? 'success'
+            : 'info';
+    if (
+      ev.kind === 'budget_warning' ||
+      ev.kind === 'budget_exhausted' ||
+      ev.kind === 'failure' ||
+      ev.kind === 'completion'
+    ) {
+      this.pushToast(`${ev.title}: ${ev.body}`, tone);
+    }
+    if (ev.kind === 'budget_exhausted' || ev.kind === 'budget_warning') {
+      if (ev.milestone_id && ev.milestone_id === this.selectedMilestoneId) {
+        void this.loadMilestoneDetails(ev.milestone_id);
+      }
+    }
+    void this.notifyDesktop(ev.title, ev.body, {
+      alwaysNotify: ev.kind === 'budget_exhausted'
+    });
+  }
+
+  async refreshDelegations(filter?: {
+    parent_session_id?: string;
+    milestone_id?: string;
+    status?: string;
+  }) {
+    if (!this.isDesktop) return;
+    try {
+      this.delegations = await transport.listDelegations(filter);
+    } catch {
+      // Ignore transient refresh failures.
+    }
+  }
+
+  async cancelDelegation(id: string) {
+    if (!this.isDesktop) return;
+    try {
+      const { cancelled } = await transport.cancelDelegation(id);
+      for (const item of cancelled) {
+        const idx = this.delegations.findIndex((d) => d.id === item.id);
+        if (idx >= 0) this.delegations[idx] = item;
+      }
+      this.pushToast(`Cancelled ${cancelled.length} delegation(s).`, 'info');
+    } catch (error) {
+      this.pushToast(`Could not cancel delegation: ${String(error)}`, 'error');
+    }
+  }
+
+  async loadContinuationPolicy(sessionId: string): Promise<ContinuationPolicy | null> {
+    if (!this.isDesktop) return this.sessionContinuations[sessionId] ?? null;
+    try {
+      const rec = await transport.getContinuationPolicy(sessionId);
+      this.sessionContinuations = { ...this.sessionContinuations, [sessionId]: rec };
+      return rec;
+    } catch {
+      return null;
+    }
+  }
+
+  async updateContinuationPolicy(sessionId: string, policy: ContinuationPolicyInput) {
+    if (!this.isDesktop) return;
+    try {
+      const updated = await transport.updateContinuationPolicy(sessionId, policy);
+      this.sessionContinuations = { ...this.sessionContinuations, [sessionId]: updated };
+      this.pushToast('Saved continuation policy.', 'success');
+    } catch (error) {
+      this.pushToast(`Could not save continuation policy: ${String(error)}`, 'error');
+    }
+  }
+
+  async refreshMilestones(workspaceId?: string | null) {
+    if (!this.isDesktop) return;
+    try {
+      this.milestones = await transport.listMilestones(workspaceId);
+      if (!this.selectedMilestoneId && this.milestones.length > 0) {
+        this.selectedMilestoneId = this.milestones[0].id;
+      }
+    } catch {
+      // Keep previous milestones on transient failure.
+    }
+  }
+
+  async createMilestone(payload: {
+    workspace_id?: string | null;
+    root_session_id?: string | null;
+    title: string;
+    budget?: MilestoneBudgetInput;
+  }): Promise<MilestoneSummary | null> {
+    if (!this.isDesktop) return null;
+    try {
+      const created = await transport.createMilestone(payload);
+      this.milestones = [created, ...this.milestones];
+      this.selectedMilestoneId = created.id;
+      await this.loadMilestoneDetails(created.id);
+      this.pushToast(`Created milestone "${created.title}".`, 'success');
+      return created;
+    } catch (error) {
+      this.pushToast(`Could not create milestone: ${String(error)}`, 'error');
+      return null;
+    }
+  }
+
+  async loadMilestoneDetails(
+    milestoneId: string,
+    filter?: {
+      provider_id?: string;
+      model_id?: string;
+      role_name?: string;
+      stage?: string;
+      attempt_status?: string;
+      include_retries?: boolean;
+    }
+  ) {
+    if (!this.isDesktop || !milestoneId) return;
+    try {
+      const [report, budget] = await Promise.all([
+        transport.getMilestoneUsage(milestoneId, filter),
+        transport.getMilestoneBudget(milestoneId).catch(() => null)
+      ]);
+      this.milestoneUsageReport = report;
+      this.milestoneBudget = budget;
+    } catch (error) {
+      this.pushToast(`Could not load milestone telemetry: ${String(error)}`, 'error');
+    }
+  }
+
+  async updateMilestoneBudget(milestoneId: string, budget: MilestoneBudgetInput) {
+    if (!this.isDesktop) return;
+    try {
+      this.milestoneBudget = await transport.updateMilestoneBudget(milestoneId, budget);
+      this.pushToast('Updated milestone budget.', 'success');
+    } catch (error) {
+      this.pushToast(`Could not update milestone budget: ${String(error)}`, 'error');
+    }
+  }
+
+  async requestBudgetExtension(
+    milestoneId: string,
+    payload: {
+      requested_add_tokens?: number | null;
+      requested_add_cost_usd?: number | null;
+      requested_add_elapsed_secs?: number | null;
+      reason?: string | null;
+    }
+  ) {
+    if (!this.isDesktop) return;
+    try {
+      await transport.requestBudgetExtension(milestoneId, payload);
+      await this.loadMilestoneDetails(milestoneId);
+      this.pushToast('Budget extension requested.', 'info');
+    } catch (error) {
+      this.pushToast(`Could not request budget extension: ${String(error)}`, 'error');
+    }
+  }
+
+  async decideBudgetExtension(milestoneId: string, extensionId: string, approved: boolean) {
+    if (!this.isDesktop) return;
+    try {
+      const res = await transport.decideBudgetExtension(milestoneId, extensionId, approved);
+      if (res.budget) {
+        this.milestoneBudget = res.budget;
+      } else {
+        await this.loadMilestoneDetails(milestoneId);
+      }
+      this.pushToast(
+        approved ? 'Budget extension approved.' : 'Budget extension denied.',
+        approved ? 'success' : 'info'
+      );
+    } catch (error) {
+      this.pushToast(`Could not decide budget extension: ${String(error)}`, 'error');
+    }
+  }
+
   async selectModel(providerId: string, modelId: string, effort?: ReasoningEffort) {
     const session = this.activeSession;
     if (!session.id) return;
@@ -1141,7 +1577,10 @@ class CockpitStore {
         approvalPolicy: session.approval_policy,
         reasoningEffort: session.reasoning_effort,
         userText: clean,
-        attachments
+        attachments,
+        permissionProfile: session.permission_profile ?? undefined,
+        permissionOverrides: session.permission_overrides?.overrides ?? undefined,
+        milestoneId: this.selectedMilestoneId || undefined
       });
 
       session.title = ack.session_title;
@@ -1397,13 +1836,30 @@ class CockpitStore {
           }
         }
         this.activeControllers.delete(session.id);
+        void this.notifyDesktop('Turn completed', session.title || 'Assistant response ready');
         break;
       }
 
       case 'turn_error': {
         for (const inv of msg.tool_invocations) if (inv.status === 'running') inv.status = 'error';
         msg.warnings.push({ code: event.code, message: event.message });
-        msg.stop_reason = 'error';
+        const inferredTimeoutKind =
+          event.timeout_kind ??
+          (event.code.includes('inactivity_timeout')
+            ? 'inactivity'
+            : event.code.includes('total_timeout')
+              ? 'total'
+              : null);
+        if (inferredTimeoutKind) {
+          msg.timeout_kind = inferredTimeoutKind;
+        }
+        if (event.timeout_source) {
+          msg.timeout_source = event.timeout_source;
+        }
+        if (event.partial_output && !msg.content_md) {
+          msg.content_md = event.partial_output;
+        }
+        msg.stop_reason = inferredTimeoutKind ? 'timeout' : 'error';
         this.turnStartTimes.delete(msg.id);
         this.isolatedTurnMessageIds.delete(msg.id);
         if (this.pendingTurns.has(session.id) || session.messages.at(-1)?.id !== msg.id) break;
@@ -1411,6 +1867,10 @@ class CockpitStore {
         session.updated_at = nowIso;
         this.activeControllers.delete(session.id);
         if (!event.message.includes(ANTIGRAVITY_PAUSED)) this.pushToast(event.message, 'error');
+        void this.notifyDesktop(
+          inferredTimeoutKind ? `Turn timed out (${inferredTimeoutKind})` : 'Turn failed',
+          event.message
+        );
         break;
       }
     }
@@ -1762,6 +2222,7 @@ class CockpitStore {
         | 'credits_balance_usd'
         | 'input_price_per_mtok'
         | 'output_price_per_mtok'
+        | 'timeouts'
       >
     >
   ) {
@@ -1793,7 +2254,8 @@ class CockpitStore {
       model_catalog: patch.model_catalog,
       credits_balance_usd: patch.credits_balance_usd,
       input_price_per_mtok: patch.input_price_per_mtok,
-      output_price_per_mtok: patch.output_price_per_mtok
+      output_price_per_mtok: patch.output_price_per_mtok,
+      timeouts: patch.timeouts
     });
     if (this.isDesktop && provider.enabled) {
       await this.checkProviderHealth(providerId);
@@ -1813,6 +2275,7 @@ class CockpitStore {
     credits_balance_usd?: number | null;
     input_price_per_mtok?: number | null;
     output_price_per_mtok?: number | null;
+    timeouts?: DeadlineConfig | null;
   }): Promise<boolean> {
     const slug = input.id
       .trim()
@@ -1849,6 +2312,7 @@ class CockpitStore {
       credits_balance_usd: input.credits_balance_usd ?? null,
       input_price_per_mtok: input.input_price_per_mtok ?? null,
       output_price_per_mtok: input.output_price_per_mtok ?? null,
+      timeouts: input.timeouts ?? null,
       capabilities: {
         supports_resume: !isHttp,
         supports_streaming: true,
@@ -1889,7 +2353,8 @@ class CockpitStore {
         model_catalog: cleanModels,
         credits_balance_usd: newProvider.credits_balance_usd,
         input_price_per_mtok: newProvider.input_price_per_mtok,
-        output_price_per_mtok: newProvider.output_price_per_mtok
+        output_price_per_mtok: newProvider.output_price_per_mtok,
+        timeouts: newProvider.timeouts
       });
     } catch (error: unknown) {
       this.pushToast(`Could not save provider: ${String(error)}`, 'error');
@@ -2236,6 +2701,16 @@ class CockpitStore {
         }
         if (prev !== 'completed' && ev.run.status === 'completed') {
           this.pushToast(`Workflow "${ev.run.workflow_title}" completed.`, 'success');
+          void this.notifyDesktop(
+            'Workflow completed',
+            `"${ev.run.workflow_title}" finished.`
+          );
+        }
+        if (ev.type === 'gate_awaiting_decision') {
+          void this.notifyDesktop(
+            'Decision gate awaiting input',
+            `"${ev.run.workflow_title}" is paused at "${ev.gate.step_title}".`
+          );
         }
         break;
       }
