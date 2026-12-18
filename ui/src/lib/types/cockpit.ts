@@ -12,6 +12,31 @@ export type ThemePreference = 'dark' | 'light' | 'system';
 export type BillingMode = 'subscription' | 'payg' | 'local';
 
 export type TimeoutKind = 'inactivity' | 'total';
+export type ToolLimitBehavior = 'final_synthesis' | 'fail' | 'warn_only';
+
+export interface ToolLimitPolicy {
+  max_rounds?: number | null;
+  on_limit?: ToolLimitBehavior | null;
+}
+
+export interface ToolLimitsConfig {
+  default_max_rounds: number;
+  board_consultation_max_rounds: number;
+  swarm_worker_max_rounds: number;
+  swarm_verifier_max_rounds: number;
+  on_limit: ToolLimitBehavior;
+  require_explicit_worker_status: boolean;
+  providers: Record<string, ToolLimitPolicy>;
+}
+
+export type WorkerStatus =
+  | 'completed'
+  | 'incomplete'
+  | 'blocked'
+  | 'tool_limit_reached'
+  | 'unreported'
+  | 'skipped_missing_prereqs'
+  | 'failed';
 export type TimeoutSource =
   | { kind: 'provider'; id: string }
   | { kind: 'board_consultation' }
@@ -126,6 +151,8 @@ export interface DelegationNode {
   partial_output: string | null;
   result_summary: string | null;
   error_message: string | null;
+  worker_status?: WorkerStatus | null;
+  missing_prerequisites?: string[];
   continuation_claimed: boolean;
   created_at: string;
   updated_at: string;
@@ -392,6 +419,7 @@ export interface ProviderProfile {
   input_price_per_mtok?: number | null;
   output_price_per_mtok?: number | null;
   timeouts?: DeadlineConfig | null;
+  tool_limits?: ToolLimitPolicy | null;
   capabilities: BackendCapabilities;
   health: BackendHealth;
   models: ModelSpec[];
@@ -541,6 +569,8 @@ export interface ToolInvocation {
   delegation_id?: string | null;
   depth?: number | null;
   stage?: string | null;
+  worker_status?: WorkerStatus | null;
+  missing_prerequisites?: string[];
 }
 
 export interface MessageUsage {
@@ -575,6 +605,7 @@ export interface Message {
   warnings: MessageWarning[];
   usage: MessageUsage | null;
   stop_reason: string | null;
+  tool_limit_reached?: boolean;
   timeout_kind?: string | null;
   timeout_source?: string | null;
   created_at: string;

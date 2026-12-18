@@ -1,6 +1,13 @@
 <script lang="ts">
   import { cockpit } from '$lib/stores/cockpit.svelte';
-  import type { ApprovalPolicy, DeadlineConfig, ThemePreference, TimeoutsConfig } from '$lib/types/cockpit';
+  import type {
+    ApprovalPolicy,
+    DeadlineConfig,
+    ThemePreference,
+    TimeoutsConfig,
+    ToolLimitBehavior,
+    ToolLimitsConfig
+  } from '$lib/types/cockpit';
   import CornerTicks from './CornerTicks.svelte';
   import FigurePlate from './FigurePlate.svelte';
   import Icon from './Icon.svelte';
@@ -12,9 +19,17 @@
   let newSkillDir = $state('');
   let savingTimeouts = $state(false);
   let draftTimeouts = $state<TimeoutsConfig>(structuredClone($state.snapshot(cockpit.timeouts)));
+  let savingToolLimits = $state(false);
+  let draftToolLimits = $state<ToolLimitsConfig>(
+    structuredClone($state.snapshot(cockpit.toolLimits))
+  );
 
   $effect(() => {
     draftTimeouts = structuredClone($state.snapshot(cockpit.timeouts));
+  });
+
+  $effect(() => {
+    draftToolLimits = structuredClone($state.snapshot(cockpit.toolLimits));
   });
 
   const PROFILE_KEYS = $derived.by(() => {
@@ -68,6 +83,22 @@
     }
   }
 
+  function parsePositiveRounds(raw: string, fallback: number): number {
+    const trimmed = raw.trim();
+    if (!trimmed) return fallback;
+    const n = Math.floor(Number(trimmed));
+    return Number.isFinite(n) && n >= 1 ? n : fallback;
+  }
+
+  async function saveToolLimits() {
+    savingToolLimits = true;
+    try {
+      await cockpit.saveToolLimits(draftToolLimits);
+    } finally {
+      savingToolLimits = false;
+    }
+  }
+
   function submitSkillDir(e: SubmitEvent) {
     e.preventDefault();
     if (!newSkillDir.trim()) return;
@@ -97,6 +128,17 @@
     if (timeoutLines.length > 1) {
       blocks.push(timeoutLines.join('\n'));
     }
+    blocks.push(
+      [
+        '[tool_limits]',
+        `default_max_rounds = ${draftToolLimits.default_max_rounds}`,
+        `board_consultation_max_rounds = ${draftToolLimits.board_consultation_max_rounds}`,
+        `swarm_worker_max_rounds = ${draftToolLimits.swarm_worker_max_rounds}`,
+        `swarm_verifier_max_rounds = ${draftToolLimits.swarm_verifier_max_rounds}`,
+        `on_limit = "${draftToolLimits.on_limit}"`,
+        `require_explicit_worker_status = ${draftToolLimits.require_explicit_worker_status}`
+      ].join('\n')
+    );
     if (
       cockpit.budgetDefaults.max_tokens != null ||
       cockpit.budgetDefaults.max_cost_usd != null ||
@@ -135,6 +177,12 @@
         if (p.timeouts.inactivity_secs != null) tp.push(`inactivity_secs = ${p.timeouts.inactivity_secs}`);
         if (p.timeouts.total_secs != null) tp.push(`total_secs = ${p.timeouts.total_secs}`);
         lines.push(`timeouts = { ${tp.join(', ')} }`);
+      }
+      if (p.tool_limits && (p.tool_limits.max_rounds != null || p.tool_limits.on_limit != null)) {
+        const tl: string[] = [];
+        if (p.tool_limits.max_rounds != null) tl.push(`max_rounds = ${p.tool_limits.max_rounds}`);
+        if (p.tool_limits.on_limit != null) tl.push(`on_limit = "${p.tool_limits.on_limit}"`);
+        lines.push(`tool_limits = { ${tl.join(', ')} }`);
       }
       blocks.push(lines.join('\n'));
     }
@@ -374,6 +422,150 @@
         </div>
       </section>
 
+      <!-- Tool Call Limits & Swarm Failure Modes -->
+      <section>
+        <FigurePlate
+          title="Tool Call Limits & Swarm Failure Modes"
+          meta={draftToolLimits.on_limit.toUpperCase()}
+        >
+          {#snippet right()}
+            <button
+              type="button"
+              disabled={savingToolLimits}
+              onclick={saveToolLimits}
+              class="border border-[var(--border-strong)] bg-[var(--btn-primary-bg)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--btn-primary-text)] disabled:opacity-40"
+            >
+              {savingToolLimits ? 'Saving…' : 'Save tool limits'}
+            </button>
+          {/snippet}
+        </FigurePlate>
+        <div class="mt-3 space-y-2.5">
+          <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <label class="border border-[var(--line)] bg-[var(--bg-canvas)] p-2 text-[10.5px] text-[var(--text-muted)]">
+              <span class="mc-label block text-[10px] text-[var(--text-secondary)]">Default max rounds</span>
+              <input
+                type="number"
+                min="1"
+                value={draftToolLimits.default_max_rounds}
+                onchange={(e) => {
+                  draftToolLimits = {
+                    ...draftToolLimits,
+                    default_max_rounds: parsePositiveRounds(
+                      e.currentTarget.value,
+                      draftToolLimits.default_max_rounds
+                    )
+                  };
+                }}
+                class="mc-mono mt-1 w-full border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none"
+              />
+            </label>
+            <label class="border border-[var(--line)] bg-[var(--bg-canvas)] p-2 text-[10.5px] text-[var(--text-muted)]">
+              <span class="mc-label block text-[10px] text-[var(--text-secondary)]">Board consultation max rounds</span>
+              <input
+                type="number"
+                min="1"
+                value={draftToolLimits.board_consultation_max_rounds}
+                onchange={(e) => {
+                  draftToolLimits = {
+                    ...draftToolLimits,
+                    board_consultation_max_rounds: parsePositiveRounds(
+                      e.currentTarget.value,
+                      draftToolLimits.board_consultation_max_rounds
+                    )
+                  };
+                }}
+                class="mc-mono mt-1 w-full border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none"
+              />
+            </label>
+            <label class="border border-[var(--line)] bg-[var(--bg-canvas)] p-2 text-[10.5px] text-[var(--text-muted)]">
+              <span class="mc-label block text-[10px] text-[var(--text-secondary)]">Swarm worker max rounds</span>
+              <input
+                type="number"
+                min="1"
+                value={draftToolLimits.swarm_worker_max_rounds}
+                onchange={(e) => {
+                  draftToolLimits = {
+                    ...draftToolLimits,
+                    swarm_worker_max_rounds: parsePositiveRounds(
+                      e.currentTarget.value,
+                      draftToolLimits.swarm_worker_max_rounds
+                    )
+                  };
+                }}
+                class="mc-mono mt-1 w-full border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none"
+              />
+            </label>
+            <label class="border border-[var(--line)] bg-[var(--bg-canvas)] p-2 text-[10.5px] text-[var(--text-muted)]">
+              <span class="mc-label block text-[10px] text-[var(--text-secondary)]">Swarm verifier max rounds</span>
+              <input
+                type="number"
+                min="1"
+                value={draftToolLimits.swarm_verifier_max_rounds}
+                onchange={(e) => {
+                  draftToolLimits = {
+                    ...draftToolLimits,
+                    swarm_verifier_max_rounds: parsePositiveRounds(
+                      e.currentTarget.value,
+                      draftToolLimits.swarm_verifier_max_rounds
+                    )
+                  };
+                }}
+                class="mc-mono mt-1 w-full border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none"
+              />
+            </label>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-3 border border-[var(--line)] bg-[var(--bg-canvas)] p-2.5">
+            <div>
+              <span class="nasa-title text-[13.5px] text-[var(--text-primary)]">On tool round limit</span>
+              <p class="text-[11px] text-[var(--text-secondary)]">
+                Action taken when a turn or agent hits its tool-call round limit.
+              </p>
+            </div>
+            <select
+              aria-label="On tool limit behavior"
+              value={draftToolLimits.on_limit}
+              onchange={(e) => {
+                draftToolLimits = {
+                  ...draftToolLimits,
+                  on_limit: e.currentTarget.value as ToolLimitBehavior
+                };
+              }}
+              class="mc-mono border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none"
+            >
+              <option value="final_synthesis">Synthesize partial findings (no tools)</option>
+              <option value="fail">Fail immediately</option>
+              <option value="warn_only">Warn only</option>
+            </select>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-3 border border-[var(--line)] bg-[var(--bg-canvas)] p-2.5">
+            <div>
+              <span class="nasa-title text-[13.5px] text-[var(--text-primary)]">
+                Require explicit worker completion status
+              </span>
+              <p class="text-[11px] text-[var(--text-secondary)]">
+                Mark workers unreported/failed and skip dependent verifiers when explicit terminal status is missing.
+              </p>
+            </div>
+            <label class="inline-flex cursor-pointer items-center gap-2 border border-[var(--border-strong)] bg-[var(--bg-input)] px-3 py-1.5 text-[12px]">
+              <input
+                type="checkbox"
+                checked={draftToolLimits.require_explicit_worker_status}
+                onchange={(e) => {
+                  draftToolLimits = {
+                    ...draftToolLimits,
+                    require_explicit_worker_status: e.currentTarget.checked
+                  };
+                }}
+                class="accent-[var(--accent-blue)]"
+              />
+              <span>{draftToolLimits.require_explicit_worker_status ? 'Required' : 'Optional'}</span>
+            </label>
+          </div>
+        </div>
+      </section>
+
       <!-- Budget & Continuation Defaults -->
       <section>
         <FigurePlate
@@ -465,6 +657,150 @@
               </kbd>
             </div>
           {/each}
+        </div>
+      </section>
+
+      <!-- Tool Call Limits & Swarm Failure Modes -->
+      <section>
+        <FigurePlate
+          title="Tool Call Limits & Swarm Failure Modes"
+          meta={draftToolLimits.on_limit.toUpperCase()}
+        >
+          {#snippet right()}
+            <button
+              type="button"
+              disabled={savingToolLimits}
+              onclick={saveToolLimits}
+              class="border border-[var(--border-strong)] bg-[var(--btn-primary-bg)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--btn-primary-text)] disabled:opacity-40"
+            >
+              {savingToolLimits ? 'Saving…' : 'Save tool limits'}
+            </button>
+          {/snippet}
+        </FigurePlate>
+        <div class="mt-3 space-y-2.5">
+          <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <label class="border border-[var(--line)] bg-[var(--bg-canvas)] p-2 text-[10.5px] text-[var(--text-muted)]">
+              <span class="mc-label block text-[10px] text-[var(--text-secondary)]">Default max rounds</span>
+              <input
+                type="number"
+                min="1"
+                value={draftToolLimits.default_max_rounds}
+                onchange={(e) => {
+                  draftToolLimits = {
+                    ...draftToolLimits,
+                    default_max_rounds: parsePositiveRounds(
+                      e.currentTarget.value,
+                      draftToolLimits.default_max_rounds
+                    )
+                  };
+                }}
+                class="mc-mono mt-1 w-full border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none"
+              />
+            </label>
+            <label class="border border-[var(--line)] bg-[var(--bg-canvas)] p-2 text-[10.5px] text-[var(--text-muted)]">
+              <span class="mc-label block text-[10px] text-[var(--text-secondary)]">Board consultation max rounds</span>
+              <input
+                type="number"
+                min="1"
+                value={draftToolLimits.board_consultation_max_rounds}
+                onchange={(e) => {
+                  draftToolLimits = {
+                    ...draftToolLimits,
+                    board_consultation_max_rounds: parsePositiveRounds(
+                      e.currentTarget.value,
+                      draftToolLimits.board_consultation_max_rounds
+                    )
+                  };
+                }}
+                class="mc-mono mt-1 w-full border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none"
+              />
+            </label>
+            <label class="border border-[var(--line)] bg-[var(--bg-canvas)] p-2 text-[10.5px] text-[var(--text-muted)]">
+              <span class="mc-label block text-[10px] text-[var(--text-secondary)]">Swarm worker max rounds</span>
+              <input
+                type="number"
+                min="1"
+                value={draftToolLimits.swarm_worker_max_rounds}
+                onchange={(e) => {
+                  draftToolLimits = {
+                    ...draftToolLimits,
+                    swarm_worker_max_rounds: parsePositiveRounds(
+                      e.currentTarget.value,
+                      draftToolLimits.swarm_worker_max_rounds
+                    )
+                  };
+                }}
+                class="mc-mono mt-1 w-full border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none"
+              />
+            </label>
+            <label class="border border-[var(--line)] bg-[var(--bg-canvas)] p-2 text-[10.5px] text-[var(--text-muted)]">
+              <span class="mc-label block text-[10px] text-[var(--text-secondary)]">Swarm verifier max rounds</span>
+              <input
+                type="number"
+                min="1"
+                value={draftToolLimits.swarm_verifier_max_rounds}
+                onchange={(e) => {
+                  draftToolLimits = {
+                    ...draftToolLimits,
+                    swarm_verifier_max_rounds: parsePositiveRounds(
+                      e.currentTarget.value,
+                      draftToolLimits.swarm_verifier_max_rounds
+                    )
+                  };
+                }}
+                class="mc-mono mt-1 w-full border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none"
+              />
+            </label>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-3 border border-[var(--line)] bg-[var(--bg-canvas)] p-2.5">
+            <div>
+              <span class="nasa-title text-[13.5px] text-[var(--text-primary)]">On tool round limit</span>
+              <p class="text-[11px] text-[var(--text-secondary)]">
+                Action taken when a turn or agent hits its tool-call round limit.
+              </p>
+            </div>
+            <select
+              aria-label="On tool limit behavior"
+              value={draftToolLimits.on_limit}
+              onchange={(e) => {
+                draftToolLimits = {
+                  ...draftToolLimits,
+                  on_limit: e.currentTarget.value as ToolLimitBehavior
+                };
+              }}
+              class="mc-mono border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none"
+            >
+              <option value="final_synthesis">Synthesize partial findings (no tools)</option>
+              <option value="fail">Fail immediately</option>
+              <option value="warn_only">Warn only</option>
+            </select>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-3 border border-[var(--line)] bg-[var(--bg-canvas)] p-2.5">
+            <div>
+              <span class="nasa-title text-[13.5px] text-[var(--text-primary)]">
+                Require explicit worker completion status
+              </span>
+              <p class="text-[11px] text-[var(--text-secondary)]">
+                Mark workers unreported/failed and skip dependent verifiers when explicit terminal status is missing.
+              </p>
+            </div>
+            <label class="inline-flex cursor-pointer items-center gap-2 border border-[var(--border-strong)] bg-[var(--bg-input)] px-3 py-1.5 text-[12px]">
+              <input
+                type="checkbox"
+                checked={draftToolLimits.require_explicit_worker_status}
+                onchange={(e) => {
+                  draftToolLimits = {
+                    ...draftToolLimits,
+                    require_explicit_worker_status: e.currentTarget.checked
+                  };
+                }}
+                class="accent-[var(--accent-blue)]"
+              />
+              <span>{draftToolLimits.require_explicit_worker_status ? 'Required' : 'Optional'}</span>
+            </label>
+          </div>
         </div>
       </section>
 

@@ -32,12 +32,15 @@ import type {
   SkillSummary,
   TimeoutKind,
   TimeoutsConfig,
+  ToolLimitPolicy,
+  ToolLimitsConfig,
   TriggerDef,
   TriggerDetail,
   TriggerSummary,
   TriggerTickOutcome,
   TurnEvent,
   VerifierCoverage,
+  WorkerStatus,
   WorkflowDefinition,
   WorkflowDetail,
   WorkflowRun,
@@ -73,6 +76,8 @@ export interface ConsultTimeoutPayload {
   timeout_source?: string | null;
   partial_output?: string | null;
   answer?: string | null;
+  tool_limit_reached?: boolean;
+  stop_reason?: string | null;
   decision?: ConsultDecision;
   actual?: ConsultActual;
   session?: RustSessionRecord;
@@ -85,6 +90,16 @@ export class ConsultTimeoutError extends Error {
   constructor(message: string, payload: ConsultTimeoutPayload) {
     super(message);
     this.name = 'ConsultTimeoutError';
+    this.payload = payload;
+  }
+}
+
+export class ConsultToolLimitError extends Error {
+  readonly payload: ConsultResponse;
+
+  constructor(message: string, payload: ConsultResponse) {
+    super(message);
+    this.name = 'ConsultToolLimitError';
     this.payload = payload;
   }
 }
@@ -175,10 +190,12 @@ export interface RustMessageRecord {
   role: 'user' | 'assistant' | 'handoff';
   provider_id: string | null;
   model_id: string | null;
+  reasoning_effort?: ReasoningEffort | null;
   content_md: string;
   reasoning_md: string | null;
   attachments_json: string;
   stop_reason: string | null;
+  tool_limit_reached?: boolean;
   created_at: string;
   tool_invocations: RustToolInvocationRecord[];
   usage: RustUsageEventRecord | null;
@@ -194,6 +211,7 @@ export interface RustSessionRecord {
   title: string;
   active_provider: string | null;
   active_model: string | null;
+  reasoning_effort?: ReasoningEffort | null;
   status: 'idle' | 'streaming' | 'error';
   created_at: string;
   updated_at: string;
@@ -214,6 +232,7 @@ export interface RustProviderBootstrap {
   api_key_file: string | null;
   default_effort: string | null;
   timeouts?: DeadlineConfig | null;
+  tool_limits?: ToolLimitPolicy | null;
   capabilities: BackendCapabilities | null;
   model_catalog: string[];
   credits_balance_usd: number | null;
@@ -231,6 +250,7 @@ export interface RustProviderBootstrap {
     display_name: string;
     context_window: number | null;
     supports_reasoning: boolean | null;
+    effort_levels?: ReasoningEffort[] | null;
   }>;
 }
 
@@ -245,6 +265,7 @@ export interface BootstrapPayload {
   skill_dirs: string[];
   skills: SkillSummary[];
   timeouts?: TimeoutsConfig;
+  tool_limits?: ToolLimitsConfig;
   permission_profiles?: Record<string, PermissionProfile>;
   default_permission_profile?: string | null;
   continuation?: ContinuationPolicyInput;
@@ -294,6 +315,16 @@ export type PlanTask = {
 };
 export type BoardSnapshot = {body:string; agent:string|null; model:string|null; provider:string|null; saved_at:string};
 export type BoardArtifact = {version?:number; card_id:string; title:string; agent:string|null; provider:string|null; model:string|null; saved_at:string};
+export type BoardWorkerStatus = {
+  name: string;
+  role?: string | null;
+  status: WorkerStatus | 'running';
+  failed: boolean;
+  is_verifier: boolean;
+  depends_on?: string[];
+  missing_prerequisites?: string[];
+};
+
 export type Board = {
   tasks?:PlanTask[];
   artifacts?:BoardArtifact[];
@@ -305,6 +336,7 @@ export type Board = {
   delegations?: DelegationNode[];
   continuation?: ContinuationPolicy | null;
   verifier_coverage?: VerifierCoverage | null;
+  worker_statuses?: BoardWorkerStatus[];
 };
 export interface ConsultRequest {
   driver_id: string;
@@ -319,8 +351,23 @@ export interface ConsultRequest {
   fresh_context?: boolean;
   exclude_implementer_conclusions?: boolean;
   timeouts?: DeadlineConfig | null;
+  tool_limits?: ToolLimitPolicy | null;
   milestone_id?: string | null;
   delegation_id?: string | null;
+}
+
+export interface ConsultResponse {
+  session: RustSessionRecord;
+  failure: string | null;
+  message_id: string;
+  decision: ConsultDecision;
+  actual: ConsultActual;
+  answer?: string | null;
+  timeout_kind?: TimeoutKind | string | null;
+  timeout_source?: string | null;
+  partial_output?: string | null;
+  tool_limit_reached?: boolean;
+  stop_reason?: string | null;
 }
 export interface ConsultDecision {
   action: 'resume' | 'compact' | 'fresh';
@@ -355,6 +402,7 @@ export interface SendTurnParams {
   userText: string;
   attachments: AttachmentItem[];
   timeouts?: DeadlineConfig | null;
+  toolLimits?: ToolLimitPolicy | null;
   permissionProfile?: string | null;
   permissionOverrides?: PermissionOverride | null;
   milestoneId?: string | null;
@@ -778,14 +826,26 @@ export class CockpitTransport {
     title: string;
     active_provider: string | null;
     active_model: string | null;
+    reasoning_effort?: ReasoningEffort | null;
   }): Promise<RustSessionRecord | null> {
     if (!this.isDesktop) return null;
-    return await this.requestJson<RustSessionRecord>('POST', '/api/sessions', {
+    const body: Record<string, unknown> = {
       workspace_id: args.workspace_id,
       mode: args.mode,
       title: args.title,
       active_provider: args.active_provider,
       active_model: args.active_model
+    };
+    if (args.reasoning_effort !== undefined) {
+      body.reasoning_effort = args.reasoning_effort;
+    }
+    return await this.requestJson<RustSessionRecord>('POST', '/api/sessions', body);
+  }
+
+  async updateSessionEffort(sessionId: string, reasoningEffort: ReasoningEffort): Promise<void> {
+    if (!this.isDesktop) return;
+    await this.requestJson<void>('PATCH', `/api/sessions/${encodeURIComponent(sessionId)}`, {
+      reasoning_effort: reasoningEffort
     });
   }
 
@@ -931,20 +991,8 @@ export class CockpitTransport {
     );
   }
 
-  async consult(request: ConsultRequest, signal: AbortSignal) {
-    return this.requestJson<{
-      session: RustSessionRecord;
-      failure: string | null;
-      message_id: string;
-      decision: ConsultDecision;
-      actual: ConsultActual;
-      answer?: string | null;
-      timeout_kind?: TimeoutKind | string | null;
-      timeout_source?: string | null;
-      partial_output?: string | null;
-    }>(
-      'POST', '/api/consult', request, signal
-    );
+  async consult(request: ConsultRequest, signal: AbortSignal): Promise<ConsultResponse> {
+    return this.requestJson<ConsultResponse>('POST', '/api/consult', request, signal);
   }
 
   async sendDesktopTurn(params: SendTurnParams): Promise<SendTurnAck> {
@@ -962,6 +1010,7 @@ export class CockpitTransport {
       }))
     };
     if (params.timeouts !== undefined) body.timeouts = params.timeouts;
+    if (params.toolLimits !== undefined) body.tool_limits = params.toolLimits;
     if (params.permissionProfile !== undefined) body.permission_profile = params.permissionProfile;
     if (params.permissionOverrides !== undefined) body.permission_overrides = params.permissionOverrides;
     if (params.milestoneId !== undefined) body.milestone_id = params.milestoneId;
@@ -1025,6 +1074,7 @@ export class CockpitTransport {
         display_name: string;
         context_window: number | null;
         supports_reasoning: boolean | null;
+        effort_levels?: ReasoningEffort[] | null;
       }>
     >('POST', `/api/providers/${encodeURIComponent(providerId)}/models/refresh`);
     return rows.map((r) => ({
@@ -1033,7 +1083,8 @@ export class CockpitTransport {
       display_name: r.display_name,
       context_window: r.context_window,
       supports_reasoning: Boolean(r.supports_reasoning),
-      supports_attachments: true
+      supports_attachments: true,
+      ...(r.effort_levels?.length ? { effort_levels: r.effort_levels } : {})
     }));
   }
 
@@ -1054,6 +1105,7 @@ export class CockpitTransport {
       input_price_per_mtok?: number | null;
       output_price_per_mtok?: number | null;
       timeouts?: DeadlineConfig | null;
+      tool_limits?: ToolLimitPolicy | null;
     }
   ): Promise<void> {
     if (!this.isDesktop) return;
@@ -1336,6 +1388,14 @@ export class CockpitTransport {
 
   async updateTimeouts(timeouts: TimeoutsConfig): Promise<TimeoutsConfig> {
     return await this.requestJson<TimeoutsConfig>('PUT', '/api/config/timeouts', timeouts);
+  }
+
+  async getToolLimits(): Promise<ToolLimitsConfig> {
+    return await this.requestJson<ToolLimitsConfig>('GET', '/api/config/tool-limits');
+  }
+
+  async updateToolLimits(config: ToolLimitsConfig): Promise<ToolLimitsConfig> {
+    return await this.requestJson<ToolLimitsConfig>('PUT', '/api/config/tool-limits', config);
   }
 
   async getCapabilities(): Promise<{ providers: Record<string, BackendCapabilities> }> {

@@ -4,7 +4,12 @@
   import CloudKey from './CloudKey.svelte';
   import { isCloudProfile } from './cloudProfiles';
   import { cockpit } from '$lib/stores/cockpit.svelte';
-  import type { BillingMode } from '$lib/types/cockpit';
+  import type {
+    BillingMode,
+    ReasoningEffort,
+    ToolLimitBehavior,
+    ToolLimitPolicy
+  } from '$lib/types/cockpit';
   import { formatRelativeTime, formatTokens, formatUsd } from '$lib/utils/format';
   import CornerTicks from './CornerTicks.svelte';
   import FigurePlate from './FigurePlate.svelte';
@@ -152,6 +157,28 @@
     if (!trimmed) return null;
     const n = Math.floor(Number(trimmed));
     return Number.isFinite(n) && n >= 0 ? n : null;
+  }
+
+  function parseOptionalPositiveInt(raw: string): number | null {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const n = Math.floor(Number(trimmed));
+    return Number.isFinite(n) && n >= 1 ? n : null;
+  }
+
+  function updateProviderToolLimits(
+    providerId: string,
+    current: ToolLimitPolicy | null | undefined,
+    patch: Partial<ToolLimitPolicy>
+  ) {
+    const nextMax = 'max_rounds' in patch ? (patch.max_rounds ?? null) : (current?.max_rounds ?? null);
+    const nextOnLimit = 'on_limit' in patch ? (patch.on_limit ?? null) : (current?.on_limit ?? null);
+    void cockpit.updateProviderConfig(providerId, {
+      tool_limits:
+        nextMax === null && nextOnLimit === null
+          ? null
+          : { max_rounds: nextMax, on_limit: nextOnLimit }
+    });
   }
 
   function parseOptionalNumber(raw: string): number | null {
@@ -840,6 +867,73 @@
                     </div>
                   </div>
                 {/if}
+
+                <!-- Per-provider default reasoning effort & tool limits -->
+                <div class="rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-input)] p-2.5 space-y-2">
+                  <div class="mc-label text-[10px] text-[var(--text-secondary)]">REASONING &amp; TOOL CALL LIMITS</div>
+                  <div class="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    <div>
+                      <label for="effort-{provider.id}" class="mc-mono mb-0.5 block text-[9.5px] uppercase text-[var(--text-muted)]">
+                        Default effort
+                      </label>
+                      <select
+                        id="effort-{provider.id}"
+                        value={provider.default_effort ?? ''}
+                        onchange={(e) => {
+                          const val = e.currentTarget.value as ReasoningEffort | '';
+                          void cockpit.updateProviderConfig(provider.id, {
+                            default_effort: val || undefined
+                          });
+                        }}
+                        class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                      >
+                        <option value="">unset</option>
+                        <option value="low">low</option>
+                        <option value="medium">medium</option>
+                        <option value="high">high</option>
+                        <option value="xhigh">xhigh</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label for="tool-rounds-{provider.id}" class="mc-mono mb-0.5 block text-[9.5px] uppercase text-[var(--text-muted)]">
+                        Max rounds
+                      </label>
+                      <input
+                        id="tool-rounds-{provider.id}"
+                        type="number"
+                        min="1"
+                        placeholder="Default"
+                        value={provider.tool_limits?.max_rounds ?? ''}
+                        onchange={(e) =>
+                          updateProviderToolLimits(provider.id, provider.tool_limits, {
+                            max_rounds: parseOptionalPositiveInt(e.currentTarget.value)
+                          })}
+                        class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                      />
+                    </div>
+                    <div>
+                      <label for="tool-limit-{provider.id}" class="mc-mono mb-0.5 block text-[9.5px] uppercase text-[var(--text-muted)]">
+                        On limit
+                      </label>
+                      <select
+                        id="tool-limit-{provider.id}"
+                        value={provider.tool_limits?.on_limit ?? ''}
+                        onchange={(e) => {
+                          const val = e.currentTarget.value as ToolLimitBehavior | '';
+                          updateProviderToolLimits(provider.id, provider.tool_limits, {
+                            on_limit: val || null
+                          });
+                        }}
+                        class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                      >
+                        <option value="">Default</option>
+                        <option value="final_synthesis">Synthesize partial findings</option>
+                        <option value="fail">Fail immediately</option>
+                        <option value="warn_only">Warn only</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
 
                 <!-- Per-provider timeout deadlines -->
                 <div class="rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-input)] p-2.5 space-y-1.5">
