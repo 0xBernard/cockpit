@@ -66,6 +66,29 @@ export class GateConflictError extends Error {
   }
 }
 
+export interface ConsultTimeoutPayload {
+  error?: { code?: string; message?: string };
+  failure?: string | null;
+  timeout_kind?: TimeoutKind | string | null;
+  timeout_source?: string | null;
+  partial_output?: string | null;
+  answer?: string | null;
+  decision?: ConsultDecision;
+  actual?: ConsultActual;
+  session?: RustSessionRecord;
+  message_id?: string;
+}
+
+export class ConsultTimeoutError extends Error {
+  readonly payload: ConsultTimeoutPayload;
+
+  constructor(message: string, payload: ConsultTimeoutPayload) {
+    super(message);
+    this.name = 'ConsultTimeoutError';
+    this.payload = payload;
+  }
+}
+
 export interface ToolApproval {
   id: string;
   session_id: string;
@@ -456,6 +479,13 @@ export class CockpitTransport {
 
       if (resp.status === 409 && obj?.run && typeof obj.run === 'object') {
         throw new GateConflictError(message, obj.run as WorkflowRun);
+      }
+      if (
+        resp.status === 504 &&
+        obj &&
+        ('timeout_kind' in obj || 'partial_output' in obj || errObj?.code === 'consult_timeout')
+      ) {
+        throw new ConsultTimeoutError(message, obj as ConsultTimeoutPayload);
       }
       throw new Error(message);
     }

@@ -604,3 +604,91 @@ test('resyncFromDaemon maps server approval_policy, permission_profile, timeouts
     transport.pendingApprovals = origApprovals;
   }
 });
+
+test('consult preserves 504 timeout_kind, timeout_source, partial_output, actual, decision, and session', async () => {
+  const { ConsultTimeoutError } = await server.ssrLoadModule('/src/lib/transport/client.ts');
+  const origFetch = globalThis.fetch;
+  const origGetConn = transport.getConnection;
+  const prevDesktop = cockpit.isDesktop;
+
+  transport.getConnection = async () => ({
+    base_url: 'http://127.0.0.1:7420',
+    token: 'tok',
+    mode: 'local_spawned'
+  });
+  cockpit.isDesktop = true;
+
+  globalThis.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        error: { code: 'consult_timeout', message: 'Board consultation timed out' },
+        timeout_kind: 'inactivity',
+        timeout_source: 'board_consultation',
+        partial_output: 'Partial consult answer',
+        answer: 'Partial consult answer',
+        decision: {
+          action: 'fresh',
+          reason: 'timeout',
+          idle_secs: null,
+          context_tokens: 0,
+          forecast: { samples: 0, hit_percent: null, expected_cached_tokens: null },
+          resume_equivalent_tokens: null,
+          compact_tokens: null
+        },
+        actual: {
+          resumed: false,
+          cache_read_tokens: null,
+          input_tokens: 42,
+          first_text_ms: 120,
+          latency_ms: 90000
+        },
+        session: {
+          id: 'sess-timeout-consult',
+          workspace_id: null,
+          mode: 'chat',
+          approval_policy: 'manual',
+          title: 'Consult Timeout',
+          active_provider: 'codex',
+          active_model: 'gpt-5',
+          status: 'error',
+          created_at: '2026-12-18T00:00:00Z',
+          updated_at: '2026-12-18T00:00:00Z',
+          messages: [],
+          bindings: []
+        }
+      }),
+      { status: 504, headers: { 'Content-Type': 'application/json' } }
+    );
+
+  try {
+    await assert.rejects(
+      () =>
+        cockpit.consult(
+          {
+            driver_id: 'd1',
+            provider_id: 'codex',
+            model_id: 'gpt-5',
+            agent: 'QA',
+            session_policy: 'fresh',
+            user_text: 'Check'
+          },
+          new AbortController().signal
+        ),
+      (err) => {
+        assert.ok(err instanceof ConsultTimeoutError);
+        assert.equal(err.payload.timeout_kind, 'inactivity');
+        assert.equal(err.payload.timeout_source, 'board_consultation');
+        assert.equal(err.payload.partial_output, 'Partial consult answer');
+        assert.equal(err.payload.actual?.input_tokens, 42);
+        assert.equal(err.payload.decision?.action, 'fresh');
+        assert.equal(err.payload.session?.id, 'sess-timeout-consult');
+        return true;
+      }
+    );
+    assert.ok(cockpit.sessions.some((s) => s.id === 'sess-timeout-consult'));
+  } finally {
+    globalThis.fetch = origFetch;
+    transport.getConnection = origGetConn;
+    cockpit.isDesktop = prevDesktop;
+  }
+});

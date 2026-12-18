@@ -2,6 +2,7 @@ import { watchUsage, type RefreshMode } from './usageRefresh';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import {
+  ConsultTimeoutError,
   GateConflictError,
   transport,
   type BootstrapPayload,
@@ -1507,17 +1508,47 @@ class CockpitStore {
   }
 
   async consult(request: ConsultRequest, signal: AbortSignal) {
-    const { session, failure, message_id, decision, actual } = await transport.consult(request, signal);
-    const reply = session.messages.find((m) => m.id === message_id);
-    this.sessions = [mapRustSession(session), ...this.sessions.filter((s) => s.id !== session.id)];
-    const usage = reply?.usage;
-    if (usage && !this.usageEvents.some((u) => u.id === usage.id)) {
-      this.usageEvents.unshift(usage);
-      if (this.quotas.some(q => q.provider_id === usage.provider_id && q.provider_id === 'opencode-go')) void this.refreshQuotas('visible');
+    try {
+      const res = await transport.consult(request, signal);
+      const { session, failure, message_id, decision, actual, answer, timeout_kind, timeout_source, partial_output } = res;
+      const reply = session.messages.find((m) => m.id === message_id);
+      this.sessions = [mapRustSession(session), ...this.sessions.filter((s) => s.id !== session.id)];
+      const usage = reply?.usage;
+      if (usage && !this.usageEvents.some((u) => u.id === usage.id)) {
+        this.usageEvents.unshift(usage);
+        if (this.quotas.some(q => q.provider_id === usage.provider_id && q.provider_id === 'opencode-go')) void this.refreshQuotas('visible');
+      }
+      if (failure?.includes(ANTIGRAVITY_PAUSED)) this.pauseAntigravity();
+      if (failure || (!reply && !answer)) {
+        if (timeout_kind) {
+          throw new ConsultTimeoutError(failure || 'Consultation timed out', res);
+        }
+        throw new Error(failure || 'No answer returned');
+      }
+      return {
+        text: reply?.content_md ?? answer ?? '',
+        decision,
+        actual,
+        sessionId: session.id,
+        timeout_kind: timeout_kind ?? null,
+        timeout_source: timeout_source ?? null,
+        partial_output: partial_output ?? null
+      };
+    } catch (error) {
+      if (error instanceof ConsultTimeoutError) {
+        const p = error.payload;
+        if (p.session) {
+          this.sessions = [mapRustSession(p.session), ...this.sessions.filter((s) => s.id !== p.session!.id)];
+          const reply = p.message_id ? p.session.messages.find((m) => m.id === p.message_id) : undefined;
+          const usage = reply?.usage;
+          if (usage && !this.usageEvents.some((u) => u.id === usage.id)) {
+            this.usageEvents.unshift(usage);
+          }
+        }
+        throw error;
+      }
+      throw error;
     }
-    if (failure?.includes(ANTIGRAVITY_PAUSED)) this.pauseAntigravity();
-    if (failure || !reply) throw new Error(failure || 'No answer returned');
-    return { text: reply.content_md, decision, actual, sessionId: session.id };
   }
 
   updateComposerDraft(sessionId: string, change: Partial<ComposerDraft>) {

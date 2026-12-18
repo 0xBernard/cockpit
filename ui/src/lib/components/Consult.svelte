@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import { cockpit } from '$lib/stores/cockpit.svelte';
-  import { transport, type ConsultPolicy, type ConsultDecision, type ConsultActual } from '$lib/transport/client';
+  import { ConsultTimeoutError, transport, type ConsultPolicy, type ConsultDecision, type ConsultActual } from '$lib/transport/client';
   import type { RoleWorkspaceAccess } from '$lib/types/cockpit';
 
   let { draft = $bindable(), blocked }: { draft: string; blocked: boolean } = $props();
@@ -98,7 +98,20 @@
         const result = await cockpit.consult(request(target), run.signal);
         Object.assign(answers[i], result);
       } catch (error) {
-        answers[i].error = run.signal.aborted ? 'Stopped' : String(error);
+        if (run.signal.aborted) {
+          answers[i].error = 'Stopped';
+        } else if (error instanceof ConsultTimeoutError) {
+          const p = error.payload;
+          answers[i].error = error.message;
+          answers[i].timeout_kind = p.timeout_kind ?? null;
+          answers[i].timeout_source = p.timeout_source ?? null;
+          answers[i].partial_output = p.partial_output ?? p.answer ?? null;
+          answers[i].decision = p.decision;
+          answers[i].actual = p.actual;
+          answers[i].sessionId = p.session?.id;
+        } else {
+          answers[i].error = String(error);
+        }
       }
     }));
     controller = null;
@@ -242,7 +255,7 @@
         {/if}
         {#if answer.timeout_kind}
           <span class="mc-mono rounded border border-[var(--accent-red-border)] bg-[var(--accent-red-soft)] px-1.5 py-0.5 text-[10px] uppercase text-[var(--accent-red)]">
-            {answer.timeout_kind} timeout
+            {answer.timeout_kind} timeout{answer.timeout_source ? ` · ${answer.timeout_source}` : ''}
           </span>
         {/if}
       </label>
@@ -258,7 +271,14 @@
           <summary class="cursor-pointer">Routing decision</summary>{forecast(answer.decision)}
         </details>
       {/if}
-      <p class="mt-2 max-h-44 overflow-auto text-xs whitespace-pre-wrap break-words text-[var(--text-secondary)]">{answer.error ?? answer.text ?? answer.partial_output ?? 'Waiting…'}</p>
+      {#if answer.error}
+        <p class="mt-2 text-xs font-medium text-[var(--accent-red)]">{answer.error}</p>
+      {/if}
+      {#if answer.partial_output || answer.text || !answer.error}
+        <p class="mt-2 max-h-44 overflow-auto text-xs whitespace-pre-wrap break-words text-[var(--text-secondary)]">
+          {answer.text ?? answer.partial_output ?? 'Waiting…'}
+        </p>
+      {/if}
     </div>
   {/each}
   {#if answers.length}
