@@ -58,11 +58,11 @@
   ));
   const selected = $derived(providers.find(p => p.id === providerId));
   const host = $derived(cockpit.daemonMode?.startsWith('remote') ? 'the daemon host' : 'this computer');
-  const ready = $derived(!checkFailed && selected && ['READY', 'UNVERIFIED'].includes(cockpit.providerStatus(selected)));
+  const ready = $derived(!checkFailed && selected && cockpit.canTryProvider(selected));
   const connected = $derived(choices.flatMap(choice => {
     const p = providers.find(p => p.id === choice.provider);
     const model = p?.models.find(m => m.model_id === choice.model);
-    return p && model && ['READY', 'UNVERIFIED'].includes(status(p))
+    return p && model && cockpit.canTryProvider(p)
       ? [{ ...choice, key: JSON.stringify([choice.provider, choice.model]), label: name(p) + ' · ' + (model.display_name || model.model_id) }] : [];
   }));
   onMount(() => dialog.showModal());
@@ -70,6 +70,7 @@
   function name(p: ProviderProfile) {
     if (p.transport === 'agy_acp') return 'Gemini · Antigravity ACP';
     if (p.transport === 'agy_cli') return 'Antigravity · CLI';
+    if (p.transport === 'codex_guarded') return 'Guarded Codex';
     if (p.transport === 'codex_cli') return 'Codex · CLI';
     if (p.transport === 'chatgpt_plan') return 'ChatGPT · Direct';
     return p.name;
@@ -225,6 +226,9 @@
           Run <code>agy login</code> in a terminal on {host} to sign in.
         {:else if selected.transport === 'chatgpt_plan'}
           Sign in with your browser on {host}.
+        {:else if selected.transport === 'codex_guarded'}
+          Run <code>codex login</code> on {host} and sign in with ChatGPT.
+          Guarded Codex is enabled in the daemon configuration on Unix.
         {:else if selected.transport === 'codex_cli'}
           Run <code>codex login</code> on {host}. Sign in with ChatGPT to see Codex limits and reset times in Usage.
         {:else if selected.transport === 'claude_cli'}
@@ -237,6 +241,7 @@
         {:else}
           Enter the name of an environment variable or an absolute key file path on {host}. The file takes priority. Never paste the key itself.
         {/if}
+        {#if status(selected) === 'STALE'} Showing cached provider information. Check again to verify availability.{/if}
         {#if status(selected) === 'UNVERIFIED'} Cockpit could not confirm login. You can try a model manually.{/if}
         {#if cockpit.canInstallCli(selected)} The installer opens in PowerShell on this computer.{/if}
       </p>

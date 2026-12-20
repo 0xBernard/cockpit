@@ -42,6 +42,7 @@ pub(crate) async fn build_skill_turn_input(
     attempt: u32,
     provider_id: &str,
     transport_kind: &str,
+    guarded: bool,
     model_id: &str,
     reasoning_effort: Option<String>,
     feedback: &StepFeedback,
@@ -196,7 +197,7 @@ pub(crate) async fn build_skill_turn_input(
         }
     }
 
-    let structured_output = transport_kind == "codex_cli"
+    let structured_output = (transport_kind == "codex_cli" || guarded)
         && output.is_some_and(|spec| spec.schema != OutputSchema::Markdown);
     if let Some(spec) = output {
         delta_parts.push(output_contract_prompt(spec));

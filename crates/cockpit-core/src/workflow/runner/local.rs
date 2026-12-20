@@ -16,6 +16,9 @@ pub(crate) struct LocalWorkflow {
     pub provider_id: String,
     pub model_id: String,
     pub identity: String,
+    pub permission_blocker: Option<String>,
+    pub isolation_steps: Option<Vec<String>>,
+    pub permission_notes: Vec<String>,
 }
 
 fn selected(value: &Option<String>) -> Option<&str> {
@@ -23,6 +26,16 @@ fn selected(value: &Option<String>) -> Option<&str> {
 }
 
 impl PipelineRunner {
+    pub(crate) fn local_worktree_dir(&self, workspace_id: &str) -> Option<std::path::PathBuf> {
+        let root = self
+            .config
+            .read()
+            .ok()?
+            .worktrees
+            .resolve_root_dir(&self.data_dir, &self.home_dir);
+        crate::worktree::WorktreeManager::run_worktree_dir(&root, workspace_id).ok()
+    }
+
     // The daemon owns the journal. Hold through the SQLite transition only.
     pub(crate) fn admit_local_compute(
         &self,
@@ -175,30 +188,92 @@ impl PipelineRunner {
         if original.on_failure.is_some() {
             return Err("Local runs cannot invoke failure hooks.".into());
         }
+        if req.isolate_guarded_failure
+            && (!original.uses_skills()
+                || original
+                    .steps
+                    .iter()
+                    .any(|s| matches!(s, WorkflowStepDef::Script { .. })))
+        {
+            return Err("Guarded failure isolation requires skills without scripts.".into());
+        }
         let read_only = req.mode == Mode::ReadOnly;
         if read_only && !original.uses_skills() {
             return Err("Choose a read-only AI workflow without scripts or checks.".into());
         }
-        let (provider_id, model_id) = self.local_defaults(&req.provider_id, &req.model_id, &workspace, &original)?;
+        if req.isolate_guarded_failure {
+            // Do not silently choose a provider, workspace model or catalog entry.
+            let base = selected(&req.provider_id)
+                .ok_or("Select an explicit base provider for guarded failure isolation.")?;
+            let cfg = self
+                .config
+                .read()
+                .map_err(|_| "Provider settings unavailable")?;
+            for step in &original.steps {
+                let WorkflowStepDef::Skill {
+                    id,
+                    provider,
+                    model,
+                    tier,
+                    ..
+                } = step
+                else {
+                    continue;
+                };
+                let name = selected(provider).unwrap_or(base);
+                let tier_model =
+                    tier.and_then(|t| cfg.providers.get(name)?.tiers.resolve(t.as_str()));
+                let requested = selected(&req.model_id).filter(|_| name == base);
+                if selected(model)
+                    .or(tier_model)
+                    .or(requested)
+                    .is_none_or(|value| value.eq_ignore_ascii_case("default"))
+                {
+                    return Err(format!("Select a model for guarded step '{id}'."));
+                }
+            }
+        }
+        let (provider_id, model_id) =
+            self.local_defaults(&req.provider_id, &req.model_id, &workspace, &original)?;
         let mut definition = original.clone();
         definition.normalize_finding_filters();
         if definition.uses_skills() {
             self.resolve_step_models(&mut definition, &provider_id, &model_id, false)
                 .map_err(|e| e.to_string())?;
         }
+        // A stack creates a fresh session per plan. Resolve the same policy
+        // as the driver before even the first script or provider can run.
+        let mut permissions = BTreeMap::new();
+        let mut permission_blocker = None;
+        let mut permission_notes = Vec::new();
+        let mut isolation_steps = req.isolate_guarded_failure.then(Vec::new);
+        let mut guarded_writer = false;
         let mut providers = BTreeMap::new();
-        let mut pin_provider = |id: &str, require_read_only: bool| -> Result<(), String> {
-            let (backend, _, config) = self.resolve_provider(id).map_err(|e| e.to_string())?;
-            let config = config.ok_or_else(|| format!("Provider '{id}' is not configured"))?;
-            let capabilities = backend.capabilities();
-            if require_read_only && !capabilities.supports_readonly_sandbox {
-                return Err(format!("Provider '{id}' cannot enforce read-only access."));
-            }
-            providers.insert(id.to_owned(), (config, capabilities));
-            Ok(())
-        };
+        let mut pin_provider =
+            |id: &str, require_read_only: bool, network: bool| -> Result<(), String> {
+                let (backend, _, config) = self.resolve_provider(id).map_err(|e| e.to_string())?;
+                let config = config.ok_or_else(|| format!("Provider '{id}' is not configured"))?;
+                if req.isolate_guarded_failure
+                    && (backend.guarded_transport().is_some()
+                        || config.transport == "codex_guarded")
+                    && !crate::supports_guarded_failure_isolation(backend.as_ref(), Some(&config))
+                {
+                    return Err(format!("Provider '{id}' cannot isolate guarded failures."));
+                }
+                if network && backend.guarded_transport().is_some() {
+                    return Err(format!(
+                        "Guarded provider '{id}' cannot grant network access."
+                    ));
+                }
+                let capabilities = backend.capabilities();
+                if require_read_only && !capabilities.supports_readonly_sandbox {
+                    return Err(format!("Provider '{id}' cannot enforce read-only access."));
+                }
+                providers.insert(id.to_owned(), (config, capabilities));
+                Ok(())
+            };
         if definition.uses_skills() {
-            pin_provider(&provider_id, false)?;
+            pin_provider(&provider_id, false, false)?;
         }
         let skill_dirs = self
             .config
@@ -236,10 +311,42 @@ impl PipelineRunner {
                     if read_only && (*sandbox != SandboxPolicy::ReadOnly || *network) {
                         return Err(format!("Step '{id}' requires more than read-only access."));
                     }
-                    pin_provider(
-                        provider.as_deref().ok_or("Missing step provider")?,
-                        read_only,
+                    let name = provider.as_deref().ok_or("Missing step provider")?;
+                    pin_provider(name, *sandbox == SandboxPolicy::ReadOnly, *network)?;
+                    let (backend, _, pcfg) =
+                        self.resolve_provider(name).map_err(|e| e.to_string())?;
+                    if let Some(steps) = &mut isolation_steps {
+                        if crate::supports_guarded_failure_isolation(
+                            backend.as_ref(),
+                            pcfg.as_ref(),
+                        ) {
+                            steps.push(id.clone());
+                        } else {
+                            permission_notes
+                                .push(format!("Step '{id}' requires manual recovery if it fails."));
+                        }
+                    }
+                    guarded_writer |= *sandbox == SandboxPolicy::WorkspaceWrite
+                        && backend.guarded_transport().is_some();
+                    let (profile, _, _) = super::resolve_step_permissions(
+                        &*self
+                            .config
+                            .read()
+                            .map_err(|_| "Provider settings unavailable")?,
+                        &self.db,
+                        None,
+                        &workspace,
+                        None,
+                        *sandbox,
+                        backend.supports_native_workflow().then_some(name),
                     )?;
+                    if profile.name == "provider_native" && !profile.strict_enforcement {
+                        let limits = backend.capabilities().sandbox.limitations.join(" ");
+                        permission_notes.push(format!(
+                            "Step '{id}' uses native permissions for '{name}'. {limits}"
+                        ));
+                    }
+                    permissions.insert(id.clone(), (name.to_owned(), profile));
                     // A preceding plan may have changed its own SKILL.md. Inline
                     // the same resolved Markdown the prompt builder would use.
                     if selected(skill).is_some_and(|name| {
@@ -265,11 +372,50 @@ impl PipelineRunner {
                 _ => {}
             }
         }
+        if isolation_steps.as_ref().is_some_and(Vec::is_empty) {
+            return Err("Selected skill providers cannot isolate guarded failures.".into());
+        }
         definition.validate(Some(&provider_id))?;
         if definition.has_plan_gate() && self.plan_approval(&definition).is_none() {
             return Err("The required read-only planning gate is unavailable.".into());
         }
 
+        for (step, (name, profile)) in &permissions {
+            let caps = &providers[name].1.sandbox;
+            if super::check_enforcement(profile, caps).is_err() {
+                permission_blocker = Some(format!(
+                    "Step '{step}' cannot start. Provider '{name}' cannot enforce the required permission profile '{}'. Select a compatible provider.",
+                    profile.name
+                ));
+                break;
+            }
+        }
+
+        let host = self
+            .config
+            .read()
+            .map_err(|_| "Workspace settings unavailable")?
+            .workspaces
+            .get(&workspace.id)
+            .cloned()
+            .unwrap_or_default();
+        let ci = host.guarded_ci_files;
+        if !host.review_checks.is_empty() {
+            permission_notes.push(format!(
+                "Configured checks for guarded reviewers: {}",
+                host.review_checks
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if guarded_writer && !ci.is_empty() {
+            permission_notes.push(format!(
+                "Workspace CI permissions for guarded tools: {}",
+                ci.join(", ")
+            ));
+        }
         // Only the digest crosses the preview boundary. Never send workspace
         // environment values or private provider settings to the client.
         let env = self.resolve_workspace_env_for(&workspace, workspace_root);
@@ -282,15 +428,29 @@ impl PipelineRunner {
                 &model_id,
                 &req.reasoning_effort,
                 providers,
+                ci,
                 env,
+                permissions,
             ))
             .map_err(|_| "Could not pin workflow settings")?,
         );
+        // Preserve existing preview digests when no new option is in use.
+        let identity = if host.review_checks.is_empty() && isolation_steps.is_none() {
+            identity
+        } else {
+            sha256_hex(
+                &serde_json::to_vec(&(identity, &isolation_steps, host.review_checks))
+                    .map_err(|_| "Could not pin verification settings")?,
+            )
+        };
         Ok(LocalWorkflow {
             definition,
             provider_id,
             model_id,
             identity,
+            permission_blocker,
+            permission_notes,
+            isolation_steps,
         })
     }
 }

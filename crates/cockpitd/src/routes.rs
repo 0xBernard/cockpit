@@ -745,22 +745,25 @@ async fn get_health(State(state): State<Arc<DaemonState>>) -> impl IntoResponse 
 }
 
 async fn get_capabilities(State(state): State<Arc<DaemonState>>) -> impl IntoResponse {
-    let provider_ids: Vec<String> = {
-        let cfg = state.config.read().unwrap();
-        cfg.providers.keys().cloned().collect()
-    };
+    #[derive(Serialize)]
+    struct ProviderCapabilities {
+        #[serde(flatten)]
+        backend: BackendCapabilities,
+        supports_guarded_failure_isolation: bool,
+    }
+    let config = state.config.read().unwrap().providers.clone();
+    let backends = state.registry.read().unwrap().list();
     let mut providers = BTreeMap::new();
-    {
-        let reg = state.registry.read().unwrap();
-        for id in provider_ids {
-            if let Some(b) = reg.get(&id) {
-                providers.insert(id, b.capabilities());
-            }
-        }
-        for b in reg.list() {
-            let id = b.id().0;
-            providers.entry(id).or_insert_with(|| b.capabilities());
-        }
+    for backend in backends {
+        let id = backend.id().0;
+        let supported = cockpit_core::supports_guarded_failure_isolation(
+            backend.as_ref(),
+            config.get(&id),
+        );
+        providers.insert(id, ProviderCapabilities {
+            backend: backend.capabilities(),
+            supports_guarded_failure_isolation: supported,
+        });
     }
     Json(json!({
         "version": DAEMON_VERSION,
@@ -777,6 +780,8 @@ async fn get_capabilities(State(state): State<Arc<DaemonState>>) -> impl IntoRes
             "workspace_env": true,
             "workspace_workflows": true,
             "workflow_stacks_v1": true,
+            "guarded_failure_isolation_v1": true,
+            "step_failure_isolation_v1": true,
             "run_summaries_v1": true,
             "compact_bootstrap_v1": true,
             "launch_requirements_v1": true,

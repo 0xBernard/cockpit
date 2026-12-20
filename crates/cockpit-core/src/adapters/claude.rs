@@ -189,6 +189,10 @@ pub fn build_claude_args(
 }
 
 impl Backend for ClaudeCliAdapter {
+    fn supports_native_workflow(&self) -> bool {
+        self.permission_mode.as_deref().map(str::trim) != Some("bypassPermissions")
+    }
+
     fn id(&self) -> ProviderId {
         self.provider_id.clone()
     }
@@ -354,6 +358,7 @@ mod tests {
             reasoning_effort: None,
             env: std::collections::BTreeMap::new(),
             timeouts: None,
+            review_checks: Default::default(),
             tool_limits: None,
             permission_profile: None,
             permission_overrides: None,

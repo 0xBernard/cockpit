@@ -25,6 +25,8 @@ Choose a trusted project or global workflow. A project workflow wins if they sha
 
 The existing workflow runner handles skills, model tiers, provider changes, commands, retries, verification and decisions. An explicit model wins over its tier. The base provider and model in **Advanced** supply defaults. Switching providers follows the normal workflow rules, including fresh context. A reasoning effort override applies across the run. Preview resolves the actual AI stages. A script-only workflow needs no model.
 
+Preview checks each provider against the workspace permission profile. The standard `codex_cli` transport reports that it cannot enforce strict Git, protected-path and shell controls. With these controls required, preview names the blocked step and submission stops before running scripts or making provider calls. For trusted local work, the host can [opt selected CLI providers into native permissions](reference/configuration.md#trusted-workflow-settings). Review the limitations displayed in preview before submitting. A [guarded provider](guarded-workflows.md) applies the literal write paths before editing. Select each provider and model explicitly for guarded failure isolation.
+
 For example, an implementation step can use a coding model, a check can run tests, and a fresh review step can use another provider. Every plan follows that same workflow. If you need the final code tested, put a check after the last editing step. A saved branch records successful workflow completion. A workflow with no checks supplies no test evidence.
 
 Use a workflow that accepts a goal directly. Trigger workflows, required trigger data, failure hooks and steps declared side-effecting are ineligible. The stack controller only creates local branches. **Use trusted workflows and repositories.** Commands run on the daemon host under normal workflow permissions. A Git worktree keeps checkouts separate but cannot contain arbitrary commands. Review commands, tools and skills for network access, publishing or other external actions before scheduling. Providers may process project content.
@@ -35,6 +37,7 @@ Use a workflow that accepts a goal directly. Trigger workflows, required trigger
 - **Independent branches** start from the same previewed commit. They run in order. A failed plan can leave the others free to proceed. An uncertain workflow stops the stack.
 - **Read-only** requires a workflow with read-only AI steps on capable providers and no scripts or shell checks. It creates no output branches. A non-Git project is read in place.
 - **Advanced** includes a branch prefix, optional path limits, custom document splitting, model defaults, a time limit and personal presets. A preset excludes the project, workflow, plan text and schedule. Keep a whole document together or split it by headings, unchecked boxes or a literal separator. Preview the result before launching.
+- **Minimum free space (MiB)** in **Advanced** applies to immediate and scheduled plans. Enter a whole number such as 3072 for 3 GiB per volume. Leave it blank or enter 0 to disable the check. Preview shows the requested minimum and any storage problem. Personal presets remember this setting.
 - **Schedule once** uses a start, a last permitted plan start and a hard stop. A missed window never rolls forward. The default immediate time limit is four hours. Workflow retries and models determine actual usage. A time limit is not a spending cap.
 - **Capacity** defaults to two active stacks. Set `[daemon].local_run_capacity` from 0 to 32. Zero suspends new starts and continuations. A pending decision frees a compute slot and keeps the checkout and output branches reserved. If all slots are busy when you answer, the decision stays open. Stop remains available.
 - **Parallel work** is allowed in separate worktrees of the same repository, including two stacks launched from one workspace. Each stack gets its own detached worktrees. Use distinct branch prefixes for simultaneous copies of an otherwise identical plan. Two writers cannot own the same checkout or target branch. Read-only workflows can share a checkout. Sessions still run one workflow at a time.
@@ -54,7 +57,7 @@ If a model call fails, open **Stacks** and select the workflow to see **Diagnost
 
 If a completed stack record is unreadable, Cockpit starts normally and shows a warning in **Stacks**. It leaves the stored record unchanged and never repeats the work. In the list API these warnings have status `unavailable`. Only the ID, status and reason are meaningful for those entries. An unreadable record for active or queued work still blocks recovery, so the daemon cannot accidentally repeat a run.
 
-For a first trial, use a disposable Git project and separate daemon data directory. This branch introduces migration 12. To roll back to a build predating that migration, restore a complete backup taken while the daemon was stopped. Old experimental local runs without a workflow selection remain visible, with pending work blocked until you create a fresh stack.
+For a first trial, use a disposable Git project and separate daemon data directory. This build upgrades the database to schema 19. Stop the daemon and back up the entire data directory before upgrading. Versions 16–18 add admission and writer reservations, optional shared repair limits and optional trigger deadlines. Version 19 replaces the repository-wide exclusion with checkout and branch reservations. The upgrade also recognizes the earlier admission pilot that used schema 14. To roll back, stop the daemon and restore the complete pre-upgrade backup before opening it with the older build. Keep the upgraded data separately for reconciliation of any work started since the backup. Old experimental local runs without a workflow selection remain visible, with pending work blocked until you create a fresh stack.
 
 ## API
 
@@ -72,6 +75,12 @@ The ID applies to the entire stack. It appears in the preview, history and each 
 | Control | Empty `POST /api/local-runs/{id}/pause`, `/resume` or `/stop` |
 
 After a lost acknowledgement, repeat the exact submission with the same key. Each item’s `workflow_run_id` links to its normal workflow record.
+
+To require free disk space before a new workflow starts, include `min_free_bytes` in the preview request. For example, `3221225472` requires 3 GiB available on each filesystem used for the workspace, daemon data, workflow artifacts, Git storage and worktrees. Omit the field or set it to zero to keep the previous behavior. Include the same value when submitting. The digest pins the requirement. It does not reserve space.
+
+Cockpit measures space during preview, at submission and before each new plan. A shortfall or unreadable destination reports `Storage check failed.` in preview readiness or blocks a pending start. Existing branches and the original checkout stay in place. After freeing space, inspect the run and preview any unstarted work again. A storage problem does not authorize a retry of an interrupted workflow.
+
+For [guarded failure isolation](guarded-workflows.md), supply `isolate_guarded_failure: true` on a single linked plan. It defaults to false. A `blocked` run may include `isolated_failure` with one of `upstream`, `rate_limited`, `quota`, `auth`, `model_not_found`, `context_length_exceeded` or `turn_failed`. Only the first two indicate a potentially transient condition. Check the run, child, base, absence of a published head, deadline and retry budget before previewing a fresh branch with a new key. An uncertain status or missing receipt cannot authorize an automatic retry.
 
 ## What the results show
 

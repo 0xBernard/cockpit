@@ -206,6 +206,14 @@ impl PipelineRunner {
             None => def.to_summary(source),
         };
         summary.plan_approval = self.plan_approval(def);
+        if def.uses_skills() && def.trigger.is_none() && def.trigger_input_step().is_none() {
+            if let Some(ws) = workspace {
+                let cfg = self.config.read().unwrap();
+                if let Some(settings) = cfg.workspaces.get(&ws.id) {
+                    summary.native_workflow_providers = settings.native_workflow_providers.clone();
+                }
+            }
+        }
         let selected = def
             .trigger
             .as_ref()
@@ -518,7 +526,7 @@ impl PipelineRunner {
         def: &mut WorkflowDefinition,
         req: StartWorkflowRequest,
         mut orch: RunOrchContext,
-        owner: Option<&str>,
+        stack: Option<(&str, Option<diagnostics::FailureReceipt>)>,
     ) -> Result<StartRunResult, WorkflowError> {
         // Check the exact parsed definition we will execute before any session,
         // worktree, run or provider turn can be created. Never reload it by ID.
@@ -763,6 +771,7 @@ impl PipelineRunner {
 
         let run_id = new_id();
         let writer;
+        let owner = stack.as_ref().map(|(id, _)| *id);
         let (worktrees_cfg, skill_dirs) = {
             let cfg = self.config.read().unwrap();
             (cfg.worktrees.clone(), cfg.skill_dirs.clone())
@@ -1102,6 +1111,7 @@ impl PipelineRunner {
 
         self.spawn_driver(
             writer,
+            stack.and_then(|(_, receipt)| receipt),
             run.clone(),
             def.clone(),
             workspace,
@@ -1520,6 +1530,7 @@ impl PipelineRunner {
 
                 self.spawn_driver(
                     writer,
+                    None,
                     updated.clone(),
                     def,
                     workspace,
@@ -1638,6 +1649,7 @@ impl PipelineRunner {
                     };
                     self.spawn_driver(
                         writer,
+                        None,
                         updated.clone(),
                         def,
                         workspace,
@@ -1803,6 +1815,7 @@ impl PipelineRunner {
 
         self.spawn_driver(
             writer,
+            None,
             updated.clone(),
             def,
             workspace,
@@ -2245,6 +2258,7 @@ impl PipelineRunner {
     fn spawn_driver(
         &self,
         writer: Option<crate::store::admission::WriterHold>,
+        failure_receipt: Option<diagnostics::FailureReceipt>,
         initial_run: WorkflowRunRecord,
         mut def: WorkflowDefinition,
         workspace: WorkspaceRecord,
@@ -2327,6 +2341,16 @@ impl PipelineRunner {
                 .idempotency_key
                 .as_deref()
                 .is_some_and(|key| key.starts_with("local-stack:read_only:"));
+            // Gate continuations have no live receipt. Keep enforcing the pinned
+            // policy even then, without trusting saved text as proof of failure.
+            let stack_policy = initial_run.idempotency_key.as_deref()
+                .and_then(|key| key.strip_prefix("local-stack:write:"))
+                .and_then(|suffix| suffix.split_once(':'))
+                .map(|(id, _)| db.local(id));
+            let isolate = failure_receipt.is_some() || stack_policy.as_ref()
+                .is_some_and(|saved| saved.as_ref().map_or(true, |job| job.snapshot.request.isolate_guarded_failure));
+            let pinned_steps = stack_policy.as_ref().and_then(|saved| saved.as_ref().ok())
+                .and_then(|job| job.snapshot.isolation_steps.as_ref());
             let base_repo_root = PathBuf::from(&workspace.root_path);
             let (mut base_env, review_env) = {
                 let cfg = config.read().unwrap();
@@ -2597,13 +2621,25 @@ impl PipelineRunner {
                             .unwrap_or(&base_model)
                             .to_string();
 
+                        let require_guarded = isolate && pinned_steps.is_none_or(|steps| steps.contains(id));
                         let backend_and_transport = {
                             let pcfg = config.read().unwrap().providers.get(&eff_provider).cloned();
                             if pcfg.as_ref().is_some_and(|p| !p.enabled) {
                                 None
                             } else {
                                 let b = registry.read().unwrap().get(&eff_provider);
-                                b.map(|backend| {
+                                b.and_then(|backend| {
+                                    let guarded = crate::supports_guarded_failure_isolation(
+                                        backend.as_ref(), pcfg.as_ref(),
+                                    );
+                                    if isolate && guarded != require_guarded {
+                                        return None;
+                                    }
+                                    if (require_guarded || backend.guarded_transport().is_some())
+                                        && (!guarded || *network)
+                                    {
+                                        return None;
+                                    }
                                     let transport = pcfg
                                         .as_ref()
                                         .map(|p| p.transport.clone())
@@ -2611,7 +2647,7 @@ impl PipelineRunner {
                                     let effort = default_effort
                                         .clone()
                                         .or_else(|| pcfg.and_then(|p| p.default_effort));
-                                    (backend, transport, effort)
+                                    Some((backend, transport, effort, guarded))
                                 })
                             }
                         };
@@ -2619,7 +2655,7 @@ impl PipelineRunner {
                         // A replacement backend must still enforce read-only decisions
                         // after a gate or restart, even if preview used a different one.
                         let backend_and_transport =
-                            backend_and_transport.filter(|(backend, _, _)| {
+                            backend_and_transport.filter(|(backend, _, _, _)| {
                                 if local_read_only
                                     && (*sandbox != SandboxPolicy::ReadOnly
                                         || !backend.capabilities().supports_readonly_sandbox)
@@ -2656,7 +2692,7 @@ impl PipelineRunner {
                             return;
                         };
 
-                        let Some((backend, transport_kind, effort)) = backend_and_transport else {
+                        let Some((backend, transport_kind, effort, guarded)) = backend_and_transport else {
                             let _ = db.fail_workflow_skill(
                                 &step_rec.id,
                                 None,
@@ -2714,6 +2750,7 @@ impl PipelineRunner {
                             attempt,
                             &eff_provider,
                             &transport_kind,
+                            guarded,
                             &eff_model,
                             effort,
                             &feedback,
@@ -2760,6 +2797,23 @@ impl PipelineRunner {
                             &workspace_root,
                         );
 
+                        // Keep credentials and host variables out of file turns.
+                        // Scope comes from the claim or the saved stack preview.
+                        if guarded {
+                            turn_input.env.clear();
+                            if let Some(host) = config.read().unwrap().workspaces.get(&workspace.id)
+                            {
+                                if !host.guarded_ci_files.is_empty() {
+                                    turn_input.env.insert(
+                                        "COCKPIT_GUARDED_CI_FILES".into(),
+                                        serde_json::json!(&host.guarded_ci_files).to_string(),
+                                    );
+                                }
+                            }
+                            if let Some(scope) = managed::write_scope(&initial_run, &orch) {
+                                turn_input.env.insert("COCKPIT_WRITE_SCOPE".into(), scope);
+                            }
+                        }
                         let (step_profile, step_overrides, has_explicit_policy) = {
                             let cfg = config.read().unwrap();
                             match resolve_step_permissions(
@@ -2769,6 +2823,11 @@ impl PipelineRunner {
                                 &workspace,
                                 orch.permission_profile.as_deref(),
                                 *sandbox,
+                                (initial_run.trigger_dedupe_key.is_none()
+                                    && (initial_run.trigger_payload_json.is_none()
+                                        || orch.stack_paths.is_some())
+                                    && backend.supports_native_workflow())
+                                .then_some(eff_provider.as_str()),
                             ) {
                                 Ok(res) => res,
                                 Err(err_msg) => {
@@ -2901,6 +2960,27 @@ impl PipelineRunner {
                         let watchdog = Arc::new(ActivityWatchdog::from_deadline(&step_deadline));
 
                         turn_input.timeouts = Some(step_deadline);
+                        if guarded {
+                            let cfg = config.read().unwrap();
+                            if *sandbox == SandboxPolicy::ReadOnly
+                                && review_guard::is_review(&review_env,id,skill.as_deref(),output.as_ref()) {
+                                if let Some(host) = cfg.workspaces.get(&workspace.id) {
+                                    turn_input.review_checks = host.review_checks.clone();
+                                }
+                            }
+                            let policy = cfg.tool_limits.resolve_policy(
+                                &eff_provider,
+                                "guarded_workflow",
+                                cfg.providers
+                                    .get(&eff_provider)
+                                    .and_then(|p| p.tool_limits.as_ref()),
+                                turn_input.tool_limits.as_ref(),
+                            );
+                            turn_input.tool_limits = Some(crate::config::ToolLimitPolicy {
+                                max_rounds: Some(policy.max_rounds),
+                                on_limit: Some(policy.on_limit),
+                            });
+                        }
                         turn_input.permission_profile = Some(step_profile);
                         turn_input.permission_overrides = step_overrides;
                         turn_input.milestone_id = orch.milestone_id.clone();
@@ -2912,6 +2992,11 @@ impl PipelineRunner {
                             && !backend_caps.supports_readonly_sandbox;
                         let usage_granularity = backend_caps.usage_granularity;
                         let stop_review = |reason: &str| {
+                            if reason == diagnostics::REVIEW_STOP {
+                                if let Some(receipt) = &failure_receipt {
+                                    let _ = receipt.set((step_rec.id.clone(), "review_limit"));
+                                }
+                            }
                             review_guard::stop(&db, sink.as_ref(), &run_id, &step_rec.id, reason);
                         };
                         let review = match review_guard::Guard::reserve(
@@ -3043,6 +3128,7 @@ impl PipelineRunner {
                         let watchdog_for_events = watchdog.clone();
                         let events_forwarder = tokio::spawn(async move {
                             let mut diagnostic = None;
+                            let mut isolated = None;
                             let mut latest_usage: Option<StepUsageSnapshot> = None;
                             while let Some(mut env) = started.events.recv().await {
                                 match &env.event {
@@ -3071,12 +3157,15 @@ impl PipelineRunner {
                                     }
                                     _ => {}
                                 }
+                                if let TurnEvent::TurnError { code, .. } = &env.event {
+                                    isolated = diagnostics::isolation_code(code);
+                                }
                                 if let Some(detail) = diagnostics::sanitize(&mut env.event) {
                                     diagnostic = Some(detail);
                                 }
                                 sink_for_events.on_turn_event(env);
                             }
-                            (diagnostic, latest_usage)
+                            (diagnostic, latest_usage, isolated)
                         });
 
                         enum SkillWait {
@@ -3108,7 +3197,8 @@ impl PipelineRunner {
                                 SkillWait::Cancelled
                             }
                         };
-                        let (diagnostic, latest_usage) = events_forwarder.await.unwrap_or((None, None));
+                        let (diagnostic, latest_usage, isolated) =
+                            events_forwarder.await.unwrap_or_default();
                         let step_duration_ms = step_began.elapsed().as_millis() as u64;
 
                         if matches!(wait, SkillWait::Cancelled) || *cancel_rx.borrow() {
@@ -3641,6 +3731,13 @@ impl PipelineRunner {
                                 return;
                             }
                             TurnFinalStatus::Failed => {
+                                if guarded && require_guarded {
+                                    if let (Some(receipt), Some(code)) =
+                                        (&failure_receipt, isolated)
+                                    {
+                                        let _ = receipt.set((step_rec.id.clone(), code));
+                                    }
+                                }
                                 let _ = db.fail_workflow_skill(
                                     &step_rec.id,
                                     outcome.provider_session_id.as_deref(),
@@ -4845,6 +4942,7 @@ fn resolve_step_permissions(
     workspace: &WorkspaceRecord,
     explicit_profile: Option<&str>,
     step_sandbox: SandboxPolicy,
+    native_provider: Option<&str>,
 ) -> Result<(PermissionProfile, Option<PermissionOverride>, bool), String> {
     let ws_profile = cfg
         .workspaces
@@ -4881,6 +4979,15 @@ fn resolve_step_permissions(
         cfg.resolve_permission_profile(None)
     };
 
+    // Trust is pinned to a workspace ID and a provider ID by the host.
+    // Never relax an explicit selection, a custom policy or session overrides.
+    let native = !has_explicit
+        && profile == PermissionProfile::workspace_edit_supervised()
+        && native_provider.is_some_and(|id| {
+            cfg.workspaces
+                .get(&workspace.id)
+                .is_some_and(|w| w.native_workflow_providers.iter().any(|p| p == id))
+        });
     if step_sandbox == SandboxPolicy::ReadOnly {
         let ro = PermissionProfile::read_only();
         profile.workspace_write = profile.workspace_write.strictest(ro.workspace_write);
@@ -4895,6 +5002,10 @@ fn resolve_step_permissions(
         profile.strict_enforcement = true;
     }
 
+    if native {
+        profile.name = "provider_native".into();
+        profile.strict_enforcement = false;
+    }
     Ok((profile, session_rec.map(|r| r.overrides), has_explicit))
 }
 

@@ -4,6 +4,29 @@ use crate::backend::{SandboxPolicy, ToolSpec, TurnRequest};
 
 /// All native tool adapters enforce the same offer list and workspace permissions.
 pub async fn execute_call(name: &str, args: &Value, req: &TurnRequest) -> ToolOutput {
+    execute_with_policy(name, args, req, None).await
+}
+
+#[cfg(unix)]
+pub(crate) async fn execute_guarded_call(
+    name: &str,
+    args: &Value,
+    req: &TurnRequest,
+) -> ToolOutput {
+    let ci = req
+        .env
+        .get("COCKPIT_GUARDED_CI_FILES")
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default();
+    execute_with_policy(name, args, req, Some(ci)).await
+}
+
+async fn execute_with_policy(
+    name: &str,
+    args: &Value,
+    req: &TurnRequest,
+    ci: Option<Vec<String>>,
+) -> ToolOutput {
     if !req.tools.iter().any(|spec| spec.name == name) {
         return ToolOutput::error(format!("tool was not offered: {name}"));
     }
@@ -24,7 +47,18 @@ pub async fn execute_call(name: &str, args: &Value, req: &TurnRequest) -> ToolOu
     }
     tokio::time::timeout(
         std::time::Duration::from_secs(60),
-        execute(name, args, root),
+        execute_filtered(
+            name,
+            args,
+            root,
+            crate::adapters::effective_permission_profile(
+                req.permission_profile.as_ref(),
+                req.permission_overrides.as_ref(),
+            )
+            .map(|p| p.protected_paths),
+            req.env.get("COCKPIT_WRITE_SCOPE").cloned(),
+            ci,
+        ),
     )
     .await
     .unwrap_or_else(|_| ToolOutput::error("tool timed out after 60 seconds"))
@@ -111,12 +145,36 @@ pub fn builtin_specs() -> Vec<ToolSpec> {
 }
 
 pub async fn execute(name: &str, args_json: &Value, workspace_root: &Path) -> ToolOutput {
+    execute_filtered(name, args_json, workspace_root, None, None, None).await
+}
+
+// A recursive search must respect permissions for every file, not just the
+// directory passed to Grep or Glob. Recheck direct targets after resolving links.
+async fn execute_filtered(
+    name: &str,
+    args_json: &Value,
+    workspace_root: &Path,
+    protected: Option<Vec<String>>,
+    write_scope: Option<String>,
+    ci: Option<Vec<String>>,
+) -> ToolOutput {
     let name = name.to_owned();
     let args = args_json.clone();
     let root = workspace_root.to_owned();
     // Dropping the awaiting future (timeout or turn cancellation) closes this receiver.
     let (cancel, receiver) = oneshot::channel();
-    let result = tokio::task::spawn_blocking(move || dispatch(&name, &args, &root, &cancel)).await;
+    let result = tokio::task::spawn_blocking(move || {
+        dispatch(
+            &name,
+            &args,
+            &root,
+            &cancel,
+            protected.as_deref(),
+            write_scope.as_deref(),
+            ci.as_deref(),
+        )
+    })
+    .await;
     drop(receiver);
     match result {
         Ok(Ok(output)) => ToolOutput {
@@ -128,11 +186,37 @@ pub async fn execute(name: &str, args_json: &Value, workspace_root: &Path) -> To
     }
 }
 
+// Inspect resolved relative names for direct tools and recursive searches.
+// Additional restrictions from the permission profile always take precedence.
+pub(crate) fn guarded_path_denied(relative: &str, ci: &[String]) -> bool {
+    let lower = relative.to_ascii_lowercase();
+    if lower.split('/').any(|name| {
+        name == ".env"
+            || (name.starts_with(".env.")
+                && !matches!(name, ".env.example" | ".env.sample" | ".env.template"))
+    }) {
+        return true;
+    }
+    let Some((prefix, name)) = lower.split_once(".github/workflows/") else {
+        return false;
+    };
+    if !prefix.is_empty() && !prefix.ends_with('/') {
+        return false;
+    }
+    !prefix.is_empty()
+        || name.contains('/')
+        || !(name.ends_with(".yml") || name.ends_with(".yaml"))
+        || !ci.iter().any(|file| file == relative)
+}
+
 fn dispatch(
     name: &str,
     args: &Value,
     workspace_root: &Path,
     cancel: &Cancellation,
+    protected: Option<&[String]>,
+    write_scope: Option<&str>,
+    ci: Option<&[String]>,
 ) -> Result<String, String> {
     check_cancel(cancel)?;
     let root = workspace_root
@@ -144,6 +228,20 @@ fn dispatch(
     if !args.is_object() {
         return Err("tool arguments must be an object".into());
     }
+    let policy = protected.map(crate::permissions::ProtectedPaths::new);
+    let disallowed = |path: &Path| {
+        if let Some(authorized) = ci {
+            let Some(relative) = path.strip_prefix(&root).ok().and_then(Path::to_str) else {
+                return true;
+            };
+            if guarded_path_denied(relative, authorized) {
+                return true;
+            }
+        }
+        policy
+            .as_ref()
+            .is_some_and(|p| p.contains(path, Some(&root), None))
+    };
     match name {
         "Grep" | "Glob" => {
             let requested = if args.get("path").is_some() {
@@ -152,17 +250,37 @@ fn dispatch(
                 "."
             };
             let path = confined(&root, Path::new(requested))?;
+            if disallowed(&path) {
+                return Err("Protected workspace path".into());
+            }
             if name == "Grep" {
-                grep(args, &root, &path, cancel)
+                grep(args, &root, &path, cancel, &disallowed)
             } else {
-                glob(args, &root, &path, cancel)
+                glob(args, &root, &path, cancel, &disallowed)
             }
         }
         "Read" | "Write" | "Edit" => {
             let requested = string(args, "file_path")?;
             let path = confined(&root, Path::new(requested))?;
+            if disallowed(&path) {
+                return Err("Protected workspace path".into());
+            }
             if name == "Read" {
                 return read(args, &path, cancel);
+            }
+            if let Some(scope) = write_scope {
+                let within = serde_json::from_str::<Vec<String>>(scope).is_ok_and(|paths| {
+                    crate::plan_run::validate_scope(&paths).is_ok()
+                        && (crate::plan_run::whole_project(&paths)
+                            || path.strip_prefix(&root).is_ok_and(|rel| {
+                                paths
+                                    .iter()
+                                    .any(|name| rel.starts_with(name.trim_end_matches('/')))
+                            }))
+                });
+                if !within {
+                    return Err("Write outside approved task paths".into());
+                }
             }
             // Keep concurrent edits to the same canonical file from losing each other's changes.
             static WRITERS: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
@@ -650,7 +768,13 @@ fn glob_matcher(pattern: &str) -> Result<globset::GlobMatcher, String> {
         .map_err(|e| e.to_string())
 }
 
-fn grep(args: &Value, root: &Path, path: &Path, cancel: &Cancellation) -> Result<String, String> {
+fn grep(
+    args: &Value,
+    root: &Path,
+    path: &Path,
+    cancel: &Cancellation,
+    disallowed: &dyn Fn(&Path) -> bool,
+) -> Result<String, String> {
     use std::collections::VecDeque;
 
     let regex = regex::RegexBuilder::new(string(args, "pattern")?)
@@ -675,6 +799,9 @@ fn grep(args: &Value, root: &Path, path: &Path, cancel: &Cancellation) -> Result
     for entry in search_files(root, path)? {
         check_cancel(cancel)?;
         let file = entry?;
+        if disallowed(&file) {
+            continue;
+        }
         if filename_filter
             .as_ref()
             .is_some_and(|glob| !file.file_name().is_some_and(|name| glob.is_match(name)))
@@ -751,7 +878,13 @@ fn grep(args: &Value, root: &Path, path: &Path, cancel: &Cancellation) -> Result
     Ok(lines.join("\n"))
 }
 
-fn glob(args: &Value, root: &Path, path: &Path, cancel: &Cancellation) -> Result<String, String> {
+fn glob(
+    args: &Value,
+    root: &Path,
+    path: &Path,
+    cancel: &Cancellation,
+    disallowed: &dyn Fn(&Path) -> bool,
+) -> Result<String, String> {
     use std::{cmp::Reverse, collections::BTreeSet};
 
     const LIMIT: usize = 200;
@@ -762,6 +895,9 @@ fn glob(args: &Value, root: &Path, path: &Path, cancel: &Cancellation) -> Result
     for entry in search_files(root, path)? {
         check_cancel(cancel)?;
         let file = entry?;
+        if disallowed(&file) {
+            continue;
+        }
         let candidate = if pattern.contains('/') && file != path {
             file.strip_prefix(path).ok()
         } else {

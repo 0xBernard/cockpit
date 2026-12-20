@@ -2,7 +2,40 @@
 //! Only fixed descriptions and numeric process status belong in history and toasts.
 use crate::{store::WorkflowRunRecord, TurnEvent, TurnStartError};
 
+// The driver and its stack share this one-shot receipt only for the lifetime
+// of the initial dispatch. Never infer it from saved text, stderr or a restart.
+pub(crate) type FailureReceipt = std::sync::Arc<std::sync::OnceLock<(String, &'static str)>>;
+
+pub(super) fn isolation_code(code: &str) -> Option<&'static str> {
+    // An adapter can also witness a denial before it submitted a turn.
+    // Never promote ordinary diagnostics or transient startup failures.
+    match code {
+        "guarded_unstarted_auth" => return Some("auth"),
+        "guarded_unstarted_quota" => return Some("quota"),
+        _ => {}
+    }
+    let value = code.strip_prefix("guarded_terminal_")?;
+    [
+        "upstream",
+        "rate_limited",
+        "quota",
+        "auth",
+        "model_not_found",
+        "context_length_exceeded",
+        "turn_failed",
+        "tool_limit",
+    ]
+    .into_iter()
+    .find(|v| *v == value)
+}
+
+pub(crate) const REVIEW_STOP: &str = "Review stopped by host policy. Check the originating work item.";
+
 const ERRORS: &[(&str, &str)] = &[
+    ("turn_failed", "The guarded provider confirmed a failed turn."),
+    ("codex_guarded_policy", "Codex requested an unsupported capability or did not confirm the restricted environment."),
+    ("codex_guarded_protocol", "Codex returned an unexpected response. Check app-server compatibility."),
+    ("tool_limit", "The model reached the file tool limit for this step."),
     ("spawn_failed", "Cockpit couldn't start the model process. Check the provider's executable and permissions."),
     ("pipe_error", "The model process opened without an output stream."),
     ("read_error", "Cockpit couldn't read the model process output."),
@@ -48,7 +81,8 @@ pub(super) fn start_error(error: &TurnStartError) -> String {
     })
 }
 
-pub(super) fn describe(code: &str) -> String {
+pub(crate) fn describe(code: &str) -> String {
+    let code = isolation_code(code).unwrap_or(code);
     if let Some((_, message)) = ERRORS.iter().find(|(key, _)| *key == code) {
         return (*message).to_owned();
     }
@@ -119,5 +153,3 @@ pub(crate) fn interruption(run: &WorkflowRunRecord) -> Option<String> {
         )
     })
 }
-
-pub(crate) const REVIEW_STOP: &str = "Review stopped by host policy. Check the originating work item.";

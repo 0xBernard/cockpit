@@ -193,12 +193,18 @@ impl PipelineRunner {
                 id,
                 provider: Some(name),
                 sandbox,
+                network,
                 ..
             } = step
             else {
                 continue;
             };
             let (backend, _, _) = self.resolve_provider(name)?;
+            if *network && backend.guarded_transport().is_some() {
+                return Err(WorkflowError::ProviderUnavailable(format!(
+                    "Guarded provider '{name}' cannot grant network access at step '{id}'."
+                )));
+            }
             let caps = backend.capabilities().sandbox;
             let (profile, _, explicit) = resolve_step_permissions(
                 &self.config.read().unwrap(),
@@ -207,6 +213,7 @@ impl PipelineRunner {
                 workspace,
                 explicit_profile,
                 *sandbox,
+                None,
             )
             .map_err(WorkflowError::InvalidState)?;
             if (explicit || caps != SandboxCapabilities::default())
@@ -226,12 +233,13 @@ impl PipelineRunner {
         req: StartWorkflowRequest,
         stack: &str,
         allowed: &[String],
+        receipt: Option<diagnostics::FailureReceipt>,
     ) -> Result<StartRunResult, WorkflowError> {
         let orch = RunOrchContext {
             stack_paths: Some(allowed.to_vec()),
             ..Default::default()
         };
-        self.start_with_definition(&mut def, req, orch, Some(stack))
+        self.start_with_definition(&mut def, req, orch, Some((stack, receipt)))
     }
 }
 

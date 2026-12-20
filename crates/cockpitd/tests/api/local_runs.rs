@@ -735,6 +735,9 @@ if grep -F 'Chapter two' >/dev/null; then echo goal; else echo missing; fi >> "$
 clean='{"type":"item.completed","item":{"type":"agent_message","text":"{\"items\":[]}"}}'
 completed='{"type":"turn.completed"}'
 case CASE_NAME in
+    native)
+        case " $* " in *" -s read-only "*) ;; *) exit 13 ;; esac
+        printf '%s\n' "$clean" '{"type":"turn.completed","status":"cancelled"}' ;;
     cancelled) printf '%s\n' "$clean" '{"type":"turn.completed","status":"cancelled"}' ;;
     failed) printf '%s\n' "$clean" '{"type":"turn.completed","status":"failed"}' ;;
     error) printf '%s\n' "$clean" '{"type":"turn.completed","error":{"code":"rate_limit_exceeded"}}' ;;
@@ -752,6 +755,7 @@ esac
 "#;
     for (case, status, expected, diagnostic) in [
         ("strict", "blocked", "unstarted", None),
+        ("native", "blocked", "aborted", None),
         ("cancelled", "blocked", "aborted", None),
         ("failed", "uncertain", "interrupted", Some("failed turn")),
         ("error", "uncertain", "interrupted", Some("rate limit")),
@@ -773,7 +777,7 @@ esac
             binary: Some(tmp.path().join("review.sh")),
             ..Default::default()
         };
-        let backend: Arc<dyn Backend> = if case == "strict" {
+        let backend: Arc<dyn Backend> = if matches!(case, "strict" | "native") {
             cockpit_core::adapters::build_backend_for_config("codex", &cfg).unwrap()
         } else {
             Arc::new(Transcript(tmp.path().join("review.sh")))
@@ -789,8 +793,54 @@ esac
         let mut task = request(&daemon, tmp.path());
         task["provider_id"] = json!("codex");
         task["model_id"] = json!("offline");
+        if case == "native" {
+            let ws = task["workspace_id"].as_str().unwrap();
+            daemon
+                .state
+                .config
+                .write()
+                .unwrap()
+                .workspaces
+                .entry(ws.into())
+                .or_default()
+                .native_workflow_providers
+                .push("codex".into());
+        }
         let preview = api(&daemon, "/preview", Some(&task), StatusCode::OK).await;
         let sub = json!({"request":task, "digest":preview["digest"], "key":case});
+        if case == "native" {
+            assert!(preview["permission_notes"][0]
+                .as_str()
+                .unwrap()
+                .contains("native permissions"));
+        }
+        if case == "strict" {
+            let why = preview["readiness"].as_str().unwrap();
+            assert!(
+                why.contains("review") && why.contains("cannot enforce"),
+                "{why}"
+            );
+            api(&daemon, "", Some(&sub), StatusCode::UNPROCESSABLE_ENTITY).await;
+            assert!(daemon.state.db.list_workflow_runs().unwrap().is_empty());
+            let denied = daemon
+                .state
+                .workflows
+                .start_run(cockpit_core::workflow::StartWorkflowRequest {
+                    workspace_id: task["workspace_id"].as_str().map(String::from),
+                    workflow_id: "append".into(),
+                    provider_id: "codex".into(),
+                    model_id: "offline".into(),
+                    user_goal: "External task".into(),
+                    trigger_dedupe_key: Some("external".into()),
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert!(denied.to_string().contains("cannot enforce"), "{denied}");
+            assert!(daemon.state.db.list_workflow_runs().unwrap().is_empty());
+            assert!(!tmp.path().join("review.sh.calls").exists());
+            daemon.shutdown().await.unwrap();
+            continue;
+        }
         assert_eq!(preview["readiness"], Value::Null);
         let run = api(&daemon, "", Some(&sub), StatusCode::OK).await;
         daemon.state.local_runs.tick().unwrap();
@@ -799,15 +849,6 @@ esac
                 || !matches!(v["status"].as_str(), Some("running" | "queued"))
         })
         .await;
-        if case == "strict" {
-            let children = daemon.state.db.list_workflow_runs().unwrap();
-            assert!(!tmp.path().join("review.sh.calls").exists());
-            assert_eq!(result["status"], "uncertain");
-            assert_eq!(children.len(), 1);
-            assert!(children[0].steps.last().unwrap().check_output.as_deref().unwrap().contains("Strict permission enforcement failed"));
-            daemon.shutdown().await.unwrap();
-            continue;
-        }
         assert_eq!(result["status"], status, "{case}: {result}");
         if let Some(text) = diagnostic {
             let reason = result["reason"].as_str().unwrap();

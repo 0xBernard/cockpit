@@ -1315,3 +1315,25 @@ test('SwarmStatus renders explicit worker terminal status badges and missing_pre
     cockpit.activeSessionId = prevActive;
   }
 });
+
+test('Guarded Codex stays config-only and never replaces or enters the transport selector', () => {
+  const provider = {
+    id: 'codex', name: 'Codex', accent: 'codex', enabled: true, billing_mode: 'subscription',
+    capabilities: {}, models: [], health: { reachable: true, authenticated: false },
+    available_transports: [
+      { id: 'codex_cli', label: 'Codex CLI' }, { id: 'codex_guarded', label: 'Guarded Codex' }
+    ]
+  };
+  cockpit.providers = [{ ...provider, transport: 'codex_guarded' }];
+  const guarded = render(ProvidersView).body;
+  assert.match(guarded, /Guarded Codex/);
+  assert.match(guarded, /codex login/);
+  assert.match(guarded, /sign in with ChatGPT/);
+  assert.doesNotMatch(guarded, /id="transport-codex"/);
+
+  cockpit.providers = [{ ...provider, transport: 'codex_cli' }];
+  const ordinary = render(ProvidersView).body;
+  assert.match(ordinary, /id="transport-codex"/);
+  assert.match(ordinary, /value="codex_cli"/);
+  assert.doesNotMatch(ordinary, /codex_guarded|Guarded Codex/);
+});

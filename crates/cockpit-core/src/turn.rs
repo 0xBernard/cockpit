@@ -82,6 +82,8 @@ pub struct TurnInput {
     pub timeouts: Option<DeadlineConfig>,
     /// Optional per-turn tool round limit override.
     pub tool_limits: Option<ToolLimitPolicy>,
+    /// Resolved only by the host. Never accept commands from a serialized turn.
+    pub review_checks: BTreeMap<String, Vec<String>>,
     /// Optional resolved permission profile for this turn.
     pub permission_profile: Option<PermissionProfile>,
     /// Optional session permission overrides layered on top of `permission_profile`.
@@ -133,6 +135,7 @@ impl TurnInput {
             env: BTreeMap::new(),
             timeouts: None,
             tool_limits: None,
+            review_checks: BTreeMap::new(),
             permission_profile: None,
             permission_overrides: None,
             milestone_id: None,
@@ -531,6 +534,7 @@ impl TurnExecutor {
             env: input.env.clone(),
             timeouts: input.timeouts,
             tool_limits: input.tool_limits,
+            review_checks: input.review_checks,
             permission_profile: resolved_profile,
             permission_overrides: resolved_overrides,
             milestone_id: input.milestone_id.clone(),

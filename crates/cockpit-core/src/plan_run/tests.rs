@@ -652,6 +652,88 @@ async fn recovery_after_publishing_only_accepts_the_exact_saved_commit() {
     }
 }
 
+#[test]
+fn disk_floor_is_optional_pinned_and_checked_on_preview_and_submission() {
+    let f = Fixture::new();
+    let mut req = f.request("private-project", &["one"]);
+    let old = f.controller.preview(req.clone()).unwrap();
+    let legacy = serde_json::to_value(&old.request).unwrap();
+    assert!(legacy.get("min_free_bytes").is_none());
+    let restored: Request = serde_json::from_value(legacy).unwrap();
+    assert_eq!(f.controller.preview(restored).unwrap().digest, old.digest);
+    req.min_free_bytes = 1;
+    let small = f.controller.preview(req.clone()).unwrap();
+    assert!(small.readiness.is_none());
+    assert_ne!(small.digest, old.digest);
+    req.min_free_bytes = u64::MAX;
+    let p = f.controller.preview(req).unwrap();
+    let why = p.readiness.unwrap();
+    assert!(why.starts_with("Storage check failed. Workspace"));
+    assert!(why.contains(&u64::MAX.to_string()));
+    assert!(!why.contains("private-project"));
+    let error = f
+        .controller
+        .start(Submission {
+            request: p.request,
+            digest: p.digest,
+            key: new_id(),
+        })
+        .unwrap_err();
+    assert!(error.starts_with("Storage check failed."));
+    assert!(f.controller.list().unwrap().is_empty());
+    assert!(f.children().is_empty());
+}
+
+#[tokio::test]
+async fn unreadable_worktree_destination_after_admission_starts_no_child() {
+    let f = Fixture::new();
+    let mut req = f.request("private-project", &["one"]);
+    req.min_free_bytes = 1;
+    let submission = f.submission(req.clone());
+    let id = f.controller.start(submission.clone()).unwrap().id;
+    // Preview must not have created any directory. Make the destination unusable.
+    fs::write(f.root.join("data/worktrees"), "keep me").unwrap();
+    let why = f.controller.preview(req).unwrap().readiness.unwrap();
+    assert!(why.starts_with("Storage check failed."));
+    assert!(why.contains("Workflow worktrees"));
+    assert!(!why.contains("private-project"));
+    let run = f.wait(&id, "blocked").await;
+    assert_eq!(run.reason, why);
+    assert!(run.isolated_failure.is_none());
+    assert_eq!(f.controller.start(submission).unwrap().id, id);
+    assert!(f.children().is_empty());
+    assert_eq!(
+        fs::read_to_string(f.root.join("data/worktrees")).unwrap(),
+        "keep me"
+    );
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn disk_admission_rechecks_after_a_verified_plan() {
+    let f = Fixture::new();
+    let mut request = f.request("repo", &["hold", "next"]);
+    request.min_free_bytes = 1;
+    let id = f.start(request);
+    let release = f.held(&id).await;
+    f.controller.action(&id, "pause").unwrap();
+    fs::write(release, "go").unwrap();
+    let paused = f.wait(&id, "paused").await;
+    assert_eq!(paused.items[0].status, "verified");
+    let dir = f.root.join("data/worktrees");
+    if dir.exists() {
+        fs::rename(&dir, f.root.join("saved-worktrees")).unwrap();
+    }
+    std::os::unix::fs::symlink("missing-device", &dir).unwrap();
+    f.controller.action(&id, "resume").unwrap();
+    let blocked = f.wait(&id, "blocked").await;
+    assert!(blocked.reason.starts_with("Storage check failed."));
+    assert_eq!(blocked.items[0].head, paused.items[0].head);
+    assert!(blocked.items[1].workflow_run_id.is_none());
+    assert!(blocked.isolated_failure.is_none());
+    assert_eq!(f.children().len(), 1);
+}
+
 #[tokio::test]
 async fn capacity_zero_stops_admission_even_for_previously_queued_work() {
     let f = Fixture::new();
@@ -915,6 +997,344 @@ async fn gate_retains_its_branch_but_yields_compute_to_another_worktree() {
 }
 
 #[test]
+fn guarded_isolation_is_opt_in_and_requires_one_linked_skill_plan() {
+    let f = Fixture::new();
+    let mut req = f.request("repo", &["one", "two"]);
+    assert!(serde_json::to_value(&req)
+        .unwrap()
+        .get("isolate_guarded_failure")
+        .is_none());
+    req.isolate_guarded_failure = true;
+    assert!(f.controller.preview(req.clone()).is_err());
+    req.items.pop();
+    req.mode = Mode::Independent;
+    assert!(f.controller.preview(req.clone()).is_err());
+    req.mode = Mode::Linked;
+    if let Ok(preview) = f.controller.preview(req) {
+        assert!(preview.readiness.is_some());
+    }
+}
+
+struct FailedGuarded(&'static str);
+
+impl crate::Backend for FailedGuarded {
+    fn id(&self) -> crate::ProviderId {
+        crate::ProviderId(
+            if self.0 == "ordinary" {
+                "ordinary"
+            } else {
+                "studio-west"
+            }
+            .into(),
+        )
+    }
+
+    fn guarded_transport(&self) -> Option<&'static str> {
+        (self.0 != "ordinary").then_some("fixture_strict")
+    }
+
+    fn capabilities(&self) -> crate::BackendCapabilities {
+        crate::BackendCapabilities {
+            supports_resume: false,
+            supports_streaming: false,
+            supports_native_tools: false,
+            supports_mcp_injection: false,
+            supports_attachments: false,
+            supports_tool_disable: true,
+            supports_readonly_sandbox: true,
+            usage_granularity: crate::UsageGranularity::ExactTokens,
+            sandbox: crate::SandboxCapabilities::full(),
+        }
+    }
+
+    fn health_check(&self) -> crate::BackendFuture<'_, crate::BackendHealth> {
+        unimplemented!()
+    }
+
+    fn list_models(&self) -> crate::BackendFuture<'_, Vec<crate::ModelSpec>> {
+        unimplemented!()
+    }
+
+    fn close_session<'a>(&'a self, _: &'a str) -> crate::BackendFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn send_turn(&self, req: crate::TurnRequest) -> crate::BackendFuture<'_, crate::TurnHandle> {
+        let code = self.0;
+        Box::pin(async move {
+            let (handle, tx, _) = crate::TurnHandle::channel(2);
+            if code == "ordinary" {
+                tx.send(crate::TurnEvent::TurnError {
+                    code: "guarded_terminal_upstream".into(),
+                    message: "simulated".into(),
+                    retryable: false,
+                })
+                .await
+                .unwrap();
+                return Ok(handle);
+            }
+            assert_eq!(req.env.len(), 1);
+            assert_eq!(req.env["COCKPIT_WRITE_SCOPE"], r#"["page"]"#);
+            let page = req.workspace_root.unwrap().join("page");
+            assert_eq!(fs::read_to_string(&page).unwrap(), "base\n");
+            if !code.starts_with("guarded_unstarted_") {
+                fs::write(page, "partial").unwrap();
+            }
+            tx.send(crate::TurnEvent::TurnError {
+                code: code.into(),
+                message: "sensitive".into(),
+                retryable: false,
+            })
+            .await
+            .unwrap();
+            Ok(handle)
+        })
+    }
+}
+
+fn guarded_fixture(code: &'static str) -> (Fixture, Request) {
+    guarded_with_policy(code, None)
+}
+
+fn guarded_with_policy(code: &'static str, policy: Option<&Path>) -> (Fixture, Request) {
+    let mut f = Fixture::new();
+    let mut req = f.request("repo", &["one"]);
+    req.provider_id = Some("studio-west".into());
+    req.model_id = Some("m".into());
+    let mut cfg = Config::default();
+    cfg.providers.insert(
+        "studio-west".into(),
+        crate::config::ProviderConfig {
+            enabled: true,
+            transport: "fixture_strict".into(),
+            ..Default::default()
+        },
+    );
+    let mut reg = BackendRegistry::new();
+    if let Some(path) = policy {
+        cfg.workspace_defaults
+            .env
+            .insert("WORKFLOW_REVIEW_GUARD".into(), path.display().to_string());
+        cfg.workspace_defaults
+            .env
+            .insert("WORKFLOW_EXTERNAL_TASK_ID_REQUIRED".into(), "render".into());
+    }
+    cfg.providers.insert(
+        "ordinary".into(),
+        crate::config::ProviderConfig {
+            enabled: true,
+            transport: "ordinary".into(),
+            ..Default::default()
+        },
+    );
+    reg.register(Arc::new(FailedGuarded("ordinary")));
+    reg.register(Arc::new(FailedGuarded(code)));
+    f.workflows = Arc::new(PipelineRunner::new(
+        f.db.clone(),
+        Arc::new(TurnExecutor::new(f.db.clone())),
+        Arc::new(RwLock::new(cfg)),
+        Arc::new(RwLock::new(reg)),
+        f.root.clone(),
+        Some(f.root.join("workflows")),
+    ));
+    let clock = f.now.clone();
+    f.controller = Controller::for_test(
+        f.db.clone(),
+        f.workflows.clone(),
+        Arc::new(move || clock.load(SeqCst)),
+    );
+    fs::write(
+        f.root.join("workflows/render.toml"),
+        r#"id = "render"
+title = "Render note"
+[[steps]]
+kind = "skill"
+id = "write"
+title = "Write"
+sandbox = "workspace_write"
+prompt = "Edit page"
+"#,
+    )
+    .unwrap();
+    req.isolate_guarded_failure = true;
+    (f, req)
+}
+
+#[tokio::test]
+async fn guarded_isolation_does_not_trust_a_matching_error_message() {
+    // Same sanitized diagnostic as a confirmed terminal upstream error.
+    let (f, req) = guarded_fixture("upstream");
+    let id = f.start(req);
+    let run = f.wait(&id, "uncertain").await;
+    assert!(run.reason.contains("provider returned a server error"));
+    assert!(run.isolated_failure.is_none());
+}
+
+#[tokio::test]
+async fn guarded_isolation_separates_access_denials_from_uncertain_failures() {
+    for (code, isolated) in [
+        ("guarded_unstarted_auth", Some("auth")),
+        ("guarded_terminal_auth", Some("auth")),
+        ("guarded_unstarted_quota", Some("quota")),
+        ("guarded_terminal_tool_limit", Some("tool_limit")),
+        ("auth", None),
+        ("guarded_unstarted_upstream", None),
+    ] {
+        let (f, req) = guarded_fixture(code);
+        let id = f.start(req);
+        let status = if isolated.is_some() {
+            "blocked"
+        } else {
+            "uncertain"
+        };
+        let run = f.wait(&id, status).await;
+        assert_eq!(run.isolated_failure.as_deref(), isolated);
+        assert!(!run.reason.contains("sensitive"));
+        assert!(run.items[0].head.is_none());
+        assert_eq!(f.children().len(), 1);
+        assert_eq!(
+            fs::read_to_string(f.root.join("repo/page")).unwrap(),
+            "base\n"
+        );
+    }
+}
+
+#[tokio::test]
+async fn guarded_isolation_confirms_failure_and_releases_writer_for_fresh_attempt() {
+    let (f, mut req) = guarded_fixture("guarded_terminal_upstream");
+    let first = f.start(req.clone());
+    let run = f.wait(&first, "blocked").await;
+    assert_eq!(run.isolated_failure.as_deref(), Some("upstream"));
+    assert!(!run.reason.contains("sensitive"));
+    assert!(run.items[0].head.is_none());
+    let path = PathBuf::from(f.child(&run, 0).unwrap().worktree_path.unwrap());
+    assert_eq!(fs::read_to_string(path.join("page")).unwrap(), "partial");
+    req.isolate_guarded_failure = false;
+    let second = f.start(req);
+    let retry = f.wait(&second, "uncertain").await;
+    assert_eq!(retry.isolated_failure, None);
+    assert_ne!(
+        path,
+        PathBuf::from(f.child(&retry, 0).unwrap().worktree_path.unwrap())
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("repo/page")).unwrap(),
+        "base\n"
+    );
+    assert_eq!(f.children().len(), 2);
+}
+
+#[tokio::test]
+async fn guarded_isolation_recovery_never_reuses_a_stale_result() {
+    let (f, req) = guarded_fixture("guarded_terminal_upstream");
+    let id = f.start(req);
+    let run = f.wait(&id, "blocked").await;
+    assert_eq!(run.isolated_failure.as_deref(), Some("upstream"));
+    // Simulate an interrupted journal carrying the prior result. The persisted
+    // child and its diagnostic are real, but no initial dispatch is live.
+    let mut job = f.db.local(&id).unwrap();
+    job.in_flight = true;
+    job.run.status = "running".into();
+    job.run.items[0].status = "running".into();
+    f.db.save_local(&job).unwrap();
+    f.controller.recover().unwrap();
+    f.controller.tick().unwrap();
+    let recovered = f.controller.get(&id).unwrap();
+    assert_eq!(recovered.status, "uncertain");
+    assert_eq!(recovered.isolated_failure, None);
+    assert!(f.controller.action(&id, "resume").is_err());
+    assert_eq!(f.children().len(), 1);
+}
+
+#[test]
+fn guarded_isolation_requires_an_enabled_matching_transport_and_explicit_selection() {
+    let backend = FailedGuarded("guarded_terminal_upstream");
+    let mut cfg = crate::config::ProviderConfig {
+        enabled: true,
+        transport: "fixture_strict".into(),
+        ..Default::default()
+    };
+    assert!(crate::supports_guarded_failure_isolation(
+        &backend,
+        Some(&cfg)
+    ));
+    cfg.enabled = false;
+    assert!(!crate::supports_guarded_failure_isolation(
+        &backend,
+        Some(&cfg)
+    ));
+    cfg.enabled = true;
+    cfg.transport = "codex_guarded".into();
+    assert!(!crate::supports_guarded_failure_isolation(
+        &backend,
+        Some(&cfg)
+    ));
+    assert!(!crate::supports_guarded_failure_isolation(&backend, None));
+    let (f, mut req) = guarded_fixture("guarded_terminal_upstream");
+    req.provider_id = None;
+    assert!(f.controller.preview(req).is_err());
+    assert!(f.children().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn external_task_id_reaches_opted_in_policy_and_required_ids_fail_closed() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = Fixture::new();
+    let policy = tmp.root.join("guard");
+    fs::write(
+        &policy,
+        r#"#!/usr/bin/env python3
+import json, sys
+event = json.load(sys.stdin)
+assert event["trigger"] == {"external_task_id": "org/repo#42"}
+assert event["phase"] == "reserve"
+print(json.dumps(dict(action="stop", attempt_id=event["attempt_id"])))
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&policy, fs::Permissions::from_mode(0o700)).unwrap();
+    let (f, mut req) = guarded_with_policy("guarded_terminal_upstream", Some(&policy));
+    let wf = f.root.join("workflows/render.toml");
+    fs::write(
+        &wf,
+        fs::read_to_string(&wf)
+            .unwrap()
+            .replace("id = \"write\"", "id = \"review\""),
+    )
+    .unwrap();
+    let key = "org/repo#42";
+    req.external_task_id = Some(key.into());
+    let preview = f.submission(req.clone());
+    let mut changed = preview.clone();
+    changed.request.external_task_id = Some("different".into());
+    assert!(f.controller.start(changed).is_err());
+    let id = f.start(req.clone());
+    let stopped = f.wait(&id, "blocked").await;
+    assert_eq!(stopped.isolated_failure.as_deref(), Some("review_limit"));
+    assert!(stopped.items[0].head.is_none());
+    let child = f.child(&stopped, 0).unwrap();
+    assert_eq!(child.status, "aborted");
+    assert_eq!(
+        child.trigger_payload_json.as_deref(),
+        Some(r#"{"external_task_id":"org/repo#42"}"#)
+    );
+    assert_eq!(stopped.external_task_id.as_deref(), Some(key));
+    assert!(child.steps.iter().all(|s| s.assistant_message_id.is_none()));
+    // A lost identity is an operational failure, never evidence for skipping work.
+    req.external_task_id = None;
+    let id = f.start(req);
+    let run = f.wait(&id, "blocked").await;
+    assert!(run.isolated_failure.is_none());
+    assert!(f
+        .child(&run, 0)
+        .unwrap()
+        .steps
+        .iter()
+        .all(|s| s.assistant_message_id.is_none()));
+}
+
+#[test]
 fn external_task_id_is_optional_and_unambiguous() {
     let f = Fixture::new();
     let mut req = f.request("repo", &["one", "two"]);
@@ -931,6 +1351,35 @@ fn external_task_id_is_optional_and_unambiguous() {
 }
 
 #[tokio::test]
+async fn external_task_id_needs_no_review_policy_and_can_be_reused() {
+    let (f, mut req) = guarded_fixture("guarded_terminal_upstream");
+    let wf = f.root.join("workflows/render.toml");
+    fs::write(
+        &wf,
+        fs::read_to_string(&wf)
+            .unwrap()
+            .replace("id = \"write\"", "id = \"review\""),
+    )
+    .unwrap();
+    req.external_task_id = Some("ENG-42".into());
+    for _ in 0..2 {
+        let id = f.start(req.clone());
+        let run = f.wait(&id, "blocked").await;
+        assert_eq!(run.isolated_failure.as_deref(), Some("upstream"));
+        assert_eq!(
+            f.child(&run, 0).unwrap().trigger_payload_json.as_deref(),
+            Some(r#"{"external_task_id":"ENG-42"}"#)
+        );
+    }
+    let history = f.controller.list().unwrap();
+    assert_eq!(history.len(), 2);
+    assert_ne!(history[0].id, history[1].id);
+    assert!(history
+        .iter()
+        .all(|run| run.external_task_id.as_deref() == Some("ENG-42")));
+}
+
+#[tokio::test]
 async fn one_task_can_span_multiple_ordinary_workflows() {
     let f = Fixture::new();
     let mut req = f.request("repo", &["one", "two"]);
@@ -942,6 +1391,53 @@ async fn one_task_can_span_multiple_ordinary_workflows() {
         assert_eq!(
             f.child(&run, i).unwrap().trigger_payload_json.as_deref(),
             Some(r#"{"external_task_id":"org/repo#42"}"#)
+        );
+    }
+}
+
+#[tokio::test]
+async fn mixed_stack_recovery_depends_on_the_failed_step() {
+    for ordinary_first in [false, true] {
+        let (f, req) = guarded_fixture("guarded_terminal_upstream");
+        let path = f.root.join("workflows/render.toml");
+        let original = fs::read_to_string(&path).unwrap();
+        let (head, writer) = original.split_once("[[steps]]").unwrap();
+        let writer = format!("[[steps]]{writer}fresh_context = true\n");
+        let review = r#"[[steps]]
+kind = "skill"
+id = "review"
+title = "Review"
+provider = "ordinary"
+model = "other"
+fresh_context = true
+sandbox = "read_only"
+prompt = "Review page"
+"#;
+        let flow = if ordinary_first {
+            format!("{head}{review}{writer}")
+        } else {
+            format!("{head}{writer}{review}")
+        };
+        fs::write(path, flow).unwrap();
+        let id = f.start(req);
+        let run = f
+            .wait(
+                &id,
+                if ordinary_first {
+                    "uncertain"
+                } else {
+                    "blocked"
+                },
+            )
+            .await;
+        assert_eq!(
+            run.isolated_failure.as_deref(),
+            (!ordinary_first).then_some("upstream")
+        );
+        let child = f.child(&run, 0).unwrap();
+        assert_eq!(
+            child.steps.last().unwrap().step_id,
+            if ordinary_first { "review" } else { "write" }
         );
     }
 }

@@ -155,6 +155,15 @@ pub fn build_backend_for_config(
             cfg.binary.clone().unwrap_or_else(|| PathBuf::from("agy")),
             cfg.default_effort.clone(),
         ))),
+        #[cfg(unix)]
+        "codex_guarded" => Some(Arc::new(codex::guarded::Guarded(
+            codex::CodexCliAdapter::new(
+                provider_id.to_string(),
+                cfg.binary.clone().unwrap_or_else(|| PathBuf::from("codex")),
+                cfg.default_effort.clone(),
+                cfg.model_catalog.clone(),
+            ),
+        ))),
         "codex_cli" => Some(Arc::new(codex::CodexCliAdapter::new(
             provider_id.to_string(),
             cfg.binary.clone().unwrap_or_else(|| PathBuf::from("codex")),

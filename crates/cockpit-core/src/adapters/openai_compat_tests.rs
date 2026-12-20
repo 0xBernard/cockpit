@@ -145,6 +145,7 @@ fn request() -> TurnRequest {
         reasoning_effort: None,
         env: std::collections::BTreeMap::new(),
         timeouts: None,
+        review_checks: Default::default(),
         tool_limits: None,
         permission_profile: None,
         permission_overrides: None,

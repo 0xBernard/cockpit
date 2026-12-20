@@ -107,6 +107,15 @@ pub struct WorkspaceDefaultsConfig {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WorkspaceOverrideConfig {
+    /// Host-approved name to exact argv for read-only guarded reviewers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub review_checks: BTreeMap<String, Vec<String>>,
+    /// Trusted manual workflows may rely on these providers' native controls.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_workflow_providers: Vec<String>,
+    /// Exact project-relative CI workflow files a guarded writer may edit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guarded_ci_files: Vec<String>,
     /// Optional additional writer exclusion across independent clones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_id: Option<String>,
@@ -271,6 +280,10 @@ fn default_tool_default_max_rounds() -> usize {
     32
 }
 
+fn default_guarded_workflow_max_rounds() -> usize {
+    128
+}
+
 fn default_tool_consultation_max_rounds() -> usize {
     24
 }
@@ -292,6 +305,8 @@ fn default_require_explicit_worker_status() -> bool {
 pub struct ToolLimitsConfig {
     #[serde(default = "default_tool_default_max_rounds")]
     pub default_max_rounds: usize,
+    #[serde(default = "default_guarded_workflow_max_rounds")]
+    pub guarded_workflow_max_rounds: usize,
     #[serde(default = "default_tool_consultation_max_rounds")]
     pub board_consultation_max_rounds: usize,
     #[serde(default = "default_tool_swarm_worker_max_rounds")]
@@ -310,6 +325,7 @@ impl Default for ToolLimitsConfig {
     fn default() -> Self {
         Self {
             default_max_rounds: default_tool_default_max_rounds(),
+            guarded_workflow_max_rounds: default_guarded_workflow_max_rounds(),
             board_consultation_max_rounds: default_tool_consultation_max_rounds(),
             swarm_worker_max_rounds: default_tool_swarm_worker_max_rounds(),
             swarm_verifier_max_rounds: default_tool_swarm_verifier_max_rounds(),
@@ -329,6 +345,7 @@ impl ToolLimitsConfig {
         request_override: Option<&ToolLimitPolicy>,
     ) -> ResolvedToolLimit {
         let stage_rounds = match stage {
+            "guarded_workflow" => self.guarded_workflow_max_rounds,
             "consultation" | "board_consultation" => self.board_consultation_max_rounds,
             "implementation" | "correction" | "swarm_worker" => self.swarm_worker_max_rounds,
             "review" | "recheck" | "swarm_verifier" => self.swarm_verifier_max_rounds,

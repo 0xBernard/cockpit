@@ -484,6 +484,8 @@ pub struct WorkflowSummary {
     /// Present only when the runner can enforce this definition's approval boundary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_approval: Option<super::PlanApproval>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_workflow_providers: Vec<String>,
     pub has_auto_check: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_input_step: Option<String>,
@@ -1561,6 +1563,7 @@ impl WorkflowDefinition {
             step_count: self.steps.len(),
             gate_count,
             plan_approval: None,
+            native_workflow_providers: Vec::new(),
             has_auto_check,
             trigger_input_step: self.trigger_input_step().map(str::to_owned),
             steps: self.steps.iter().map(WorkflowStepSummary::from).collect(),

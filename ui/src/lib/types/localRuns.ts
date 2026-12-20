@@ -15,6 +15,8 @@ export interface LocalRunRequest {
   mode: RunMode;
   branch_prefix: string;
   allowed: string[];
+  isolate_guarded_failure?: boolean;
+  min_free_bytes?: number;
   timeout_minutes: number;
   start_at?: number | null;
   last_start?: number | null;
@@ -23,6 +25,7 @@ export interface LocalRunRequest {
 export interface LocalRunPreview {
   digest: string;
   readiness: string | null;
+  permission_notes?: string[];
   base: string | null;
   branches: string[];
   workflow_title: string;
@@ -44,6 +47,7 @@ export interface LocalRun {
   start_at: number;
   stop_at: number;
   status: 'scheduled' | 'queued' | 'running' | 'paused' | 'stopped' | 'completed' | 'blocked' | 'missed' | 'uncertain' | 'unavailable';
+  isolated_failure?: 'upstream' | 'rate_limited' | 'quota' | 'auth' | 'model_not_found' | 'context_length_exceeded' | 'turn_failed' | 'tool_limit' | 'review_limit';
   phase: string;
   reason: string;
   workflow_id: string;

@@ -100,7 +100,7 @@ export function defaults() {
   const mapping: Mapping = { split: 'whole', level: 2, separator: '---', group: 'items' };
   return {
     mapping, mode: 'linked' as RunMode, provider_id: '', model_id: '',
-    reasoning_effort: '' as ReasoningEffort | '', timeout_minutes: 240,
+    reasoning_effort: '' as ReasoningEffort | '', timeout_minutes: 240, minFreeMiB: '',
     branch_prefix: 'local', limitPaths: false, paths: ''
   };
 }
@@ -120,9 +120,19 @@ export function editScope(settings: Settings): string[] {
   return paths;
 }
 
+// Keep the text until validation so a malformed number cannot silently disable the check.
+function minimumBytes(input = '') {
+  if (typeof input !== 'string' || !/^[0-9]*$/.test(input.trim()))
+    throw Error('Enter minimum free space as a whole number of MiB or leave it blank.');
+  const bytes = Number(input) * 1024 ** 2;
+  if (!Number.isSafeInteger(bytes)) throw Error('Choose a smaller minimum free space in MiB.');
+  return bytes;
+}
+
 // Only named, reusable options are retained. Never persist prompts, commands, project IDs or schedules.
 export function preset(name: string, settings: Settings): Preset {
-  const { mode, mapping, timeout_minutes, branch_prefix, paths } = settings;
+  const { mode, mapping, timeout_minutes, minFreeMiB = '', branch_prefix, paths } = settings;
+  minimumBytes(minFreeMiB);
   // The former fixed writer/reviewer cannot override the selected workflow.
   const { provider_id = '', model_id = '', reasoning_effort = '' } = settings;
   // Older presets required a path list. Keep that constraint even when
@@ -139,7 +149,7 @@ export function preset(name: string, settings: Settings): Preset {
   const { split, level, separator, group } = mapping;
   return { name: name.trim(), settings: {
     mode, mapping: { split, level, separator, group }, provider_id, model_id, reasoning_effort,
-    timeout_minutes, branch_prefix, limitPaths, paths: limitPaths ? paths : ''
+    timeout_minutes, minFreeMiB: minFreeMiB.trim(), branch_prefix, limitPaths, paths: limitPaths ? paths : ''
   } };
 }
 
@@ -155,6 +165,7 @@ export function stackRequest(workspace: string, workflow: WorkflowSummary, sourc
     throw Error('Choose a workflow from this project.');
   if (workflow.scope && !['workspace','global'].includes(workflow.scope)) throw Error('Unknown workflow scope.');
   if (workflow.trigger_input_step) throw Error('This workflow requires trigger data. Choose a workflow that accepts a goal.');
+  const min_free_bytes = minimumBytes(settings.minFreeMiB);
   const timeout = scheduleWindow ? (scheduleWindow.stop_at - scheduleWindow.start_at) / 60 : settings.timeout_minutes;
   if (!Number.isInteger(timeout) || timeout < 1 || timeout > 1440)
     throw Error('Choose a time limit from one minute to one day.');
@@ -165,6 +176,7 @@ export function stackRequest(workspace: string, workflow: WorkflowSummary, sourc
     items: makeItems(sources,settings.mapping), mode: settings.mode, allowed: editScope(settings),
     branch_prefix: settings.mode === 'read_only' ? 'local' : settings.branch_prefix,
     timeout_minutes: timeout,
+    ...(min_free_bytes > 0 && { min_free_bytes }),
     ...(settings.provider_id && { provider_id: settings.provider_id }),
     ...(settings.model_id.trim() && { model_id: settings.model_id.trim() }),
     ...(settings.reasoning_effort && { reasoning_effort: settings.reasoning_effort }),
