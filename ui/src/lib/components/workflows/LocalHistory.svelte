@@ -16,19 +16,31 @@
   let sending = $state(false);
   let stopping = $state('');
   let revision = 0;
+  let listRevision = 0;
+  let refreshQueued = false;
+  let confirmation = $state('');
   let actionError = $state('');
+  let opening = $state('');
 
   function workspace(run: LocalRun) {
     return cockpit.workspaces.find(w => w.id === run.workspace_id)?.name ?? run.workspace_id;
   }
 
-  async function refresh() {
-    if (sending || loading) return;
+  async function refresh(force = false) {
+    if (sending || loading) {
+      refreshQueued = true;
+      return;
+    }
+    refreshQueued = false;
     loading = true;
     const token = ++revision;
     try {
-      const list = await transport.listLocalRuns();
+      const result = await transport.localRunsSince(force ? 0 : listRevision);
       if (token !== revision) return;
+      listRevision = result.revision;
+      message = '';
+      const list = result.runs;
+      if (!list) return;
       unreadable = list.filter(r => r.status === 'unavailable');
       runs = list.filter(r => r.status !== 'unavailable').sort((a,b) => b.created_at - a.created_at);
       // Avoid changing the selected run while a user is reading it or confirming Stop.
@@ -36,14 +48,27 @@
       message = '';
     } catch (e) {
       if (token === revision) message = 'Could not refresh stacks. ' + String(e);
-    } finally { if (token === revision) loading = false; }
+    } finally {
+      if (token === revision) {
+        loading = false;
+        if (refreshQueued) void refresh(true);
+      }
+    }
   }
 
   async function inspectWorkflow(id: string) {
     actionError = '';
-    await cockpit.refreshWorkflowRuns();
-    if (!cockpit.workflowRuns.some(w => w.id === id)) {
-      actionError = cockpit.runsError || 'This workflow run is unavailable. Refresh and try again.';
+    if (cockpit.workflowRuns.some(run => run.id === id)) {
+      onWorkflow(id);
+      return;
+    }
+    const stack = selected;
+    opening = id;
+    const loaded = await cockpit.loadWorkflowRun(id);
+    if (opening !== id || selected !== stack) return;
+    opening = '';
+    if (!loaded) {
+      actionError = cockpit.detailErrors.get(id) || 'This workflow run is unavailable. Refresh and try again.';
       return;
     }
     onWorkflow(id);
@@ -53,40 +78,62 @@
     if (sending) return;
     ++revision;
     sending = true;
+    confirmation = `Sending ${action}…`;
     loading = false;
     actionError = '';
     try {
       const result = await transport.controlLocalRun(run.id, action);
       runs = runs.map(r => r.id === result.id ? result : r);
+      confirmation = `Daemon acknowledged ${action}.`;
     } catch (e) {
-      actionError = String(e);
+      confirmation = '';
+      actionError = `Could not confirm ${action}. Check the stack status before retrying. ${String(e)}`;
     } finally {
       sending = false;
       stopping = '';
-      void refresh();
+      void refresh(true);
     }
   }
 
   onMount(() => {
     if (initial) { selected = initial.id; runs = [initial]; }
     void refresh();
-    const timer = setInterval(() => { if (!document.hidden) void refresh(); }, 4000);
-    return () => clearInterval(timer);
+    let debounce: ReturnType<typeof setTimeout>;
+    const changed = () => {
+      if (document.hidden) return;
+      clearTimeout(debounce);
+      debounce = setTimeout(() => void refresh(), 250);
+    };
+    const reconnected = () => { if (!document.hidden) void refresh(true); };
+    const unsubscribe = transport.subscribeResync(reconnected);
+    const workflow = transport.subscribeWorkflowEvents(changed);
+    document.addEventListener('visibilitychange', changed);
+    const timer = setInterval(changed, 15000);
+    return () => {
+      ++revision;
+      opening = '';
+      clearTimeout(debounce);
+      clearInterval(timer);
+      unsubscribe();
+      void workflow.then(stop => stop());
+      document.removeEventListener('visibilitychange', changed);
+    };
   });
 </script>
 
 <section class="local-history" aria-label="Stack history">
   <div class="row">
     <select aria-label="Select stack" value={active?.id ?? ''} class="grow" disabled={!runs.length || sending}
-      onchange={e => { selected = e.currentTarget.value; stopping = ''; actionError = ''; }}>
+      onchange={e => { selected = e.currentTarget.value; opening = ''; stopping = ''; actionError = ''; confirmation = ''; }}>
       {#each runs as run (run.id)}
         <option value={run.id}>{workspace(run)} · {run.external_task_id ? run.external_task_id + ' · ' : ''}{run.items[0]?.title} · {run.status} · {dateTime(run.created_at)}</option>
       {/each}
     </select>
-    <button class="run-control" aria-label="Refresh stacks" onclick={refresh} disabled={loading || sending}>
+    <button class="run-control" aria-label="Refresh stacks" onclick={() => refresh(true)} disabled={loading || sending}>
       <Icon name="refresh" size={14} class={loading ? 'animate-spin' : ''} />
     </button>
   </div>
+  {#if confirmation}<p role="status">{confirmation}</p>{/if}
   {#if message || actionError}<p role="alert">{actionError} {message}</p>{/if}
   {#each unreadable as record (record.id)}
     <p role="alert">{record.reason} Stack {record.id}</p>
@@ -144,8 +191,8 @@
             {@const id = item.workflow_run_id}
             {@const waiting = cockpit.workflowRuns.find(w => w.id === id)?.status === 'awaiting_decision'}
             <div class="row">
-              <button class="run-control" class:primary={waiting} onclick={() => inspectWorkflow(id)}>
-                {waiting ? 'Review decision' : 'Open workflow'}
+              <button class="run-control" class:primary={waiting} disabled={opening === id} onclick={() => inspectWorkflow(id)}>
+                {opening === id ? 'Opening…' : waiting ? 'Review decision' : 'Open workflow'}
               </button>
             </div>
           {/if}

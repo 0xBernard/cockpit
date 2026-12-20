@@ -29,6 +29,7 @@ import type {
   RoleWorkspaceAccess,
   SessionPermissionOverrideRecord,
   SessionPermissionsResponse,
+  RunSummaryPage,
   SkillSummary,
   TimeoutKind,
   TimeoutsConfig,
@@ -220,6 +221,9 @@ export interface RustSessionRecord {
 }
 
 export interface RustProviderBootstrap {
+  health_stale?: boolean;
+  models_stale?: boolean;
+  checked_at?: string | null;
   id: string;
   display_name: string;
   enabled: boolean;
@@ -262,6 +266,7 @@ export interface BootstrapPayload {
   quotas: ProviderQuota[];
   workflows: WorkflowSummary[];
   workflow_runs: WorkflowRun[];
+  active_runs?: RunSummaryPage;
   skill_dirs: string[];
   skills: SkillSummary[];
   timeouts?: TimeoutsConfig;
@@ -440,9 +445,11 @@ export class CockpitTransport {
   private sseAbort: AbortController | null = null;
   private sseRunning = false;
   private streamAttempt: AbortController | null = null;
+  private resumeDelay?: () => void;
 
   reconnect() {
-    this.streamAttempt?.abort();
+    this.streamAttempt?.abort('reconnect');
+    this.resumeDelay?.();
     this.ensureSseLoop();
   }
 
@@ -618,14 +625,19 @@ export class CockpitTransport {
         if (abort.signal.aborted) break;
         attempt += 1;
         this.notifyStatus('reconnecting');
+        // An explicit return from sleep or network recovery is a fresh signal.
+        // Keep the normal exponential backoff for actual stream failures.
+        if (stream.signal.reason === 'reconnect') continue;
         const delayMs = Math.min(5000, 500 * Math.pow(2, Math.min(attempt - 1, 4)));
         await new Promise<void>((resolve) => {
           const done = () => {
             clearTimeout(timer);
             abort.signal.removeEventListener('abort', done);
+            this.resumeDelay = undefined;
             resolve();
           };
           const timer = setTimeout(done, delayMs);
+          this.resumeDelay = done;
           abort.signal.addEventListener('abort', done, { once: true });
         });
       }
@@ -753,7 +765,11 @@ export class CockpitTransport {
 
   async bootstrap(): Promise<BootstrapPayload | null> {
     if (!this.isDesktop) return null;
-    return await this.requestJson<BootstrapPayload>('GET', '/api/bootstrap', undefined, AbortSignal.timeout(30000));
+    return await this.requestJson<BootstrapPayload>('GET', '/api/bootstrap?compact=true', undefined, AbortSignal.timeout(30000));
+  }
+
+  providerSnapshot() {
+    return this.requestJson<RustProviderBootstrap[]>('GET', '/api/bootstrap/providers', undefined, AbortSignal.timeout(8000));
   }
 
   async subscribeTurnEvents(
@@ -1249,6 +1265,14 @@ export class CockpitTransport {
     });
   }
 
+  async localRunsSince(since: number) {
+    type Changes = { revision: number; runs: LocalRun[] | null };
+    const result = await this.requestJson<Changes | LocalRun[]>('GET',
+      `/api/local-runs?since=${since}`, undefined, AbortSignal.timeout(15000));
+    // A daemon without conditional list support ignores the query.
+    return Array.isArray(result) ? { revision: 0, runs: result } : result;
+  }
+
   listLocalRuns() {
     return this.requestJson<LocalRun[]>('GET', '/api/local-runs', undefined, AbortSignal.timeout(15000));
   }
@@ -1263,6 +1287,17 @@ export class CockpitTransport {
 
   controlLocalRun(id: string, action: RunAction) {
     return this.requestJson<LocalRun>('POST', `/api/local-runs/${encodeURIComponent(id)}/${action}`, undefined, AbortSignal.timeout(15000));
+  }
+
+  runSummaries(active: boolean, cursor?: string | null) {
+    const params = new URLSearchParams({ limit: '100' });
+    if (active) params.set('active', 'true');
+    if (cursor) params.set('cursor', cursor);
+    return this.requestJson<RunSummaryPage>('GET', `/api/run-summaries?${params}`, undefined, AbortSignal.timeout(15000));
+  }
+
+  getWorkflowRun(id: string) {
+    return this.requestJson<WorkflowRun>('GET', `/api/runs/${encodeURIComponent(id)}`, undefined, AbortSignal.timeout(15000));
   }
 
   async listWorkflowRuns(): Promise<WorkflowRun[]> {
@@ -1326,7 +1361,8 @@ export class CockpitTransport {
     return await this.requestJson<WorkflowRun>(
       'POST',
       `/api/runs/${encodeURIComponent(runId)}/gates/${encodeURIComponent(gateId)}`,
-      body
+      body,
+      AbortSignal.timeout(15000)
     );
   }
 
@@ -1635,7 +1671,8 @@ export class CockpitTransport {
       `/api/runs/${encodeURIComponent(runId)}/abort`,
       {
         note: note ?? null
-      }
+      },
+      AbortSignal.timeout(15000)
     );
   }
 
@@ -1645,7 +1682,8 @@ export class CockpitTransport {
       `/api/runs/${encodeURIComponent(runId)}/resume`,
       {
         confirm_unknown: confirmUnknown
-      }
+      },
+      AbortSignal.timeout(15000)
     );
   }
 }

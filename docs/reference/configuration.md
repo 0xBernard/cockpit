@@ -93,7 +93,7 @@ Built-in provider IDs are `gemini`, `codex`, `opencode`, `ollama`, `claude`, and
 | `remote_token_env` | `string` | — | Env var name for remote daemon token (checked before `remote_token_file`). |
 | `remote_token_file` | `string` | — | File path containing the remote daemon token. |
 | `webhooks[].url` | `string` | *required* | Destination URL for POST notifications. |
-| `webhooks[].events` | `string[]` | `[]` (all) | Subset of `["gate_waiting", "run_finished"]`. |
+| `webhooks[].events` | `string[]` | `[]` | An empty list includes gate and finish events. Add `"run_started"` explicitly to opt in to launch notifications, alongside `"gate_waiting"` and `"run_finished"` as needed. |
 | `webhooks[].secret_env` | `string` | — | Env var name sent verbatim in `X-Cockpit-Webhook-Secret`. |
 | `webhooks[].timeout_secs` | `u64` | `5` | Per-attempt HTTP timeout (minimum `1` s). |
 

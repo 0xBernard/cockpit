@@ -717,8 +717,6 @@ export const WORKFLOW_TEMPLATES: WorkflowTemplate[] = [
 
 export function createDefaultTriggerDef(opts: {
   workspacePath?: string | null;
-  provider?: string;
-  model?: string;
   allowedWorkflows?: string[];
 }): TriggerDef {
   return {
@@ -728,8 +726,9 @@ export function createDefaultTriggerDef(opts: {
     timeout_secs: 30,
     workspace_id: null,
     workspace_path: opts.workspacePath ?? '',
-    provider: opts.provider || '',
-    model: opts.model || '',
+    // A polling trigger is unattended. Never inherit the current chat's account.
+    provider: '',
+    model: '',
     reasoning_effort: null,
     allowed_workflows: opts.allowedWorkflows ?? [],
     max_concurrent_runs: 1,

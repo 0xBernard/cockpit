@@ -12,7 +12,7 @@
   let now = $state(Date.now());
   let pinned = $state<number | null>(null);
   let attemptId = $state('');
-  let inspector: HTMLElement;
+  let inspector = $state<HTMLElement>();
   let confirmation: HTMLDialogElement;
   let action = $state<'abort' | 'resume'>('abort');
   let busy = $derived(cockpit.pendingRunActions.has(run.id));
@@ -31,6 +31,8 @@
   let end = $derived(runEnd(run));
   let interrupted = $derived(run.status === 'interrupted' || run.status === 'unknown');
   let resumable = $derived(canResumeRun(run));
+  let abortable = $derived(interrupted || run.status === 'running' || run.status === 'awaiting_decision');
+  let detailError = $derived(cockpit.detailErrors.get(run.id));
 
   $effect(() => {
     if (end) return;
@@ -58,7 +60,7 @@
     if (action === 'resume' && resumable) {
       await cockpit.resumeWorkflow(run.id, run.status === 'unknown');
       await inspect(null);
-    } else if (action === 'abort' && (interrupted || run.status === 'running')) {
+    } else if (action === 'abort' && abortable) {
       await cockpit.abortWorkflow(run.id);
     }
   }
@@ -77,8 +79,9 @@
           <button class="run-control" onclick={() => cockpit.openRunSession(run)}>
             <Icon name="message" size={13} /> Open session
           </button>
-          {#if interrupted || run.status === 'running'}
+          {#if abortable}
             <button class="run-control danger" disabled={busy} onclick={() => confirmAction('abort')}>Abort</button>
+            {#if busy}<span class="self-center text-xs" role="status">Awaiting confirmation…</span>{/if}
           {/if}
         </div>
       </div>
@@ -86,6 +89,17 @@
         <h2 class="nasa-title text-[21px] leading-tight">{run.workflow_title}</h2>
         <p class="mt-1.5 max-h-28 overflow-y-auto whitespace-pre-wrap text-[13px] leading-relaxed text-[var(--text-secondary)]">{run.user_goal}</p>
       </div>
+      {#if run.summary_only || detailError}
+        <div class="flex items-center gap-3 px-4 pb-3 text-xs" role="status">
+          {#if run.current_step_id}<span class="mc-mono">{run.current_step_id}</span>{/if}
+          {#if detailError}
+            Run details unavailable.
+            <button class="run-control" onclick={() => cockpit.loadWorkflowRun(run.id)}>Retry</button>
+          {:else}
+            {gate ? 'Refreshing decision…' : 'Loading run details…'}
+          {/if}
+        </div>
+      {:else}
       <dl class="metrics">
         <div><dt>Steps done</dt><dd>{finished} <span>/ {rows.length}</span></dd></div>
         <div><dt>Elapsed</dt><dd>{elapsed(run.created_at, end, now)}</dd></div>
@@ -126,9 +140,10 @@
           <details><summary>Approved plan</summary><pre class="run-log">{run.approved_plan_md}</pre></details>
         {/if}
       </details>
+      {/if}
     </div>
 
-    {#if interrupted && !resumable}
+    {#if !run.summary_only && interrupted && !resumable}
       <div class="recovery">
         <div class="min-w-0">
           <strong>Stack interrupted</strong>
@@ -149,6 +164,7 @@
       </div>
     {/if}
 
+    {#if !run.summary_only || gate}
     <div class="panes">
       <section class="run-panel" aria-label="Step timeline">
         <div class="run-rule">
@@ -244,6 +260,7 @@
         {/if}
       </section>
     </div>
+    {/if}
   </div>
 </div>
 

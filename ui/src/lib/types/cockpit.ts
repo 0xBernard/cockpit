@@ -377,6 +377,8 @@ export interface BackendCapabilities {
 }
 
 export interface BackendHealth {
+  stale?: boolean;
+  models_stale?: boolean;
   reachable: boolean;
   authenticated: boolean | null;
   version: string | null;
@@ -822,7 +824,23 @@ export interface WorkflowStepRun {
   ended_at: string | null;
 }
 
+export interface RunSummaryPage {
+  runs: RunSummary[];
+  next_cursor: string | null;
+}
+
+export type RunSummary = Pick<WorkflowRun,
+  'id' | 'session_id' | 'workspace_id' | 'workflow_id' | 'workflow_title' | 'trigger_dedupe_key' |
+  'status' | 'current_step_idx' | 'created_at' | 'updated_at' | 'completed_at'> & {
+  current_step_id: string | null;
+  revision: number;
+  attempt_id: string | null;
+};
+
 export interface WorkflowRun {
+  revision?: number;
+  summary_only?: boolean;
+  current_step_id?: string | null;
   id: string;
   session_id: string;
   workspace_id: string;
@@ -915,6 +933,7 @@ export interface TriggerDef {
   kind: string;
   command: string;
   every_minutes: number;
+  managed_poll_seconds?: number | null;
   timeout_secs: number;
   workspace_id?: string | null;
   workspace_path?: string | null;
@@ -1016,6 +1035,7 @@ export interface WorkflowDefinition {
   trigger?: TriggerDef | null;
   worktree?: WorktreeSpec | null;
   on_failure?: FailureHookDef | null;
+  max_auto_repairs?: number;
   steps: WorkflowStepDef[];
 }
 
@@ -1044,13 +1064,27 @@ export interface WorkflowValidateResult {
   formatted_toml?: string | null;
 }
 
+export interface TriggerPoll {
+  reason: string;
+  contacted_upstream: boolean;
+  next_eligible_at?: string | null;
+  schedule_expires_at?: string | null;
+  route?: string | null;
+}
+
 export interface TriggerSummary {
+  poll_v1?: TriggerPoll | null;
+  last_upstream_at?: string | null;
+  trigger_sha256?: string;
+  window_counts?: Record<string, number | null>;
+  pending_handbacks?: number | null;
   trigger_id: string;
   title: string;
   workflow_id: string | null;
   allowed_workflows: string[];
-  command: string;
+  command?: string;
   every_minutes: number;
+  managed_poll_seconds?: number | null;
   enabled: boolean;
   max_concurrent_runs: number;
   max_runs_per_window: number | null;
@@ -1072,6 +1106,7 @@ export interface TriggerDetail {
 }
 
 export interface TriggerTickOutcome {
+  poll_v1?: TriggerPoll | null;
   trigger_id: string;
   checked_at: string;
   fired_run_ids: string[];

@@ -107,6 +107,9 @@ pub struct WorkspaceDefaultsConfig {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WorkspaceOverrideConfig {
+    /// Optional additional writer exclusion across independent clones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_id: Option<String>,
     #[serde(default)]
     pub root_path: Option<PathBuf>,
     #[serde(default)]

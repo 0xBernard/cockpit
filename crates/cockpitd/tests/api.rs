@@ -45,6 +45,7 @@ impl Drop for TempDir {
 
 struct StubBackend {
     id: String,
+    slow_health: bool,
     turn_counter: AtomicUsize,
 }
 
@@ -52,6 +53,7 @@ impl StubBackend {
     fn new(id: &str) -> Self {
         Self {
             id: id.into(),
+            slow_health: false,
             turn_counter: AtomicUsize::new(0),
         }
     }
@@ -78,6 +80,9 @@ impl Backend for StubBackend {
 
     fn health_check(&self) -> BackendFuture<'_, BackendHealth> {
         Box::pin(async {
+            if self.slow_health {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
             Ok(BackendHealth {
                 reachable: true,
                 authenticated: Some(true),
@@ -655,6 +660,8 @@ async fn health_is_open_and_all_other_api_routes_require_bearer_auth() {
         "/api/gates?status=open",
         "/api/triggers",
         "/api/bootstrap",
+        "/api/bootstrap/providers",
+        "/api/run-summaries",
         "/api/events",
     ] {
         let no_auth = client
@@ -1032,7 +1039,11 @@ async fn webhooks_deliver_gate_and_finish_events_and_failures_do_not_stall_runs(
     let webhooks = vec![
         WebhookConfig {
             url: format!("http://{hook_addr}/ok"),
-            events: vec!["gate_waiting".into(), "run_finished".into()],
+            events: vec![
+                "run_started".into(),
+                "gate_waiting".into(),
+                "run_finished".into(),
+            ],
             secret_env: None,
             timeout_secs: 2,
         },
@@ -1120,8 +1131,20 @@ async fn webhooks_deliver_gate_and_finish_events_and_failures_do_not_stall_runs(
             .iter()
             .filter_map(|v| v["event"].as_str().map(String::from))
             .collect();
-        if events.iter().any(|e| e == "gate_waiting") && events.iter().any(|e| e == "run_finished")
+        if events.iter().any(|e| e == "run_started")
+            && events.iter().any(|e| e == "gate_waiting")
+            && events.iter().any(|e| e == "run_finished")
         {
+            let messages = received.lock().unwrap();
+            let starts: Vec<_> = messages
+                .iter()
+                .filter(|v| v["event"] == "run_started")
+                .collect();
+            assert_eq!(starts.len(), 1);
+            assert_eq!(starts[0]["run_id"], run_id);
+            assert_eq!(starts[0]["triggered"], false);
+            assert!(starts[0].get("user_goal").is_none());
+            assert!(starts[0].get("trigger_payload_json").is_none());
             break;
         }
         assert!(
@@ -2785,7 +2808,10 @@ async fn workflow_and_trigger_editor_crud_and_validate_api() {
 
     // 7. Delete global workflow.
     let del_res = client
-        .delete(format!("{}/api/workflows/demo-plan?scope=global", daemon.base_url))
+        .delete(format!(
+            "{}/api/workflows/demo-plan?scope=global",
+            daemon.base_url
+        ))
         .bearer_auth(&daemon.token)
         .send()
         .await
@@ -3182,9 +3208,11 @@ async fn long_cross_provider_preview_keeps_recent_complete_turns() {
 
 #[path = "api/approval.rs"]
 mod approval;
-#[path = "api/manual.rs"]
-mod manual;
 #[path = "api/local_runs.rs"]
 mod local_runs;
+#[path = "api/manual.rs"]
+mod manual;
 #[path = "api/orchestration.rs"]
 mod orchestration;
+#[path = "api/run_summaries.rs"]
+mod run_summaries;

@@ -228,6 +228,7 @@ impl Fixture {
         let db = Arc::new(CockpitDb::open(copy).unwrap());
         let workflows = runner(&self.root, db.clone());
         assert_eq!(db.recover_interrupted_workflow_runs().unwrap(), interrupted);
+        workflows.recover_writer_reservations().unwrap();
         let clock = self.now.clone();
         let recovered = Controller::for_test(db, workflows, Arc::new(move || clock.load(SeqCst)));
         recovered.recover().unwrap();
@@ -451,12 +452,52 @@ async fn pause_between_items_rechecks_the_next_start_window() {
 
 #[cfg(not(windows))]
 #[tokio::test]
+async fn distinct_detached_worktrees_from_one_workspace_run_and_publish_independently() {
+    let f = Fixture::new();
+    let mut req = f.request("repo", &["hold"]);
+    let first = f.start(req.clone());
+    let release_first = f.held(&first).await;
+    req.branch_prefix = "independent".into();
+    let second = f.start(req);
+    let release_second = f.held(&second).await;
+    let checkout = |id: &str| {
+        f.child(&f.controller.get(id).unwrap(), 0)
+            .unwrap()
+            .worktree_path
+            .unwrap()
+    };
+    assert_ne!(checkout(&first), checkout(&second));
+    assert_eq!(f.db.local_compute_in_use().unwrap(), 2);
+    fs::write(release_second, "go").unwrap();
+    let b = f.wait(&second, "completed").await;
+    assert_eq!(f.controller.get(&first).unwrap().status, "running");
+    fs::write(release_first, "go").unwrap();
+    let a = f.wait(&first, "completed").await;
+    assert_ne!(a.items[0].branch, b.items[0].branch);
+    for run in [a, b] {
+        let item = &run.items[0];
+        assert_eq!(
+            git_output(
+                &f.root.join("repo"),
+                &["rev-parse", item.branch.as_deref().unwrap()]
+            ),
+            item.head.as_deref().unwrap()
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(f.root.join("repo/page")).unwrap(),
+        "base\n"
+    );
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
 async fn two_projects_can_run_but_competing_writers_wait_and_stop_cancels_the_child() {
     let f = Fixture::new();
-    let mut req = f.request("a", &["hold"]);
+    let req = f.request("a", &["hold"]);
     let a = f.start(req.clone());
     f.held(&a).await;
-    req.branch_prefix = "another".into();
+    // A fresh request key does not give a second writer the same output branch.
     let competing = f.start(req);
     let b = f.start(f.request("b", &["hold"]));
     let release = f.held(&b).await;
@@ -519,8 +560,23 @@ title = "Accept edits"
                 GateDecision::Approve { note: None },
             )
         };
+        // The recovered parent has no worker yet. Its parked child still
+        // protects the approved output refs, but allows unrelated branches.
+        let mut competitor = recovered.db.local(&id).unwrap();
+        competitor.run.id = new_id();
+        assert!(recovered
+            .workflows
+            .reserve_stack(&competitor)
+            .unwrap()
+            .is_none());
+        competitor.snapshot.branches = vec!["other".into()];
+        assert!(recovered
+            .workflows
+            .reserve_stack(&competitor)
+            .unwrap()
+            .is_some());
         // Even a matching gate revision cannot restart the child until the
-        // stack has reacquired its repository and capacity slot.
+        // stack has reacquired its branch reservations and capacity slot.
         assert!(approve().is_err());
         if expire {
             f.now.store(parent.stop_at, SeqCst);
@@ -616,8 +672,33 @@ async fn capacity_zero_stops_admission_even_for_previously_queued_work() {
     disabled.action(&id, "stop").unwrap();
 }
 
+#[test]
+fn configured_resource_still_serializes_independent_outputs() {
+    let f = Fixture::new();
+    let a = f.request("one", &["write"]);
+    let b = f.request("two", &["write"]);
+    let mut config = Config::default();
+    for id in [&a.workspace_id, &b.workspace_id] {
+        config.workspaces.entry(id.clone()).or_default().resource_id = Some("exclusive".into());
+    }
+    let workflows = PipelineRunner::new(
+        f.db.clone(),
+        Arc::new(TurnExecutor::new(f.db.clone())),
+        Arc::new(RwLock::new(config)),
+        Arc::new(RwLock::new(BackendRegistry::new())),
+        f.root.clone(),
+        Some(f.root.join("workflows")),
+    );
+    let first = f.db.local(&f.start(a)).unwrap();
+    let second = f.db.local(&f.start(b)).unwrap();
+    let hold = workflows.reserve_stack(&first).unwrap().unwrap();
+    assert!(workflows.reserve_stack(&second).unwrap().is_none());
+    drop(hold);
+    assert!(workflows.reserve_stack(&second).unwrap().is_some());
+}
+
 #[tokio::test]
-async fn a_busy_journal_excludes_only_its_own_repository() {
+async fn a_busy_journal_excludes_only_its_own_output_branches() {
     let f = Fixture::new();
     let req = f.request("project-a", &["one"]);
     let id = f.start(req.clone());
@@ -625,8 +706,11 @@ async fn a_busy_journal_excludes_only_its_own_repository() {
     stale.run.status = "running".into();
     stale.in_flight = true;
     f.db.save_local(&stale).unwrap();
-    let waiting = f.start(req);
-    let other = f.start(f.request("project-b", &["two"]));
+    let waiting = f.start(req.clone());
+    let other = f.start(Request {
+        branch_prefix: "different".into(),
+        ..req
+    });
     f.wait(&other, "completed").await;
     assert_eq!(f.controller.get(&waiting).unwrap().status, "queued");
     assert_eq!(f.children().len(), 1);
@@ -788,6 +872,46 @@ async fn unreadable_completed_history_cannot_block_recovery_or_be_replayed() {
     )
     .unwrap();
     assert!(f.controller.recover().is_err());
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn gate_retains_its_branch_but_yields_compute_to_another_worktree() {
+    let f = Fixture::new();
+    let mut req = f.request("waiting", &["fail"]);
+    let a = f.start(req.clone());
+    let gate = f.gate(&a, 0).await;
+    let same = f.start(req.clone());
+    req.branch_prefix = "other".into();
+    req.items[0].steps = vec!["hold".into()];
+    let b = f.start(req);
+    let release_b = f.held(&b).await;
+    let c = f.start(f.request("c", &["hold"]));
+    let release_c = f.held(&c).await;
+    assert_ne!(
+        gate.worktree_path,
+        f.child(&f.controller.get(&b).unwrap(), 0)
+            .unwrap()
+            .worktree_path
+    );
+    assert_eq!(f.db.local_compute_in_use().unwrap(), 2);
+    assert_eq!(f.controller.get(&same).unwrap().status, "queued");
+    let approve = || {
+        f.workflows
+            .decide_gate(&gate.id, GateDecision::Approve { note: None })
+    };
+    assert!(matches!(
+        approve(),
+        Err(crate::workflow::WorkflowError::SessionBusy(_))
+    ));
+    assert_eq!(f.gate(&a, 0).await.id, gate.id);
+    f.controller.action(&same, "stop").unwrap();
+    fs::write(release_b, "go").unwrap();
+    f.wait(&b, "completed").await;
+    approve().unwrap();
+    f.wait(&a, "blocked").await;
+    fs::write(release_c, "go").unwrap();
+    f.wait(&c, "completed").await;
 }
 
 #[test]

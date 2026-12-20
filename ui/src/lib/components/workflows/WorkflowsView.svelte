@@ -4,7 +4,7 @@
   import WormWordmark from '$lib/components/WormWordmark.svelte';
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import { transport } from '$lib/transport/client';
-  import { filterWorkflows } from '$lib/utils/workflows';
+  import { filterWorkflows, triggerInterval } from '$lib/utils/workflows';
   import type {
     TriggerDetail,
     WorkflowDefinition,
@@ -647,8 +647,6 @@
     railTab = 'triggers';
     const wsPath =
       cockpit.workspaces.find((w) => w.id === filterWorkspaceId)?.root_path ?? '';
-    const prov = cockpit.activeProvider?.id ?? cockpit.providers[0]?.id ?? 'claude';
-    const mod = cockpit.activeModel?.model_id ?? cockpit.providers[0]?.models[0]?.model_id ?? '';
     const firstWf = definition && !isNewWorkflow && cockpit.workflows.some(isWfSelected)
       ? savedWorkflowId : null;
 
@@ -669,8 +667,6 @@
       is_inline: false,
       trigger: createDefaultTriggerDef({
         workspacePath: wsPath,
-        provider: prov,
-        model: mod,
         allowedWorkflows: firstWf ? [firstWf] : []
       }),
       raw_toml: ''
@@ -1282,7 +1278,7 @@
                     </span>
                   </span>
                   <span class="mc-mono shrink-0 text-[9.5px] text-[var(--text-muted)]">
-                    {trig.every_minutes}M
+                    {triggerInterval(trig)}
                   </span>
                 </div>
                 <div class="mc-mono mt-0.5 flex items-center justify-between text-[10px] text-[var(--text-muted)]">

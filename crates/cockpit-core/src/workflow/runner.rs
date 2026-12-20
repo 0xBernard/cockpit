@@ -52,6 +52,9 @@ use std::{
 };
 use tokio::sync::{watch, Notify};
 
+mod admission;
+mod authority;
+pub(super) mod managed;
 mod local;
 mod review_guard;
 pub(crate) use local::LocalWorkflow;
@@ -104,6 +107,8 @@ pub struct PipelineRunner {
     sink: Arc<dyn WorkflowEventSink>,
     active_runs: Arc<Mutex<HashMap<String, ActiveRunEntry>>>,
     polling: Mutex<HashSet<String>>,
+    // New stacks and answers to parked gates compete for the same slots.
+    stack_admission: Mutex<()>,
 }
 
 impl PipelineRunner {
@@ -128,6 +133,7 @@ impl PipelineRunner {
             sink: Arc::new(NoopEventSink),
             active_runs: Arc::new(Mutex::new(HashMap::new())),
             polling: Mutex::new(HashSet::new()),
+            stack_admission: Mutex::new(()),
         }
     }
 
@@ -193,19 +199,110 @@ impl PipelineRunner {
         def: &WorkflowDefinition,
         source: String,
         workspace_id: Option<&str>,
+        workspace: Option<&WorkspaceRecord>,
     ) -> WorkflowSummary {
         let mut summary = match workspace_id {
             Some(id) => def.to_workspace_summary(source, id),
             None => def.to_summary(source),
         };
         summary.plan_approval = self.plan_approval(def);
+        let selected = def
+            .trigger
+            .as_ref()
+            .map(|trig| {
+                (
+                    trig.provider.clone(),
+                    trig.model.clone(),
+                    trig.lock_provider,
+                )
+            })
+            .or_else(|| {
+                workspace.and_then(|ws| {
+                    self.local_defaults(&None, &None, ws, def)
+                        .ok()
+                        .map(|(p, m)| (p, m, false))
+                })
+            });
+        let resolved_models = if !def.uses_skills() {
+            Some(vec![])
+        } else {
+            selected.and_then(|(p, m, lock)| {
+                let mut resolved = def.clone();
+                self.resolve_step_models(&mut resolved, &p, &m, lock).ok()?;
+                Some(
+                    resolved
+                        .steps
+                        .into_iter()
+                        .filter_map(|step| match step {
+                            WorkflowStepDef::Skill {
+                                id,
+                                title,
+                                provider: Some(provider_id),
+                                model: Some(model_id),
+                                ..
+                            } => Some(crate::plan_run::StageModel {
+                                step_id: id,
+                                title,
+                                provider_id,
+                                model_id,
+                            }),
+                            _ => None,
+                        })
+                        .collect(),
+                )
+            })
+        };
+        let side_effecting_steps: Vec<_> = def
+            .steps
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s,
+                    WorkflowStepDef::Skill {
+                        side_effecting: true,
+                        ..
+                    } | WorkflowStepDef::Script {
+                        side_effecting: true,
+                        ..
+                    }
+                )
+            })
+            .map(|step| step.id().to_owned())
+            .collect();
+        let requires_trigger_input = def.trigger_input_step().is_some();
+        let manual_eligible =
+            !requires_trigger_input && (!def.has_plan_gate() || summary.plan_approval.is_some());
+        summary.launch_requirements_v1 = Some(super::schema::LaunchRequirements {
+            definition_sha256: sha256_hex(&serde_json::to_vec(def).expect("serializable workflow")),
+            requires_trigger_input,
+            manual_eligible,
+            local_stack_eligible: manual_eligible
+                && def.trigger.is_none()
+                && def.on_failure.is_none()
+                && side_effecting_steps.is_empty(),
+            gates: def
+                .steps
+                .iter()
+                .filter(|s| matches!(s, WorkflowStepDef::Gate { .. }))
+                .map(|step| step.id().to_owned())
+                .collect(),
+            side_effecting_steps,
+            repository_writer: admission::requires_writer(def),
+            ownership_check: self
+                .config
+                .read()
+                .unwrap()
+                .trigger_resume_checks
+                .contains_key(&def.id),
+            resolved_models,
+        });
         summary
     }
 
     pub fn list_available(&self) -> Vec<WorkflowSummary> {
         load_workflows(self.workflows_dir.as_deref())
             .into_iter()
-            .map(|(def, source)| self.summary(&def, source, None))
+            .map(|(def, source)| self.summary(&def, source, None, None))
             .collect()
     }
 
@@ -217,14 +314,18 @@ impl PipelineRunner {
         workspace_id: &str,
         workspace_root: &Path,
     ) -> Vec<WorkflowSummary> {
+        let workspace = self.db.get_workspace(workspace_id).ok().flatten();
         let mut map: BTreeMap<String, WorkflowSummary> = BTreeMap::new();
         for (def, source) in load_workflows(self.workflows_dir.as_deref()) {
-            map.insert(def.id.clone(), self.summary(&def, source, None));
+            map.insert(
+                def.id.clone(),
+                self.summary(&def, source, None, workspace.as_ref()),
+            );
         }
         for (def, source) in load_workspace_workflows(workspace_root) {
             map.insert(
                 def.id.clone(),
-                self.summary(&def, source, Some(workspace_id)),
+                self.summary(&def, source, Some(workspace_id), workspace.as_ref()),
             );
         }
         map.into_values().collect()
@@ -391,6 +492,7 @@ impl PipelineRunner {
                 timeouts,
                 stack_paths: None,
             },
+            None,
         )
     }
 
@@ -399,7 +501,7 @@ impl PipelineRunner {
         mut def: WorkflowDefinition,
         req: StartWorkflowRequest,
     ) -> Result<WorkflowRunRecord, WorkflowError> {
-        self.start_with_definition(&mut def, req, RunOrchContext::default())
+        self.start_with_definition(&mut def, req, RunOrchContext::default(), None)
             .map(|r| r.run)
     }
 
@@ -408,20 +510,7 @@ impl PipelineRunner {
         mut def: WorkflowDefinition,
         req: StartWorkflowRequest,
     ) -> Result<StartRunResult, WorkflowError> {
-        self.start_with_definition(&mut def, req, RunOrchContext::default())
-    }
-
-    pub(crate) fn start_stack_child(
-        &self,
-        mut def: WorkflowDefinition,
-        req: StartWorkflowRequest,
-        allowed: &[String],
-    ) -> Result<StartRunResult, WorkflowError> {
-        let orch = RunOrchContext {
-            stack_paths: Some(allowed.to_vec()),
-            ..Default::default()
-        };
-        self.start_with_definition(&mut def, req, orch)
+        self.start_with_definition(&mut def, req, RunOrchContext::default(), None)
     }
 
     fn start_with_definition(
@@ -429,6 +518,7 @@ impl PipelineRunner {
         def: &mut WorkflowDefinition,
         req: StartWorkflowRequest,
         mut orch: RunOrchContext,
+        owner: Option<&str>,
     ) -> Result<StartRunResult, WorkflowError> {
         // Check the exact parsed definition we will execute before any session,
         // worktree, run or provider turn can be created. Never reload it by ID.
@@ -491,6 +581,13 @@ impl PipelineRunner {
             .filter(|s| !s.is_empty())
             .map(String::from);
 
+        if (clean_dedupe.is_none() || !req.session_id.is_empty())
+            && managed::deadline(clean_trigger_payload.as_deref()).is_some()
+        {
+            return Err(WorkflowError::InvalidState(
+                "Managed work must start from a trigger.".into(),
+            ));
+        }
         if clean_trigger_payload.is_none() {
             if let Some(step) = def.trigger_input_step() {
                 return Err(WorkflowError::InvalidDefinition(format!(
@@ -597,20 +694,28 @@ impl PipelineRunner {
                     }
                 }
 
-                let short_goal = truncate_utf8_prefix(&goal, 48).replace('\n', " ");
-                let auto_title = format!("{}: {short_goal}", def.title);
-                let created = self
-                    .db
-                    .create_session(
-                        Some(&ws_id),
-                        Mode::Work,
-                        &auto_title,
-                        uses_skills.then_some(req.provider_id.as_str()),
-                        uses_skills.then_some(req.model_id.as_str()),
-                    )
-                    .map_err(|e| WorkflowError::Storage(e.to_string()))?;
-                (created.id.clone(), ws_id, ws, None, Some(created))
-            };
+            let short_goal = truncate_utf8_prefix(&goal, 48).replace('\n', " ");
+            // Check the routed workspace, not just the trigger's default
+            // project. Reject before creating a session, provisioning a
+            // checkout or acknowledging the lease. Exact replays above
+            // still resolve even if permissions have since changed.
+            if clean_dedupe.is_some() {
+                self.require_managed_policy(def, &req)?;
+                self.preflight_trigger_permissions(def, &ws, orch.permission_profile.as_deref())?;
+            }
+            let auto_title = format!("{}: {short_goal}", def.title);
+            let created = self
+                .db
+                .create_session(
+                    Some(&ws_id),
+                    Mode::Work,
+                    &auto_title,
+                    uses_skills.then_some(req.provider_id.as_str()),
+                    uses_skills.then_some(req.model_id.as_str()),
+                )
+                .map_err(|e| WorkflowError::Storage(e.to_string()))?;
+            (created.id.clone(), ws_id, ws, None, Some(created))
+        };
 
         // Check idempotency for session-scoped requests as well.
         if let Some(ref key) = clean_idempotency {
@@ -657,6 +762,7 @@ impl PipelineRunner {
         }
 
         let run_id = new_id();
+        let writer;
         let (worktrees_cfg, skill_dirs) = {
             let cfg = self.config.read().unwrap();
             (cfg.worktrees.clone(), cfg.skill_dirs.clone())
@@ -690,6 +796,13 @@ impl PipelineRunner {
                     session_id, sess_wt
                 )));
             }
+            writer = self.admit_writer(
+                &workspace,
+                def,
+                &run_id,
+                owner,
+                admission::Target::Existing(&p),
+            )?;
             p
         } else {
             let plan = ResolvedWorktreePlan::resolve(
@@ -709,6 +822,16 @@ impl PipelineRunner {
                         WorktreeManager::default_run_branch(&plan.branch_prefix, &def.id, &run_id)
                     }))
                 };
+                writer = self.admit_writer(
+                    &workspace,
+                    def,
+                    &run_id,
+                    owner,
+                    admission::Target::New {
+                        path: &target_path,
+                        branch: branch.as_deref(),
+                    },
+                )?;
                 let worktrees = if clean_idempotency
                     .as_deref()
                     .is_some_and(|key| key.starts_with("local-stack:"))
@@ -744,6 +867,13 @@ impl PipelineRunner {
                 provisioned_run_wt = Some((prov, plan));
                 path
             } else {
+                writer = self.admit_writer(
+                    &workspace,
+                    def,
+                    &run_id,
+                    owner,
+                    admission::Target::Existing(&base_workspace_root),
+                )?;
                 base_workspace_root.clone()
             }
         };
@@ -971,6 +1101,7 @@ impl PipelineRunner {
             .on_workflow_event(WorkflowEvent::RunUpdated { run: run.clone() });
 
         self.spawn_driver(
+            writer,
             run.clone(),
             def.clone(),
             workspace,
@@ -1030,38 +1161,24 @@ impl PipelineRunner {
         root: &Path,
         run_dir: &Path,
     ) -> Result<(), WorkflowError> {
-        if run.trigger_dedupe_key.is_none() {
+        let authority = authority::Authority::new(
+            &self.config.read().unwrap(),
+            workspace,
+            &self.home_dir,
+            &self.data_dir,
+            root,
+            run,
+            run_dir,
+        );
+        if !authority.enabled() {
             return Ok(());
         }
-        let (command, mut env) = {
-            let cfg = self.config.read().unwrap();
-            let Some(command) = cfg.trigger_resume_checks.get(&run.workflow_id) else {
-                return Ok(());
-            };
-            (
-                command.clone(),
-                resolve_workspace_env(&cfg, workspace, &self.home_dir, &self.data_dir, root),
-            )
-        };
-        let trigger = run_dir.join("trigger.json");
         let closed = || {
             WorkflowError::InvalidState(
                 "Trigger ownership could not be confirmed. The run is still paused. Check the original claim before retrying or aborting.".into(),
             )
         };
-        if command.trim().is_empty()
-            || run.trigger_payload_json.is_none()
-            || std::fs::read_to_string(&trigger).ok() != run.trigger_payload_json
-        {
-            return Err(closed());
-        }
-        env.insert("COCKPIT_TRIGGER_JSON".into(), trigger.display().to_string());
-        env.insert("COCKPIT_RUN_ID".into(), run.id.clone());
-        env.insert("COCKPIT_WORKFLOW_ID".into(), run.workflow_id.clone());
-        env.insert("COCKPIT_RUN_DIR".into(), run_dir.display().to_string());
-        // The decision API is synchronous and can be called from a Tokio runtime.
-        // Never expose command output (which may contain credentials) to clients.
-        let cwd = run_dir.to_owned();
+        // Synchronous gate decisions can originate on Tokio worker threads.
         let ok = std::thread::Builder::new()
             .spawn(move || {
                 let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -1070,13 +1187,7 @@ impl PipelineRunner {
                 else {
                     return false;
                 };
-                rt.block_on(async {
-                    let (_tx, mut rx) = watch::channel(false);
-                    let check =
-                        run_shell_check(&cwd, &command, Duration::from_secs(30), &env, &mut rx)
-                            .await;
-                    !check.timed_out && !check.cancelled && check.exit_code == Some(0)
-                })
+                rt.block_on(authority.verify())
             })
             .map_err(|_| closed())?
             .join()
@@ -1203,7 +1314,7 @@ impl PipelineRunner {
         let base_provider = session_meta
             .active_provider
             .clone()
-            .unwrap_or_else(|| "codex".into());
+            .unwrap_or_default();
         let base_model = session_meta
             .active_model
             .clone()
@@ -1248,9 +1359,19 @@ impl PipelineRunner {
             .unwrap_or_else(|| run_dir_for(&self.data_dir, &run.id));
 
         let action = answer.action.trim().to_ascii_lowercase();
-        if matches!(action.as_str(), "approve" | "revise") {
+        let writer = if matches!(action.as_str(), "approve" | "revise") {
+            let hold = self.admit_writer(
+                &workspace,
+                &def,
+                &run.id,
+                None,
+                admission::Target::Existing(&workspace_root),
+            )?;
             self.check_trigger_resume(&run, &workspace, &workspace_root, &run_dir)?;
-        }
+            hold
+        } else {
+            None
+        };
         match action.as_str() {
             "abort" => {
                 let applied = self
@@ -1354,6 +1475,7 @@ impl PipelineRunner {
                         ))
                     })?;
 
+                let slot = self.gate_slot(&run)?;
                 let applied = self
                     .db
                     .resolve_workflow_gate_with_answer(
@@ -1369,6 +1491,7 @@ impl PipelineRunner {
                         None,
                     )
                     .map_err(|e| WorkflowError::Storage(e.to_string()))?;
+                drop(slot);
                 if !applied {
                     let latest = self
                         .db
@@ -1396,6 +1519,7 @@ impl PipelineRunner {
                 update_workflow_delegation(&self.db, orch.delegation_id.as_deref(), DelegationStatus::Running, None, None);
 
                 self.spawn_driver(
+                    writer,
                     updated.clone(),
                     def,
                     workspace,
@@ -1425,6 +1549,7 @@ impl PipelineRunner {
                 let finished = next_idx >= def.steps.len();
                 let next_status = if finished { "completed" } else { "running" };
 
+                let slot = self.gate_slot(&run)?;
                 let applied = self
                     .db
                     .resolve_workflow_gate_with_answer(
@@ -1440,6 +1565,7 @@ impl PipelineRunner {
                         captured_plan.as_deref(),
                     )
                     .map_err(|e| WorkflowError::Storage(e.to_string()))?;
+                drop(slot);
                 if !applied {
                     let latest = self
                         .db
@@ -1511,6 +1637,7 @@ impl PipelineRunner {
                         None => StepFeedback::None,
                     };
                     self.spawn_driver(
+                        writer,
                         updated.clone(),
                         def,
                         workspace,
@@ -1609,12 +1736,30 @@ impl PipelineRunner {
             .as_deref()
             .map(PathBuf::from)
             .unwrap_or_else(|| run_dir_for(&self.data_dir, &run.id));
+        let writer = self.admit_writer(
+            &workspace,
+            &def,
+            &run.id,
+            None,
+            admission::Target::Existing(&workspace_root),
+        )?;
         self.check_trigger_resume(&run, &workspace, &workspace_root, &resume_run_dir)?;
+        {
+            // A failed driver may still be delivering its failure hook.
+            let active = self.active_runs.lock().unwrap();
+            if active.contains_key(&run.session_id)
+                || self.turns.active_turn_id(&run.session_id).is_some()
+                || !self
+                    .db
+                    .claim_workflow_resume(&run)
+                    .map_err(|e| WorkflowError::Storage(e.to_string()))?
+            {
+                return Err(WorkflowError::SessionBusy(
+                    "The workflow changed or is still settling. Refresh before resuming.".into(),
+                ));
+            }
+        }
         let _ = std::fs::remove_file(resume_run_dir.join("on_failure.ran"));
-
-        self.db
-            .set_workflow_run_state(&run.id, "running", run.current_step_idx, None, None)
-            .map_err(|e| WorkflowError::Storage(e.to_string()))?;
 
         let updated = self
             .db
@@ -1642,7 +1787,7 @@ impl PipelineRunner {
         let base_provider = session_meta
             .active_provider
             .clone()
-            .unwrap_or_else(|| "codex".into());
+            .unwrap_or_default();
         let base_model = session_meta
             .active_model
             .clone()
@@ -1657,6 +1802,7 @@ impl PipelineRunner {
         });
 
         self.spawn_driver(
+            writer,
             updated.clone(),
             def,
             workspace,
@@ -2030,7 +2176,7 @@ impl PipelineRunner {
         let Some(hook) = hook else {
             return;
         };
-        self.notify_start_failure(workflow_id, &ws, payload_json, reason, &hook)
+        self.notify_start_failure(workflow_id, &ws, payload_json, reason, &hook, None)
             .await;
     }
 
@@ -2043,6 +2189,7 @@ impl PipelineRunner {
         payload_json: Option<&str>,
         reason: &str,
         hook: &super::schema::FailureHookDef,
+        acknowledgement_file: Option<&Path>,
     ) -> bool {
         let workspace_root = PathBuf::from(&ws.root_path);
         let synthetic_id = format!("start-fail-{}", new_id());
@@ -2064,6 +2211,12 @@ impl PipelineRunner {
                 &self.data_dir,
                 &workspace_root,
             );
+            if let Some(path) = acknowledgement_file {
+                env.insert(
+                    "COCKPIT_TRIGGER_ACK_FILE".into(),
+                    path.display().to_string(),
+                );
+            }
             env.insert("COCKPIT_RUN_ID".into(), synthetic_id.clone());
             env.insert("COCKPIT_WORKFLOW_ID".into(), workflow_id.to_string());
             env.insert("COCKPIT_RUN_DIR".into(), run_dir.display().to_string());
@@ -2091,6 +2244,7 @@ impl PipelineRunner {
     #[allow(clippy::too_many_arguments)]
     fn spawn_driver(
         &self,
+        writer: Option<crate::store::admission::WriterHold>,
         initial_run: WorkflowRunRecord,
         mut def: WorkflowDefinition,
         workspace: WorkspaceRecord,
@@ -2166,6 +2320,7 @@ impl PipelineRunner {
 
         tokio::spawn(async move {
             let _guard = guard;
+            let _writer = writer;
             let run_id = initial_run.id.clone();
             let session_id = initial_run.session_id.clone();
             let local_read_only = initial_run
@@ -2214,11 +2369,32 @@ impl PipelineRunner {
             let _ = std::fs::create_dir_all(run_dir.join("steps"));
             let orch = load_orch_context(&run_dir);
 
+            let authority = authority::Authority::new(
+                &config.read().unwrap(),
+                &workspace,
+                &home_dir,
+                &data_dir,
+                &workspace_root,
+                &initial_run,
+                &run_dir,
+            );
             let mut step_idx = initial_run.current_step_idx;
             let mut pending_feedback = initial_feedback;
+            // Callers enforce per-step limits first. Only workflows with an
+            // explicit shared limit need a durable reservation as well.
+            let reserve_repair = |step: &str| {
+                let Some(limit) = def.max_auto_repairs else {
+                    return true;
+                };
+                db.claim_auto_repair(&run_id, step, limit)
+                    .unwrap_or_else(|_| {
+                        eprintln!("Cannot reserve a repair for {run_id}. Escalating.");
+                        false
+                    })
+            };
 
             while step_idx < def.steps.len() {
-                if *cancel_rx.borrow() {
+                if *cancel_rx.borrow() || authority.expired() {
                     if let Ok(Some(mut aborted)) = db.abort_workflow_run_in_db(&run_id, None) {
                         run_failure_hook_async(
                             &def,
@@ -2589,9 +2765,8 @@ impl PipelineRunner {
                             match resolve_step_permissions(
                                 &cfg,
                                 &db,
-                                &session_id,
+                                Some(&session_id),
                                 &workspace,
-                                &home_dir,
                                 orch.permission_profile.as_deref(),
                                 *sandbox,
                             ) {
@@ -2770,6 +2945,24 @@ impl PipelineRunner {
                         }
                         let step_began = std::time::Instant::now();
 
+                        let valid = authority.verify().await;
+                        if !valid || *cancel_rx.borrow() {
+                            // No provider dispatch occurred.
+                            if let Some(ref reservation) = step_reservation_id {
+                                let _ = db.release_budget_reservation(reservation);
+                            }
+                            if !valid {
+                                authority::pause(
+                                    &db,
+                                    &sink,
+                                    &run_id,
+                                    &step_rec.id,
+                                    step_idx,
+                                    false,
+                                );
+                            }
+                            return;
+                        }
                         let mut started = match turns.start_turn(backend, turn_input) {
                             Ok(s) => s,
                             Err(err) => {
@@ -2889,11 +3082,17 @@ impl PipelineRunner {
                         enum SkillWait {
                             Done(Option<crate::TurnOutcome>),
                             TimedOut(TimeoutKind),
+                            Revoked,
                             Cancelled,
                         }
 
                         let wait = tokio::select! {
                             res = &mut started.completion => SkillWait::Done(res.ok()),
+                            _ = authority.revoked() => {
+                                turns.cancel_turn(&session_id, &started.assistant_message.id);
+                                let _ = started.completion.await;
+                                SkillWait::Revoked
+                            }
                             kind = watchdog.wait_expired() => {
                                 turns.cancel_turn(&session_id, &started.assistant_message.id);
                                 let _ = tokio::time::timeout(
@@ -2932,17 +3131,12 @@ impl PipelineRunner {
                                     step_duration_ms,
                                 );
                                 if let Some(ref res_id) = step_reservation_id {
-                                    if latest_usage.is_none() {
-                                        let _ = db.release_budget_reservation(res_id);
-                                    } else {
-                                        let total_tok = latest_usage.as_ref().map(|u| u.total_tokens());
-                                        let _ = db.settle_budget_reservation(
-                                            res_id,
-                                            total_tok,
-                                            cost,
-                                            true,
-                                        );
-                                    }
+                                    let _ = db.settle_budget_reservation(
+                                        res_id,
+                                        latest_usage.as_ref().map(|u| u.total_tokens()),
+                                        cost,
+                                        latest_usage.is_some(),
+                                    );
                                 }
                             }
                             update_workflow_delegation(
@@ -2961,6 +3155,45 @@ impl PipelineRunner {
                             return;
                         }
 
+                        let revoked =
+                            matches!(wait, SkillWait::Revoked) || !authority.verify().await;
+                        if revoked {
+                            if let Some(ref mid) = orch.milestone_id {
+                                let cost = record_step_milestone_usage(
+                                    &db,
+                                    &config.read().unwrap().clone(),
+                                    mid,
+                                    orch.delegation_id.as_deref(),
+                                    &session_id,
+                                    Some(&started.assistant_message.id),
+                                    &eff_provider,
+                                    &eff_model,
+                                    id,
+                                    AttemptStatus::Cancelled,
+                                    attempt > 1,
+                                    latest_usage.as_ref(),
+                                    usage_granularity,
+                                    step_duration_ms,
+                                );
+                                if let Some(ref reservation) = step_reservation_id {
+                                    let _ = db.settle_budget_reservation(
+                                        reservation,
+                                        latest_usage.as_ref().map(|u| u.total_tokens()),
+                                        cost,
+                                        latest_usage.is_some(),
+                                    );
+                                }
+                            }
+                            update_workflow_delegation(
+                                &db,
+                                orch.delegation_id.as_deref(),
+                                DelegationStatus::Paused,
+                                None,
+                                Some("Ownership lost".into()),
+                            );
+                            authority::pause(&db, &sink, &run_id, &step_rec.id, step_idx, true);
+                            return;
+                        }
                         if let SkillWait::TimedOut(kind) = wait {
                             let timeout_msg = diagnostics::timeout(
                                 step_deadline.total_secs.or(step_deadline.inactivity_secs).unwrap_or(*timeout_secs),
@@ -3073,8 +3306,32 @@ impl PipelineRunner {
                         }
 
                         let SkillWait::Done(Some(outcome)) = wait else {
-                            if let Some(ref res_id) = step_reservation_id {
-                                let _ = db.release_budget_reservation(res_id);
+                            // Dispatch succeeded. A lost result is still a paid attempt.
+                            if let Some(ref mid) = orch.milestone_id {
+                                let cost = record_step_milestone_usage(
+                                    &db,
+                                    &config.read().unwrap().clone(),
+                                    mid,
+                                    orch.delegation_id.as_deref(),
+                                    &session_id,
+                                    Some(&started.assistant_message.id),
+                                    &eff_provider,
+                                    &eff_model,
+                                    id,
+                                    AttemptStatus::Failed,
+                                    attempt > 1,
+                                    latest_usage.as_ref(),
+                                    usage_granularity,
+                                    step_duration_ms,
+                                );
+                                if let Some(ref res_id) = step_reservation_id {
+                                    let _ = db.settle_budget_reservation(
+                                        res_id,
+                                        latest_usage.as_ref().map(|u| u.total_tokens()),
+                                        cost,
+                                        latest_usage.is_some(),
+                                    );
+                                }
                             }
                             if let Some(guard) = review {
                                 if let Err(reason) = guard.report(None).await {
@@ -3266,7 +3523,7 @@ impl PipelineRunner {
                                                     )
                                                 })
                                                 .unwrap_or(2);
-                                            if failed_count <= 1 {
+                                            if failed_count <= 1 && reserve_repair(&step_rec.id) {
                                                 pending_feedback =
                                                     StepFeedback::SchemaValidationFailed {
                                                         file: spec.file.clone(),
@@ -3331,7 +3588,7 @@ impl PipelineRunner {
                                                 count_failed_steps_since_last_gate(&r, "skill", id)
                                             })
                                             .unwrap_or(2);
-                                        if failed_count <= 1 {
+                                        if failed_count <= 1 && reserve_repair(&step_rec.id) {
                                             pending_feedback =
                                                 StepFeedback::RequiredArtifactsMissing {
                                                     error: art_err,
@@ -3510,14 +3767,27 @@ impl PipelineRunner {
                             &attempt_dir,
                             &workspace_root,
                         );
-                        let check_res = run_shell_check(
-                            &workspace_root,
-                            command,
-                            Duration::from_secs(*timeout_secs),
-                            &envs,
-                            &mut cancel_rx,
-                        )
-                        .await;
+                        if !authority.verify().await {
+                            authority::pause(&db, &sink, &run_id, &check_rec.id, step_idx, false);
+                            return;
+                        }
+                        if *cancel_rx.borrow() {
+                            return;
+                        }
+                        let Some(check_res) = authority
+                            .shell(
+                                &workspace_root,
+                                command,
+                                Duration::from_secs(*timeout_secs),
+                                &envs,
+                                &mut cancel_rx,
+                                false,
+                            )
+                            .await
+                        else {
+                            authority::pause(&db, &sink, &run_id, &check_rec.id, step_idx, true);
+                            return;
+                        };
 
                         if check_res.cancelled || *cancel_rx.borrow() {
                             if let Ok(Some(mut aborted)) =
@@ -3593,13 +3863,15 @@ impl PipelineRunner {
                                 .unwrap_or(check_rec);
                             sink.on_workflow_event(WorkflowEvent::CheckCompleted {
                                 run: run_after_fail.clone(),
-                                step: updated_step,
+                                step: updated_step.clone(),
                             });
 
                             let failed_since_gate =
                                 count_failed_steps_since_last_gate(&run_after_fail, "check", id);
 
-                            if failed_since_gate <= *max_auto_fix_attempts {
+                            if failed_since_gate <= *max_auto_fix_attempts
+                                && reserve_repair(&updated_step.id)
+                            {
                                 let Some(fix_idx) =
                                     def.steps.iter().position(|s| s.id() == fix_step)
                                 else {
@@ -3685,14 +3957,27 @@ impl PipelineRunner {
                             &attempt_dir,
                             &workspace_root,
                         );
-                        let res = run_shell_check(
-                            &workspace_root,
-                            command,
-                            Duration::from_secs(*timeout_secs),
-                            &envs,
-                            &mut cancel_rx,
-                        )
-                        .await;
+                        if !authority.verify().await {
+                            authority::pause(&db, &sink, &run_id, &script_rec.id, step_idx, false);
+                            return;
+                        }
+                        if *cancel_rx.borrow() {
+                            return;
+                        }
+                        let Some(res) = authority
+                            .shell(
+                                &workspace_root,
+                                command,
+                                Duration::from_secs(*timeout_secs),
+                                &envs,
+                                &mut cancel_rx,
+                                step_idx + 1 == def.steps.len(),
+                            )
+                            .await
+                        else {
+                            authority::pause(&db, &sink, &run_id, &script_rec.id, step_idx, true);
+                            return;
+                        };
 
                         if res.cancelled || *cancel_rx.borrow() {
                             if let Ok(Some(mut aborted)) =
@@ -3938,7 +4223,7 @@ impl PipelineRunner {
                                     .unwrap_or(count_rec);
                                 sink.on_workflow_event(WorkflowEvent::CheckCompleted {
                                     run: run_after_fail.clone(),
-                                    step: updated_step,
+                                    step: updated_step.clone(),
                                 });
 
                                 let failed_since_gate = count_failed_steps_since_last_gate(
@@ -3954,7 +4239,10 @@ impl PipelineRunner {
                                         && s.gate_form.as_deref() == Some("triage_list")
                                         && s.decision.as_deref() == Some("revise")
                                 });
-                                if !reviewed && failed_since_gate <= *max_auto_fix_attempts {
+                                if !reviewed
+                                    && failed_since_gate <= *max_auto_fix_attempts
+                                    && reserve_repair(&updated_step.id)
+                                {
                                     let Some(fix_idx) =
                                         def.steps.iter().position(|s| s.id() == fix_step)
                                     else {
@@ -4553,9 +4841,8 @@ fn update_workflow_delegation(
 fn resolve_step_permissions(
     cfg: &Config,
     db: &CockpitDb,
-    session_id: &str,
+    session_id: Option<&str>,
     workspace: &WorkspaceRecord,
-    _home_dir: &Path,
     explicit_profile: Option<&str>,
     step_sandbox: SandboxPolicy,
 ) -> Result<(PermissionProfile, Option<PermissionOverride>, bool), String> {
@@ -4564,9 +4851,11 @@ fn resolve_step_permissions(
         .get(&workspace.id)
         .or_else(|| cfg.workspaces.get(&workspace.name))
         .and_then(|w| w.permission_profile.clone());
-    let session_rec = db
-        .get_session_permission_override_record(session_id)
-        .map_err(|e| e.to_string())?;
+    let session_rec = session_id
+        .map(|id| db.get_session_permission_override_record(id))
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .flatten();
     let chosen_name = explicit_profile
         .map(str::trim)
         .filter(|s| !s.is_empty())

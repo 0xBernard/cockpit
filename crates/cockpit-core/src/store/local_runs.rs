@@ -25,6 +25,8 @@ fn decode(text: String) -> Result<Journal, String> {
         old["run"]["workflow_title"] = "Earlier local run".into();
         serde_json::from_value(old).map_err(storage)
     })?;
+    // The approved request is authoritative, including for older journals.
+    job.run.external_task_id = job.snapshot.request.task_id().map(str::to_owned);
     for item in &mut job.run.items {
         item.normalize_handoff();
     }
@@ -32,6 +34,35 @@ fn decode(text: String) -> Result<Journal, String> {
 }
 
 impl CockpitDb {
+    /// Cheap invalidation check for a stack list. The journal update and
+    /// revision change are part of the same SQLite transaction.
+    pub fn local_runs_revision(&self) -> Result<i64, String> {
+        self.conn
+            .lock()
+            .map_err(storage)?
+            .query_row("SELECT revision FROM local_runs_revision", [], |r| r.get(0))
+            .map_err(storage)
+    }
+
+    /// A parked decision keeps its writer reservations, but consumes
+    /// no compute. Count missing or not-yet-linked children conservatively.
+    pub(crate) fn local_compute_in_use(&self) -> Result<usize, String> {
+        self.conn
+            .lock()
+            .map_err(storage)?
+            .query_row(
+                "SELECT COUNT(*) FROM local_runs s
+             WHERE s.status='running' AND NOT EXISTS (
+               SELECT 1 FROM workflow_runs w WHERE w.status='awaiting_decision'
+               AND w.id=json_extract(s.journal, '$.run.items[' ||
+                   json_extract(s.journal, '$.index') || '].workflow_run_id')
+             )",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(storage)
+    }
+
     // A decision on a stale workflow card must never restart a stopped stack.
     pub(crate) fn check_stack_gate_owner(
         &self,
@@ -119,9 +150,17 @@ impl CockpitDb {
         due: Option<u64>,
     ) -> Result<(Vec<Journal>, Vec<String>), String> {
         let db = self.conn.lock().map_err(storage)?;
+        // A surviving running journal protects its output refs even if its
+        // worker is gone. Detached siblings with other targets remain eligible.
         let sql = match due {
             Some(_) => "SELECT id,status,journal FROM local_runs q WHERE status IN ('scheduled','queued') AND due <= ?1
-                AND NOT EXISTS (SELECT 1 FROM local_runs r WHERE r.status='running' AND r.repository=q.repository)
+                AND NOT EXISTS (
+                    SELECT 1 FROM local_runs r
+                    JOIN json_each(r.journal,'$.snapshot.branches') reserved
+                    JOIN json_each(q.journal,'$.snapshot.branches') requested
+                      ON requested.value = reserved.value COLLATE NOCASE
+                    WHERE r.status='running' AND r.repository=q.repository
+                )
                 ORDER BY due, rowid",
             None => "SELECT id,status,journal FROM local_runs WHERE ?1 IS NULL ORDER BY rowid DESC",
         };

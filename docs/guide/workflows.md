@@ -81,7 +81,7 @@ Each step has a unique `id`, `title`, and `kind` (`"skill"`, `"gate"`, `"check"`
 | `tier` | `"heavy"` \| `"medium"` \| `"light"` | — | Resolved via `[providers.<id>.tiers]`. |
 | `fresh_context` | `bool` | `false` | Disables binding reuse. **Required (`true`)** when switching providers relative to the previous skill step. |
 | `captures_plan` | `bool` | `false` | Saves latest output before an approved gate to `approved_plan_md` and injects it into later non-`captures_plan` steps. |
-| `include_diff` | `bool` | `false` | Injects `git status --short`, `git diff --stat HEAD`, and `git diff HEAD` (8 KiB cap) in `<workspace_git_diff>`. |
+| `include_diff` | `bool` | `false` | In writable local stacks, sends the full candidate patch against the approved base, including committed edits and new files. Unsupported changes or patches over 4 MiB stop the step. Other workflows receive the working tree status, diff statistics and an 8 KiB patch summary. |
 | `network` | `bool` | `false` | Opt-in outbound network access (honored only when `sandbox = "workspace_write"`). |
 | `verify` | `string` | — | Shorthand (e.g., `"auto"` or shell command) that expands on execution into an immediately following `check` step (`<id>_verify`, `max_auto_fix_attempts = 1`, `fix_step = <id>`). |
 | `inputs` | `string[]` | `[]` | Artifact refs (`"trigger.json"`, `"run.json"`, or `"<earlier_step_id>/<file>"`) injected as `<cockpit_step_input>` (64 KiB cap each). |
@@ -111,9 +111,11 @@ For JSON output, return a single object. With the Codex CLI, Cockpit reads only 
 
 **What happens on a retry?**
 
-- If a completed step returns invalid output or omits a required file, Cockpit gives it one correction attempt with feedback. A second failure opens `<id>_output_escalation` or `<id>_artifact_escalation`.
-- A failed or cancelled Codex JSON turn, a lost connection, or an unsuccessful CLI exit stops the step without a format retry. In a stack, the next plan waits.
-- A valid review that reports a bug goes through the workflow's normal findings policy. The `check` and `count` steps each use their own `max_auto_fix_attempts` for repairs. Correcting the review format does not spend a repair attempt.
+- By default, each step keeps its own retry rules. An invalid output or missing required file can get one correction with feedback. A failed `check` or `count` follows its own `max_auto_fix_attempts`.
+- To share a repair limit across steps, set `max_auto_repairs` at the top of the workflow before the first section. Zero sends the first repairable failure to a human. A positive value caps total automatic repairs for that run. Each step’s own limit still applies.
+- For example, with `max_auto_repairs = 1`, correcting a malformed review uses the only repair. If the corrected review reports a bug, Cockpit asks for a decision. Omit the setting to let the fix step run if its own rules allow it.
+- Cockpit records each shared repair before retrying. Reconnecting, restarting or answering a gate keeps the count. Each plan in a local stack starts its own workflow run.
+- If Cockpit cannot retry an invalid output or missing artifact, it opens `<id>_output_escalation` or `<id>_artifact_escalation`. A failed or cancelled Codex JSON turn, a lost connection, or an unsuccessful CLI exit stops the step without a format retry. In a stack, the next plan waits.
 
 ---
 
@@ -249,7 +251,7 @@ Open **Chain** in a Work session (or **Workflows** in the sidebar):
 - **Search**: Multi-term filter across workflow name, ID, description, step ID/title, and attached skill names.
 - **Review steps**: Expand **Review N steps** to inspect gates, check/script commands, and requested skill file/network permissions before starting. (Skill permissions are requests; enforcement depends on the provider.)
 - **Draft handoff**: The goal pre-fills from your current chat draft (cleared on start only if unchanged); chat attachments are not forwarded to workflows.
-- **Definition-pinned `plan_approval` workflows**: Workflows whose step 0 is a read-only `codex_cli` `draft_plan` (`output.schema = "edit_drafts"`, containing a `"plan"` draft) followed by an `approve_plan` (`edit_text`) gate before any write step automatically send `expected_definition_sha256` and `expected_scope` on launch. If the TOML changed on disk, refresh and review again before starting. Pinned runs lock out `lock_provider = true` and per-run check/worktree overrides, and regenerate `approve_plan/decision.json` from committed SQLite state on continuation.
+- **Definition-pinned `plan_approval` workflows**: Workflows whose step 0 is a read-only `draft_plan` on a pinned provider that supports read-only access (`output.schema = "edit_drafts"`, containing a `"plan"` draft) followed by an `approve_plan` (`edit_text`) gate before any write step automatically send `expected_definition_sha256` and `expected_scope` on launch. If the TOML changed on disk, refresh and review again before starting. Pinned runs lock out `lock_provider = true` and per-run check/worktree overrides, and regenerate `approve_plan/decision.json` from committed SQLite state on continuation.
 
 ### Stacking Plans on Local Branches
 

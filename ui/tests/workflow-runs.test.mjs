@@ -285,3 +285,174 @@ test('only standalone interrupted and uncertain workflows offer resume', () => {
     assert.equal(canResumeRun({ status }), false);
   }
 });
+
+test('compact reconnect shows active rows before provider probes and ignores older same-second events', async (t) => {
+  cockpit.bootstrapped = true;
+  cockpit.workflowRuns = [];
+  cockpit.activeSessionId = run.session_id;
+  const current = { ...run, revision: 7 };
+  const shell = { ...current, steps: undefined, definition_json: undefined };
+  const page = { runs: [shell], next_cursor: null };
+  t.mock.method(transport, 'getConnection', async () => ({ mode: 'local_attached', label: 'fixture' }));
+  t.mock.method(transport, 'bootstrap', async () => ({
+    active_runs: page, workflow_runs: [], workspaces: [], providers: [], usage_events: [], quotas: [],
+    sessions: [{ id: run.session_id, status: 'idle', messages: [], bindings: [] }]
+  }));
+  let finishProbe;
+  t.mock.method(transport, 'providerSnapshot', () => new Promise(resolve => { finishProbe = resolve; }));
+  t.mock.method(transport, 'runSummaries', async () => page);
+  let finishDetail;
+  t.mock.method(transport, 'getWorkflowRun', () => new Promise(resolve => { finishDetail = resolve; }));
+  await cockpit.resyncFromDaemon();
+  assert.equal(cockpit.syncProblem, '');
+  assert.equal(cockpit.activeWorkflowRun.summary_only, true);
+  assert.equal(transport.getWorkflowRun.mock.callCount(), 1);
+  const detail = cockpit.loadWorkflowRun(run.id);
+  cockpit.applyWorkflowEvent({ type: 'run_updated', run: { ...current, revision: 9, status: 'running' } });
+  cockpit.applyWorkflowEvent({ type: 'run_updated', run: { ...current, revision: 8 } });
+  finishDetail(current);
+  await detail;
+  assert.equal(cockpit.activeWorkflowRun.status, 'running');
+  assert.equal(cockpit.activeWorkflowRun.revision, 9);
+  finishProbe([]);
+  cockpit.compactRuns = false;
+});
+
+test('pending turn delays transcript replacement while a compact reconnect resolves a missed Stop', async (t) => {
+  cockpit.bootstrapped = true;
+  cockpit.workflowRuns = [{ ...run, revision: 4 }];
+  const stopped = { ...run, status: 'aborted', revision: 5 };
+  const empty = { runs: [], next_cursor: null };
+  t.mock.method(transport, 'getConnection', async () => ({ mode: 'local_attached', label: 'fixture' }));
+  t.mock.method(transport, 'bootstrap', async () => ({
+    active_runs: empty, workflow_runs: [], workspaces: [], providers: [], usage_events: [], quotas: [],
+    sessions: [{ id: run.session_id, status: 'idle', messages: [], bindings: [] }]
+  }));
+  t.mock.method(transport, 'providerSnapshot', async () => []);
+  t.mock.method(transport, 'runSummaries', async () => empty);
+  t.mock.method(transport, 'getWorkflowRun', async () => stopped);
+  cockpit.pendingTurns.set(run.session_id, []);
+  await cockpit.resyncFromDaemon();
+  assert.equal(transport.bootstrap.mock.callCount(), 0);
+  cockpit.pendingTurns.delete(run.session_id);
+  await cockpit.resyncFromDaemon();
+  assert.equal(cockpit.selectedRunId, run.id);
+  assert.equal(cockpit.workflowRuns[0].status, 'aborted');
+  cockpit.compactRuns = false;
+});
+
+function heldResponse() {
+  let resolve, reject;
+  const promise = new Promise((ok, fail) => { resolve = ok; reject = fail; });
+  return { promise, resolve, reject };
+}
+
+const nextTick = () => new Promise(resolve => setImmediate(resolve));
+
+test('page one and Stop work while later active pages, the first chat and providers are pending', async t => {
+  cockpit.bootstrapped = true;
+  cockpit.workflowRuns = [];
+  const page = heldResponse();
+  const probe = heldResponse();
+  const detail = heldResponse();
+  const running = { ...run, status: 'running', revision: 7 };
+  const { steps, definition_json, ...current } = running;
+  t.mock.method(transport, 'getConnection', async () => ({ mode: 'local_attached', label: 'fixture' }));
+  t.mock.method(transport, 'bootstrap', async () => ({
+    active_runs: { runs: [current], next_cursor: 'page-2' }, workflow_runs: [],
+    workspaces: [], providers: [], usage_events: [], quotas: [], sessions: []
+  }));
+  t.mock.method(transport, 'providerSnapshot', () => probe.promise);
+  t.mock.method(transport, 'runSummaries', async active => active ? page.promise : { runs: [], next_cursor: null });
+  t.mock.method(transport, 'getWorkflowRun', () => detail.promise);
+  t.mock.method(transport, 'createSession', async args => ({ ...args, id: 'automatic', messages: [], bindings: [] }));
+  t.mock.method(transport, 'abortWorkflowRun', async () => ({ ...running, revision: 8, status: 'aborted' }));
+  const syncing = cockpit.resyncFromDaemon();
+  await nextTick();
+  assert.equal(cockpit.resyncInFlight, false);
+  assert.equal(cockpit.workflowRuns[0].summary_only, true);
+  assert.equal(transport.createSession.mock.callCount(), 0);
+  await cockpit.abortWorkflow(run.id);
+  assert.equal(cockpit.workflowRuns[0].status, 'aborted');
+  cockpit.sessions = [{ id: 'manual' }];
+  cockpit.activeSessionId = 'manual';
+  probe.resolve([]);
+  detail.resolve(running);
+  page.resolve({ runs: [current, { ...current, id: 'other' }], next_cursor: null });
+  await syncing;
+  await nextTick();
+  assert.equal(cockpit.activeSessionId, 'manual');
+  assert.equal(transport.createSession.mock.callCount(), 0);
+  assert.deepEqual(cockpit.workflowRuns.map(r => r.status), ['aborted', 'running']);
+  cockpit.compactRuns = false;
+});
+
+test('partial or superseded active pages cannot prune unseen runs or resurrect a deletion', async t => {
+  const page = heldResponse();
+  const retry = t.mock.method(cockpit, 'scheduleSync', () => {});
+  t.mock.method(transport, 'runSummaries', () => page.promise);
+  const before = new Map([[run.id, run]]);
+  const loading = cockpit.reconcileActiveRuns({ runs: [], next_cursor: '2' }, before, cockpit.snapshotEpoch);
+  page.reject(new Error('page failed'));
+  await loading;
+  assert.equal(cockpit.workflowRuns[0].id, run.id);
+  assert.match(cockpit.activeRunsError, /page failed/);
+  assert.equal(retry.mock.callCount(), 1);
+  const late = heldResponse();
+  transport.runSummaries.mock.mockImplementation(() => late.promise);
+  const old = cockpit.reconcileActiveRuns({ runs: [], next_cursor: '2' }, before, cockpit.snapshotEpoch);
+  cockpit.snapshotEpoch++;
+  cockpit.workflowRuns = [];
+  late.resolve({ runs: [{ ...run, revision: 1 }], next_cursor: null });
+  await old;
+  assert.deepEqual(cockpit.workflowRuns, []);
+  cockpit.activeRunsError = '';
+});
+
+test('a newer summary gets its own detail request and ignores failures from the old revision', async t => {
+  const older = heldResponse();
+  const newer = heldResponse();
+  let calls = 0;
+  t.mock.method(transport, 'getWorkflowRun', () => (calls++ ? newer : older).promise);
+  cockpit.workflowRuns = [{ ...run, status: 'unknown', summary_only: true, revision: 2 }];
+  assert.equal(canResumeRun(cockpit.workflowRuns[0]), false);
+  const stale = cockpit.loadWorkflowRun(run.id);
+  cockpit.mergeSummaries([{ ...run, revision: 3 }], new Map([[run.id, cockpit.workflowRuns[0]]]));
+  const fresh = cockpit.loadWorkflowRun(run.id);
+  assert.equal(calls, 2);
+  newer.resolve({ ...run, revision: 3 });
+  assert.equal(await fresh, true);
+  older.reject(new Error('stale request'));
+  assert.equal(await stale, false);
+  assert.equal(cockpit.detailErrors.has(run.id), false);
+  assert.equal(cockpit.workflowRuns[0].revision, 3);
+  assert.ok(!cockpit.workflowRuns[0].summary_only);
+});
+
+test('a background provider check cannot re-add a removed provider or override a newer connection', async t => {
+  const held = heldResponse();
+  const provider = { id: 'custom', models: [], health: { reachable: true }, transport: 'openai_compat' };
+  cockpit.hydrateProviders([provider]);
+  t.mock.method(transport, 'providerSnapshot', () => held.promise);
+  t.mock.method(transport, 'removeProvider', async () => {});
+  const checking = cockpit.refreshProviderSnapshot(cockpit.snapshotEpoch, false);
+  await cockpit.removeProvider(provider.id);
+  held.resolve([provider]);
+  await checking;
+  assert.equal(cockpit.getProvider(provider.id), undefined);
+  await cockpit.refreshProviderSnapshot(cockpit.snapshotEpoch - 1, false);
+  assert.equal(cockpit.getProvider(provider.id), undefined);
+});
+
+test('a same-step review keeps its draft mounted and cannot approve while its revision is unverified', async t => {
+  cockpit.workflowRuns = [{ ...run, revision: 2 }];
+  const snapshot = new Map([[run.id, cockpit.workflowRuns[0]]]);
+  const { steps, definition_json, ...summary } = run;
+  cockpit.mergeSummaries([{ ...summary, revision: 3 }], snapshot);
+  const checking = cockpit.workflowRuns[0];
+  assert.equal(checking.summary_only, true);
+  assert.equal(activeGate(checking)?.id, gate.id);
+  const submit = t.mock.method(transport, 'decideGate', async () => { throw new Error('Should not submit'); });
+  await cockpit.decideWorkflowGate(run.id, gate.id, 1, { action: 'approve' });
+  assert.equal(submit.mock.callCount(), 0);
+});

@@ -15,10 +15,24 @@ use std::{
 };
 use tokio::sync::watch;
 
+#[path = "triggers_poll.rs"]
+mod poll;
+pub use poll::TriggerPoll;
+
+struct AckFile(PathBuf);
+impl Drop for AckFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 const TRIGGER_META_KEY: &str = "__trigger__";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TriggerEventItem {
+    /// External lease. Its watermark identifies one immutable attempt.
+    #[serde(default)]
+    pub claim_v1: bool,
     pub dedupe_key: String,
     #[serde(default)]
     pub workflow_id: Option<String>,
@@ -52,8 +66,17 @@ pub struct TriggerSummary {
     pub title: String,
     pub workflow_id: Option<String>,
     pub allowed_workflows: Vec<String>,
-    pub command: String,
+    #[serde(default)]
+    pub trigger_sha256: String,
+    #[serde(default)]
+    pub poll_v1: TriggerPoll,
+    #[serde(default)]
+    pub last_upstream_at: Option<String>,
+    #[serde(default)]
+    pub pending_handbacks: Option<usize>,
     pub every_minutes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_poll_seconds: Option<u64>,
     pub enabled: bool,
     pub max_concurrent_runs: usize,
     pub max_runs_per_window: Option<usize>,
@@ -69,6 +92,8 @@ pub struct TriggerSummary {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TriggerTickOutcome {
+    #[serde(default)]
+    pub poll_v1: TriggerPoll,
     pub trigger_id: String,
     pub checked_at: String,
     pub fired_run_ids: Vec<String>,
@@ -87,6 +112,10 @@ pub fn parse_trigger_stdout(raw: &str) -> Result<Vec<TriggerEventItem>, String> 
     }
     let val: Value = serde_json::from_str(trimmed)
         .map_err(|e| format!("Trigger stdout is not valid JSON: {e}"))?;
+    parse_trigger_events(val)
+}
+
+fn parse_trigger_events(val: Value) -> Result<Vec<TriggerEventItem>, String> {
     let Some(obj) = val.as_object() else {
         return Err("Trigger stdout must be a JSON object.".into());
     };
@@ -176,37 +205,32 @@ pub fn build_trigger_summaries(
                 .iter()
                 .filter(|s| s.trigger_id == def.trigger_id)
                 .collect();
-            let last_checked_at = states.iter().map(|s| s.last_checked_at.clone()).max();
+            let trigger_sha256 = poll::digest(def);
+            let observation = db
+                .last_poll(&def.trigger_id, &trigger_sha256)
+                .ok()
+                .flatten();
+            let (last_checked_at, last_upstream_at, poll_v1) = match observation {
+                Some((at, contact, json)) => (
+                    Some(at),
+                    contact,
+                    serde_json::from_str(&json).unwrap_or_default(),
+                ),
+                None => (None, None, TriggerPoll::default()),
+            };
             let last_fired_at = states.iter().filter_map(|s| s.last_fired_at.clone()).max();
             let last_error = states
                 .iter()
                 .find(|s| s.dedupe_key == TRIGGER_META_KEY)
                 .and_then(|s| s.last_error.clone())
-                .or_else(|| states.iter().find_map(|s| s.last_error.clone()));
-
-            let mut active_dedupe_keys = Vec::new();
-            for st in &states {
-                if st.dedupe_key == TRIGGER_META_KEY {
-                    continue;
-                }
-                let mut candidate_wfs: Vec<&str> = Vec::new();
-                if let Some(ref wf) = def.default_workflow_id {
-                    candidate_wfs.push(wf.as_str());
-                }
-                for wf in &def.trigger.allowed_workflows {
-                    if !candidate_wfs.contains(&wf.as_str()) {
-                        candidate_wfs.push(wf.as_str());
-                    }
-                }
-                let is_active = candidate_wfs.into_iter().any(|wf| {
-                    db.has_active_trigger_run(wf, &st.dedupe_key)
-                        .unwrap_or(false)
+                .or_else(|| {
+                    states
+                        .iter()
+                        .filter(|s| s.last_error.is_some())
+                        .max_by_key(|s| &s.last_checked_at)
+                        .and_then(|s| s.last_error.clone())
                 });
-                if is_active {
-                    active_dedupe_keys.push(st.dedupe_key.clone());
-                }
-            }
-
+            let active_dedupe_keys = db.active_trigger_keys(&def.trigger_id).unwrap_or_default();
             let mut window_counts = BTreeMap::new();
             if def.trigger.max_runs_per_window.is_some() {
                 let since = iso_hours_ago(def.trigger.window_hours);
@@ -226,8 +250,12 @@ pub fn build_trigger_summaries(
                 title: def.title.clone(),
                 workflow_id: def.default_workflow_id.clone(),
                 allowed_workflows: def.trigger.allowed_workflows.clone(),
-                command: def.trigger.command.clone(),
+                trigger_sha256,
+                poll_v1,
+                last_upstream_at,
+                pending_handbacks: db.pending_handbacks(&def.trigger_id).ok(),
                 every_minutes: def.trigger.every_minutes,
+                managed_poll_seconds: def.trigger.managed_poll_seconds,
                 enabled: def.trigger.enabled,
                 max_concurrent_runs: def.trigger.max_concurrent_runs,
                 max_runs_per_window: def.trigger.max_runs_per_window,
@@ -394,8 +422,54 @@ pub async fn evaluate_trigger_tick(
     data_dir: &Path,
     def: &ResolvedTriggerDef,
 ) -> TriggerTickOutcome {
+    let mut outcome = evaluate_inner(db, runner, data_dir, def).await;
+    if let Some(reason) = outcome
+        .skipped_reasons
+        .first()
+        .and_then(|v| v.split(':').next())
+    {
+        if matches!(
+            reason,
+            "disabled"
+                | "cap_concurrent"
+                | "cap_window"
+                | "dedupe_active"
+                | "handback_pending"
+                | "handback_confirmed"
+                | "start_error"
+                | "window_ended"
+        ) {
+            outcome.poll_v1.reason = reason.into();
+        }
+    }
+    if outcome.error.is_some() {
+        outcome.poll_v1.reason = "poll_error".into();
+    }
+    let poll_json = serde_json::to_string(&outcome.poll_v1).expect("serializable poll");
+    if db
+        .record_poll(
+            &def.trigger_id,
+            &poll::digest(def),
+            &outcome.checked_at,
+            outcome.poll_v1.contacted_upstream,
+            &poll_json,
+        )
+        .is_err()
+    {
+        outcome.error = Some("Cannot persist trigger observation.".into());
+    }
+    outcome
+}
+
+async fn evaluate_inner(
+    db: &CockpitDb,
+    runner: &PipelineRunner,
+    data_dir: &Path,
+    def: &ResolvedTriggerDef,
+) -> TriggerTickOutcome {
     let checked_at = now_iso();
     let mut outcome = TriggerTickOutcome {
+        poll_v1: TriggerPoll::default(),
         trigger_id: def.trigger_id.clone(),
         checked_at: checked_at.clone(),
         fired_run_ids: Vec::new(),
@@ -563,7 +637,50 @@ pub async fn evaluate_trigger_tick(
         return outcome;
     }
 
+    let ack = AckFile(state_file.with_extension("ack.json"));
+    let data = db
+        .trigger_acks(&def.trigger_id)
+        .ok()
+        .and_then(|v| serde_json::to_vec(&v).ok());
+    if !data.is_some_and(|bytes| write_file_atomic(&ack.0, &bytes).is_ok()) {
+        let _ = std::fs::remove_file(&state_file);
+        outcome.error = Some("Cannot materialize trigger acknowledgements.".into());
+        return outcome;
+    }
+    let pending = match db.pending_handback_keys(&def.trigger_id) {
+        Ok(keys) => keys,
+        Err(_) => {
+            let _ = std::fs::remove_file(&state_file);
+            outcome.error = Some("Cannot verify pending claim returns.".into());
+            return outcome;
+        }
+    };
+    let challenges = AckFile(state_file.with_extension("returns.json"));
     let mut envs = runner.resolve_workspace_env_for(&workspace, &workspace_root);
+    if !pending.is_empty() {
+        let hashes: Vec<_> = pending
+            .keys()
+            .map(|key| sha256_hex(key.as_bytes()))
+            .collect();
+        if write_file_atomic(
+            &challenges.0,
+            &serde_json::to_vec(&hashes).expect("string array"),
+        )
+        .is_err()
+        {
+            let _ = std::fs::remove_file(&state_file);
+            outcome.error = Some("Cannot materialize pending claim returns.".into());
+            return outcome;
+        }
+        envs.insert(
+            "COCKPIT_TRIGGER_PENDING_HANDBACKS_FILE".into(),
+            challenges.0.display().to_string(),
+        );
+    }
+    envs.insert(
+        "COCKPIT_TRIGGER_ACK_FILE".into(),
+        ack.0.display().to_string(),
+    );
     envs.insert("COCKPIT_TRIGGER_ID".into(), def.trigger_id.clone());
     if let Some(ref wf_id) = def.default_workflow_id {
         envs.insert("COCKPIT_WORKFLOW_ID".into(), wf_id.clone());
@@ -605,8 +722,8 @@ pub async fn evaluate_trigger_tick(
 
     if res.exit_code != Some(0) {
         let err = format!(
-            "Trigger '{}' script exited with {:?}: {}",
-            def.trigger_id, res.exit_code, res.output
+            "Trigger '{}' script exited with {:?}.",
+            def.trigger_id, res.exit_code
         );
         let _ = db.upsert_trigger_state(
             &def.trigger_id,
@@ -622,22 +739,38 @@ pub async fn evaluate_trigger_tick(
     }
 
     let stdout_str = String::from_utf8_lossy(&res.raw_stdout);
-    let events = match parse_trigger_stdout(&stdout_str) {
-        Ok(ev) => ev,
-        Err(err) => {
-            let _ = db.upsert_trigger_state(
-                &def.trigger_id,
-                TRIGGER_META_KEY,
-                None,
-                &checked_at,
-                None,
-                None,
-                Some(&err),
-            );
-            outcome.error = Some(err);
+    outcome.poll_v1 = TriggerPoll::read(&stdout_str);
+    let envelope = serde_json::from_str::<Value>(&stdout_str).unwrap_or(Value::Null);
+    let deadline = poll::claim_deadline(&envelope);
+    // A recovery response may acknowledge only a key that was pending for
+    // this exact trigger before this tick. No arbitrary hook is retried.
+    if let Some(receipt) = envelope.get("handback_v1") {
+        let key = receipt.as_str().and_then(|value| pending.get(value));
+        if envelope["fire"] != false
+            || envelope.get("events").is_some()
+            || !key.is_some_and(|k| db.confirm_handback(k).is_ok())
+        {
+            outcome.error = Some("Cannot confirm the pending claim return.".into());
             return outcome;
         }
-    };
+    }
+    let events =
+        match parse_trigger_events(envelope).map_err(|_| "Invalid trigger response.".to_string()) {
+            Ok(ev) => ev,
+            Err(err) => {
+                let _ = db.upsert_trigger_state(
+                    &def.trigger_id,
+                    TRIGGER_META_KEY,
+                    None,
+                    &checked_at,
+                    None,
+                    None,
+                    Some(&err),
+                );
+                outcome.error = Some(err);
+                return outcome;
+            }
+        };
 
     // Record successful poll check with cleared error.
     let _ = db.upsert_trigger_state(
@@ -665,6 +798,13 @@ pub async fn evaluate_trigger_tick(
 
         let target_workflow_id = match resolve_event_workflow_id(def, &event) {
             Ok(w) => w,
+            Err(_) if event.claim_v1 => {
+                // Never let an untrusted route choose the handback hook or
+                // overwrite a previously accepted watermark.
+                outcome.error =
+                    Some("Unrecognized external claim route. Check the adapter journal.".into());
+                continue;
+            }
             Err(err) => {
                 let _ = db.upsert_trigger_state(
                     &def.trigger_id,
@@ -703,21 +843,143 @@ pub async fn evaluate_trigger_tick(
             }
         };
 
-        // 1. Check active trigger dedupe before admission caps or launching.
-        // Match the normalization applied when a workflow records its claim.
-        match db.has_active_trigger_run(&target_workflow_id, &event.dedupe_key) {
-            Ok(true) => {
-                outcome.skipped_reasons.push(format!(
-                    "dedupe_active:{target_workflow_id}:{}",
-                    event.dedupe_key
-                ));
+        let wm_hash = sha256_hex(watermark_json.as_deref().unwrap_or("").as_bytes());
+        let idempotency_key = format!(
+            "trigger:{}:{}:{}:{}",
+            def.trigger_id, target_workflow_id, event.dedupe_key, wm_hash
+        );
+        if returned.contains(&idempotency_key) {
+            outcome.skipped_reasons.push("duplicate_event".into());
+            continue;
+        }
+        let active = match db.has_active_trigger_run(&target_workflow_id, &event.dedupe_key) {
+            Ok(active) => active,
+            Err(_) => {
+                outcome.error = Some("Cannot check active claims.".into());
+                break;
+            }
+        };
+        let collision = format!("dedupe_active:{target_workflow_id}:{}", event.dedupe_key);
+        if active && !event.claim_v1 {
+            outcome.skipped_reasons.push(collision);
+            continue;
+        }
+        if event.claim_v1 {
+            if watermark_json.is_none()
+                || payload_json.is_none()
+                || def.trigger.on_start_failure.is_none()
+            {
+                outcome.error =
+                    Some("External claim requires a watermark, payload and handback hook.".into());
                 continue;
             }
-            Ok(false) => {}
-            Err(e) => {
-                outcome.skipped_reasons.push(format!("storage_error:{e}"));
+            match db.get_workflow_run_by_idempotency_key(&idempotency_key) {
+                Ok(Some(run)) => {
+                    if db
+                        .acknowledge_launch(
+                            &def.trigger_id,
+                            &event.dedupe_key,
+                            watermark_json.as_deref().unwrap(),
+                            &run.id,
+                        )
+                        .is_err()
+                    {
+                        outcome.error = Some("Cannot persist launch acknowledgement.".into());
+                    }
+                    outcome
+                        .skipped_reasons
+                        .push(format!("idempotent_replay:{target_workflow_id}"));
+                    continue;
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    outcome.error = Some("Cannot verify claim identity.".into());
+                    break;
+                }
+            }
+        }
+        match db.handback_confirmed(&idempotency_key) {
+            Ok(Some(true)) => {
+                outcome.skipped_reasons.push("handback_confirmed".into());
                 continue;
             }
+            Ok(Some(false)) => {
+                outcome.skipped_reasons.push("handback_pending".into());
+                outcome.error =
+                    Some("Claim return unconfirmed. Check the start failure hook.".into());
+                continue;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                outcome.error = Some("Cannot verify claim return.".into());
+                break;
+            }
+        }
+        let handback = |reason: String| {
+            let key = &idempotency_key;
+            let wf = &target_workflow_id;
+            let ws = &workspace;
+            let payload = &payload_json;
+            let file = &ack.0;
+            async move {
+                if let (Some(hook), Some(payload)) = (&def.trigger.on_start_failure, payload) {
+                    if !event.claim_v1 {
+                        // Legacy notifications have no durable attempt identity.
+                        match db.get_workflow_run_by_idempotency_key(key) {
+                            Ok(Some(_)) => return Ok(()),
+                            Ok(None) => {}
+                            Err(_) => return Err("Cannot verify previous launch.".into()),
+                        }
+                        return if runner
+                            .notify_start_failure(wf, ws, Some(payload), &reason, hook, Some(file))
+                            .await
+                        {
+                            Ok(())
+                        } else {
+                            Err(format!("Could not return the {wf} claim after {reason}. Check the start failure hook."))
+                        };
+                    }
+                    match db.begin_handback(&def.trigger_id, key) {
+                        Ok(false) => return Ok(()),
+                        Ok(true) => {}
+                        Err(_) => return Err("Cannot record claim return.".to_string()),
+                    }
+                    if !runner
+                        .notify_start_failure(wf, ws, Some(payload), &reason, hook, Some(file))
+                        .await
+                        || db.confirm_handback(key).is_err()
+                    {
+                        return Err(format!("Could not return the {wf} claim after {reason}. Check the start failure hook."));
+                    }
+                }
+                Ok(())
+            }
+        };
+
+        let window = super::runner::managed::deadline(payload_json.as_deref());
+        if (def.trigger.managed_poll_seconds.is_some() || window.is_some())
+            && (!event.claim_v1
+                || window.is_none()
+                || event.provider_id.is_some()
+                || event.model_id.is_some()
+                || event.lock_provider.is_some()
+                || deadline.is_some_and(|end| window.is_some_and(|w| w > end)))
+        {
+            if let Err(error) = handback("managed_claim_required".into()).await {
+                outcome.error = Some(error);
+            }
+            outcome
+                .skipped_reasons
+                .push("managed_claim_required".into());
+            continue;
+        }
+        let deadline = window.or(deadline);
+        if event.claim_v1 && deadline.is_some_and(|end| end <= crate::store::now_unix_secs()) {
+            if let Err(error) = handback("window_ended".into()).await {
+                outcome.error = Some(error);
+            }
+            outcome.skipped_reasons.push("window_ended".into());
+            continue;
         }
 
         // 2. Enforce deterministic admission caps without advancing watermark_json.
@@ -729,7 +991,9 @@ pub async fn evaluate_trigger_tick(
                 break;
             }
         };
-        let cap = if global_running >= def.trigger.max_concurrent_runs {
+        let cap = if active {
+            Some(collision)
+        } else if global_running >= def.trigger.max_concurrent_runs {
             Some(format!(
                 "cap_concurrent:{target_workflow_id}:running={global_running}/{}",
                 def.trigger.max_concurrent_runs
@@ -753,53 +1017,12 @@ pub async fn evaluate_trigger_tick(
             None
         };
 
-        let wm_hash = sha256_hex(watermark_json.as_deref().unwrap_or("").as_bytes());
-        let idempotency_key = format!(
-            "trigger:{}:{}:{}:{}",
-            def.trigger_id, target_workflow_id, event.dedupe_key, wm_hash
-        );
-
-        // Another stack may have taken the slot while a pull was claiming work.
-        // Hand back only a fresh payload, once per poll. Never advance the
-        // watermark, release a replay, or start a duplicate after a handback.
-        let claim = (
-            target_workflow_id.clone(),
-            event.dedupe_key.clone(),
-            wm_hash,
-        );
-        if returned.contains(&claim) {
-            outcome
-                .skipped_reasons
-                .push(format!("duplicate_event:{target_workflow_id}"));
-            continue;
-        }
         if let Some(reason) = cap {
-            if let (Some(hook), Some(payload)) = (&def.trigger.on_start_failure, &payload_json) {
-                match db.get_workflow_run_by_idempotency_key(&idempotency_key) {
-                    Ok(Some(_)) => {}
-                    Ok(None) => {
-                        returned.insert(claim);
-                        if !runner
-                            .notify_start_failure(
-                                &target_workflow_id,
-                                &workspace,
-                                Some(payload),
-                                &reason,
-                                hook,
-                            )
-                            .await
-                        {
-                            outcome.error = Some(format!(
-                                "Could not return the {target_workflow_id} claim after {reason}. Check the start failure hook."
-                            ));
-                        }
-                    }
-                    Err(err) => {
-                        outcome.error = Some(format!(
-                            "Cannot check previous launch for {target_workflow_id}: {err}"
-                        ))
-                    }
-                }
+            if !event.claim_v1 && def.trigger.on_start_failure.is_some() && payload_json.is_some() {
+                returned.insert(idempotency_key.clone());
+            }
+            if let Err(error) = handback(reason.clone()).await {
+                outcome.error = Some(error);
             }
             outcome.skipped_reasons.push(reason);
             continue;
@@ -807,6 +1030,13 @@ pub async fn evaluate_trigger_tick(
 
         let event_workspace_id = match resolve_event_workspace_id(db, def, &event, &workspace_id) {
             Ok(id) => id,
+            Err(_) if event.claim_v1 => {
+                if let Err(error) = handback("workspace_unavailable".into()).await {
+                    outcome.error = Some(error);
+                }
+                outcome.skipped_reasons.push("workspace_unavailable".into());
+                continue;
+            }
             Err(err) => {
                 let _ = db.upsert_trigger_state(
                     &def.trigger_id,
@@ -858,13 +1088,14 @@ pub async fn evaluate_trigger_tick(
 
         let req = StartWorkflowRequest {
             workspace_id: Some(event_workspace_id.clone()),
+            expected_scope: window.map(|_| "global".into()),
             workflow_id: target_workflow_id.clone(),
             provider_id: event_provider_id,
             model_id: event_model_id,
             lock_provider: event_lock_provider,
             user_goal: event.user_goal.clone(),
             approved_plan_md: event.approved_plan_md.clone(),
-            idempotency_key: Some(idempotency_key),
+            idempotency_key: Some(idempotency_key.clone()),
             reasoning_effort: def.trigger.reasoning_effort.clone(),
             trigger_dedupe_key: Some(event.dedupe_key.clone()),
             trigger_payload_json: payload_json.clone(),
@@ -872,6 +1103,22 @@ pub async fn evaluate_trigger_tick(
             ..Default::default()
         };
 
+        if let Some(watermark) = watermark_json.as_deref().filter(|_| event.claim_v1) {
+            if db
+                .stage_trigger_launch_until(
+                    &idempotency_key,
+                    &def.trigger_id,
+                    &target_workflow_id,
+                    &event.dedupe_key,
+                    watermark,
+                    deadline,
+                )
+                .is_err()
+            {
+                outcome.error = Some("Cannot record launch intent.".into());
+                continue;
+            }
+        }
         match runner.start_run_idempotent(req) {
             Ok(started) if started.replayed => {
                 outcome.skipped_reasons.push(format!(
@@ -905,6 +1152,18 @@ pub async fn evaluate_trigger_tick(
                 outcome
                     .skipped_reasons
                     .push(format!("idempotency_conflict:{msg}"));
+            }
+            Err(_) if event.claim_v1 => {
+                let reason = if deadline.is_some_and(|end| end <= crate::store::now_unix_secs()) {
+                    "window_ended"
+                } else {
+                    "start_error"
+                };
+                if let Err(error) = handback(reason.into()).await {
+                    outcome.error = Some(error);
+                }
+                outcome.skipped_reasons.push(reason.into());
+                continue;
             }
             Err(err) => {
                 let msg = err.to_string();
@@ -953,3 +1212,7 @@ pub async fn evaluate_trigger_tick(
     }
     outcome
 }
+
+#[cfg(test)]
+#[path = "trigger_recovery_tests.rs"]
+mod recovery;

@@ -36,7 +36,9 @@ Use a workflow that accepts a goal directly. Trigger workflows, required trigger
 - **Read-only** requires a workflow with read-only AI steps on capable providers and no scripts or shell checks. It creates no output branches. A non-Git project is read in place.
 - **Advanced** includes a branch prefix, optional path limits, custom document splitting, model defaults, a time limit and personal presets. A preset excludes the project, workflow, plan text and schedule. Keep a whole document together or split it by headings, unchecked boxes or a literal separator. Preview the result before launching.
 - **Schedule once** uses a start, a last permitted plan start and a hard stop. A missed window never rolls forward. The default immediate time limit is four hours. Workflow retries and models determine actual usage. A time limit is not a spending cap.
-- **Capacity** defaults to two active stacks in different projects. Set `[daemon].local_run_capacity` from 0 to 32. Zero suspends new starts. Stacks sharing a Git repository run one at a time, including linked worktrees. Other schedulers and ordinary workflow launches have their own limits.
+- **Capacity** defaults to two active stacks. Set `[daemon].local_run_capacity` from 0 to 32. Zero suspends new starts and continuations. A pending decision frees a compute slot and keeps the checkout and output branches reserved. If all slots are busy when you answer, the decision stays open. Stop remains available.
+- **Parallel work** is allowed in separate worktrees of the same repository, including two stacks launched from one workspace. Each stack gets its own detached worktrees. Use distinct branch prefixes for simultaneous copies of an otherwise identical plan. Two writers cannot own the same checkout or target branch. Read-only workflows can share a checkout. Sessions still run one workflow at a time.
+- **Shared resources** such as a common build directory may require exclusive access even across worktrees. Give the affected workspaces the same `resource_id` in the host workspace overrides to serialize their writers. Reservations apply within one Cockpit daemon. Other daemons and external Git commands operate independently.
 
 ## Git and recovery
 
@@ -92,3 +94,32 @@ These screenshots show a disposable Notes project using scripted model replies. 
 - [See the saved branches and the manual test](images/workflow-stacks/03-completed-stacks.png) after all three plans finish.
 - In a separate run, the reviewer stopped on plan two. [See which work was saved](images/workflow-stacks/05-stack-interrupted.png) and [inspect the failed attempt](images/workflow-stacks/06-review-diagnostics.png).
 - [See the warning for an unreadable history entry](images/workflow-stacks/04-recovery-warning.png) alongside a completed stack.
+
+## Measuring workflow responsiveness
+
+Run from the repository root with Node, npm and Google Chrome installed. The [browser test](../ui/tests/workflow-latency.mjs) loads a production build in 20 fresh headless Chrome contexts. Playwright stays in a temporary directory. The test simulates the desktop bridge, the daemon and its event stream, and blocks external page requests.
+
+```sh
+cd ui
+npm ci
+npm run build
+bench=$(mktemp -d)
+npm install --prefix "$bench" --no-save --no-package-lock playwright@1.65.1
+NODE_PATH="$bench/node_modules" node tests/workflow-latency.mjs 20
+```
+
+The fixture has 1,000 runs, 200 active, and 100 summaries per page. It delays provider responses by 10 seconds, the second active page by 1.2 seconds and running details by 800 ms. It drops the Abort event, holds the response through an explicit reconnect, then checks that a later stream resync preserves the review draft and keyboard focus.
+
+On the reference Mac with Chrome 159 and Node 26, these were p95 times to the first animation frame showing the expected UI. The baseline combined upstream `74290df` and `320f8a1` before the UI changes. These measurements exclude native startup, real network and daemon latency, and provider execution.
+
+| Interaction | Baseline | Updated |
+| --- | ---: | ---: |
+| Page load to active workflow status | 1,321 ms | 57 ms |
+| View run to history rows | 43 ms | 20 ms |
+| View run to available Abort control | 817 ms | 20 ms |
+| Submit Abort to pending feedback | 21 ms | 18 ms |
+| Reconnect to recovered Abort outcome | 1,720 ms | 18 ms |
+| Select run to review form | 18 ms | 17 ms |
+| Stream resync to updated review | 1,235 ms | 18 ms |
+
+Draft and focus survived in 20 of 20 updated runs and 0 of 20 baseline runs. To check the daemon separately, run `cargo test -p cockpitd --test api compact_run_lookup_and_stop_ignore_large_history_and_stalled_providers` from the repository root.

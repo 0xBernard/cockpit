@@ -25,9 +25,13 @@ const MIGRATIONS: &[(u32, &str)] = &[
         15,
         include_str!("../migrations/015_effort_and_tool_limits.sql"),
     ),
+    (16, include_str!("../migrations/016_trigger_admission.sql")),
+    (17, include_str!("../migrations/017_workflow_repairs.sql")),
+    (18, include_str!("../migrations/018_trigger_deadline.sql")),
+    (19, include_str!("../migrations/019_parallel_worktrees.sql")),
 ];
 
-/// Applies each version atomically. Application storage location is owned by Tauri / cockpitd.
+/// Applies the full upgrade atomically. Application storage location is owned by Tauri / cockpitd.
 pub fn migrate(connection: &mut Connection) -> Result<()> {
     connection.pragma_update(None, "journal_mode", "WAL")?;
     let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -43,23 +47,57 @@ pub fn migrate(connection: &mut Connection) -> Result<()> {
         // then re-enable and run `PRAGMA foreign_key_check` immediately after.
         connection.pragma_update(None, "foreign_keys", false)?;
         let apply_result: Result<()> = (|| {
-            for &(next_version, sql) in MIGRATIONS.iter().filter(|(next, _)| *next > version) {
-                let transaction = connection.transaction()?;
-                transaction.execute_batch(sql)?;
-                transaction.pragma_update(None, "user_version", next_version)?;
-                transaction.commit()?;
+            // Builds from the early admission pilot used v14 for admission. Upstream
+            // v14 introduced orchestration instead. Upgrade both in one commit,
+            // never leaving a database with a misleading intermediate version.
+            let tx =
+                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let current: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            if current != version {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "database changed while opening".into(),
+                ));
             }
-            Ok(())
+            let table = |name: &str| {
+                tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                    [name],
+                    |r| r.get::<_, bool>(0),
+                )
+            };
+            let pilot = matches!(version, 14 | 15) && table("trigger_polls")?;
+            if pilot {
+                let complete:bool=tx.query_row("SELECT
+                    (SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN
+                    ('trigger_polls','trigger_handbacks','trigger_launch_acks','writer_holds',
+                    'writer_links','local_runs_revision','trigger_launch_intents'))=7
+                    AND (SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN
+                    ('acknowledge_trigger_launch','reject_returned_attempt','discard_returned_intent',
+                    'workflow_runs_revision','workflow_steps_insert_revision','workflow_steps_update_revision',
+                    'local_runs_insert_revision','local_runs_update_revision','local_runs_delete_revision'))=9
+                    AND EXISTS(SELECT 1 FROM pragma_table_info('workflow_runs') WHERE name='revision')",
+                    [],|r|r.get(0))?;
+                if !complete || table("milestones")? {
+                    return Err(rusqlite::Error::InvalidParameterName(
+                        "ambiguous workflow admission schema".into(),
+                    ));
+                }
+            }
+            for &(next, sql) in MIGRATIONS {
+                if (next > version || (pilot && next == 14)) && !(pilot && next == 16) {
+                    tx.execute_batch(sql)?;
+                }
+            }
+            if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "foreign key check failed during migration".into(),
+                ));
+            }
+            tx.pragma_update(None, "user_version", latest)?;
+            tx.commit()
         })();
         connection.pragma_update(None, "foreign_keys", true)?;
         apply_result?;
-        let mut fk_stmt = connection.prepare("PRAGMA foreign_key_check")?;
-        let has_fk_violation = fk_stmt.exists([])?;
-        if has_fk_violation {
-            return Err(rusqlite::Error::InvalidParameterName(
-                "foreign key check failed after migration".into(),
-            ));
-        }
     } else {
         connection.pragma_update(None, "foreign_keys", true)?;
     }
@@ -73,14 +111,10 @@ mod tests {
     #[test]
     fn upgrade_archives_existing_artifacts_with_their_author() {
         let mut db = Connection::open_in_memory().unwrap();
-        db.execute_batch(
-            "CREATE TABLE sessions(id TEXT PRIMARY KEY);
-             CREATE TABLE workspaces(id TEXT PRIMARY KEY);
-             CREATE TABLE board_roles(driver_id TEXT NOT NULL, name TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, instructions TEXT NOT NULL, PRIMARY KEY(driver_id,name));
-             INSERT INTO sessions VALUES ('driver');",
-        )
-        .unwrap();
-        db.execute_batch(MIGRATIONS[9].1).unwrap();
+        for (_, sql) in MIGRATIONS.iter().take(10) {
+            db.execute_batch(sql).unwrap();
+        }
+        db.execute_batch("INSERT INTO sessions(id,mode,title,status,created_at,updated_at) VALUES('driver','work','test','idle','now','now')").unwrap();
         db.execute_batch("INSERT INTO board_artifacts VALUES ('driver','a','Notes','original','writer',NULL,NULL,'today'); PRAGMA user_version=10;").unwrap();
         migrate(&mut db).unwrap();
         let original: (String,String) = db.query_row("SELECT body, agent FROM board_versions WHERE driver_id='driver' AND card_id='a' AND version=1", [], |r|Ok((r.get(0)?,r.get(1)?))).unwrap();
@@ -380,7 +414,7 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
                 .unwrap(),
-            15
+            MIGRATIONS.last().unwrap().0 as i32
         );
 
         let effort: Option<String> = db
@@ -405,5 +439,99 @@ mod tests {
             )
             .unwrap();
         assert_eq!(updated.as_deref(), Some("medium"));
+    }
+}
+
+#[cfg(test)]
+mod migration_paths {
+    use super::*;
+    fn fixture(version: u32, pilot: bool) -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        for &(v, sql) in MIGRATIONS {
+            if v <= version && !(pilot && v == 14) || pilot && v == 16 {
+                db.execute_batch(sql).unwrap();
+            }
+        }
+        db.pragma_update(None, "user_version", version).unwrap();
+        db
+    }
+    #[test]
+    fn upgrade_keeps_running_journals_and_allows_distinct_stacks_in_one_repo() {
+        let mut db = fixture(18, false);
+        let insert = "INSERT INTO local_runs VALUES(?1,?1,'hash','repo','running',0,'saved')";
+        db.execute(insert, ["a"]).unwrap();
+        assert!(db.execute(insert, ["b"]).is_err());
+        migrate(&mut db).unwrap();
+        db.execute(insert, ["b"]).unwrap();
+        assert_eq!(
+            db.query_row("SELECT journal FROM local_runs WHERE id='a'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+            "saved"
+        );
+    }
+
+    #[test]
+    fn both_v14_histories_keep_data_and_gain_all_tables() {
+        for (v, pilot) in [
+            (9, false),
+            (14, false),
+            (15, false),
+            (16, false),
+            (17, false),
+            (18, false),
+            (14, true),
+            (15, true),
+        ] {
+            let mut db = fixture(v, pilot);
+            if pilot {
+                db.execute(
+                    "INSERT INTO trigger_handbacks VALUES('return-1','a','now',NULL)",
+                    [],
+                )
+                .unwrap();
+            }
+            for _ in 0..2 {
+                migrate(&mut db).unwrap();
+                for sql in [
+                    "SELECT revision FROM workflow_runs",
+                    "SELECT workspace_access FROM board_roles",
+                    "SELECT reasoning_effort FROM sessions",
+                    "SELECT * FROM milestones",
+                    "SELECT * FROM delegations",
+                    "SELECT * FROM trigger_launch_acks",
+                    "SELECT * FROM writer_holds",
+                    "SELECT failed_step FROM workflow_auto_repairs",
+                    "SELECT expires_unix FROM trigger_launch_intents",
+                ] {
+                    db.prepare(sql).unwrap();
+                }
+                assert!(!db
+                    .prepare("PRAGMA foreign_key_check")
+                    .unwrap()
+                    .exists([])
+                    .unwrap());
+                if pilot {
+                    assert_eq!(db.query_row("SELECT count(*) FROM trigger_handbacks WHERE idempotency_key='return-1'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+                }
+            }
+        }
+    }
+    #[test]
+    fn unknown_partial_admission_schema_is_not_blessed() {
+        let mut db = fixture(14, true);
+        db.execute_batch("DROP TRIGGER reject_returned_attempt;")
+            .unwrap();
+        assert!(migrate(&mut db).is_err());
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
+                .unwrap(),
+            14
+        );
+        assert!(db.prepare("SELECT * FROM milestones").is_err());
+        assert!(db
+            .pragma_query_value(None, "foreign_keys", |r| r.get::<_, bool>(0))
+            .unwrap());
     }
 }
