@@ -208,3 +208,85 @@ fn a_recoverable_tool_error_does_not_end_a_structured_review() {
     parser.feed_line(&message("b", RESULT)).unwrap();
     assert_eq!(text(&parser.feed_line(DONE).unwrap()), [RESULT]);
 }
+
+const RECONNECT: &str = r#"{"type":"error","message":"Reconnecting... 1/5"}"#;
+
+#[test]
+fn codex_reconnect_keeps_the_current_turn_and_requires_a_new_answer() {
+    for structured in [false, true] {
+        let mut parser = StreamParser::codex(structured);
+        parser.feed_line(&message("old", "old")).unwrap();
+        for notice in [
+            RECONNECT,
+            r#"{"type":"error","willRetry":true,"message":"sensitive server detail"}"#,
+        ] {
+            let events = parser.feed_line(notice).unwrap();
+            assert!(matches!(
+                events.as_slice(),
+                [TurnEvent::Warning { code, message }]
+                if code == "codex_reconnecting" && !message.contains("sensitive")
+            ));
+            assert!(parser.codex_retry_pending());
+        }
+        let mut events = parser.feed_line(&message("new", RESULT)).unwrap();
+        assert!(parser.codex_retry_pending());
+        events.extend(parser.feed_line(DONE).unwrap());
+        assert_eq!(text(&events), [RESULT]);
+        assert!(matches!(
+            events.last(),
+            Some(TurnEvent::TurnComplete { .. })
+        ));
+        assert!(!parser.codex_retry_pending());
+    }
+}
+
+#[test]
+fn codex_reconnect_never_promotes_a_stale_response_or_truncated_stream() {
+    for structured in [false, true] {
+        let mut parser = StreamParser::codex(structured);
+        parser.feed_line(&message("stale", RESULT)).unwrap();
+        parser.feed_line(RECONNECT).unwrap();
+        let events = parser.feed_line(DONE).unwrap();
+        assert!(text(&events).is_empty());
+        assert!(matches!(events.last(), Some(TurnEvent::TurnError { .. })));
+    }
+    for tail in ["", &message("partial", RESULT)] {
+        let stream = format!("{RECONNECT}\n{tail}");
+        let events = parse_jsonl(Cli::Codex, &stream).unwrap();
+        assert!(matches!(
+            events.last(),
+            Some(TurnEvent::TurnError { code, .. }) if code == "stream_closed"
+        ));
+        let events = parse_capture(Cli::Codex, &stream, "", 0, true).unwrap();
+        assert!(matches!(
+            events.last(),
+            Some(TurnEvent::TurnError { code, .. }) if code == "process_timeout"
+        ));
+    }
+}
+
+#[test]
+fn codex_reconnect_never_masks_terminal_or_ambiguous_errors() {
+    for line in [
+        r#"{"type":"turn.failed","willRetry":true,"message":"Reconnecting... 1/5"}"#,
+        r#"{"type":"turn.completed","status":"failed"}"#,
+        r#"{"type":"error","willRetry":false,"message":"Reconnecting... 1/5"}"#,
+        r#"{"type":"error","willRetry":"true"}"#,
+        r#"{"type":"error","message":"Reconnecting... 1/5","code":"invalid_api_key"}"#,
+        r#"{"type":"error","willRetry":true,"error":{"code":"insufficient_quota"}}"#,
+        r#"{"type":"error","message":"Reconnecting... 0/5"}"#,
+        r#"{"type":"error","message":"Reconnecting... 6/5"}"#,
+        r#"{"type":"error","message":"Reconnecting... 1/5 failed"}"#,
+        r#"{"type":"error","message":"Quoted: Reconnecting... 1/5"}"#,
+        r#"{"type":"error","error":{"message":"Reconnecting... 1/5"}}"#,
+    ] {
+        let mut parser = StreamParser::codex(false);
+        parser.feed_line(RECONNECT).unwrap();
+        let events = parser.feed_line(line).unwrap();
+        assert!(
+            matches!(events.last(), Some(TurnEvent::TurnError { .. })),
+            "{line}"
+        );
+        assert!(!parser.codex_retry_pending());
+    }
+}

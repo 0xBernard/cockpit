@@ -57,7 +57,8 @@ impl WorkflowDefinition {
             && !rest.is_empty()
             && id == "draft_plan"
             && gate == PLAN_GATE
-            && provider == "codex"
+            && !provider.is_empty()
+            && provider == provider.trim()
             && model == model.trim()
             && !model.is_empty()
             && model != "default"

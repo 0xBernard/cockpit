@@ -789,3 +789,35 @@ async fn unreadable_completed_history_cannot_block_recovery_or_be_replayed() {
     .unwrap();
     assert!(f.controller.recover().is_err());
 }
+
+#[test]
+fn external_task_id_is_optional_and_unambiguous() {
+    let f = Fixture::new();
+    let mut req = f.request("repo", &["one", "two"]);
+    assert!(serde_json::to_value(&req)
+        .unwrap()
+        .get("external_task_id")
+        .is_none());
+    for invalid in ["", "two words", "bad\n", &"a".repeat(129)] {
+        req.external_task_id = Some(invalid.into());
+        assert!(req.validate().is_err());
+    }
+    req.external_task_id = Some("a".repeat(128));
+    req.validate().unwrap();
+}
+
+#[tokio::test]
+async fn one_task_can_span_multiple_ordinary_workflows() {
+    let f = Fixture::new();
+    let mut req = f.request("repo", &["one", "two"]);
+    req.external_task_id = Some("org/repo#42".into());
+    let id = f.start(req);
+    let run = f.wait(&id, "completed").await;
+    assert_eq!(run.external_task_id.as_deref(), Some("org/repo#42"));
+    for i in 0..2 {
+        assert_eq!(
+            f.child(&run, i).unwrap().trigger_payload_json.as_deref(),
+            Some(r#"{"external_task_id":"org/repo#42"}"#)
+        );
+    }
+}

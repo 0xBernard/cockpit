@@ -15,6 +15,13 @@ use std::{
 };
 
 impl Journal {
+    fn task_trigger(&self) -> Option<String> {
+        self.snapshot
+            .request
+            .task_id()
+            .map(|id| serde_json::json!({"external_task_id":id}).to_string())
+    }
+
     fn parents(&self) -> Outcome<Vec<(String, String)>> {
         if self.run.mode != Mode::Linked {
             return Ok(Vec::new());
@@ -156,6 +163,7 @@ impl Controller {
             if c.workflow_id != job.run.workflow_id
                 || c.workspace_id != job.run.workspace_id
                 || c.user_goal != job.goal()
+                || c.trigger_payload_json != job.task_trigger()
                 || c.worktree_base_ref != item.base
                 || item.workflow_run_id.as_ref().is_some_and(|id| id != &c.id)
             {
@@ -175,7 +183,8 @@ impl Controller {
             reasoning_effort: job.snapshot.request.reasoning_effort.clone(),
             user_goal: job.goal(),
             idempotency_key: Some(job.child_key()),
-            // No approved_plan_md, trigger payload, skipped checks or gate
+            trigger_payload_json: job.task_trigger(),
+            // No approved_plan_md, skipped checks or gate
             // decisions. The workflow keeps its own approval policy.
             worktree: Some(WorktreeRunOverride {
                 enabled: Some(base.is_some()),
@@ -195,7 +204,11 @@ impl Controller {
         };
         let started = self
             .workflows
-            .start_custom_definition_idempotent(workflow.definition, req)
+            .start_stack_child(
+                workflow.definition,
+                req,
+                &job.snapshot.request.allowed,
+            )
             .map_err(|e| e.to_string())?;
         if started.replayed {
             return Err(

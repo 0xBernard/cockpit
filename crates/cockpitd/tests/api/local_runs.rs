@@ -689,7 +689,45 @@ file = "findings.json"
 max_count = 0
 max_auto_fix_attempts = 0
 "#;
-    // Go through the real CLI adapter, including EOF and the process exit code.
+    // This backend only plays hardcoded JSONL. No tools, model or generated
+    // commands. Keep the real Codex parser, EOF and process exit handling.
+    // Also prove that the normal CLI is rejected *before* a script runs.
+    struct Transcript(PathBuf);
+    impl Backend for Transcript {
+        fn id(&self) -> ProviderId {
+            ProviderId("codex".into())
+        }
+        fn capabilities(&self) -> BackendCapabilities {
+            StubBackend::new("codex").capabilities()
+        }
+        fn health_check(&self) -> BackendFuture<'_, BackendHealth> {
+            Box::pin(async { StubBackend::new("codex").health_check().await })
+        }
+        fn list_models(&self) -> BackendFuture<'_, Vec<ModelSpec>> {
+            Box::pin(async { StubBackend::new("codex").list_models().await })
+        }
+        fn close_session<'a>(&'a self, _: &'a str) -> BackendFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn send_turn(&self, req: TurnRequest) -> BackendFuture<'_, TurnHandle> {
+            Box::pin(async move {
+                assert_eq!(
+                    req.sandbox_policy,
+                    Some(cockpit_core::SandboxPolicy::ReadOnly)
+                );
+                assert!(req.permission_profile.unwrap().strict_enforcement);
+                assert!(req.structured_output);
+                Ok(cockpit_core::adapters::spawn_streaming_cli_with_parser(
+                    cockpit_core::parsers::StreamParser::codex(req.structured_output),
+                    self.0.clone(),
+                    vec!["exec".into()],
+                    req.workspace_root.unwrap(),
+                    Some(req.user_text),
+                    Default::default(),
+                ))
+            })
+        }
+    }
     // Only an invalid answer on a successful turn should cost another review.
     const CLI: &str = r#"
 [ "$1" = exec ] || exit 0
@@ -713,6 +751,7 @@ case CASE_NAME in
 esac
 "#;
     for (case, status, expected, diagnostic) in [
+        ("strict", "blocked", "unstarted", None),
         ("cancelled", "blocked", "aborted", None),
         ("failed", "uncertain", "interrupted", Some("failed turn")),
         ("error", "uncertain", "interrupted", Some("rate limit")),
@@ -734,7 +773,11 @@ esac
             binary: Some(tmp.path().join("review.sh")),
             ..Default::default()
         };
-        let backend = cockpit_core::adapters::build_backend_for_config("codex", &cfg).unwrap();
+        let backend: Arc<dyn Backend> = if case == "strict" {
+            cockpit_core::adapters::build_backend_for_config("codex", &cfg).unwrap()
+        } else {
+            Arc::new(Transcript(tmp.path().join("review.sh")))
+        };
         daemon
             .state
             .config
@@ -748,6 +791,7 @@ esac
         task["model_id"] = json!("offline");
         let preview = api(&daemon, "/preview", Some(&task), StatusCode::OK).await;
         let sub = json!({"request":task, "digest":preview["digest"], "key":case});
+        assert_eq!(preview["readiness"], Value::Null);
         let run = api(&daemon, "", Some(&sub), StatusCode::OK).await;
         daemon.state.local_runs.tick().unwrap();
         let result = wait_for_parent(&daemon, &run, |v| {
@@ -755,6 +799,15 @@ esac
                 || !matches!(v["status"].as_str(), Some("running" | "queued"))
         })
         .await;
+        if case == "strict" {
+            let children = daemon.state.db.list_workflow_runs().unwrap();
+            assert!(!tmp.path().join("review.sh.calls").exists());
+            assert_eq!(result["status"], "uncertain");
+            assert_eq!(children.len(), 1);
+            assert!(children[0].steps.last().unwrap().check_output.as_deref().unwrap().contains("Strict permission enforcement failed"));
+            daemon.shutdown().await.unwrap();
+            continue;
+        }
         assert_eq!(result["status"], status, "{case}: {result}");
         if let Some(text) = diagnostic {
             let reason = result["reason"].as_str().unwrap();

@@ -179,3 +179,20 @@ RUST_LOG = "info"
 ### Upgrade & Backup Guidance
 - Always run matching `cockpit-desktop` and `cockpitd` versions.
 - Older binaries strictly refuse to open databases with a higher `user_version`. Back up `<data_dir>` while `cockpitd` is stopped before upgrading if you need to roll back later.
+
+### Optional review guard for triggered workflows
+
+To let an external queue authorize model reviews across hosts and restarts, set `WORKFLOW_REVIEW_GUARD` in the host's `[workspace_defaults.env]` to the absolute path of a trusted executable outside the checkout. Restart the host. Workflow scripts see `COCKPIT_REVIEW_GUARD_VERSION=1` when configured. Workspace overrides cannot choose this executable or override its environment.
+
+A triggered skill is a review when its output schema is `findings`, its ID is `review` or it uses the `review` skill. List additional review step IDs in `WORKFLOW_REVIEW_STEP_IDS`, separated by commas. The host timeout defaults to 40 seconds per call. Override it with a positive integer in `WORKFLOW_REVIEW_GUARD_TIMEOUT_SECS`. Each invocation, including a retry, calls the executable with one argument, `review-guard`, and a JSON object on stdin. The object contains the persisted `trigger`, `cockpit_run_id`, fresh `attempt_id` and `phase`.
+
+- For `reserve`, return JSON with the matching `attempt_id` and action `allow` or `stop`. An optional string `context` is appended to the review prompt. Return action `skip` only for unrelated triggers.
+- For `report`, the request also includes `findings`, or null if unavailable. Reply with the same attempt ID and action `continue` or `stop`.
+
+The external policy owns the durable count and decision. A stop, timeout, nonzero exit or malformed authorization terminates the run without creating another gate or calling the generic failure hook. Validated findings from a stopped turn stay in the attempt directory as `review-report.json`. A successful response still goes through normal workflow checks. Untriggered workflows and hosts without this setting keep their existing behavior.
+
+### Optional external task ID
+
+Local stacks accept an `external_task_id`. Every child receives the same JSON trigger, for example `{"external_task_id":"ENG-42"}`. The ID is metadata. It grants no permissions, selects no provider and sets no review limit. Hosts with a review hook can use this reference and may return `skip` for unrelated tasks.
+
+To require a task ID and a positive authorization for selected reviews, list the workflow IDs in `WORKFLOW_EXTERNAL_TASK_ID_REQUIRED` in the host defaults, separated by commas. For these reviews a missing ID, missing policy or `skip` response stops the review. Use the same ID on fresh attempts. The external service determines whether the task exists and tracks any cross-run limits. See [local stack requests](../local-runs.md#api).

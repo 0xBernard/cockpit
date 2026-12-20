@@ -153,3 +153,14 @@ test('explicit overrides and schedule are sent without fixed roles or scripts', 
   assert.doesNotMatch(JSON.stringify(req),/ignored/);
   assert.throws(() => stackRequest('p',workflow,list,opts,{...window,stop_at:90060}), /one day/);
 });
+
+test('external task references belong to one stack, outside saved presets', () => {
+  const settings = defaults();
+  const build = id => stackRequest('p', workflow, list, settings, undefined, id);
+  assert.ok(!('external_task_id' in build('')));
+  assert.equal(build('org/repo#42').external_task_id, 'org/repo#42');
+  assert.equal(build('a'.repeat(128)).external_task_id.length, 128);
+  assert.ok(!('external_task_id' in preset('Personal', settings).settings));
+  for (const id of [' ', 'two words', 'id\n', 'a'.repeat(129)])
+    assert.throws(() => build(id), /external task ID/);
+});

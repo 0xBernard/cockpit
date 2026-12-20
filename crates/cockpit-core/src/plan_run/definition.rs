@@ -25,6 +25,9 @@ pub struct Request {
     pub workflow_id: String,
     pub workflow_scope: String,
     pub items: Vec<Item>,
+    /// Opaque caller-supplied task reference, covered by the preview digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_task_id: Option<String>,
     pub mode: Mode,
     pub branch_prefix: String,
     pub allowed: Vec<String>,
@@ -91,6 +94,8 @@ pub struct ItemResult {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Run {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_task_id: Option<String>,
     pub workspace_id: String,
     #[serde(default)]
     pub workflow_id: String,
@@ -120,6 +125,14 @@ pub(crate) struct Journal {
 }
 
 impl Request {
+    pub(crate) fn task_id(&self) -> Option<&str> {
+        self.external_task_id.as_deref()
+    }
+
+    pub(crate) fn valid_external_task_id(id: &str) -> bool {
+        (1..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_graphic())
+    }
+
     pub(super) fn validate(&self) -> Result<(), String> {
         if serde_json::to_vec(self)
             .map_err(|_| "Invalid local run")?
@@ -143,6 +156,11 @@ impl Request {
             return Err(
                 "Supply 1–32 titled plans with up to 100 nonempty sections in total".into(),
             );
+        }
+        if let Some(id) = &self.external_task_id {
+            if !Self::valid_external_task_id(id) {
+                return Err("Use 1–128 visible ASCII characters for the external task ID.".into());
+            }
         }
         if !(1..=1440).contains(&self.timeout_minutes) {
             return Err("Choose a time limit from 1 to 1440 minutes".into());
@@ -227,6 +245,7 @@ impl Journal {
             .collect();
         let run = Run {
             id: crate::store::new_id(),
+            external_task_id: q.task_id().map(str::to_owned),
             workspace_id: q.workspace_id.clone(),
             workflow_id: q.workflow_id.clone(),
             workflow_title: snapshot.workflow_title.clone(),

@@ -93,7 +93,7 @@ Run `cargo test --locked --offline -p cockpit-core -p cockpitd`, the loopback te
 
 Manually exercise a compact and a wide Board with a stub roster in light and dark themes. Change one assigned model via a role, remove a worker, repair coverage and approve. Compare the displayed accepted tasks with actual recorded calls. Open an ordinary historical swarm and check that it still renders without a pending prompt.
 
-## Luopan queue order
+## Implementation order
 
 Each row is one commit inside this PR. Run from the repository root using Path 2 (`build-slice`, offline with cached dependencies). Use synthetic data and stub providers. Each test command must actually exercise the new cases.
 

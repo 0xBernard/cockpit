@@ -421,7 +421,15 @@ async fn argv_limit_error(prompt: &str, target: &str) -> Option<TurnHandle> {
     Some(handle)
 }
 
-pub(crate) async fn kill_process_tree(child: &mut tokio::process::Child, pid: Option<u32>) {
+#[cfg(unix)]
+fn child_process_group(pid: u32, our_group: libc::pid_t) -> Option<libc::pid_t> {
+    let group = libc::pid_t::try_from(pid).ok()?;
+    (group > 1 && group != our_group).then_some(group)
+}
+
+/// True only if the platform accepted tree cleanup or the group was already gone.
+pub(crate) async fn kill_process_tree(child: &mut tokio::process::Child, pid: Option<u32>) -> bool {
+    let mut signalled = false;
     if let Some(pid) = pid {
         #[cfg(windows)]
         {
@@ -431,19 +439,24 @@ pub(crate) async fn kill_process_tree(child: &mut tokio::process::Child, pid: Op
                 .stderr(Stdio::null());
             const CREATE_NO_WINDOW: u32 = 0x08000000;
             tk.creation_flags(CREATE_NO_WINDOW);
-            let _ = tk.status().await;
+            signalled = tk.status().await.is_ok_and(|status| status.success());
         }
         #[cfg(unix)]
         {
-            let _ = Command::new("kill")
-                .args(["-KILL", &format!("-{pid}")])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
+            // Each Unix launcher creates a fresh process group with process_group(0).
+            // Pass the positive group directly. A command-line utility can misparse
+            // long negative operands and signal unrelated services on this account.
+            // SAFETY: getpgrp has no preconditions. Never target reserved groups
+            // or our own group. Retain the group even if its leader has exited.
+            if let Some(group) = child_process_group(pid, unsafe { libc::getpgrp() }) {
+                // SAFETY: both arguments are checked integer values, no pointers.
+                signalled = unsafe { libc::killpg(group, libc::SIGKILL) } == 0
+                    || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            }
         }
     }
     let _ = child.kill().await;
+    signalled
 }
 
 pub(crate) fn effective_permission_profile(
@@ -567,7 +580,8 @@ pub(crate) fn spawn_streaming_cli_with_timeout(
     )
 }
 
-fn spawn_streaming_cli_with_parser(
+/// Spawn a CLI with an explicitly configured wire format, including structured reviews.
+pub fn spawn_streaming_cli_with_parser(
     parser: StreamParser,
     resolved_binary: PathBuf,
     args: Vec<String>,
@@ -847,7 +861,11 @@ pub(crate) fn spawn_streaming_cli_with_parser_and_timeout(
                 }
             }
             match status {
-                Ok(s) if s.success() && structured && !completed => {
+                Ok(s)
+                    if s.success()
+                        && (structured || parser.codex_retry_pending())
+                        && !completed =>
+                {
                     let _ = events_tx
                         .send(TurnEvent::TurnError {
                             code: "stream_closed".into(),
@@ -906,6 +924,54 @@ pub(crate) fn spawn_streaming_cli_with_parser_and_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_preserves_long_group_ids_and_rejects_unsafe_targets() {
+        assert_eq!(child_process_group(1_182_841, 501), Some(1_182_841));
+        for pid in [0, 1, 501, i32::MAX as u32 + 1, u32::MAX] {
+            assert_eq!(child_process_group(pid, 501), None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cleanup_closes_descendant_pipe_and_spares_an_unrelated_group() {
+        // The background sleep inherits stdout. Killing only the shell leaves the
+        // pipe open. Wait for its ready message to avoid racing process setup.
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 15 & echo ready; wait"])
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut other = Command::new("sleep")
+            .arg("15")
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
+        let pid = child.id();
+        let limit = Duration::from_secs(4);
+        assert_eq!(
+            tokio::time::timeout(limit, out.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .as_deref(),
+            Some("ready")
+        );
+        assert!(kill_process_tree(&mut child, pid).await);
+        assert!(tokio::time::timeout(limit, out.next_line())
+            .await
+            .expect("descendant still holds the pipe")
+            .unwrap()
+            .is_none());
+        assert!(other.try_wait().unwrap().is_none());
+        other.kill().await.unwrap();
+    }
 
     #[tokio::test]
     async fn cancelling_streaming_cli_terminates_process_and_emits_cancelled() {
@@ -973,6 +1039,32 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1}}'
             .await
             .expect("timed out waiting for CLI event")
             .expect("CLI stream closed early")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_reconnect_requires_turn_completion_even_when_exit_is_zero() {
+        for structured in [false, true] {
+            let mut handle = spawn_streaming_cli_with_parser(
+                StreamParser::codex(structured),
+                PathBuf::from("sh"),
+                vec![
+                    "-c".into(),
+                    r#"printf '%s\n' '{"type":"error","message":"Reconnecting... 1/5"}'"#.into(),
+                ],
+                chat_scratch_dir(),
+                None,
+                BTreeMap::new(),
+            );
+            assert!(matches!(
+                next_event(&mut handle).await,
+                TurnEvent::Warning { .. }
+            ));
+            assert!(matches!(
+                next_event(&mut handle).await,
+                TurnEvent::TurnError { code, .. } if code == "stream_closed"
+            ));
+        }
     }
 
     #[cfg(unix)]

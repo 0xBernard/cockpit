@@ -770,6 +770,7 @@ async fn get_capabilities(State(state): State<Arc<DaemonState>>) -> impl IntoRes
             "workspace_env": true,
             "workspace_workflows": true,
             "workflow_stacks_v1": true,
+            "external_task_id_v1": true,
         },
         "providers": providers,
     }))
