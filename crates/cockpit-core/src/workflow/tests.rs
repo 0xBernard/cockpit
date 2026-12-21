@@ -287,6 +287,20 @@ fn setup_harness(
     PathBuf,
     String,
 ) {
+    setup_harness_with_guard(backend, None)
+}
+
+fn setup_harness_with_guard(
+    backend: Arc<dyn Backend>,
+    guard: Option<&Path>,
+) -> (
+    Arc<CockpitDb>,
+    Arc<TurnExecutor>,
+    PipelineRunner,
+    Arc<RecordingSink>,
+    PathBuf,
+    String,
+) {
     let db = Arc::new(CockpitDb::open_in_memory().unwrap());
     let turns = Arc::new(TurnExecutor::new(db.clone()));
     let mut reg = BackendRegistry::new();
@@ -311,6 +325,12 @@ fn setup_harness(
 
     let mut base_cfg = Config::default_providers();
     base_cfg.skill_dirs.push(tmp_skill_dir);
+    if let Some(path) = guard {
+        base_cfg
+            .workspace_defaults
+            .env
+            .insert("WORKFLOW_REVIEW_GUARD".into(), path.display().to_string());
+    }
     let cfg = Arc::new(RwLock::new(base_cfg));
 
     let ws = db
@@ -4448,7 +4468,7 @@ command = "   "
         serde_json::json!({
             "fire": true,
             "workflow_id": "missing-wf",
-            "dedupe_key": "luopan:handoff-1",
+            "dedupe_key": "example:handoff-1",
             "watermark": "run-1",
             "user_goal": "Run missing workflow",
             "payload": {"run_id": "run-1"}
@@ -4485,7 +4505,7 @@ command = "   "
         serde_json::json!({
             "fire": true,
             "workflow_id": "disallowed-wf",
-            "dedupe_key": "luopan:handoff-2",
+            "dedupe_key": "example:handoff-2",
             "watermark": "run-2",
             "user_goal": "Run disallowed workflow",
             "payload": {"run_id": "run-2"}
@@ -4659,7 +4679,7 @@ enabled = true
         serde_json::json!({
             "fire": true,
             "workflow_id": "tiered-build",
-            "dedupe_key": "luopan:burn-1",
+            "dedupe_key": "example:burn-1",
             "watermark": "run-burn-1",
             "provider_id": "codex",
             "model_id": "gpt-6.3-astra",
@@ -4706,4 +4726,189 @@ enabled = true
     }
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn review_guard_survives_new_hosts_and_renamed_manual_runs() {
+    exercise_review_guard(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn invalid_review_retries_require_fresh_authorization() {
+    exercise_review_guard(true).await;
+}
+
+#[cfg(unix)]
+async fn exercise_review_guard(invalid: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(new_id());
+    std::fs::create_dir_all(&root).unwrap();
+    let policy = root.join("policy");
+    std::fs::write(
+        &policy,
+        r#"#!/usr/bin/env python3
+import json, sys, pathlib
+event = json.load(sys.stdin)
+assert sys.argv[1:] == ["review-guard"]
+assert event["trigger"]["item"] == "same"
+if event["trigger"]["bad_reply"]:
+    print(json.dumps(dict(action="allow", attempt_id="wrong")))
+    sys.exit()
+path = pathlib.Path(__file__).with_name("attempts")
+attempts = path.read_text().splitlines() if path.exists() else []
+key = event["attempt_id"]
+if event["phase"] == "reserve":
+    assert key not in attempts
+    action = "stop" if len(attempts) >= 2 else "allow"
+    with path.open("a") as f: print(key, file=f)
+else:
+    if event["trigger"]["invalid"]:
+        assert event["findings"] is None
+    else:
+        assert event["findings"]["items"][0]["severity"] == "MAJOR"
+    assert key == attempts[-1]
+    action = "stop" if len(attempts) == 2 else "continue"
+print(json.dumps(dict(action=action, attempt_id=key)))
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut calls = 0;
+    for n in 0..5 {
+        let (backend, reqs) = ScriptedBackend::new("codex", move |_, _| {
+            Box::pin(async move {
+                let (handle, tx, _cancel) = TurnHandle::channel(8);
+                tokio::spawn(async move {
+                    let text = if invalid {
+                        "incomplete"
+                    } else {
+                        r#"{"items":[{"id":"a","severity":"MAJOR","title":"Check parsing"}]}"#
+                    };
+                    let _ = tx.send(TurnEvent::TextDelta { text: text.into() }).await;
+                    let _ = tx
+                        .send(TurnEvent::TurnComplete {
+                            stop_reason: Some("end_turn".into()),
+                        })
+                        .await;
+                });
+                Ok(handle)
+            })
+        });
+        let (db, _turns, runner, sink, tmp_ws, session_id) =
+            setup_harness_with_guard(backend, Some(&policy));
+        let workflow_id = format!("manual-{n}");
+        let def = WorkflowDefinition::parse_toml(&format!(
+            r#"
+id = "{workflow_id}"
+title = "Manual"
+[[steps]]
+kind = "skill"
+id = "renamed"
+title = "Inspect"
+sandbox = "read_only"
+prompt = "Inspect the change"
+output = {{ file = "report.json", schema = "findings" }}
+"#
+        ))
+        .unwrap();
+        let run = runner
+            .start_custom_definition(
+                def,
+                StartWorkflowRequest {
+                    workflow_id,
+                    session_id,
+                    provider_id: "codex".into(),
+                    model_id: "gpt-5.3-codex".into(),
+                    user_goal: "Check parsing".into(),
+                    trigger_payload_json: Some(
+                        serde_json::json!({
+                            "item":"same","invalid":invalid,"bad_reply":n==4
+                        })
+                        .to_string(),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let status = if n == 0 && !invalid {
+            "completed"
+        } else {
+            "aborted"
+        };
+        let result = wait_for_run_status(&db, &sink, &run.id, status).await;
+        assert!(!result.steps.iter().any(|s| s.is_escalation));
+        if n == 1 && !invalid {
+            let dir = result.steps[0].artifact_dir.as_ref().unwrap();
+            assert!(Path::new(dir).join("review-report.json").is_file());
+        }
+        if n == 4 {
+            assert!(result.steps[0]
+                .check_output
+                .as_deref()
+                .unwrap()
+                .contains("unavailable"));
+        }
+        calls += reqs.lock().unwrap().len();
+        assert_eq!(calls, if n == 0 && !invalid { 1 } else { 2 });
+        let _ = std::fs::remove_dir_all(tmp_ws.parent().unwrap());
+    }
+    assert_eq!(calls, 2);
+    assert_eq!(
+        std::fs::read_to_string(root.join("attempts"))
+            .unwrap()
+            .lines()
+            .count(),
+        if invalid { 5 } else { 4 }
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn findings_accept_progress_before_one_complete_valid_review_only() {
+    let spec = OutputSpec {
+        file: "findings.json".into(),
+        schema: OutputSchema::Findings,
+    };
+    let raw = r#"{"items":[{"id":"f","severity":"MAJOR","title":"Guard paths"}]}"#;
+    let expected = extract_and_validate_output(raw, &spec).unwrap();
+    for prefix in ["I’ll inspect and return JSON.", "Review complete:\n"] {
+        assert_eq!(
+            extract_and_validate_output(&format!("{prefix}{raw}"), &spec).unwrap(),
+            expected
+        );
+    }
+    for prefix in [
+        "I’ll inspect the files.All seven records pass.I’ll check tests.",
+        "I checked `src/example` and found a problem.",
+    ] {
+        for lang in ["json", "JSON", ""] {
+            let reply = format!("{prefix}```{lang}\n{raw}\n```");
+            assert_eq!(
+                extract_and_validate_output(&reply, &spec).unwrap(),
+                expected
+            );
+        }
+    }
+    for bad in [
+        format!("Review.```json\n{raw}"),
+        format!("Review.```json\n{raw}{raw}\n```"),
+        format!("Review.```json\n{}\n```", raw.replace("MAJOR", "INVALID")),
+        format!("Review: {{broken {raw}"),
+        format!("Review: [{raw}"),
+        format!("Review: {raw}{raw}"),
+        format!("Review: {raw}\n```json\n{raw}\n```"),
+        format!("```json\n{raw}\n```\n```json\n{raw}\n```"),
+        format!("Review: {raw} trailing text"),
+        format!("Review: {}", raw.replace("MAJOR", "UNKNOWN")),
+        format!("Review: {}", raw.replace("items", "wrong")),
+    ] {
+        assert!(extract_and_validate_output(&bad, &spec).is_err());
+    }
+    let other = OutputSpec {
+        file: "other.json".into(),
+        schema: OutputSchema::JsonObject,
+    };
+    assert!(extract_and_validate_output(&format!("Review: {raw}"), &other).is_err());
 }

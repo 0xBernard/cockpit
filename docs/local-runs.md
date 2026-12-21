@@ -58,6 +58,10 @@ For a first trial, use a disposable Git project and separate daemon data directo
 
 Use the normal daemon bearer token. The capability is `workflow_stacks_v1`. The [transport types](../ui/src/lib/types/localRuns.ts) define the request and response fields. Supply `allowed: ["."]` for the whole project, literal paths to restrict saved changes or an empty list in read-only mode.
 
+On daemons advertising `external_task_id_v1`, you can enter **External task ID** in Advanced or supply `external_task_id` in the preview request. Use 1–128 visible ASCII characters without spaces, such as `org/repo#42`. Leave the field blank in the UI or omit it from the API to run without a task reference.
+
+The ID applies to the entire stack. It appears in the preview, history and each child workflow’s trigger, so keep secrets out of it. Changing the ID requires another preview. Presets omit it. To associate a new attempt with the same task, submit the ID again with a fresh submission key. Each attempt has its own run ID. This field works with ordinary providers and is independent of the [optional review guard](reference/configuration.md#optional-review-guard-for-triggered-workflows).
+
 | Operation | Request |
 | --- | --- |
 | Preview | `POST /api/local-runs/preview` with the settings |

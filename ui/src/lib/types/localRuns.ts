@@ -4,6 +4,7 @@ export type RunMode = 'read_only' | 'linked' | 'independent';
 export type RunAction = 'pause' | 'resume' | 'stop';
 export type RunItem = { title: string; steps: string[] };
 export interface LocalRunRequest {
+  external_task_id?: string;
   workspace_id: string;
   workflow_id: string;
   workflow_scope: 'workspace' | 'global';
@@ -35,6 +36,7 @@ export interface LocalRunPreview {
   request: LocalRunRequest;
 }
 export interface LocalRun {
+  external_task_id?: string;
   id: string;
   workspace_id: string;
   mode: RunMode;

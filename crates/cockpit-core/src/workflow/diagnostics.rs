@@ -119,3 +119,5 @@ pub(crate) fn interruption(run: &WorkflowRunRecord) -> Option<String> {
         )
     })
 }
+
+pub(crate) const REVIEW_STOP: &str = "Review stopped by host policy. Check the originating work item.";

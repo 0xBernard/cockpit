@@ -258,7 +258,7 @@ fn safe_path(path: &str) -> Result<()> {
 
 /// The entire isolated tree is explicit on the wire. A missing or blank
 /// list, a malformed path or a mixed selection never expands permission.
-pub(super) fn whole_project(allowed: &[String]) -> bool {
+pub(crate) fn whole_project(allowed: &[String]) -> bool {
     matches!(allowed, [path] if path == ".")
 }
 
@@ -280,7 +280,7 @@ pub fn validate_scope(allowed: &[String]) -> Result<()> {
 /// A linked worktree has a back reference from the same Git directory. Do
 /// not accept a second clone, a plain directory, a switched branch or a
 /// different history, even if its files happen to match.
-fn detached(repo: &Path, worktree: &Path, base: &str) -> Result<String> {
+pub(super) fn detached(repo: &Path, worktree: &Path, base: &str) -> Result<String> {
     oid(base)?;
     let marker = worktree.join(".git");
     if !worktree.symlink_metadata().map_err(io)?.is_dir()
@@ -529,8 +529,60 @@ pub fn prepare_worktree(
 ) -> Result<String> {
     validate_scope(allowed)?;
     let tip = detached(repo, worktree, base)?;
+    let index = candidate_index(worktree, &tip, allowed)?;
+    let written = index.run(worktree, &["write-tree"], &[])?;
+    let tree = oid(written.trim())?;
+    validate_diff(repo, base, tree, allowed)?;
+    if detached(repo, worktree, base)? != tip || !index.matches_files(worktree, tree, false)? {
+        return Err("The workflow checkout changed while saving".into());
+    }
+    object(repo, &["commit-tree", tree, "-p", base], title.as_bytes())
+}
+
+// Review the same final filesystem that checkpointing uses, including new
+// files. Never change the real index or pass a partial patch to the reviewer.
+pub(crate) fn review_diff(
+    repo: &Path,
+    worktree: &Path,
+    base: &str,
+    allowed: &[String],
+) -> Result<String> {
+    validate_scope(allowed)?;
+    let base = oid(base)?;
+    let tip = detached(repo, worktree, base)?;
+    let index = candidate_index(worktree, &tip, allowed)?;
+    let written = index.run(worktree, &["write-tree"], &[])?;
+    let tree = oid(written.trim())?;
+    let patch = index.run(
+        worktree,
+        &[
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-renames",
+            "--text",
+            base,
+            "--",
+        ],
+        &[],
+    )?;
+    if patch.contains('\0') {
+        return Err("Cannot review binary changes as a text patch".into());
+    }
+    if !patch.is_empty() {
+        validate_diff(repo, base, tree, allowed)?;
+    }
+    if detached(repo, worktree, base)? != tip || !index.matches_files(worktree, tree, false)? {
+        return Err("The workflow checkout changed while collecting the review diff".into());
+    }
+    Ok(patch)
+}
+
+fn candidate_index(worktree: &Path, tip: &str, allowed: &[String]) -> Result<PrivateIndex> {
     let index = PrivateIndex::new()?;
-    index.run(worktree, &["read-tree", &tip], &[])?;
+    index.run(worktree, &["read-tree", tip], &[])?;
     let mut paths = index.run(
         worktree,
         &[
@@ -541,7 +593,7 @@ pub fn prepare_worktree(
             "--no-textconv",
             "--ignore-submodules=none",
             "-z",
-            &tip,
+            tip,
             "--",
         ],
         &[],
@@ -570,13 +622,7 @@ pub fn prepare_worktree(
             paths.as_bytes(),
         )?;
     }
-    let written = index.run(worktree, &["write-tree"], &[])?;
-    let tree = oid(written.trim())?;
-    validate_diff(repo, base, tree, allowed)?;
-    if detached(repo, worktree, base)? != tip || !index.matches_files(worktree, tree, false)? {
-        return Err("The workflow checkout changed while saving".into());
-    }
-    object(repo, &["commit-tree", tree, "-p", base], title.as_bytes())
+    Ok(index)
 }
 
 // A workflow can stage all, some or none of its edits. Every path in the
@@ -1033,6 +1079,44 @@ mod tests {
         git(&f.repo, &["commit", "-qm", "changed base"], &[], 128).unwrap();
         assert!(publish(&f.repo, "plan/first", None, &id, &[]).is_err());
         assert_eq!(tip(&f.repo, "plan/first").unwrap(), None);
+    }
+
+    #[test]
+    fn review_diff_includes_commits_and_checks_their_scope() {
+        let f = Fixture::new();
+        fs::write(f.source.join("src/file"), "committed\n").unwrap();
+        record(&f.source);
+        fs::write(f.source.join("src/new"), "unstaged\n").unwrap();
+        let patch = review_diff(&f.repo, &f.source, &f.base, &["src".into()]).unwrap();
+        assert!(patch.contains("+committed") && patch.contains("+unstaged"));
+        assert!(review_diff(&f.repo, &f.source, &f.base, &["src/new".into()]).is_err());
+    }
+
+    #[test]
+    fn review_diff_contains_the_tail_and_new_files_without_staging() {
+        let f = Fixture::new();
+        let path = f.source.join("src/file");
+        fs::write(&path, "intermediate\n").unwrap();
+        git(&f.source, &["add", "src/file"], &[], 128).unwrap();
+        let before = git(&f.source, &["ls-files", "--stage"], &[], 4096).unwrap();
+        fs::write(
+            path,
+            format!("{}final assertion 🦀  \n", "a line\n".repeat(3000)),
+        )
+        .unwrap();
+        fs::write(f.source.join("src/new"), "new regression\n").unwrap();
+        let patch = review_diff(&f.repo, &f.source, &f.base, &["src".into()]).unwrap();
+        assert!(patch.len() > 16 * 1024);
+        assert!(patch.contains("+final assertion 🦀  \n"));
+        assert!(patch.ends_with("+new regression\n"));
+        assert!(!patch.contains("intermediate"));
+        assert_eq!(
+            before,
+            git(&f.source, &["ls-files", "--stage"], &[], 4096).unwrap()
+        );
+        assert!(review_diff(&f.repo, &f.source, &f.base, &["src/file".into()]).is_err());
+        fs::write(f.source.join(".env"), "private").unwrap();
+        assert!(review_diff(&f.repo, &f.source, &f.base, &[".".into()]).is_err());
     }
 
     #[test]

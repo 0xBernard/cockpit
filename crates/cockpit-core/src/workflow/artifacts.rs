@@ -254,10 +254,38 @@ pub fn extract_and_validate_output(
         return Ok(trimmed.to_string());
     }
 
-    let parsed: Value = match serde_json::from_str(trimmed) {
+    // Codex may concatenate a progress sentence and the final review without
+    // a separator. Parse only a whole trailing object after plain prose, never
+    // search inside broken JSON or skip over an earlier finding.
+    let candidate =
+        if spec.schema == OutputSchema::Findings && trimmed.starts_with(char::is_alphabetic) {
+            // Both a raw object and an opening fence may be glued to prose.
+            // Allow inline code in the commentary, but never skip a JSON boundary.
+            let first = trimmed
+                .find('{')
+                .into_iter()
+                .chain(trimmed.find("```"))
+                .min();
+            match first {
+                Some(i) if !trimmed[..i].contains(['[', ']', '}']) => &trimmed[i..],
+                _ => trimmed,
+            }
+        } else {
+            trimmed
+        };
+    let parsed: Value = match serde_json::from_str(candidate) {
         Ok(val) => val,
         Err(direct_err) => {
-            let Some(block) = extract_last_fenced_block(trimmed) else {
+            if spec.schema == OutputSchema::Findings
+                && (!candidate.starts_with("```")
+                    || !candidate.ends_with("```")
+                    || candidate.matches("```").count() != 2)
+            {
+                return Err(format!(
+                    "Expected one complete findings object: {direct_err}"
+                ));
+            }
+            let Some(block) = extract_last_fenced_block(candidate) else {
                 return Err(format!(
                     "Could not parse response as JSON ({direct_err}) and no fenced ```json block was found."
                 ));

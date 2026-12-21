@@ -70,7 +70,7 @@ Walk this scenario in a desktop fixture. Type a chat draft, open **Board**, sele
 
 Repeat with a dropped connection, stale approval from a second client, cancellation, an interrupted run and a non-planning workflow. Confirm that neither polling nor keyboard shortcuts double-submit, and that `Escape` inside revise mode exits revise mode without closing the Board. Run the full UI test, check and build commands above before review. [PR 3](2026-12-14-pr3-swarm-review-plan.md) adds a separate assignment review to this layout.
 
-## Luopan queue order
+## Implementation order
 
 Each row is one commit inside this PR. Run from the repository root using Path 2 (`build-slice`, offline with cached dependencies). Use synthetic data and stub providers. Each test command must actually exercise the new cases.
 

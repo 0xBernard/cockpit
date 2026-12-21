@@ -78,7 +78,7 @@ Run `cargo test --locked --offline -p cockpit-core -p cockpitd`, `npm --prefix u
 
 With a stub session in both themes, try a bare command, a typed goal, cancellation, a revised plan, a stale approval and a normal chat message. Verify focus returns to the composer, the toggle resets only on success or deselection, and only the correct session shows the run. Hand off the origin-scoped preview component, editable-plan predicate, `HttpError` and shared launch action to [PR 2](2026-12-14-pr2-whiteboard-workflows-plan.md).
 
-## Luopan queue order
+## Implementation order
 
 Each row is one commit inside this PR. Run from the repository root using Path 2 (`build-slice`, offline with cached dependencies). Use synthetic data and stub providers. Each test command must actually exercise the new cases.
 

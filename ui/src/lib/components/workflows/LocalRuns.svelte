@@ -39,6 +39,7 @@
   let boardSession = $state('');
   let zone = $state('');
   let settings = $state(defaults());
+  let externalTaskId = $state('');
   const providers = $derived(cockpit.providers.filter(p => p.enabled));
   const provider = $derived(providers.find(p => p.id === settings.provider_id));
   const models = $derived([...new Set([...(provider?.model_catalog ?? []),
@@ -163,8 +164,11 @@
     busy = true;
     error = '';
     try {
-      const request = stackRequest(project.id, workflow, sources, settings, later ? schedule(start, last, stop) : undefined);
-      preview = await transport.previewLocalRun(request);
+      const request = stackRequest(project.id, workflow, sources, settings, later ? schedule(start, last, stop) : undefined, externalTaskId);
+      const result = await transport.previewLocalRun(request);
+      if (result.request.external_task_id !== request.external_task_id)
+        throw Error('The daemon did not confirm the external task ID. Check the version and preview again.');
+      preview = result;
       await tick();
       content.scrollTop = 0;
     } catch (e) { error = String(e); }
@@ -180,6 +184,7 @@
       latest = await transport.startLocalRun(preview, submitted.key);
       submitted = undefined;
       preview = undefined;
+      externalTaskId = '';
       sources = [{ title: '', text: '' }];
       board = undefined;
       later = false;
@@ -263,6 +268,9 @@
             {#if r.start_at && r.last_start && r.stop_at}
               <dd>Start {dateTime(r.start_at)}<br/>Last plan start {dateTime(r.last_start)}<br/>Hard stop {dateTime(r.stop_at)}</dd>
             {:else}<dd>Now · {r.timeout_minutes} min limit</dd>{/if}
+            {#if r.external_task_id}
+              <dt>External task ID</dt><dd><code>{r.external_task_id}</code></dd>
+            {/if}
             {#if r.mode !== 'read_only'}
               <dt>Save changes from</dt>
               <dd>{#if r.allowed.length === 1 && r.allowed[0] === '.'}Entire local project{:else}<code>{r.allowed.join(', ')}</code>{/if}</dd>
@@ -438,6 +446,9 @@
             {#if !later}
               <label>Time limit (minutes)<input type="number" min="1" max="1440" bind:value={settings.timeout_minutes}/></label>
             {/if}
+            <label>External task ID (optional)
+              <input type="text" placeholder="ENG-42" autocomplete="off" bind:value={externalTaskId}/>
+            </label>
             <details class="run-panel" ontoggle={() => saved = ''}>
               <summary>Save as personal preset</summary>
               <div class="flow">

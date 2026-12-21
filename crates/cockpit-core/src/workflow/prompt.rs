@@ -35,6 +35,7 @@ pub(crate) async fn build_skill_turn_input(
     fresh_context: bool,
     captures_plan: bool,
     include_diff: bool,
+    stack: Option<(&Path, &[String])>,
     inputs: &[String],
     output: Option<&OutputSpec>,
     required_artifacts: &[String],
@@ -57,7 +58,21 @@ pub(crate) async fn build_skill_turn_input(
         skill_body.trim()
     );
 
-    let diff_block = if include_diff {
+    let diff_block = if let (true, Some((repo, paths))) = (include_diff, stack) {
+        let repo = repo.to_owned();
+        let root = workspace_root.to_owned();
+        let base = run.worktree_base_ref.clone().ok_or("Missing review base")?;
+        let paths = paths.to_vec();
+        let patch = tokio::task::spawn_blocking(move || {
+            crate::plan_run::review_diff(&repo, &root, &base, &paths)
+        })
+        .await
+        .map_err(|e| format!("Could not collect full review diff: {e}"))??;
+        Some(format!(
+            "## Complete git diff against the approved base ({} bytes)\n{patch}",
+            patch.len()
+        ))
+    } else if include_diff {
         collect_workspace_diff_summary(workspace_root).await
     } else {
         None
@@ -262,7 +277,7 @@ pub(crate) async fn build_skill_turn_input(
     if let Some(diff) = diff_block {
         delta_parts.push(format!(
             "<workspace_git_diff>\n{}\n</workspace_git_diff>",
-            diff.trim()
+            diff
         ));
     }
 
@@ -363,6 +378,9 @@ pub(crate) async fn build_skill_turn_input(
 fn read_repo_instructions_fallback(workspace_root: &Path) -> Option<String> {
     for filename in ["AGENTS.md", "CLAUDE.md", "README.md"] {
         let path = workspace_root.join(filename);
+        if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            continue;
+        }
         if let Ok(raw) = std::fs::read_to_string(&path) {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
@@ -376,8 +394,16 @@ fn read_repo_instructions_fallback(workspace_root: &Path) -> Option<String> {
 
 async fn collect_workspace_diff_summary(workspace_root: &Path) -> Option<String> {
     let status = run_git_capture(workspace_root, &["status", "--short"]).await;
-    let stat = run_git_capture(workspace_root, &["diff", "--stat", "HEAD"]).await;
-    let patch = run_git_capture(workspace_root, &["diff", "HEAD"]).await;
+    let stat = run_git_capture(
+        workspace_root,
+        &["diff", "--no-ext-diff", "--no-textconv", "--stat", "HEAD"],
+    )
+    .await;
+    let patch = run_git_capture(
+        workspace_root,
+        &["diff", "--no-ext-diff", "--no-textconv", "HEAD"],
+    )
+    .await;
 
     let mut sections = Vec::new();
     if let Some(s) = status.filter(|s| !s.trim().is_empty()) {

@@ -15,6 +15,46 @@ pub enum Cli {
 #[cfg(test)]
 mod structured_tests;
 
+// "codex exec --json" reports its own in-flight reconnects as errors.
+// Recognize only the protocol flag or the exact legacy progress counter.
+// Never match arbitrary provider text, echo it, or start a second request.
+fn codex_reconnecting(value: &Value) -> bool {
+    if !value["status"].is_null()
+        || !value["code"].is_null()
+        || !value["error"]["code"].is_null()
+        || !value["error"]["status"].is_null()
+    {
+        return false;
+    }
+    if let Some(flag) = value.get("willRetry") {
+        return flag == true;
+    }
+    if !value["error"].is_null() {
+        return false;
+    }
+    let Some((attempt, limit)) = value["message"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("Reconnecting... "))
+        .and_then(|s| s.split_once('/'))
+    else {
+        return false;
+    };
+    let count = |s: &str| {
+        s.parse::<u32>()
+            .ok()
+            .filter(|n| *n != 0 && n.to_string() == s)
+    };
+    matches!((count(attempt), count(limit)), (Some(i), Some(n)) if i <= n)
+}
+
+#[derive(Default)]
+enum CodexReconnect {
+    #[default]
+    None,
+    AwaitingAnswer,
+    AwaitingCompletion,
+}
+
 // A Codex final answer may attach its opening JSON fence to a preamble.
 // Accept exactly one terminal document. Never search for an object in prose,
 // recover an earlier example, or turn invalid output into an empty finding list.
@@ -50,6 +90,7 @@ pub struct StreamParser {
     codex_streamed_items: HashSet<String>,
     codex_json_only: bool,
     codex_last_message: Option<String>,
+    codex_reconnect: CodexReconnect,
     claude_msg_streamed_text: bool,
     claude_msg_streamed_thinking: bool,
     claude_emitted_tool_ids: HashSet<String>,
@@ -66,13 +107,14 @@ impl StreamParser {
             codex_streamed_items: HashSet::new(),
             codex_json_only: false,
             codex_last_message: None,
+            codex_reconnect: CodexReconnect::None,
             claude_msg_streamed_text: false,
             claude_msg_streamed_thinking: false,
             claude_emitted_tool_ids: HashSet::new(),
         }
     }
 
-    pub(crate) fn codex(structured_output: bool) -> Self {
+    pub fn codex(structured_output: bool) -> Self {
         Self {
             codex_json_only: structured_output,
             ..Self::new(Cli::Codex)
@@ -81,6 +123,10 @@ impl StreamParser {
 
     pub(crate) fn requires_explicit_completion(&self) -> bool {
         self.codex_json_only
+    }
+
+    pub(crate) fn codex_retry_pending(&self) -> bool {
+        !matches!(self.codex_reconnect, CodexReconnect::None)
     }
 
     pub fn feed_line(&mut self, line: &str) -> Result<Vec<TurnEvent>, serde_json::Error> {
@@ -253,12 +299,13 @@ impl StreamParser {
             && item["type"] == "agent_message"
             && (item["phase"].is_null() || item["phase"] == "final_answer");
         let outcome = if final_message { item } else { value };
-        if self.codex_json_only {
+        if self.codex_json_only || self.codex_retry_pending() {
             let terminal = final_message || ev_type == "turn.completed";
             if matches!(ev_type, "turn.cancelled" | "turn.canceled")
                 || (terminal
                     && matches!(outcome["status"].as_str(), Some("cancelled" | "canceled")))
             {
+                self.codex_reconnect = CodexReconnect::None;
                 events.push(TurnEvent::TurnComplete {
                     stop_reason: Some("cancelled".into()),
                 });
@@ -270,8 +317,21 @@ impl StreamParser {
             {
                 ev_type = "turn.failed";
             }
+            if self.codex_retry_pending()
+                && final_message
+                && item["text"].as_str().is_some_and(|s| !s.trim().is_empty())
+            {
+                self.codex_reconnect = CodexReconnect::AwaitingCompletion;
+            }
         }
         match ev_type {
+            "error" if codex_reconnecting(value) => {
+                self.codex_reconnect = CodexReconnect::AwaitingAnswer;
+                events.push(TurnEvent::Warning {
+                    code: "codex_reconnecting".into(),
+                    message: "Codex is reconnecting during this turn.".into(),
+                });
+            }
             "thread.started" => {
                 if !self.bound {
                     if let Some(id) = value
@@ -388,6 +448,17 @@ impl StreamParser {
                 }
             }
             "turn.completed" => {
+                if matches!(
+                    std::mem::take(&mut self.codex_reconnect),
+                    CodexReconnect::AwaitingAnswer
+                ) {
+                    events.push(TurnEvent::TurnError {
+                        code: "stream_closed".into(),
+                        message: "Codex reconnected without a final answer".into(),
+                        retryable: false,
+                    });
+                    return;
+                }
                 if let Some(text) = candidate.as_deref().and_then(codex_json_reply) {
                     events.push(TurnEvent::TextDelta { text: text.into() });
                     self.has_text = true;
@@ -397,6 +468,7 @@ impl StreamParser {
                 });
             }
             "turn.failed" | "error" => {
+                self.codex_reconnect = CodexReconnect::None;
                 let value = outcome;
                 let msg = value
                     .get("error")
@@ -811,12 +883,7 @@ fn extract_claude_tool_result(content: Option<&Value>) -> String {
 /// Normalize a complete captured stdout stream. Agy's final response repeats its
 /// deltas, so it is used only if no incremental text was observed.
 pub fn parse_jsonl(cli: Cli, stdout: &str) -> Result<Vec<TurnEvent>, serde_json::Error> {
-    let mut parser = StreamParser::new(cli);
-    let mut events = Vec::new();
-    for line in stdout.lines() {
-        events.extend(parser.feed_line(line)?);
-    }
-    Ok(events)
+    parse_capture(cli, stdout, "", 0, false)
 }
 
 fn agy_usage(usage: &Value) -> TurnEvent {
@@ -839,7 +906,11 @@ pub fn parse_capture(
     exit_code: i32,
     timed_out: bool,
 ) -> Result<Vec<TurnEvent>, serde_json::Error> {
-    let mut events = parse_jsonl(cli, stdout)?;
+    let mut parser = StreamParser::new(cli);
+    let mut events = Vec::new();
+    for line in stdout.lines() {
+        events.extend(parser.feed_line(line)?);
+    }
     if (exit_code != 0 || timed_out)
         && !events
             .iter()
@@ -852,6 +923,12 @@ pub fn parse_capture(
                 format!("process_exit_{exit_code}")
             },
             message: stderr.trim().into(),
+            retryable: false,
+        });
+    } else if parser.codex_retry_pending() {
+        events.push(TurnEvent::TurnError {
+            code: "stream_closed".into(),
+            message: "Codex exited before reporting turn completion".into(),
             retryable: false,
         });
     }

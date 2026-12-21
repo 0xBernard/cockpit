@@ -80,7 +80,7 @@
     <select aria-label="Select stack" value={active?.id ?? ''} class="grow" disabled={!runs.length || sending}
       onchange={e => { selected = e.currentTarget.value; stopping = ''; actionError = ''; }}>
       {#each runs as run (run.id)}
-        <option value={run.id}>{workspace(run)} · {run.items[0]?.title} · {run.status} · {dateTime(run.created_at)}</option>
+        <option value={run.id}>{workspace(run)} · {run.external_task_id ? run.external_task_id + ' · ' : ''}{run.items[0]?.title} · {run.status} · {dateTime(run.created_at)}</option>
       {/each}
     </select>
     <button class="run-control" aria-label="Refresh stacks" onclick={refresh} disabled={loading || sending}>
@@ -113,6 +113,7 @@
         </div>
       {/if}
     </div>
+    {#if run.external_task_id}<p>External task ID <code>{run.external_task_id}</code></p>{/if}
     <p>{run.workflow_title} · {modeLabels[run.mode]} · {dateTime(run.start_at)} to {dateTime(run.stop_at)}</p>
     {#if run.reason}<p role="status">{run.reason}</p>{/if}
     {#each run.items as item, i}

@@ -53,6 +53,7 @@ use std::{
 use tokio::sync::{watch, Notify};
 
 mod local;
+mod review_guard;
 pub(crate) use local::LocalWorkflow;
 
 struct ActiveRunEntry {
@@ -174,8 +175,16 @@ impl PipelineRunner {
 
     fn plan_approval(&self, def: &WorkflowDefinition) -> Option<super::PlanApproval> {
         let proof = def.plan_approval()?;
-        let (backend, transport, _) = self.resolve_provider("codex").ok()?;
-        (transport == "codex_cli" && backend.capabilities().supports_readonly_sandbox)
+        let WorkflowStepDef::Skill {
+            provider: Some(id), ..
+        } = def.steps.first()?
+        else {
+            return None;
+        };
+        let (backend, _, _) = self.resolve_provider(id).ok()?;
+        backend
+            .capabilities()
+            .supports_readonly_sandbox
             .then_some(proof)
     }
 
@@ -380,6 +389,7 @@ impl PipelineRunner {
                 delegation_id: None,
                 permission_profile,
                 timeouts,
+                stack_paths: None,
             },
         )
     }
@@ -399,6 +409,19 @@ impl PipelineRunner {
         req: StartWorkflowRequest,
     ) -> Result<StartRunResult, WorkflowError> {
         self.start_with_definition(&mut def, req, RunOrchContext::default())
+    }
+
+    pub(crate) fn start_stack_child(
+        &self,
+        mut def: WorkflowDefinition,
+        req: StartWorkflowRequest,
+        allowed: &[String],
+    ) -> Result<StartRunResult, WorkflowError> {
+        let orch = RunOrchContext {
+            stack_paths: Some(allowed.to_vec()),
+            ..Default::default()
+        };
+        self.start_with_definition(&mut def, req, orch)
     }
 
     fn start_with_definition(
@@ -2150,9 +2173,9 @@ impl PipelineRunner {
                 .as_deref()
                 .is_some_and(|key| key.starts_with("local-stack:read_only:"));
             let base_repo_root = PathBuf::from(&workspace.root_path);
-            let base_env = {
+            let (mut base_env, review_env) = {
                 let cfg = config.read().unwrap();
-                build_run_base_env(
+                let base = build_run_base_env(
                     &cfg,
                     &workspace,
                     &home_dir,
@@ -2160,8 +2183,29 @@ impl PipelineRunner {
                     &workspace_root,
                     &initial_run,
                     session_meta.as_ref(),
-                )
+                );
+                // Use only trusted host defaults for the policy process. A workspace
+                // override must not replace its executable, endpoint or interpreter.
+                let policy: BTreeMap<_, _> = cfg
+                    .workspace_defaults
+                    .env
+                    .iter()
+                    .map(|(k, v)| {
+                        let value = crate::config::expand_env_value(
+                            v,
+                            &home_dir,
+                            &data_dir,
+                            &workspace_root,
+                            &base_repo_root,
+                        );
+                        (k.clone(), value)
+                    })
+                    .collect();
+                (base, policy)
             };
+            if review_env.contains_key("WORKFLOW_REVIEW_GUARD") {
+                base_env.insert("COCKPIT_REVIEW_GUARD_VERSION".into(), "1".into());
+            }
             let run_dir = initial_run
                 .run_dir
                 .as_deref()
@@ -2399,7 +2443,7 @@ impl PipelineRunner {
                         // A replacement backend must still enforce read-only decisions
                         // after a gate or restart, even if preview used a different one.
                         let backend_and_transport =
-                            backend_and_transport.filter(|(backend, transport, _)| {
+                            backend_and_transport.filter(|(backend, _, _)| {
                                 if local_read_only
                                     && (*sandbox != SandboxPolicy::ReadOnly
                                         || !backend.capabilities().supports_readonly_sandbox)
@@ -2408,8 +2452,7 @@ impl PipelineRunner {
                                 }
                                 step_idx != 0
                                     || !def.has_plan_gate()
-                                    || (transport == "codex_cli"
-                                        && backend.capabilities().supports_readonly_sandbox)
+                                    || backend.capabilities().supports_readonly_sandbox
                             });
                         let Ok(Some(current_run)) = db.get_workflow_run(&run_id) else {
                             return;
@@ -2487,6 +2530,8 @@ impl PipelineRunner {
                             *fresh_context,
                             *captures_plan,
                             *include_diff,
+                            orch.stack_paths.as_deref().filter(|_| !local_read_only)
+                                .map(|paths| (base_repo_root.as_path(), paths)),
                             inputs,
                             output.as_ref(),
                             required_artifacts,
@@ -2691,6 +2736,38 @@ impl PipelineRunner {
                         let warns_unsandboxed_readonly = *sandbox == SandboxPolicy::ReadOnly
                             && !backend_caps.supports_readonly_sandbox;
                         let usage_granularity = backend_caps.usage_granularity;
+                        let stop_review = |reason: &str| {
+                            review_guard::stop(&db, sink.as_ref(), &run_id, &step_rec.id, reason);
+                        };
+                        let review = match review_guard::Guard::reserve(
+                            &review_env,
+                            &initial_run,
+                            id,
+                            skill.as_deref(),
+                            output.as_ref(),
+                            &mut turn_input.user_text,
+                        )
+                        .await
+                        {
+                            Ok(guard) => guard,
+                            Err(reason) => {
+                                if let Some(ref res_id) = step_reservation_id {
+                                    let _ = db.release_budget_reservation(res_id);
+                                }
+                                stop_review(reason);
+                                return;
+                            }
+                        };
+                        if review.is_some() && *cancel_rx.borrow() {
+                            if let Some(ref res_id) = step_reservation_id {
+                                let _ = db.release_budget_reservation(res_id);
+                            }
+                            if let Some(guard) = review {
+                                let _ = guard.report(None).await;
+                            }
+                            stop_review("Cancelled");
+                            return;
+                        }
                         let step_began = std::time::Instant::now();
 
                         let mut started = match turns.start_turn(backend, turn_input) {
@@ -2698,6 +2775,12 @@ impl PipelineRunner {
                             Err(err) => {
                                 if let Some(ref res_id) = step_reservation_id {
                                     let _ = db.release_budget_reservation(res_id);
+                                }
+                                if let Some(guard) = review {
+                                    if let Err(reason) = guard.report(None).await {
+                                        stop_review(reason);
+                                        return;
+                                    }
                                 }
                                 let _ = db.fail_workflow_skill(
                                     &step_rec.id,
@@ -2869,6 +2952,9 @@ impl PipelineRunner {
                                 None,
                                 Some("Workflow cancelled".into()),
                             );
+                            if let Some(guard) = review {
+                                let _ = guard.report(None).await;
+                            }
                             if let Ok(Some(aborted)) = db.abort_workflow_run_in_db(&run_id, None) {
                                 sink.on_workflow_event(WorkflowEvent::RunUpdated { run: aborted });
                             }
@@ -2905,6 +2991,12 @@ impl PipelineRunner {
                                         cost,
                                         latest_usage.is_some(),
                                     );
+                                }
+                            }
+                            if let Some(guard) = review {
+                                if let Err(reason) = guard.report(None).await {
+                                    stop_review(reason);
+                                    return;
                                 }
                             }
                             let _ = db.finish_workflow_step_check(
@@ -2984,6 +3076,12 @@ impl PipelineRunner {
                             if let Some(ref res_id) = step_reservation_id {
                                 let _ = db.release_budget_reservation(res_id);
                             }
+                            if let Some(guard) = review {
+                                if let Err(reason) = guard.report(None).await {
+                                    stop_review(reason);
+                                    return;
+                                }
+                            }
                             let _ = db.fail_workflow_skill(
                                 &step_rec.id,
                                 None,
@@ -3055,6 +3153,32 @@ impl PipelineRunner {
                                     cost,
                                     latest_usage.is_some(),
                                 );
+                            }
+                        }
+
+                        if let Some(guard) = review {
+                            let findings = output
+                                .as_ref()
+                                .filter(|_| outcome.status == TurnFinalStatus::Completed)
+                                .and_then(|spec| {
+                                    let text = db
+                                        .get_message_content(&started.assistant_message.id)
+                                        .ok()??;
+                                    let canonical =
+                                        extract_and_validate_output(&text, spec).ok()?;
+                                    serde_json::from_str(&canonical).ok()
+                                });
+                            if let Err(reason) = guard.report(findings.as_ref()).await {
+                                // Retain evidence on the failed attempt without promoting
+                                // it to the successful output consumed by later steps.
+                                if let Some(report) = findings {
+                                    let _ = write_file_atomic(
+                                        &attempt_dir.join("review-report.json"),
+                                        report.to_string().as_bytes(),
+                                    );
+                                }
+                                stop_review(reason);
+                                return;
                             }
                         }
 
@@ -4359,6 +4483,8 @@ pub(crate) fn count_failed_steps_since_last_gate(
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct RunOrchContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stack_paths: Option<Vec<String>>,
     #[serde(default)]
     milestone_id: Option<String>,
     #[serde(default)]

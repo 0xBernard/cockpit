@@ -449,6 +449,7 @@ name = "cockpit-core"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "fs2",
  "futures-util",
  "getrandom 0.2.17",
  "globset",

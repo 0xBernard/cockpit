@@ -148,7 +148,9 @@ export function workflowKey(workflow: WorkflowSummary) {
 }
 
 export function stackRequest(workspace: string, workflow: WorkflowSummary, sources: Source[], settings: Settings,
-  scheduleWindow?: ReturnType<typeof schedule>): LocalRunRequest {
+  scheduleWindow?: ReturnType<typeof schedule>, externalTaskId = ''): LocalRunRequest {
+  if (externalTaskId.length > 128 || /[^!-~]/.test(externalTaskId))
+    throw Error('Use up to 128 visible ASCII characters without spaces for the external task ID.');
   if (!workspace || (workflow.scope === 'workspace' && workflow.workspace_id !== workspace))
     throw Error('Choose a workflow from this project.');
   if (workflow.scope && !['workspace','global'].includes(workflow.scope)) throw Error('Unknown workflow scope.');
@@ -158,6 +160,7 @@ export function stackRequest(workspace: string, workflow: WorkflowSummary, sourc
     throw Error('Choose a time limit from one minute to one day.');
   return {
     workspace_id: workspace, workflow_id: workflow.id,
+    ...(externalTaskId && { external_task_id: externalTaskId }),
     workflow_scope: workflow.scope === 'workspace' ? 'workspace' : 'global',
     items: makeItems(sources,settings.mapping), mode: settings.mode, allowed: editScope(settings),
     branch_prefix: settings.mode === 'read_only' ? 'local' : settings.branch_prefix,

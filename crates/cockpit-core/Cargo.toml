@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+fs2 = "0.4"
 getrandom = "0.2"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 globset = "0.4"

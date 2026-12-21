@@ -235,3 +235,43 @@ fn workspace_defaults_do_not_cross_providers_or_projects() {
         .unwrap_err()
         .contains("exact workflow ID"));
 }
+
+#[test]
+fn plan_approval_uses_readonly_capability_across_providers() {
+    let f = Fixture::new();
+    let source = r#"
+id = "plan"
+title = "Plan a change"
+[[steps]]
+id = "draft_plan"
+kind = "skill"
+title = "Draft"
+provider = "first"
+model = "fixed"
+sandbox = "read_only"
+fresh_context = true
+prompt = "Draft a plan"
+output = { file = "draft.json", schema = "edit_drafts" }
+[[steps]]
+id = "approve_plan"
+kind = "gate"
+title = "Review plan"
+form = "edit_text"
+items_from = "draft_plan/draft.json"
+revise_to = "draft_plan"
+[[steps]]
+id = "implement"
+kind = "skill"
+title = "Implement"
+prompt = "Implement the edited plan"
+sandbox = "workspace_write"
+inputs = ["approve_plan/decision.json"]
+"#;
+    let workflow = WorkflowDefinition::parse_toml(source).unwrap();
+    assert!(f.runner.plan_approval(&workflow).is_some());
+    let incapable = WorkflowDefinition::parse_toml(&source.replace("first", "weak")).unwrap();
+    assert!(f.runner.plan_approval(&incapable).is_none());
+    let writable =
+        WorkflowDefinition::parse_toml(&source.replace("read_only", "workspace_write")).unwrap();
+    assert!(f.runner.plan_approval(&writable).is_none());
+}

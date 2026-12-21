@@ -250,7 +250,7 @@
           {#if selectedWorkflow?.plan_approval}
             <p class="flex items-start gap-2 text-[12px] text-[var(--text-secondary)]">
               <Icon name="shield" size={14} class="mt-0.5" />
-              Codex drafts a plan in read-only mode. Review and edit it before approving changes.
+              The selected planner drafts a plan in read-only mode. Review and edit it before approving changes.
             </p>
           {:else if selectedWorkflow && needsProvider}
             <label class="flex items-center gap-2 text-[12px] text-[var(--text-secondary)]">
