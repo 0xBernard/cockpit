@@ -60,10 +60,11 @@ impl DaemonState {
         workflows_dir: Option<PathBuf>,
         token: String,
     ) -> Arc<Self> {
+        let index = cockpit_core::tools::CodeIndex::new(Some(&data_dir), config.code_index);
         let config = Arc::new(RwLock::new(config));
         let registry = Arc::new(RwLock::new(registry));
         let worktrees = WorktreeManager::new();
-        let turns = Arc::new(TurnExecutor::new(db.clone()));
+        let turns = Arc::new(TurnExecutor::new(db.clone()).with_code_index(index));
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let (shutdown_tx, _) = watch::channel(false);
         let sink = Arc::new(DaemonEventSink::new(
@@ -128,6 +129,7 @@ pub struct RunningDaemon {
     trigger_handle: Option<JoinHandle<()>>,
     local_run_handle: Option<JoinHandle<()>>,
     reaper_handle: Option<JoinHandle<()>>,
+    index_handle: Option<JoinHandle<()>>,
     _discovery: DiscoveryGuard,
     _lock: Arc<DaemonLock>,
 }
@@ -224,6 +226,9 @@ impl RunningDaemon {
             lock.clone(),
         );
         let reaper_handle = spawn_worktree_reaper(state.clone(), state.shutdown_tx.subscribe());
+        let index_handle = tokio::spawn(
+            state.turns.code_index.clone().run_background(state.shutdown_tx.subscribe()),
+        );
 
         let join_handle = tokio::spawn(async move {
             axum::serve(listener, router)
@@ -248,6 +253,7 @@ impl RunningDaemon {
             trigger_handle: Some(trigger_handle),
             local_run_handle: Some(local_run_handle),
             reaper_handle: Some(reaper_handle),
+            index_handle: Some(index_handle),
             _discovery: discovery,
             _lock: lock,
         })
@@ -267,6 +273,9 @@ impl RunningDaemon {
         }
         if let Some(rh) = self.reaper_handle.take() {
             let _ = rh.await;
+        }
+        if let Some(ih) = self.index_handle.take() {
+            let _ = ih.await;
         }
         if let Some(handle) = self.join_handle.take() {
             match handle.await {

@@ -12,6 +12,7 @@
   import FigurePlate from './FigurePlate.svelte';
   import Icon from './Icon.svelte';
   import WikiPanel from './WikiPanel.svelte';
+  import CodeIndexReport from './CodeIndexReport.svelte';
 
   let activeWikiSlug = $state<string>('index');
   let draftContent = $state('');
@@ -341,7 +342,7 @@
                 <button
                   type="button"
                   class="rounded-[var(--radius-ctrl)] p-0.5 text-[var(--text-muted)] transition-colors duration-100 ease-out hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                  title="Refresh git status, files & wiki"
+                  title="Refresh Git status, files, code index status and wiki"
                   aria-label="Refresh workspace"
                   disabled={cockpit.inspectingWorkspaceId === workspace.id}
                   onclick={() => workspace && cockpit.refreshWorkspaceSnapshot(workspace.id)}
@@ -373,9 +374,12 @@
                 {workspace.root_path}
               </p>
               <div class="mc-mono mt-2 flex items-center justify-between border-t border-[var(--line-muted)] pt-1.5 text-[10px] text-[var(--text-muted)]">
-                <span>{workspace.indexed_files.length} indexed files (@)</span>
+                <span>{workspace.indexed_files.length} files for @ mentions</span>
                 <span>{workspace.git_changes.length} git changes</span>
               </div>
+              {#if workspace.code_index}
+                <CodeIndexReport report={workspace.code_index} />
+              {/if}
             </div>
           </div>
 

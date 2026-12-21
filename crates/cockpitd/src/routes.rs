@@ -802,6 +802,19 @@ async fn list_workspaces(State(state): State<Arc<DaemonState>>) -> Response {
     }
 }
 
+fn warm_workspace(state: &DaemonState, ws: &WorkspaceRecord, root: &StdPath) {
+    let cfg = state.config.read().unwrap();
+    let name = resolve_workspace_override_profile(&cfg, ws, &state.home_dir);
+    let profile = match name {
+        Some(name) => match cfg.effective_permission_profiles().remove(&name) {
+            Some(profile) => profile,
+            None => return,
+        },
+        None => cfg.resolve_permission_profile(None),
+    };
+    state.turns.code_index.activate(root.to_path_buf(), &profile);
+}
+
 async fn upsert_workspace(
     State(state): State<Arc<DaemonState>>,
     Json(body): Json<UpsertWorkspaceBody>,
@@ -822,7 +835,10 @@ async fn upsert_workspace(
         body.default_model.as_deref(),
         body.env.as_ref(),
     ) {
-        Ok(ws) => (StatusCode::OK, Json(ws)).into_response(),
+        Ok(ws) => {
+            warm_workspace(&state, &ws, StdPath::new(&ws.root_path));
+            (StatusCode::OK, Json(ws)).into_response()
+        }
         Err(e) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "storage_error",
@@ -2132,6 +2148,13 @@ async fn create_session(
             body.reasoning_effort.as_deref(),
         ) {
             Ok(session) => {
+                if body.mode == Mode::Work {
+                    if let Some(ws) = session.workspace_id.as_deref()
+                        .and_then(|id| state.db.get_workspace(id).ok().flatten())
+                    {
+                        warm_workspace(&state, &ws, StdPath::new(&ws.root_path));
+                    }
+                }
                 let cfg = state.config.read().unwrap().clone();
                 (StatusCode::CREATED, Json(build_session_view(&state, &cfg, session)))
                     .into_response()
@@ -2311,6 +2334,7 @@ async fn create_session(
         );
     }
 
+    warm_workspace(&state, &ws, StdPath::new(&wt_path_str));
     session.worktree_path = Some(wt_path_str);
     session.worktree_branch = prov.branch;
     session.worktree_base_ref = Some(base_ref);
@@ -5133,9 +5157,21 @@ async fn inspect_workspace(
             )
         }
     };
-    let home = state.home_dir.clone();
-    let root = PathBuf::from(ws.root_path);
-    match tokio::task::spawn_blocking(move || cockpit_core::inspect_workspace(&home, &root)).await {
+    let root = PathBuf::from(&ws.root_path);
+    warm_workspace(&state, &ws, &root);
+    match tokio::task::spawn_blocking(move || {
+        let snapshot = cockpit_core::inspect_workspace(&state.home_dir, &root);
+        let index = &state.turns.code_index;
+        let mut result = json!(snapshot);
+        result["code_index"] = json!({
+            "enabled": index.config.enabled,
+            "persistent": index.persistent(),
+            "auto_context": index.config.enabled && index.config.auto_context && index.config.context_tokens > 0,
+            "stats": index.stats(&root),
+            "usage": state.db.index_usage(&workspace_id).unwrap_or_default(),
+        });
+        result
+    }).await {
         Ok(snapshot) => Json(snapshot).into_response(),
         Err(e) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,

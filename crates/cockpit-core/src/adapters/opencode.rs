@@ -164,6 +164,7 @@ mod tests {
             mcp_binding: None,
             team: None,
             approvals: None,
+            code_index: None,
             tools: Vec::new(),
             reasoning_effort: None,
             env: Default::default(),

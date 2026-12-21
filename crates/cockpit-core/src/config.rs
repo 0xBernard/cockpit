@@ -353,8 +353,32 @@ impl ToolLimitsConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CodeIndexConfig {
+    pub enabled: bool,
+    pub persist: bool,
+    pub background: bool,
+    pub auto_context: bool,
+    pub context_tokens: usize,
+}
+
+impl Default for CodeIndexConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            persist: true,
+            background: true,
+            auto_context: true,
+            context_tokens: 1000,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Config {
+    #[serde(default)]
+    pub code_index: CodeIndexConfig,
     #[serde(default)]
     pub consultation: BTreeMap<String, crate::store::consultations::Tuning>,
     #[serde(default)]
@@ -852,6 +876,7 @@ impl Config {
         );
         Self {
             providers,
+            code_index: CodeIndexConfig::default(),
             consultation: BTreeMap::new(),
             skill_dirs: Vec::new(),
             daemon: DaemonConfig::default(),
@@ -950,6 +975,7 @@ impl Config {
             base.continuation = loaded.continuation;
             base.budgets = loaded.budgets;
             base.tool_limits = loaded.tool_limits;
+            base.code_index = loaded.code_index;
         }
         base
     }
@@ -1112,6 +1138,11 @@ WS_ONLY = "${WORKSPACE_ROOT}/sub"
             r#"
 default_permission_profile = "custom_strict"
 
+[code_index]
+persist = false
+background = false
+context_tokens = 640
+
 [timeouts.swarm_worker]
 inactivity_secs = 420
 total_secs = 1200
@@ -1152,6 +1183,10 @@ warning_threshold_pct = 75
 
         let cfg = Config::load_or_default(&path);
         let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(cfg.code_index.enabled && cfg.code_index.auto_context);
+        assert!(!cfg.code_index.persist && !cfg.code_index.background);
+        assert_eq!(cfg.code_index.context_tokens, 640);
 
         assert_eq!(cfg.timeouts.swarm_worker.inactivity_secs, Some(420));
         assert_eq!(cfg.timeouts.swarm_worker.total_secs, Some(1200));
