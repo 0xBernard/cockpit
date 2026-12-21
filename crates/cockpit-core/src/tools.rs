@@ -2,6 +2,10 @@
 
 use crate::backend::{SandboxPolicy, ToolSpec, TurnRequest};
 
+mod index;
+pub use index::{CodeIndex, Stats as CodeIndexStats};
+pub(crate) use index::Selection;
+
 /// All native tool adapters enforce the same offer list and workspace permissions.
 pub async fn execute_call(name: &str, args: &Value, req: &TurnRequest) -> ToolOutput {
     if !req.tools.iter().any(|spec| spec.name == name) {
@@ -22,9 +26,17 @@ pub async fn execute_call(name: &str, args: &Value, req: &TurnRequest) -> ToolOu
     if req.sandbox_policy == Some(SandboxPolicy::ReadOnly) && matches!(name, "Write" | "Edit") {
         return ToolOutput::error("workspace is read-only for this turn");
     }
+    let mut protected = Vec::new();
+    if name == "CodeIndex" {
+        let profile = index::profile(req);
+        if profile.workspace_read != crate::permissions::PolicyAction::Allow {
+            return ToolOutput::error("workspace read not allowed");
+        }
+        protected = profile.protected_paths;
+    }
     tokio::time::timeout(
         std::time::Duration::from_secs(60),
-        execute(name, args, root),
+        execute_with_protection(name, args, root, protected, req.code_index.clone()),
     )
     .await
     .unwrap_or_else(|_| ToolOutput::error("tool timed out after 60 seconds"))
@@ -87,6 +99,13 @@ pub fn builtin_specs() -> Vec<ToolSpec> {
     let path = json!({"type":"string","default":"."});
     let flag = json!({"type":"boolean","default":false});
     vec![
+        spec("CodeIndex", "Explore code before reading whole files. Search accepts a symbol or filename fragment. Graph operations use a name, Owner::name, file:line or relative file. For a directed call path set query (start) and to (end). The path field scopes all results to a subtree. Links are static estimates. Rust, Go, Python, JS/TS, JSX/TSX and Svelte scripts.", json!({
+            "operation":{"type":"string","enum":["search","overview","definition","outline","callers","callees","references","impact","tests","importers","path"]},
+            "query":text,"to":text,"path":path,
+            "depth":{"type":"integer","minimum":1,"maximum":8},
+            "token_budget":{"type":"integer","minimum":128,"maximum":2048,"default":1024},
+            "limit":{"type":"integer","minimum":1,"maximum":50,"default":15}
+        }), &[]),
         spec("Read", "Read numbered lines of a workspace text file.", json!({
             "file_path": text,
             "offset":{"type":"integer","minimum":1,"default":1},
@@ -111,12 +130,24 @@ pub fn builtin_specs() -> Vec<ToolSpec> {
 }
 
 pub async fn execute(name: &str, args_json: &Value, workspace_root: &Path) -> ToolOutput {
+    execute_with_protection(name, args_json, workspace_root, Vec::new(), None).await
+}
+
+async fn execute_with_protection(
+    name: &str,
+    args_json: &Value,
+    workspace_root: &Path,
+    protected: Vec<String>,
+    index: Option<CodeIndex>,
+) -> ToolOutput {
     let name = name.to_owned();
     let args = args_json.clone();
     let root = workspace_root.to_owned();
     // Dropping the awaiting future (timeout or turn cancellation) closes this receiver.
     let (cancel, receiver) = oneshot::channel();
-    let result = tokio::task::spawn_blocking(move || dispatch(&name, &args, &root, &cancel)).await;
+    let result = tokio::task::spawn_blocking(move || {
+        dispatch(&name, &args, &root, &cancel, protected, index)
+    }).await;
     drop(receiver);
     match result {
         Ok(Ok(output)) => ToolOutput {
@@ -133,6 +164,8 @@ fn dispatch(
     args: &Value,
     workspace_root: &Path,
     cancel: &Cancellation,
+    protected: Vec<String>,
+    index: Option<CodeIndex>,
 ) -> Result<String, String> {
     check_cancel(cancel)?;
     let root = workspace_root
@@ -145,17 +178,20 @@ fn dispatch(
         return Err("tool arguments must be an object".into());
     }
     match name {
-        "Grep" | "Glob" => {
+        "Grep" | "Glob" | "CodeIndex" => {
             let requested = if args.get("path").is_some() {
                 string(args, "path")?
             } else {
                 "."
             };
             let path = confined(&root, Path::new(requested))?;
-            if name == "Grep" {
-                grep(args, &root, &path, cancel)
-            } else {
-                glob(args, &root, &path, cancel)
+            match name {
+                "CodeIndex" => {
+                    static LOCAL: std::sync::LazyLock<CodeIndex> = std::sync::LazyLock::new(CodeIndex::default);
+                    index.as_ref().unwrap_or(&LOCAL).query(args, &root, &path, protected, cancel)
+                }
+                "Grep" => grep(args, &root, &path, cancel),
+                _ => glob(args, &root, &path, cancel),
             }
         }
         "Read" | "Write" | "Edit" => {
@@ -489,7 +525,7 @@ mod tests {
     }
 
     async fn check_escape(root: &Path, path: &Path) {
-        for name in ["Read", "Write", "Edit", "Grep", "Glob"] {
+        for name in ["Read", "Write", "Edit", "Grep", "Glob", "CodeIndex"] {
             let args = json!({"file_path":path,"path":path,"content":"new","old_string":"x","new_string":"y","pattern":"x"});
             let result = execute(name, &args, root).await;
             assert!(result.is_error, "{name} accepted {}", path.display());
@@ -620,6 +656,14 @@ fn search_files<'a>(
     root: &'a Path,
     path: &Path,
 ) -> Result<impl Iterator<Item = Result<PathBuf, String>> + 'a, String> {
+    filtered_files(root, path, |_| true)
+}
+
+fn filtered_files<'a>(
+    root: &'a Path,
+    path: &Path,
+    keep: impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static,
+) -> Result<impl Iterator<Item = Result<PathBuf, String>> + 'a, String> {
     let metadata = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if !metadata.is_file() && !metadata.is_dir() {
         return Err(format!("not a file or directory: {}", path.display()));
@@ -633,7 +677,9 @@ fn search_files<'a>(
         .require_git(false)
         .follow_links(false)
         .sort_by_file_name(|a, b| a.cmp(b))
-        .filter_entry(move |e| e.path().starts_with(&start) || start.starts_with(e.path()))
+        .filter_entry(move |e| {
+            (e.path().starts_with(&start) || start.starts_with(e.path())) && keep(e)
+        })
         .build();
     Ok(walk.filter_map(move |entry| match entry {
         Ok(e) if e.file_type().is_some_and(|ty| ty.is_file()) => Some(confined(root, e.path())),

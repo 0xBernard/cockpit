@@ -289,9 +289,16 @@ impl WorktreeManager {
         workspace_id: &str,
         run_id: &str,
     ) -> Result<PathBuf, WorktreeError> {
+        let parent = Self::run_worktree_dir(worktrees_root, workspace_id)?;
+        Ok(parent.join(sanitize_path_segment(run_id, "run_id")?))
+    }
+
+    pub(crate) fn run_worktree_dir(
+        worktrees_root: &Path,
+        workspace_id: &str,
+    ) -> Result<PathBuf, WorktreeError> {
         let ws = sanitize_path_segment(workspace_id, "workspace_id")?;
-        let rid = sanitize_path_segment(run_id, "run_id")?;
-        Ok(worktrees_root.join(ws).join("runs").join(rid))
+        Ok(worktrees_root.join(ws).join("runs"))
     }
 
     /// Generates a default branch name for an interactive session worktree.

@@ -23,6 +23,47 @@ fn selected(value: &Option<String>) -> Option<&str> {
 }
 
 impl PipelineRunner {
+    // The daemon owns the journal. Hold through the SQLite transition only.
+    pub(crate) fn admit_local_compute(
+        &self,
+        limit: usize,
+    ) -> Result<Option<std::sync::MutexGuard<'_, ()>>, String> {
+        let guard = self
+            .stack_admission
+            .lock()
+            .map_err(|_| "Stack scheduler unavailable")?;
+        Ok((self.db.local_compute_in_use()? < limit).then_some(guard))
+    }
+
+    pub(super) fn gate_slot(
+        &self,
+        run: &WorkflowRunRecord,
+    ) -> Result<Option<std::sync::MutexGuard<'_, ()>>, super::WorkflowError> {
+        use super::WorkflowError;
+        if !run
+            .idempotency_key
+            .as_deref()
+            .is_some_and(|k| k.starts_with("local-stack:"))
+        {
+            return Ok(None);
+        }
+        let limit = self
+            .config
+            .read()
+            .unwrap()
+            .daemon
+            .local_run_capacity
+            .min(32);
+        let slot = self.admit_local_compute(limit).map_err(WorkflowError::Storage)?
+            .ok_or_else(|| WorkflowError::SessionBusy(
+                "All local slots are in use. This decision is still pending. Retry when a slot opens.".into()
+            ))?;
+        self.db
+            .check_stack_gate_owner(run)
+            .map_err(WorkflowError::InvalidState)?;
+        Ok(Some(slot))
+    }
+
     pub(crate) fn local_driver_active(&self, run: &WorkflowRunRecord) -> bool {
         self.active_runs
             .lock()
@@ -33,9 +74,10 @@ impl PipelineRunner {
 
     /// The base pair fills in unspecified settings. The ordinary runner
     /// resolves explicit per-step choices and tiers, with lock_provider off.
-    fn local_defaults(
+    pub(super) fn local_defaults(
         &self,
-        req: &Request,
+        provider: &Option<String>,
+        model: &Option<String>,
         workspace: &WorkspaceRecord,
         def: &WorkflowDefinition,
     ) -> Result<(String, String), String> {
@@ -57,7 +99,7 @@ impl PipelineRunner {
         });
         let workspace_provider = selected(&workspace.default_provider);
         let first_pin = skills.clone().find_map(|(provider, _, _)| provider);
-        let provider = selected(&req.provider_id)
+        let provider = selected(provider)
             .or(workspace_provider)
             .or(first_pin)
             .or_else(|| {
@@ -76,7 +118,7 @@ impl PipelineRunner {
             .get(provider)
             .filter(|p| p.enabled)
             .ok_or_else(|| format!("Enable the selected provider '{provider}' first"))?;
-        let model = selected(&req.model_id)
+        let model = selected(model)
             .or_else(|| {
                 selected(&workspace.default_model).filter(|_| workspace_provider == Some(provider))
             })
@@ -137,7 +179,7 @@ impl PipelineRunner {
         if read_only && !original.uses_skills() {
             return Err("Choose a read-only AI workflow without scripts or checks.".into());
         }
-        let (provider_id, model_id) = self.local_defaults(req, &workspace, &original)?;
+        let (provider_id, model_id) = self.local_defaults(&req.provider_id, &req.model_id, &workspace, &original)?;
         let mut definition = original.clone();
         definition.normalize_finding_filters();
         if definition.uses_skills() {

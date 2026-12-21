@@ -232,6 +232,7 @@ impl Drop for ActiveTurnGuard {
 /// into `CockpitDb` while enforcing per-session exclusivity and turn-scoped cancellation.
 pub struct TurnExecutor {
     db: Arc<CockpitDb>,
+    pub code_index: crate::tools::CodeIndex,
     active_turns: Arc<Mutex<HashMap<String, ActiveTurn>>>,
     cancel_grace_timeout: Duration,
 }
@@ -240,6 +241,7 @@ impl TurnExecutor {
     pub fn new(db: Arc<CockpitDb>) -> Self {
         Self {
             db,
+            code_index: crate::tools::CodeIndex::default(),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
             cancel_grace_timeout: DEFAULT_CANCEL_GRACE_TIMEOUT,
         }
@@ -247,6 +249,11 @@ impl TurnExecutor {
 
     pub fn with_cancel_grace_timeout(mut self, timeout: Duration) -> Self {
         self.cancel_grace_timeout = timeout;
+        self
+    }
+
+    pub fn with_code_index(mut self, index: crate::tools::CodeIndex) -> Self {
+        self.code_index = index;
         self
     }
 
@@ -503,7 +510,13 @@ impl TurnExecutor {
         if input.team.as_ref().is_some_and(|t| t.swarm.is_none()) {
             tools.push(crate::team::spec());
         }
-        let req = TurnRequest {
+        let indexed = replay
+            && workspace_tools
+            && input.team.as_ref().is_none_or(|team| team.swarm.is_none());
+        if !indexed || !self.code_index.config.enabled {
+            tools.retain(|t| t.name != "CodeIndex");
+        }
+        let mut req = TurnRequest {
             session_id: SessionId(input.session_id.clone()),
             provider_session_id: initial_remote_id.clone(),
             model_id: input.model_id.clone(),
@@ -526,6 +539,7 @@ impl TurnExecutor {
             mcp_binding: None,
             team: input.team,
             approvals,
+            code_index: indexed.then(|| self.code_index.clone()),
             tools,
             reasoning_effort: input.reasoning_effort.clone(),
             env: input.env.clone(),
@@ -579,8 +593,16 @@ impl TurnExecutor {
             let mut terminal_event: Option<TurnEvent> = None;
 
             // Phase 1: start the backend turn, racing against early cancellation.
+            let mut selection = None;
             let start_result = tokio::select! {
-                res = crate::team::start(backend, req) => Some(res),
+                res = async {
+                    if let Some(index) = req.code_index.clone() {
+                        selection = Some(
+                            index.prepare(&mut req, input.user_text, input.is_subagent).await,
+                        );
+                    }
+                    crate::team::start(backend, req).await
+                } => Some(res),
                 _ = wait_cancelled(&mut cancel_rx) => None,
             };
 
@@ -819,6 +841,10 @@ impl TurnExecutor {
             };
 
             let persist_result: Result<(), String> = (|| {
+                if let Some(metrics) = selection {
+                    // Measurement failures must never discard a provider response.
+                    let _ = db.record_index_turn(&message_id, &metrics);
+                }
                 db.update_assistant_message(
                     &message_id,
                     &content_buf,
@@ -1092,6 +1118,169 @@ mod tests {
         fn close_session<'a>(&'a self, _provider_session_id: &'a str) -> BackendFuture<'a, ()> {
             Box::pin(async move { Ok(()) })
         }
+    }
+
+    #[tokio::test]
+    async fn code_index_context_is_scoped_transient_and_measured_across_provider_rounds() {
+        let root = std::env::temp_dir().join(format!("index-turn-{}", new_id()));
+        std::fs::create_dir_all(root.join("private")).unwrap();
+        std::fs::write(
+            root.join("tasks.rs"),
+            "fn save_task() { flush_pending(); }\nfn flush_pending() {}\n// Never send this prose",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("private/secret.rs"),
+            "fn private_caller() { save_task(); }",
+        )
+        .unwrap();
+        let db = Arc::new(CockpitDb::open_in_memory().unwrap());
+        let ws = db
+            .upsert_workspace("tasks", root.to_str().unwrap(), None, None)
+            .unwrap();
+        let session = db
+            .create_session(Some(&ws.id), Mode::Work, "test", None, None)
+            .unwrap();
+        let mut executor = TurnExecutor::new(db.clone());
+        let (backend, recorded) = MockBackend::new("mock", |req| {
+            Box::pin(async move {
+                let (handle, tx, _) = TurnHandle::channel(8);
+                if req.user_text.starts_with("Workspace code locations") {
+                    for (name, args) in [
+                        (
+                            "CodeIndex",
+                            serde_json::json!({"operation":"callers", "query":"save_task"}),
+                        ),
+                        (
+                            "Read",
+                            serde_json::json!({"file_path":"tasks.rs","limit":2}),
+                        ),
+                    ] {
+                        let call_id = new_id();
+                        tx.send(TurnEvent::ToolCallStart {
+                            call_id: call_id.clone(),
+                            name: name.into(),
+                            args_json: args.clone(),
+                            is_subagent: false,
+                        })
+                        .await
+                        .unwrap();
+                        let result = crate::tools::execute_call(name, &args, &req).await;
+                        assert!(
+                            !result.is_error && !result.output.contains("private_caller"),
+                            "{}",
+                            result.output
+                        );
+                        tx.send(TurnEvent::ToolCallResult {
+                            call_id,
+                            output: result.output,
+                            is_error: false,
+                            duration_ms: Some(1),
+                        })
+                        .await
+                        .unwrap();
+                    }
+                }
+                for input in [120, 190] {
+                    tx.send(TurnEvent::UsageReport {
+                        input: Some(input),
+                        output: Some(1),
+                        cache_read: None,
+                        cache_write: None,
+                        reasoning: None,
+                        raw_json: None,
+                    })
+                    .await
+                    .unwrap();
+                }
+                tx.send(TurnEvent::TurnComplete {
+                    stop_reason: Some("stop".into()),
+                })
+                .await
+                .unwrap();
+                Ok(handle)
+            })
+        });
+        let prompt = "Where is save_task defined?";
+        for (transport, case) in [
+            ("openai_compat", "selected"),
+            ("chatgpt_plan", "selected"),
+            ("codex_cli", "cli"),
+            ("openai_compat", "chat"),
+            ("openai_compat", "blocked"),
+            ("openai_compat", "miss"),
+            ("openai_compat", "tool_only"),
+            ("openai_compat", "off"),
+            ("openai_compat", "disabled"),
+        ] {
+            let mode = if case == "chat" {
+                Mode::Chat
+            } else {
+                Mode::Work
+            };
+            let mut input = TurnInput::new(&session.id, "mock", transport, "tiny", mode, prompt);
+            input.is_subagent = case == "tool_only";
+            input.seed_prefix = Some("trusted instructions".into());
+            input.permission_profile = Some(PermissionProfile::read_only());
+            input.permission_overrides = Some(PermissionOverride {
+                extra_protected_paths: vec!["private/**".into()],
+                workspace_read: (case == "blocked").then_some(crate::PolicyAction::Deny),
+                ..Default::default()
+            });
+            if case == "miss" {
+                input.user_text = "Thanks for helping!".into();
+            }
+            executor.code_index.config.auto_context = case != "off";
+            executor.code_index.config.enabled = case != "disabled";
+            let original = input.user_text.clone();
+            let turn = executor.start_turn(backend.clone(), input).unwrap();
+            assert_eq!(turn.user_message.content_md, original);
+            assert_eq!(
+                turn.completion.await.unwrap().status,
+                TurnFinalStatus::Completed
+            );
+            let requests = recorded.lock().unwrap();
+            let req = requests.last().unwrap();
+            assert_eq!(req.seed_prefix.as_deref(), Some("trusted instructions"));
+            assert_eq!(
+                req.tools.iter().any(|t| t.name == "CodeIndex"),
+                !matches!(case, "cli" | "chat" | "disabled")
+            );
+            assert!(req
+                .history
+                .iter()
+                .all(|h| !h.content.contains("Workspace code locations")));
+            if case == "selected" {
+                assert!(
+                    req.user_text.contains("tasks.rs:1") && req.user_text.contains("flush_pending")
+                );
+                assert!(
+                    !req.user_text.contains("private_caller")
+                        && !req.user_text.contains("Never send this prose")
+                );
+                assert!(req.user_text.ends_with(prompt));
+                assert!(serde_json::to_value(req)
+                    .unwrap()
+                    .get("code_index")
+                    .is_none());
+            } else {
+                assert_eq!(req.user_text, original);
+            }
+        }
+        let usage = db.index_usage(&ws.id).unwrap();
+        let selected = usage.iter().find(|u| u.status == "selected").unwrap();
+        assert_eq!(selected.turns, 2);
+        assert_eq!(selected.reported_input_tokens, Some(620));
+        assert_eq!(selected.reported_turns, 2);
+        assert_eq!((selected.index_calls, selected.other_read_calls), (2, 2));
+        assert!(selected.context_tokens_estimate > 0 && selected.context_tokens_estimate <= 1000);
+        assert_eq!(usage.iter().map(|u| u.turns).sum::<u64>(), 7);
+        for status in ["blocked", "miss", "tool_only", "off", "disabled"] {
+            assert!(usage
+                .iter()
+                .any(|u| u.status == status && u.context_tokens_estimate == 0));
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn setup_db_and_session() -> (Arc<CockpitDb>, String) {

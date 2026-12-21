@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { triggerInterval } from '$lib/utils/workflows';
   import { onMount, tick } from 'svelte';
   import CornerTicks from '$lib/components/CornerTicks.svelte';
   import FigurePlate from '$lib/components/FigurePlate.svelte';
@@ -202,11 +203,11 @@
           {/if}
           {#if definition.trigger}
             <span
-              class="mc-mono rounded-[var(--radius-ctrl)] border px-1.5 py-0.5 text-[10px] uppercase {definition.trigger.enabled
+              class="mc-mono rounded-[var(--radius-ctrl)] border px-1.5 py-0.5 text-[10px] {definition.trigger.enabled
                 ? 'border-[var(--accent-green-border)] bg-[var(--accent-green-soft)] text-[var(--accent-green)]'
                 : 'border-[var(--line)] text-[var(--text-muted)]'}"
             >
-              TRIGGER · {definition.trigger.enabled ? `EVERY ${definition.trigger.every_minutes}M` : 'PAUSED'}
+              TRIGGER · {definition.trigger.enabled ? `EVERY ${triggerInterval(definition.trigger)}` : 'PAUSED'}
             </span>
           {/if}
           {#if definition.on_failure?.command?.trim()}

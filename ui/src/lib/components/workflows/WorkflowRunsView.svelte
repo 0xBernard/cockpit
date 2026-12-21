@@ -30,6 +30,7 @@
   let selected = $derived(filtered.find((run) => run.id === cockpit.selectedRunId) ?? filtered[0]);
   $effect(() => {
     if (selected && cockpit.selectedRunId !== selected.id) cockpit.selectedRunId = selected.id;
+    if (selected?.summary_only) void cockpit.loadWorkflowRun(selected.id);
   });
 
   onMount(() => { void cockpit.refreshWorkflowRuns(); });
@@ -84,6 +85,11 @@
     </div>
   </header>
 
+  {#if cockpit.activeRunsError}
+    <p role="alert" class="px-4 py-2 text-xs text-[var(--accent-amber-badge)]">
+      Active list incomplete. Retrying… {cockpit.activeRunsError}
+    </p>
+  {/if}
   {#if cockpit.runsError}
     <p role="alert" class="border-b border-[var(--accent-amber-border)] bg-[var(--accent-amber-soft)] px-4 py-2 text-xs text-[var(--accent-amber-badge)]">
       Could not refresh runs. {cockpit.runsError}
@@ -137,7 +143,7 @@
                 <time datetime={run.created_at} class="text-[10.5px] text-[var(--text-muted)]">{date.format(new Date(run.created_at))}</time>
               </span>
               <strong class="mt-1 block truncate text-[13.5px] font-semibold">{run.workflow_title}</strong>
-              <span class="block truncate text-xs text-[var(--text-secondary)]" title={run.user_goal}>{run.user_goal}</span>
+              <span class="block truncate text-xs text-[var(--text-secondary)]" title={run.user_goal}>{run.summary_only ? run.current_step_id ?? run.workflow_id : run.user_goal}</span>
               <span class="mc-mono mt-2 flex items-center gap-1.5 text-[10.5px] text-[var(--text-muted)]">
                 <Icon name="folder" size={11} />
                 <span class="truncate">{workspaces.get(run.workspace_id) ?? run.workspace_id}</span>
@@ -147,6 +153,10 @@
           {:else}
             <p class="p-4 text-sm text-[var(--text-secondary)]">No runs match these filters.</p>
           {/each}
+          {#if cockpit.olderRunsCursor}
+            <button class="run-control m-3" disabled={cockpit.refreshingRuns}
+              onclick={() => cockpit.refreshWorkflowRuns(true)}>Load earlier runs</button>
+          {/if}
         </div>
       </aside>
       <div class="detail nasa-grid-canvas min-w-0 flex-1">

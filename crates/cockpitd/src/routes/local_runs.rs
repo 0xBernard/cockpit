@@ -50,8 +50,28 @@ async fn call<T: Serialize + Send + 'static>(
     }
 }
 
-async fn list(State(state): State<Arc<DaemonState>>) -> Response {
-    call(state, |runs| runs.list()).await
+#[derive(Deserialize)]
+struct ListQuery {
+    since: Option<i64>,
+}
+
+async fn list(State(state): State<Arc<DaemonState>>, Query(query): Query<ListQuery>) -> Response {
+    let Some(since) = query.since else {
+        return call(state, |runs| runs.list()).await;
+    };
+    let db = state.db.clone();
+    call(state, move |runs| {
+        // Read the revision first. A concurrent write can cause one extra
+        // refresh, but can never stamp an older list with a newer revision.
+        let revision = db.local_runs_revision()?;
+        let rows = if revision == since {
+            None
+        } else {
+            Some(runs.list()?)
+        };
+        Ok(json!({ "revision": revision, "runs": rows }))
+    })
+    .await
 }
 
 async fn detail(State(state): State<Arc<DaemonState>>, Path(id): Path<String>) -> Response {

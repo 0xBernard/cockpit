@@ -1,4 +1,4 @@
-import type { WorkflowSummary } from '$lib/types/cockpit';
+import type { TriggerDef, WorkflowSummary } from '$lib/types/cockpit';
 
 export function filterWorkflows(workflows: WorkflowSummary[], query: string) {
   const terms = query.trim().toLowerCase().split(/\s+/);
@@ -18,4 +18,12 @@ export function findWorkflow(
 ) {
   return workflows.find((wf) => wf.id === id && (wf.scope ?? 'global') === scope &&
     (scope !== 'workspace' || wf.workspace_id === workspaceId));
+}
+
+// Managed triggers retain a minute fallback in TOML. The daemon uses the
+// seconds interval when configured, so show that interval in every editor.
+export function triggerInterval(trigger: Pick<TriggerDef, 'every_minutes' | 'managed_poll_seconds'>) {
+  return trigger.managed_poll_seconds == null
+    ? String(trigger.every_minutes) + 'm'
+    : String(trigger.managed_poll_seconds) + 's';
 }

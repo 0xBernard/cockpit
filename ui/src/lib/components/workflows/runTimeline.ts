@@ -17,7 +17,7 @@ export function needsAttention(status: WorkflowRunStatus) {
 
 // Stack workflows must stay attached to the controller that owns their worktree.
 export function canResumeRun(run: WorkflowRun) {
-  return (run.status === 'interrupted' || run.status === 'unknown')
+  return !run.summary_only && (run.status === 'interrupted' || run.status === 'unknown')
     && !run.idempotency_key?.startsWith('local-stack:');
 }
 

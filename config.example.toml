@@ -2,6 +2,15 @@
 # Extra read-only directories containing `<skill-name>/SKILL.md` folders:
 # skill_dirs = ["/path/to/skills"]
 
+# Native code navigation for Work mode. Defaults are shown. Restart cockpitd
+# after changes. Disable auto_context to keep only explicit CodeIndex calls.
+# [code_index]
+# enabled = true
+# persist = true         # Reuse local symbol metadata across restarts.
+# background = true      # Refresh recently opened workspaces.
+# auto_context = true    # Add relevant symbol locations to API and OAuth requests.
+# context_tokens = 1000  # Estimated token ceiling, capped at 1500. Zero disables hints.
+
 # Optional adviser routing budget per provider. Use a quoted "provider:model"
 # key for a model-specific override. These are example values, not provider prices.
 # [consultation.gemini]

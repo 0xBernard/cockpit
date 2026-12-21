@@ -42,6 +42,8 @@ import type {
   ProviderProfile,
   ProviderQuota,
   ReasoningEffort,
+  RunSummary,
+  RunSummaryPage,
   RightDrawerTab,
   Session,
   SessionBinding,
@@ -309,6 +311,13 @@ class CockpitStore {
   workflows = $state<WorkflowSummary[]>([]);
   triggers = $state<TriggerSummary[]>([]);
   workflowRuns = $state<WorkflowRun[]>([]);
+  compactRuns = $state(false);
+  olderRunsCursor = $state<string | null>(null);
+  private snapshotEpoch = 0;
+  private providerVersion = 0;
+  private runDetails = new Map<string, { revision?: number; promise: Promise<boolean> }>();
+  readonly detailErrors = new SvelteMap<string, string>();
+  activeRunsError = $state('');
   selectedRunId = $state<string | null>(null);
   refreshingRuns = $state(false);
   runsError = $state('');
@@ -550,6 +559,7 @@ class CockpitStore {
   }
 
   private pauseAntigravity() {
+    this.providerVersion++;
     for (const p of this.providers) {
       if (p.transport === 'agy_acp' || p.transport === 'agy_cli') {
         p.health = { ...p.health, reachable: false, message: ANTIGRAVITY_PAUSED };
@@ -567,7 +577,19 @@ class CockpitStore {
     if (p.health.authenticated === false) return 'SIGN IN';
     if (p.health.authenticated !== true && p.billing_mode !== 'local') return 'UNVERIFIED';
     if (!p.models.length) return 'NO MODELS';
+    if (p.health.stale || p.health.models_stale) return 'STALE';
     return 'READY';
+  }
+
+  // Preserve the user's explicit model choice while a probe is outstanding.
+  // Only verified observations count toward readiness and automatic defaults.
+  canTryProvider(p: ProviderProfile) {
+    return ['READY', 'UNVERIFIED', 'STALE'].includes(this.providerStatus(p));
+  }
+
+  get canTryActiveModel() {
+    return this.canTryProvider(this.activeProvider)
+      && !!this.getModel(this.activeProvider.id, this.activeSession.active_model);
   }
 
   get activeModelReady() {
@@ -633,7 +655,7 @@ class CockpitStore {
     }
   }
 
-  private async hydrateFromBootstrap(data: BootstrapPayload, preserveSelection: boolean) {
+  private hydrateProviders(providers: BootstrapPayload['providers']) {
     const nowIso = new Date().toISOString();
     const accents: Array<ProviderProfile['accent']> = [
       'gemini',
@@ -643,7 +665,6 @@ class CockpitStore {
       'claude'
     ];
     const wasPaused = this.providers.some(p => this.providerStatus(p) === 'PAUSED');
-    const providers = data.providers;
     this.liveProviderIds = providers.map(p => p.id);
     this.providers = providers.map((bp, index): ProviderProfile => {
       const hydratedModels: ModelSpec[] = bp.models.map((m) => ({
@@ -707,7 +728,8 @@ class CockpitStore {
           supports_readonly_sandbox: !isHttp,
           usage_granularity: 'exact_tokens'
         },
-        health: { ...bp.health, checked_at: nowIso },
+        health: { ...bp.health, checked_at: bp.checked_at ?? (bp.health_stale ? '' : nowIso),
+          stale: bp.health_stale, models_stale: bp.models_stale },
         models: fallbackModels
       };
     });
@@ -715,6 +737,10 @@ class CockpitStore {
     if (!wasPaused && this.providers.some(p => this.providerStatus(p) === 'PAUSED')) {
       this.pauseAntigravity();
     }
+  }
+
+  private async hydrateFromBootstrap(data: BootstrapPayload, preserveSelection: boolean, deferChat = false) {
+    this.hydrateProviders(data.providers);
     this.workspaces = data.workspaces.map((w) => ({
       id: w.id,
       name: w.name,
@@ -790,7 +816,6 @@ class CockpitStore {
     }
 
     // Hydrate persisted SQLite sessions (or create one fresh persisted chat)
-    const fallbackProv = this.preferredProvider();
     for (const id of this.composerDrafts.keys()) {
       if (!data.sessions.some(s => s.id === id)) this.composerDrafts.delete(id);
     }
@@ -811,20 +836,40 @@ class CockpitStore {
     } else {
       this.sessions = [];
       this.activeSessionId = '';
-      const initialEffort =
-        readPreferredEffort() ?? validEffort(fallbackProv?.default_effort) ?? 'medium';
-      const created = await transport.createSession({
-        workspace_id: null,
-        mode: 'chat',
-        title: 'New chat',
-        active_provider: fallbackProv?.id ?? null,
-        active_model: fallbackProv?.models[0]?.model_id ?? null,
-        reasoning_effort: initialEffort
-      });
-      if (created) {
-        const mapped = mapRustSession(created, undefined, this.providers);
-        this.sessions = [mapped];
-        this.activeSessionId = mapped.id;
+      if (!deferChat) await this.createInitialChat(this.snapshotEpoch);
+    }
+  }
+
+  private async createInitialChat(epoch: number) {
+    const fallbackProv = this.preferredProvider();
+    const created = await transport.createSession({
+      workspace_id: null,
+      mode: 'chat',
+      title: 'New chat',
+      active_provider: fallbackProv?.id ?? null,
+      active_model: fallbackProv?.models[0]?.model_id ?? null,
+      reasoning_effort: readPreferredEffort() ?? validEffort(fallbackProv?.default_effort) ?? 'medium'
+    });
+    if (created && epoch === this.snapshotEpoch && !this.disposed && !this.sessions.length) {
+      const mapped = mapRustSession(created, undefined, this.providers);
+      this.sessions = [mapped];
+      this.activeSessionId = mapped.id;
+    }
+  }
+
+  private async refreshProviderSnapshot(epoch: number, firstChat: boolean) {
+    const version = this.providerVersion;
+    const providers = await transport.providerSnapshot().catch(() => null);
+    if (epoch !== this.snapshotEpoch || this.disposed) return;
+    // A manual check, edit or removal while probes were in flight takes precedence.
+    if (providers && version === this.providerVersion) this.hydrateProviders(providers);
+    if (firstChat && !this.sessions.length) {
+      try {
+        await this.createInitialChat(epoch);
+      } catch (error) {
+        if (epoch !== this.snapshotEpoch || this.disposed || this.sessions.length) return;
+        this.syncProblem = String(error);
+        this.scheduleSync(5000);
       }
     }
   }
@@ -862,6 +907,8 @@ class CockpitStore {
       if (!conn) throw new Error('No daemon connection');
       this.daemonMode = conn.mode;
       this.daemonHost = conn.label || new URL(conn.base_url).host;
+      const epoch = ++this.snapshotEpoch;
+      this.runDetails.clear();
       const runsBefore = new Map(this.workflowRuns.map((run) => [run.id, run]));
       const data = await transport.bootstrap();
       if (this.disposed || !data) return;
@@ -869,8 +916,20 @@ class CockpitStore {
         this.syncAgain = true;
         return;
       }
-      if (data.workflow_runs) this.mergeWorkflowRuns(data.workflow_runs, runsBefore);
-      await this.hydrateFromBootstrap(data, this.bootstrapped);
+      this.compactRuns = !!data.active_runs;
+      this.activeRunsError = '';
+      this.detailErrors.clear();
+      if (data.active_runs) {
+        // Publish page one synchronously. Later pages and live provider probes
+        // may take seconds and must not block navigation or Stop.
+        void this.reconcileActiveRuns(data.active_runs, runsBefore, epoch);
+      } else if (data.workflow_runs) this.mergeWorkflowRuns(data.workflow_runs, runsBefore);
+      await this.hydrateFromBootstrap(data, this.bootstrapped, !!data.active_runs);
+      if (data.active_runs) {
+        void this.refreshProviderSnapshot(epoch, !data.sessions.length);
+        this.loadActiveDetail();
+        void this.refreshWorkflowRuns();
+      }
       if (!this.bootstrapped) {
         const initialWsId = this.activeSession?.workspace_id ?? this.workspaces[0]?.id;
         if (initialWsId) void this.refreshWorkspaceSnapshot(initialWsId);
@@ -1078,6 +1137,7 @@ class CockpitStore {
     }
     if (this.activeSessionId !== sessionId) this.workflowPickerOpen = false;
     this.activeSessionId = sessionId;
+    this.loadActiveDetail();
     if (this.daemonMode === 'remote') localStorage.setItem('cockpit.session:' + this.daemonHost, sessionId);
     this.activeView = 'chat';
     const session = this.sessions.find((s) => s.id === sessionId);
@@ -2104,6 +2164,7 @@ class CockpitStore {
   }
 
   private applyWorkspaceSnapshot(ws: Workspace, snap: WorkspaceSnapshot) {
+    if (snap.code_index) ws.code_index = snap.code_index;
     ws.branch = snap.branch;
     ws.git_changes = snap.git_changes;
     ws.indexed_files = snap.files;
@@ -2372,6 +2433,7 @@ class CockpitStore {
   async checkProviderHealth(providerId: string) {
     const provider = this.getProvider(providerId);
     if (!provider || !provider.enabled) return;
+    this.providerVersion++;
     this.checkingProviderId = providerId;
     try {
       const result = await transport.checkProviderHealth(provider);
@@ -2432,6 +2494,7 @@ class CockpitStore {
   ) {
     const provider = this.getProvider(providerId);
     if (!provider) return;
+    this.providerVersion++;
     Object.assign(provider, patch);
 
     // Keep quota entry in sync locally for immediate UI feedback.
@@ -2566,6 +2629,7 @@ class CockpitStore {
       return false;
     }
 
+    this.providerVersion++;
     this.providers = [...this.providers, newProvider];
     this.liveProviderIds = [...this.liveProviderIds, slug];
     this.quotas = [
@@ -2606,6 +2670,7 @@ class CockpitStore {
       this.pushToast(`Could not remove provider: ${String(error)}`, 'error');
       return;
     }
+    this.providerVersion++;
     this.providers = this.providers.filter((p) => p.id !== providerId);
     this.liveProviderIds = this.liveProviderIds.filter(id => id !== providerId);
     this.quotas = this.quotas.filter((q) => q.provider_id !== providerId);
@@ -2781,17 +2846,127 @@ class CockpitStore {
     this.activeView = 'runs';
   }
 
-  async refreshWorkflowRuns() {
+  private async reconcileActiveRuns(page: RunSummaryPage, before: Map<string, WorkflowRun>, epoch: number) {
+    const seen = new Set<string>();
+    const cursors = new Set<string>();
+    const priority = new Set([this.selectedRunId, this.activeWorkflowRun?.id]);
+    try {
+      // A run missing from page one may have finished while offline. Resolve
+      // foreground rows directly rather than making Stop wait for all pages.
+      for (const id of priority) {
+        const old = id && before.get(id);
+        if (old && !isFinalRun(old) && !page.runs.some(row => row.id === id)) {
+          void this.loadWorkflowRun(old.id);
+        }
+      }
+      while (true) {
+        this.mergeSummaries(page.runs, before);
+        if (cursors.size) this.loadActiveDetail();
+        for (const row of page.runs) seen.add(row.id);
+        if (!page.next_cursor) break;
+        if (cursors.has(page.next_cursor)) throw new Error('Repeated active run cursor');
+        cursors.add(page.next_cursor);
+        page = await transport.runSummaries(true, page.next_cursor);
+        if (epoch !== this.snapshotEpoch || this.disposed) return;
+      }
+    } catch (error) {
+      if (epoch !== this.snapshotEpoch || this.disposed) return;
+      // An incomplete list is not evidence of a deletion.
+      this.activeRunsError = String(error);
+      this.scheduleSync(5000);
+      return;
+    }
+    // Only the complete active snapshot can retire untouched rows. A missed
+    // Stop on the selected row requires an authoritative terminal detail.
+    const selected = this.selectedRunId;
+    const active = this.activeWorkflowRun?.id;
+    this.workflowRuns = this.workflowRuns.filter(run => {
+      if (seen.has(run.id) || isFinalRun(run) || before.get(run.id) !== run) return true;
+      if (run.id !== selected && run.id !== active) return false;
+      if (!priority.has(run.id)) void this.loadWorkflowRun(run.id);
+      return true;
+    });
+  }
+
+  private mergeSummaries(rows: RunSummary[], before: Map<string, WorkflowRun>) {
+    const merged = new Map(this.workflowRuns.map(run => [run.id, run]));
+    let changed = false;
+    for (const row of rows) {
+      const old = merged.get(row.id);
+      if (!old && before.has(row.id)) continue; // Deleted while loading.
+      if (old && ((old.revision ?? 0) >= row.revision || (isFinalRun(old) && row.status !== old.status))) continue;
+      // Keep a mounted editor while revalidating the same review step. The
+      // form validates the exact gate ID, revision and payload on arrival.
+      const reviewing = old?.status === 'awaiting_decision' && row.status === old.status &&
+        old.current_step_idx === row.current_step_idx;
+      const shell = reviewing ? old : { steps: [], user_goal: '', approved_plan_md: null,
+        definition_json: '{}', definition_sha256: '' };
+      merged.set(row.id, { ...shell, ...row, summary_only: true });
+      changed = true;
+    }
+    if (changed) this.workflowRuns = [...merged.values()];
+  }
+
+  private loadActiveDetail() {
+    const active = this.activeWorkflowRun;
+    if (active?.summary_only) void this.loadWorkflowRun(active.id);
+    const selected = this.workflowRuns.find(r => r.id === this.selectedRunId);
+    if (selected?.summary_only && selected.id !== active?.id) void this.loadWorkflowRun(selected.id);
+  }
+
+  loadWorkflowRun(id: string): Promise<boolean> {
+    const existing = this.runDetails.get(id);
+    const before = this.workflowRuns.find(r => r.id === id);
+    if (existing && existing.revision === before?.revision) return existing.promise;
+    this.detailErrors.delete(id);
+    const epoch = this.snapshotEpoch;
+    const pending = transport.getWorkflowRun(id).then(run => {
+      if (epoch !== this.snapshotEpoch || this.disposed) return false;
+      const current = this.workflowRuns.find(r => r.id === id);
+      if (before && !current) return false;
+      if (run.id !== id) throw new Error('Unexpected run ID');
+      if (current && ((current.revision ?? 0) > (run.revision ?? 0) ||
+        (isFinalRun(current) && current.status !== run.status))) {
+        if (current.summary_only) throw new Error('Run details are out of date');
+        return true;
+      }
+      this.upsertWorkflowRun(run);
+      return true;
+    }).catch(error => {
+      if (epoch === this.snapshotEpoch && !this.disposed && this.runDetails.get(id)?.promise === pending &&
+          this.workflowRuns.find(r => r.id === id) === before) {
+        this.detailErrors.set(id, String(error));
+      }
+      return false;
+    }).finally(() => {
+      if (this.runDetails.get(id)?.promise === pending) this.runDetails.delete(id);
+    });
+    this.runDetails.set(id, { revision: before?.revision, promise: pending });
+    return pending;
+  }
+
+  async refreshWorkflowRuns(older = false) {
     if (!this.isDesktop || this.refreshingRuns) return;
     this.refreshingRuns = true;
     this.runsError = '';
     const before = new Map(this.workflowRuns.map((run) => [run.id, run]));
+    const epoch = this.snapshotEpoch;
     try {
-      this.mergeWorkflowRuns(await transport.listWorkflowRuns(), before);
+      if (this.compactRuns) {
+        const page = await transport.runSummaries(false, older ? this.olderRunsCursor : null);
+        if (epoch !== this.snapshotEpoch || this.disposed) return;
+        this.olderRunsCursor = page.next_cursor;
+        this.mergeSummaries(page.runs, before);
+        this.loadActiveDetail();
+      } else {
+        const runs = await transport.listWorkflowRuns();
+        if (epoch === this.snapshotEpoch && !this.disposed) this.mergeWorkflowRuns(runs, before);
+      }
     } catch (error) {
-      this.runsError = String(error);
+      if (epoch === this.snapshotEpoch && !this.disposed) this.runsError = String(error);
     } finally {
       this.refreshingRuns = false;
+      if (epoch !== this.snapshotEpoch && !this.disposed && this.compactRuns) void this.refreshWorkflowRuns();
     }
   }
 
@@ -2825,6 +3000,7 @@ class CockpitStore {
   }
 
   private upsertWorkflowRun(run: WorkflowRun) {
+    this.detailErrors.delete(run.id);
     const idx = this.workflowRuns.findIndex((r) => r.id === run.id);
     if (idx >= 0) {
       this.workflowRuns[idx] = run;
@@ -2850,6 +3026,7 @@ class CockpitStore {
     if (ev.type !== 'session_created') {
       const current = this.workflowRuns.find((r) => r.id === ev.run.id);
       if (current && isFinalRun(current) && current.status !== ev.run.status) return;
+      if (current?.revision && ev.run.revision && ev.run.revision < current.revision) return;
     }
     switch (ev.type) {
       case 'session_created': {
@@ -3143,13 +3320,15 @@ class CockpitStore {
     this.pendingRunActions.add(runId);
     try {
       const updated = await send();
+      if (updated.id !== runId) throw new Error('Unexpected run ID');
       return this.applyRunResponse(before, updated);
     } catch (error: unknown) {
-      if (error instanceof GateConflictError) {
+      if (error instanceof GateConflictError && error.run.id === runId) {
         this.applyRunResponse(before, error.run);
         this.pushToast(error.message, 'warning');
       } else {
-        this.pushToast(String(error), 'error');
+        this.pushToast(`Could not confirm this action. Check run status before retrying. ${String(error)}`, 'error');
+        if (this.compactRuns) void this.loadWorkflowRun(runId);
       }
     } finally {
       this.pendingRunActions.delete(runId);
@@ -3161,6 +3340,7 @@ class CockpitStore {
     // Neither an acknowledgement nor a conflict may resurrect deleted history
     // or overwrite a newer live step. Final outcomes cannot be reopened.
     if (!current || isFinalRun(current)) return current;
+    if (current.revision && updated.revision && current.revision > updated.revision) return current;
     if (!isFinalRun(updated) && !sameRunProgress(before, current)) return current;
     this.upsertWorkflowRun(updated);
     return updated;
@@ -3172,6 +3352,7 @@ class CockpitStore {
     gateRevision: number,
     decision: GateDecisionPayload
   ) {
+    if (this.workflowRuns.find(r => r.id === runId)?.summary_only) return;
     await this.submitRunAction(runId, () => transport.decideGate(runId, gateId, gateRevision, decision));
   }
 

@@ -148,7 +148,7 @@
   });
 
   let canApprove = $derived.by(() => {
-    if (busy) return false;
+    if (busy || run.summary_only) return false;
     switch (gateForm) {
       case 'pick_one':
         return (
@@ -327,7 +327,7 @@
   }
 
   function handleSubmitRevise() {
-    if (busy || !gate.revise_to_step_id || !note.trim()) return;
+    if (busy || run.summary_only || !gate.revise_to_step_id || !note.trim()) return;
     void cockpit.decideWorkflowGate(run.id, gate.id, gate.gate_revision ?? 1, {
       action: 'revise',
       note: note.trim()
@@ -836,7 +836,7 @@
           <button
             type="button"
             class="mc-label flex items-center gap-1.5 rounded-[var(--radius-ctrl)] bg-[var(--btn-primary-bg)] px-3.5 py-1.5 text-[10.5px] text-[var(--btn-primary-text)] transition-colors duration-100 ease-out hover:bg-[var(--btn-primary-hover)] disabled:opacity-45"
-            disabled={busy || !note.trim()}
+            disabled={busy || run.summary_only || !note.trim()}
             onclick={handleSubmitRevise}
           >
             <Icon name="refresh" size={11} />
@@ -862,7 +862,7 @@
           <button
             type="button"
             class="mc-label flex items-center gap-1.5 rounded-[var(--radius-ctrl)] border border-[var(--accent-red-border)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[10.5px] text-[var(--accent-red)] transition-colors duration-100 ease-out hover:bg-[var(--accent-red-soft)] disabled:opacity-45"
-            disabled={busy}
+            disabled={busy || run.summary_only}
             onclick={handleAbort}
           >
             <Icon name="x" size={12} />

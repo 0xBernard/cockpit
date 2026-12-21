@@ -8,7 +8,7 @@ use crate::{
 };
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, MutexGuard, RwLock,
@@ -19,7 +19,6 @@ use std::{
 pub(super) type Outcome<T> = Result<T, String>;
 
 pub(super) struct Active {
-    repository: String,
     pub cancel: Arc<AtomicBool>,
     stop_at: u64,
     request: Option<String>,
@@ -40,6 +39,10 @@ fn hash(value: impl serde::Serialize) -> Outcome<String> {
     serde_json::to_vec(&value)
         .map(|b| sha256_hex(&b))
         .map_err(|_| "Cannot pin these settings".into())
+}
+
+pub(crate) fn repository_id(root: &Path) -> Outcome<String> {
+    hash(git::repo_key(root)?)
 }
 
 impl Controller {
@@ -100,7 +103,7 @@ impl Controller {
         {
             return Ok((root.clone(), hash(&root)?, None));
         }
-        let repository = hash(git::repo_key(&root)?)?;
+        let repository = repository_id(&root)?;
         let base = git::head(&root)?;
         Ok((root, repository, Some(base)))
     }
@@ -397,18 +400,37 @@ impl Controller {
                 self.db.save_local(&job)?;
                 continue;
             }
-            if guard.len() >= limit || guard.values().any(|w| w.repository == job.repository) {
+            if limit == 0 || guard.contains_key(&job.run.id) {
+                continue;
+            }
+            if guard.len() >= limit && self.db.local_compute_in_use()? >= limit {
                 continue;
             }
             let id = job.run.id.clone();
+            let hold = if job.run.mode == Mode::ReadOnly {
+                None
+            } else {
+                match self.workflows.reserve_stack(&job) {
+                    Ok(Some(hold)) => Some(hold),
+                    Ok(None) => continue,
+                    Err(why) => {
+                        job.finish("blocked", &why);
+                        self.db.save_local(&job)?;
+                        continue;
+                    }
+                }
+            };
             let cancel = Arc::new(AtomicBool::new(false));
             job.run.status = "running".into();
             job.run.phase = "Checking the project and workflow".into();
+            let Some(slot) = self.workflows.admit_local_compute(limit)? else {
+                continue;
+            };
             self.db.save_local(&job)?;
+            drop(slot);
             guard.insert(
                 id.clone(),
                 Active {
-                    repository: job.repository.clone(),
                     stop_at: job.run.stop_at,
                     cancel: cancel.clone(),
                     request: job.requested.clone(),
@@ -416,6 +438,7 @@ impl Controller {
             );
             let controller = self.clone();
             tokio::task::spawn_blocking(move || {
+                let _writer = hold;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     controller.execute(&mut job, &cancel)
                 }));

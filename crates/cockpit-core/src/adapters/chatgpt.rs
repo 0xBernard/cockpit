@@ -63,7 +63,7 @@ impl Backend for ChatGpt {
                 enforces_shell_allowlist: true,
                 enforces_protected_paths: true,
                 limitations: vec![
-                    "Only Cockpit's local workspace tools (Read/Write/Edit/Grep/Glob/consult_role) are exposed; no shell, git CLI, or web-fetch tools exist. Model API traffic still goes to api.openai.com.".into(),
+                    "Only Cockpit's local workspace tools (CodeIndex/Read/Write/Edit/Grep/Glob/consult_role) are exposed. No shell, git CLI, or web-fetch tools exist. Model API traffic still goes to api.openai.com.".into(),
                 ],
             },
         }
@@ -516,6 +516,7 @@ mod tests {
             mcp_binding: None,
             team: None,
             approvals: None,
+            code_index: None,
             tools: crate::tools::builtin_specs(),
             reasoning_effort: None,
             env: Default::default(),
@@ -534,6 +535,7 @@ mod tests {
         let mut req = sample_req();
         let b_none = body(&req, &[]);
         assert!(b_none.get("reasoning").is_none());
+        assert!(b_none["tools"][0]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "CodeIndex"));
 
         req.reasoning_effort = Some("  ".into());
         let b_blank = body(&req, &[]);

@@ -1,6 +1,6 @@
 # Configuration, Data Layout & Environment Variables
 
-This reference documents every `config.toml` section, workspace environment resolution rule, `COCKPIT_*` environment variable, on-disk path, and SQLite schema table in Cockpit (schema version `12`).
+This reference covers Cockpit configuration, workspace environments, `COCKPIT_*` variables, storage paths and database migrations through schema version `16`.
 
 ---
 
@@ -24,7 +24,8 @@ Resolved in this order:
 ### Files Inside `<data_dir>`
 | Path | Purpose |
 | --- | --- |
-| `cockpit.db` (+ `-wal`, `-shm`) | SQLite WAL database (`PRAGMA user_version = 12`). |
+| `cockpit.db` (+ `-wal`, `-shm`) | SQLite WAL database (`PRAGMA user_version = 16`). |
+| `code-index.sqlite3` (+ `-wal`, `-shm`) | Disposable cache of file paths, hashes, symbol names, imports and source locations for up to 16 workspace or worktree roots. |
 | `cockpitd.lock` | Exclusive OS file lock held by the active `cockpitd` instance (`pid=<pid>`). |
 | `daemon.json` | Atomic discovery file (`pid`, `base_url`, `version`, `started_at`); removed on graceful exit. |
 | `daemon.token` | Auto-generated 64-hex CSPRNG Bearer token (mode `0600` on Unix) used unless overridden. |
@@ -46,6 +47,22 @@ Resolved in this order:
 ```toml
 skill_dirs = ["/path/to/extra/skills"] # Extra read-only SKILL.md roots (default: [])
 ```
+
+### `[code_index]`
+
+Restart the daemon after changing these settings. See [Exploring a codebase](../guide/providers.md#exploring-a-codebase) for tool examples and coverage limits.
+
+| Key | Default | Behavior |
+| --- | --- | --- |
+| `enabled` | `true` | Enable local indexing, the `CodeIndex` tool and automatic hints for eligible Work turns. Set to `false` to disable all three. |
+| `persist` | `true` | Save file-level metadata in the daemon data directory. Set to `false` for in-memory indexing only. |
+| `background` | `true` | Warm opened workspaces and refresh up to four recently used roots approximately every ten seconds for five minutes after activation. Turn this off to scan on demand. |
+| `auto_context` | `true` | Send matching names and relative locations with eligible API and OAuth requests. Set to `false` to require an explicit tool call. |
+| `context_tokens` | `1000` | Estimated maximum hint size per request. Cockpit adapts the budget to the number of matches, up to 1,500 tokens. Zero turns hints off. |
+
+Indexing runs locally without a model call. The daemon verifies content hashes on restart and periodically during use. It rebuilds cross-file links from the files visible to the current query. Workspace read permission must allow access. Session restrictions and ignore rules also apply to automatic hints.
+
+The cache contains project identifiers and paths, so treat it as private. Disabling persistence stops future use of the cache. To clear existing data, stop Cockpit and remove `code-index.sqlite3` and its `-wal` and `-shm` companions from the data directory. The next scan can rebuild them. The conversation database stores per-turn index measurements separately. Explicit tool calls follow the usual conversation logging rules.
 
 ### `[consultation.<provider>]` and `[consultation."<provider>:<model>"]`
 Optional adviser routing budget and cache-price ratio. An exact `"provider:model"` entry overrides the provider-level entry.
@@ -93,7 +110,7 @@ Built-in provider IDs are `gemini`, `codex`, `opencode`, `ollama`, `claude`, and
 | `remote_token_env` | `string` | — | Env var name for remote daemon token (checked before `remote_token_file`). |
 | `remote_token_file` | `string` | — | File path containing the remote daemon token. |
 | `webhooks[].url` | `string` | *required* | Destination URL for POST notifications. |
-| `webhooks[].events` | `string[]` | `[]` (all) | Subset of `["gate_waiting", "run_finished"]`. |
+| `webhooks[].events` | `string[]` | `[]` | An empty list includes gate and finish events. Add `"run_started"` explicitly to opt in to launch notifications, alongside `"gate_waiting"` and `"run_finished"` as needed. |
 | `webhooks[].secret_env` | `string` | — | Env var name sent verbatim in `X-Cockpit-Webhook-Secret`. |
 | `webhooks[].timeout_secs` | `u64` | `5` | Per-attempt HTTP timeout (minimum `1` s). |
 
@@ -159,7 +176,7 @@ RUST_LOG = "info"
 
 ## 4. SQLite Database Schema & Migrations
 
-`cockpit.db` runs in `WAL` journal mode with `foreign_keys = ON` and `busy_timeout = 5000`, using UUIDv7 primary keys and UTC RFC3339 timestamps. Current schema version is **`PRAGMA user_version = 12`**.
+`cockpit.db` runs in `WAL` journal mode with `foreign_keys = ON` and `busy_timeout = 5000`, using UUIDv7 primary keys and UTC RFC3339 timestamps. Current schema version is **`PRAGMA user_version = 16`**.
 
 | Migration | Tables / Changes |
 | --- | --- |
@@ -175,6 +192,10 @@ RUST_LOG = "info"
 | `010_board_artifacts.sql` | `board_artifacts`, `board_acp` (session-scoped Markdown snapshots & per-chat AGY role opt-in) |
 | `011_board_plans.sql` | Adds `board_artifacts.version`, `board_versions` (with version triggers), and `board_tasks` |
 | `012_local_runs.sql` | Adds `local_runs` for workflow stack requests, schedules, progress and recovery |
+| `013_tool_approvals.sql` | Adds `tool_approvals` and role workspace access and permission settings |
+| `014_orchestration_enhancements.sql` | Adds session overrides, continuation policies, milestones, delegations and budget tracking |
+| `015_effort_and_tool_limits.sql` | Adds session reasoning effort |
+| `016_code_index.sql` | Adds `code_index_turns` for selection status, size estimates and timing per assistant message |
 
 ### Upgrade & Backup Guidance
 - Always run matching `cockpit-desktop` and `cockpitd` versions.

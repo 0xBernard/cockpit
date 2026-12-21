@@ -45,6 +45,7 @@ impl Drop for TempDir {
 
 struct StubBackend {
     id: String,
+    slow_health: bool,
     turn_counter: AtomicUsize,
 }
 
@@ -52,6 +53,7 @@ impl StubBackend {
     fn new(id: &str) -> Self {
         Self {
             id: id.into(),
+            slow_health: false,
             turn_counter: AtomicUsize::new(0),
         }
     }
@@ -78,6 +80,9 @@ impl Backend for StubBackend {
 
     fn health_check(&self) -> BackendFuture<'_, BackendHealth> {
         Box::pin(async {
+            if self.slow_health {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
             Ok(BackendHealth {
                 reachable: true,
                 authenticated: Some(true),
@@ -655,6 +660,8 @@ async fn health_is_open_and_all_other_api_routes_require_bearer_auth() {
         "/api/gates?status=open",
         "/api/triggers",
         "/api/bootstrap",
+        "/api/bootstrap/providers",
+        "/api/run-summaries",
         "/api/events",
     ] {
         let no_auth = client
@@ -1032,7 +1039,11 @@ async fn webhooks_deliver_gate_and_finish_events_and_failures_do_not_stall_runs(
     let webhooks = vec![
         WebhookConfig {
             url: format!("http://{hook_addr}/ok"),
-            events: vec!["gate_waiting".into(), "run_finished".into()],
+            events: vec![
+                "run_started".into(),
+                "gate_waiting".into(),
+                "run_finished".into(),
+            ],
             secret_env: None,
             timeout_secs: 2,
         },
@@ -1120,8 +1131,20 @@ async fn webhooks_deliver_gate_and_finish_events_and_failures_do_not_stall_runs(
             .iter()
             .filter_map(|v| v["event"].as_str().map(String::from))
             .collect();
-        if events.iter().any(|e| e == "gate_waiting") && events.iter().any(|e| e == "run_finished")
+        if events.iter().any(|e| e == "run_started")
+            && events.iter().any(|e| e == "gate_waiting")
+            && events.iter().any(|e| e == "run_finished")
         {
+            let messages = received.lock().unwrap();
+            let starts: Vec<_> = messages
+                .iter()
+                .filter(|v| v["event"] == "run_started")
+                .collect();
+            assert_eq!(starts.len(), 1);
+            assert_eq!(starts[0]["run_id"], run_id);
+            assert_eq!(starts[0]["triggered"], false);
+            assert!(starts[0].get("user_goal").is_none());
+            assert!(starts[0].get("trigger_payload_json").is_none());
             break;
         }
         assert!(
@@ -2785,7 +2808,10 @@ async fn workflow_and_trigger_editor_crud_and_validate_api() {
 
     // 7. Delete global workflow.
     let del_res = client
-        .delete(format!("{}/api/workflows/demo-plan?scope=global", daemon.base_url))
+        .delete(format!(
+            "{}/api/workflows/demo-plan?scope=global",
+            daemon.base_url
+        ))
         .bearer_auth(&daemon.token)
         .send()
         .await
@@ -3182,9 +3208,79 @@ async fn long_cross_provider_preview_keeps_recent_complete_turns() {
 
 #[path = "api/approval.rs"]
 mod approval;
-#[path = "api/manual.rs"]
-mod manual;
 #[path = "api/local_runs.rs"]
 mod local_runs;
+#[path = "api/manual.rs"]
+mod manual;
 #[path = "api/orchestration.rs"]
 mod orchestration;
+#[path = "api/run_summaries.rs"]
+mod run_summaries;
+
+#[tokio::test]
+async fn code_index_warms_reports_and_recovers_without_storing_source() {
+    let dir = TempDir::new("index");
+    let root = dir.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    fs::write(
+        root.join("lib.rs"),
+        "fn fetch_order() {}\n// unusual-private-comment",
+    )
+    .unwrap();
+    let client = reqwest::Client::new();
+    for round in 0..2 {
+        let daemon = spawn_test_daemon(dir.path(), vec![]).await;
+        let ws: Value = client
+            .post(format!("{}/api/workspaces", daemon.base_url))
+            .bearer_auth(&daemon.token)
+            .json(&json!({"name":"orders","root_path":root}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let id = ws["id"].as_str().unwrap();
+        let url = format!("{}/api/workspaces/{id}/snapshot", daemon.base_url);
+        assert_eq!(
+            client.get(&url).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if daemon.state.turns.code_index.stats(&root).is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let snapshot: Value = client
+            .get(&url)
+            .bearer_auth(&daemon.token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let index = &snapshot["code_index"];
+        assert_eq!(index["enabled"], true);
+        assert_eq!(index["persistent"], true);
+        assert_eq!(index["stats"]["definitions"], 1);
+        assert_eq!(index["stats"]["reused"], round);
+        assert_eq!(index["usage"], json!([]));
+        assert!(!index.to_string().contains("fetch_order"));
+        let cache = daemon.state.data_dir.join("code-index.sqlite3");
+        daemon.shutdown().await.unwrap();
+        assert!(
+            !String::from_utf8_lossy(&fs::read(cache).unwrap()).contains("unusual-private-comment")
+        );
+    }
+    assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+}

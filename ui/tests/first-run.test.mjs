@@ -197,3 +197,28 @@ test('new providers join the live registry on save and leave it on removal', asy
   assert.equal(cockpit.liveProviderIds.includes(id), false);
   assert.equal(cockpit.providerStatus(provider), 'OFFLINE');
 });
+
+test('cached provider health or models keep a manual selection without advertising readiness', async t => {
+  const provider = {
+    id: 'codex', transport: 'codex_cli', enabled: true, health: { reachable: true, authenticated: true },
+    models: [{ provider_id: 'codex', model_id: 'selected', display_name: 'Selected' }]
+  };
+  const session = { id: 'chat', active_provider: 'codex', active_model: 'selected', messages: [], bindings: [] };
+  t.mock.method(transport, 'providerSnapshot', async () => { throw new Error('timeout'); });
+  for (const flags of [{ health_stale: true }, { models_stale: true }]) {
+    await cockpit.hydrateFromBootstrap({ ...empty, providers: [{ ...provider, ...flags }], sessions: [session] }, false);
+    await cockpit.refreshProviderSnapshot(cockpit.snapshotEpoch, false);
+    assert.equal(cockpit.providerStatus(cockpit.activeProvider), 'STALE');
+    assert.equal(cockpit.canTryActiveModel, true);
+    assert.equal(cockpit.activeModelReady, false);
+    assert.equal(cockpit.healthyProviderCount, 0);
+    assert.equal(cockpit.preferredProvider(), undefined);
+    cockpit.activeProvider.health.authenticated = false;
+    assert.equal(cockpit.providerStatus(cockpit.activeProvider), 'SIGN IN');
+    assert.equal(cockpit.canTryActiveModel, false);
+  }
+  cockpit.hydrateProviders([provider]);
+  assert.equal(cockpit.providerStatus(cockpit.activeProvider), 'READY');
+  assert.equal(cockpit.activeModelReady, true);
+  assert.equal(cockpit.healthyProviderCount, 1);
+});

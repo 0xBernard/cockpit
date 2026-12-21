@@ -802,3 +802,453 @@ fresh_context={fresh}
         }
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fresh_claim_behind_gate_is_returned_once_across_polls_and_restart() {
+    for success in [true, false] {
+        let (backend, calls) = recording_backend(&[]);
+        let (_, _, _, _, ws, _) = setup_harness(backend.clone());
+        let root = ws.parent().unwrap();
+        let definitions = root.join("workflows");
+        let triggers = definitions.join("triggers");
+        std::fs::create_dir_all(&triggers).unwrap();
+        let open = || {
+            let db = Arc::new(CockpitDb::open(&root.join("db.sqlite")).unwrap());
+            let mut reg = BackendRegistry::new();
+            reg.register(backend.clone());
+            let runner = PipelineRunner::new(
+                db.clone(),
+                Arc::new(TurnExecutor::new(db.clone())),
+                Arc::new(RwLock::new(Config::default_providers())),
+                Arc::new(RwLock::new(reg)),
+                root.to_owned(),
+                Some(definitions.clone()),
+            );
+            (db, runner)
+        };
+        let (db, runner) = open();
+        let workspace = db
+            .upsert_workspace("demo", ws.to_str().unwrap(), None, None)
+            .unwrap();
+        let session = db
+            .create_session(Some(&workspace.id), Mode::Work, "fixture", None, None)
+            .unwrap();
+        std::fs::write(triggers.join("lease.toml"),format!(r#"
+id="lease"
+title="Lease test"
+[trigger]
+kind="script"
+command='cp "$COCKPIT_TRIGGER_ACK_FILE" ack; cat events'
+every_minutes=1
+workspace_id="{}"
+provider="codex"
+model="fake"
+allowed_workflows=["quick-change"]
+[trigger.on_start_failure]
+command='test -f "$COCKPIT_TRIGGER_ACK_FILE" && cat "$COCKPIT_TRIGGER_JSON" >> receipts; echo secret >&2; exit {}'
+"#,workspace.id,if success{0}else{9})).unwrap();
+        let key = format!(
+            "trigger:lease:quick-change:logical:{}",
+            crate::store::sha256_hex(br#""A""#)
+        );
+        db.stage_trigger_launch(&key, "lease", "quick-change", "logical", r#""A""#)
+            .unwrap();
+        assert!(db.trigger_acks("lease").unwrap().is_empty());
+        let a = db
+            .create_workflow_run_with_meta(
+                None,
+                &session.id,
+                &workspace.id,
+                "quick-change",
+                "Test",
+                "{}",
+                "sha",
+                "A",
+                None,
+                Some(&key),
+                None,
+                None,
+                Some("logical"),
+                Some(r#"{"run_id":"A"}"#),
+            )
+            .unwrap();
+        assert_eq!(db.trigger_acks("lease").unwrap()["logical"], "A");
+        db.set_workflow_run_state(&a.id, "awaiting_decision", 0, None, None)
+            .unwrap();
+        let event = |id: &str| serde_json::json!({"claim_v1":true,"dedupe_key":"logical","workflow_id":"quick-change","watermark":id,"payload":{"run_id":id},"user_goal":id});
+        std::fs::write(ws.join("events"),serde_json::json!({"events":[event("A"),event("B"),event("B")],"poll_v1":{"reason":"claimed","contacted_upstream":true}}).to_string()).unwrap();
+        let tick = runner.tick_trigger("lease").await.unwrap();
+        assert!(tick.fired_run_ids.is_empty());
+        assert_eq!(tick.error.is_none(), success, "{tick:?}");
+        assert!(!format!("{tick:?}").contains("secret"));
+        let first = runner
+            .list_trigger_summaries()
+            .into_iter()
+            .find(|s| s.trigger_id == "lease")
+            .unwrap();
+        assert!(first.last_upstream_at.is_some());
+        assert_eq!(first.pending_handbacks, Some(usize::from(!success)));
+        drop(runner);
+        drop(db);
+        let (db, runner) = open();
+        db.recover_interrupted_workflow_runs().unwrap();
+        let tick = runner.tick_trigger("lease").await.unwrap();
+        assert!(tick.fired_run_ids.is_empty());
+        assert_eq!(tick.error.is_none(), success);
+        assert!(db
+            .list_trigger_states(Some("lease"))
+            .unwrap()
+            .iter()
+            .all(|s| s.watermark_json.is_none()));
+        assert_eq!(
+            db.get_workflow_run(&a.id).unwrap().unwrap().status,
+            "awaiting_decision"
+        );
+        db.set_workflow_run_state(&a.id, "completed", 1, None, None)
+            .unwrap();
+        assert!(runner
+            .tick_trigger("lease")
+            .await
+            .unwrap()
+            .fired_run_ids
+            .is_empty());
+        let read_json = |file: &str| {
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(ws.join(file)).unwrap())
+                .unwrap()
+        };
+        assert_eq!(read_json("receipts"), serde_json::json!({"run_id":"B"}));
+        assert_eq!(read_json("ack"), serde_json::json!({"logical":"A"}));
+        // The two intervening polls both contacted upstream. Compare the
+        // offline tick with its immediate predecessor, even across seconds.
+        let before_cutoff = runner
+            .list_trigger_summaries()
+            .into_iter()
+            .find(|s| s.trigger_id == "lease")
+            .unwrap()
+            .last_upstream_at;
+        assert!(before_cutoff.is_some());
+        std::fs::write(
+            ws.join("events"),
+            r#"{"fire":false,"poll_v1":{"reason":"window_ended","contacted_upstream":false}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            runner.tick_trigger("lease").await.unwrap().poll_v1.reason,
+            "window_ended"
+        );
+        let last = runner
+            .list_trigger_summaries()
+            .into_iter()
+            .find(|s| s.trigger_id == "lease")
+            .unwrap();
+        assert_eq!(last.last_upstream_at, before_cutoff);
+        assert_eq!(last.poll_v1.reason, "window_ended");
+        assert!(calls.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn revoked_trigger_rejects_stale_output_and_blocks_next_turn() {
+    let (backend, calls) = recording_backend(&[]);
+    let (db, turns, _, sink, ws, sid) = setup_harness(backend.clone());
+    let root = ws.parent().unwrap();
+    let mut reg = BackendRegistry::new();
+    reg.register(backend);
+    let mut cfg = Config::default_providers();
+    cfg.trigger_resume_checks.insert(
+        "owned".into(),
+        r#"test ! -f "$COCKPIT_RUN_DIR/revoked""#.into(),
+    );
+    let runner = PipelineRunner::new(
+        db.clone(),
+        turns,
+        Arc::new(RwLock::new(cfg)),
+        Arc::new(RwLock::new(reg)),
+        root.to_owned(),
+        None,
+    )
+    .with_event_sink(sink.clone());
+    let def = WorkflowDefinition::parse_toml(
+        r#"
+id="owned"
+title="Test ownership"
+[[steps]]
+kind="script"
+id="first"
+title="Revoke"
+command='touch "$COCKPIT_RUN_DIR/revoked"'
+[[steps]]
+kind="skill"
+id="next"
+title="Charge"
+sandbox="workspace_write"
+prompt="Never launch"
+"#,
+    )
+    .unwrap();
+    let run = runner
+        .start_custom_definition(
+            def,
+            StartWorkflowRequest {
+                trigger_dedupe_key: Some("lease".into()),
+                trigger_payload_json: Some("{}".into()),
+                ..request(&sid, "owned")
+            },
+        )
+        .unwrap();
+    let unknown = wait_for_run_status(&db, &sink, &run.id, "unknown").await;
+    assert_eq!(unknown.steps.len(), 1);
+    assert_eq!(unknown.steps[0].status, "unknown");
+    assert!(runner.resume_run(&run.id, true).is_err());
+    assert!(calls.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn independent_read_only_reviews_can_share_a_checkout() {
+    let (backend, calls) = recording_backend(&[]);
+    let (db, _, runner, sink, ws, sid) = setup_harness(backend);
+    init_temp_git_repo(&ws);
+    let project = db.list_workspaces().unwrap().pop().unwrap();
+    let other = db
+        .create_session(Some(&project.id), Mode::Work, "Second", Some("codex"), None)
+        .unwrap();
+    let review = WorkflowDefinition::parse_toml(
+        r#"
+id="inspect"
+title="Inspect"
+[[steps]]
+kind="skill"
+id="review"
+title="Read changes"
+sandbox="read_only"
+prompt="Review"
+[[steps]]
+kind="gate"
+id="confirm"
+title="Confirm"
+"#,
+    )
+    .unwrap();
+    let first = runner
+        .start_custom_definition(review.clone(), request(&sid, "inspect"))
+        .unwrap();
+    wait_for_run_status(&db, &sink, &first.id, "awaiting_decision").await;
+    let second = runner
+        .start_custom_definition(review, request(&other.id, "inspect"))
+        .unwrap();
+    wait_for_run_status(&db, &sink, &second.id, "awaiting_decision").await;
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    runner.abort_run(&first.id, None).unwrap();
+    runner.abort_run(&second.id, None).unwrap();
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
+
+#[tokio::test]
+async fn parked_writer_protects_its_actual_checkout_across_recovery() {
+    let (backend, calls) = recording_backend(&[]);
+    let (db, _, runner, sink, ws, sid) = setup_harness(backend);
+    init_temp_git_repo(&ws);
+    let other = ws.parent().unwrap().join("linked");
+    assert!(std::process::Command::new("git")
+        .current_dir(&ws)
+        .args(["worktree", "add", "-b", "other"])
+        .arg(&other)
+        .status()
+        .unwrap()
+        .success());
+    let project = db.list_workspaces().unwrap().pop().unwrap();
+    let linked = db
+        .upsert_workspace("linked", other.to_str().unwrap(), None, None)
+        .unwrap();
+    let linked_session = db
+        .create_session(Some(&linked.id), Mode::Work, "Linked", Some("codex"), None)
+        .unwrap();
+    let candidate = WorkflowDefinition::parse_toml(
+        r#"
+id="test"
+title="Test"
+[[steps]]
+kind="script"
+id="write"
+title="Write"
+command="echo example"
+"#,
+    )
+    .unwrap();
+    // The saved workflow belongs to the original workspace but actually
+    // edits the linked checkout. An alias for that checkout must also wait.
+    let run = db
+        .create_workflow_run(
+            &sid,
+            &project.id,
+            "test",
+            "Test",
+            &serde_json::to_string(&candidate).unwrap(),
+            "sha",
+            "go",
+        )
+        .unwrap();
+    db.set_workflow_run_worktree(
+        &run.id,
+        other.to_str().unwrap(),
+        Some("other"),
+        "HEAD",
+        "keep",
+        24,
+        "active",
+    )
+    .unwrap();
+    db.set_workflow_run_state(&run.id, "awaiting_decision", 0, None, None)
+        .unwrap();
+    runner.recover_writer_reservations().unwrap();
+    let on_linked =
+        || runner.start_custom_definition(candidate.clone(), request(&linked_session.id, "test"));
+    assert!(matches!(on_linked(), Err(WorkflowError::SessionBusy(_))));
+    // Even a forced second checkout of the same branch cannot bypass the lock.
+    let duplicate = ws.parent().unwrap().join("forced");
+    assert!(std::process::Command::new("git")
+        .current_dir(&ws)
+        .args(["worktree", "add", "--force"])
+        .arg(&duplicate)
+        .arg("other")
+        .status()
+        .unwrap()
+        .success());
+    let alias = db
+        .upsert_workspace("forced", duplicate.to_str().unwrap(), None, None)
+        .unwrap();
+    let aliased = db
+        .create_session(Some(&alias.id), Mode::Work, "Forced", Some("codex"), None)
+        .unwrap();
+    assert!(matches!(
+        runner.start_custom_definition(candidate.clone(), request(&aliased.id, "test")),
+        Err(WorkflowError::SessionBusy(_))
+    ));
+    let separate = db
+        .create_session(
+            Some(&project.id),
+            Mode::Work,
+            "Separate",
+            Some("codex"),
+            None,
+        )
+        .unwrap();
+    let live = runner
+        .start_custom_definition(candidate.clone(), request(&separate.id, "test"))
+        .unwrap();
+    wait_for_run_status(&db, &sink, &live.id, "completed").await;
+    db.set_workflow_run_state(&run.id, "unknown", 0, None, None)
+        .unwrap();
+    assert!(matches!(on_linked(), Err(WorkflowError::SessionBusy(_))));
+    db.set_workflow_run_state(&run.id, "aborted", 0, None, None)
+        .unwrap();
+    let after = on_linked().unwrap();
+    wait_for_run_status(&db, &sink, &after.id, "completed").await;
+    assert!(calls.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
+
+#[tokio::test]
+async fn malformed_output_and_findings_share_a_repair_limit_only_when_configured() {
+    for (setting, step_limit, calls, status) in [
+        ("", 1, 5, "completed"),
+        ("", 0, 3, "awaiting_decision"),
+        ("max_auto_repairs = 0", 1, 2, "awaiting_decision"),
+        ("max_auto_repairs = 1", 1, 3, "awaiting_decision"),
+        ("max_auto_repairs = 2", 1, 5, "completed"),
+    ] {
+        let (backend, seen) = recording_backend(&[
+            "implementation",
+            "invalid review",
+            r#"{"items":[{"id":"a","title":"bug","severity":"MAJOR"}]}"#,
+            "fix",
+            r#"{"items":[]}"#,
+        ]);
+        let (db, _turns, runner, sink, ws, sid) = setup_harness(backend);
+        let raw = r#"
+id = "mixed"
+title = "Mixed failures"
+SETTING
+[[steps]]
+kind = "skill"
+id = "fix"
+title = "Write"
+sandbox = "workspace_write"
+prompt = "Fix issues."
+[[steps]]
+kind = "skill"
+id = "review"
+title = "Review"
+sandbox = "read_only"
+fresh_context = true
+prompt = "Review the changes."
+output = { file = "findings.json", schema = "findings" }
+[[steps]]
+kind = "count"
+id = "clean"
+title = "No issues"
+source_step = "review"
+file = "findings.json"
+items_field = "items"
+max_count = 0
+max_auto_fix_attempts = STEP_LIMIT
+fix_step = "fix"
+"#;
+        let source = raw
+            .replace("SETTING", setting)
+            .replace("STEP_LIMIT", &step_limit.to_string());
+        let def = WorkflowDefinition::parse_toml(&source).unwrap();
+        assert_eq!(
+            WorkflowDefinition::parse_toml(&def.to_pretty_toml().unwrap()).unwrap(),
+            def
+        );
+        let run = runner
+            .start_custom_definition(def, request(&sid, "mixed"))
+            .unwrap();
+        let result = wait_for_run_status(&db, &sink, &run.id, status).await;
+        assert_eq!(seen.lock().unwrap().len(), calls, "{source}");
+        if calls == 3 {
+            assert_eq!(
+                result.steps.last().unwrap().gate_form.as_deref(),
+                Some("triage_list")
+            );
+        }
+        let _ = std::fs::remove_dir_all(ws);
+    }
+}
+
+#[test]
+fn a_delayed_resume_cannot_replace_a_new_failure_or_gate() {
+    let (backend, _) = recording_backend(&[]);
+    let (db, _turns, _runner, _sink, ws, sid) = setup_harness(backend);
+    let workspace = db.list_workspaces().unwrap().pop().unwrap();
+    let run = db
+        .create_workflow_run(&sid, &workspace.id, "resume", "Resume", "{}", "sha", "Work")
+        .unwrap();
+    db.set_workflow_run_state(&run.id, "interrupted", 0, None, None)
+        .unwrap();
+    let original = db.get_workflow_run(&run.id).unwrap().unwrap();
+    assert!(db.claim_workflow_resume(&original).unwrap());
+    assert!(!db.claim_workflow_resume(&original).unwrap());
+    // Same step and status, different attempt.
+    db.set_workflow_run_state(&run.id, "interrupted", 0, None, None)
+        .unwrap();
+    assert!(!db.claim_workflow_resume(&original).unwrap());
+    let second = db.get_workflow_run(&run.id).unwrap().unwrap();
+    assert!(second.revision > original.revision);
+    assert!(db.claim_workflow_resume(&second).unwrap());
+    db.set_workflow_run_state(&run.id, "awaiting_decision", 1, None, None)
+        .unwrap();
+    assert!(!db.claim_workflow_resume(&second).unwrap());
+    let gate = db.get_workflow_run(&run.id).unwrap().unwrap();
+    assert_eq!(gate.status, "awaiting_decision");
+    assert_eq!(gate.current_step_idx, 1);
+    let _ = std::fs::remove_dir_all(ws);
+}
+
+#[cfg(unix)]
+mod managed;

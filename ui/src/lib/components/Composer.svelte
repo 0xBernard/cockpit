@@ -194,8 +194,7 @@
       cockpit.modelPickerOpen = true;
       return;
     }
-    if (!cockpit.getModel(cockpit.activeProvider.id, cockpit.activeSession.active_model) ||
-        !['READY', 'UNVERIFIED'].includes(cockpit.providerStatus(cockpit.activeProvider))) {
+    if (!cockpit.canTryActiveModel) {
       if (!cockpit.healthyProviderCount) {
         cockpit.setupOpen = true;
         return;
@@ -379,9 +378,9 @@
             >
               {#if cockpit.activeModelReady}<span class="mc-lamp prov-dot-{cockpit.activeProvider.accent}"></span>{/if}
               <span class="text-[12px] font-medium text-[var(--text-primary)]">
-                {cockpit.activeModelReady || cockpit.providerStatus(cockpit.activeProvider) === 'UNVERIFIED' ? cockpit.activeModel.display_name : 'Select a model'}
+                {cockpit.canTryActiveModel ? cockpit.activeModel.display_name : 'Select a model'}
               </span>
-              {#if cockpit.activeModelReady && cockpit.activeModel.supports_reasoning}
+              {#if cockpit.canTryActiveModel && cockpit.activeModel.supports_reasoning}
                 <span
                   class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-input)] px-1 py-0 text-[10px] uppercase text-[var(--text-secondary)]"
                 >

@@ -207,6 +207,7 @@ impl Controller {
             .start_stack_child(
                 workflow.definition,
                 req,
+                &job.run.id,
                 &job.snapshot.request.allowed,
             )
             .map_err(|e| e.to_string())?;

@@ -350,7 +350,7 @@ impl DaemonEventSink {
             .iter()
             .filter(|w| {
                 !w.url.trim().is_empty()
-                    && (w.events.is_empty()
+                    && ((w.events.is_empty() && event_name != "run_started")
                         || w.events
                             .iter()
                             .any(|e| e == event_name || extra_match.is_some_and(|m| e == m)))
@@ -445,6 +445,22 @@ impl WorkflowEventSink for DaemonEventSink {
                     "gate": envelope,
                 });
                 self.dispatch_webhooks("gate_waiting", payload);
+            }
+            // Opt-in launch receipt. The receiver must fetch identity from the
+            // authenticated host, not trust an event or a trigger payload alone.
+            WorkflowEvent::RunUpdated { run }
+                if run.status == "running" && run.steps.is_empty() =>
+            {
+                self.dispatch_webhooks(
+                    "run_started",
+                    json!({
+                        "event":"run_started",
+                        "timestamp": now_iso_utc(),
+                        "run_id":run.id,
+                        "workflow_id":run.workflow_id,
+                        "triggered":run.trigger_dedupe_key.is_some()
+                    }),
+                );
             }
             WorkflowEvent::RunUpdated { run }
                 if matches!(run.status.as_str(), "completed" | "aborted" | "interrupted") =>

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { triggerInterval } from '$lib/utils/workflows';
   import TriggerRunSettings from './TriggerRunSettings.svelte';
   import CornerTicks from '$lib/components/CornerTicks.svelte';
   import FigurePlate from '$lib/components/FigurePlate.svelte';
@@ -246,7 +247,7 @@
                     ? 'bg-[var(--accent-green)]'
                     : 'bg-[var(--text-muted)]'}"
                 ></span>
-                <span>{summary.enabled ? 'ENABLED' : 'PAUSED'} · {summary.every_minutes}M</span>
+                <span>{summary.enabled ? 'ENABLED' : 'PAUSED'} · {triggerInterval(summary)}</span>
               </div>
             </div>
             <div>
@@ -263,6 +264,23 @@
             </div>
           </div>
 
+          {#if summary.poll_v1}
+            <p class="text-xs text-[var(--text-secondary)]">
+              {summary.poll_v1.route ?? summary.trigger_id} · {summary.poll_v1.reason.replaceAll('_', ' ')} · Last upstream contact
+              {summary.last_upstream_at ? formatRelativeTime(summary.last_upstream_at) : 'unknown'}
+              {#if summary.poll_v1.next_eligible_at}
+                · Eligible {new Date(summary.poll_v1.next_eligible_at).toLocaleString()}
+              {/if}
+            </p>
+          {/if}
+          {#if summary.window_counts && summary.max_runs_per_window}
+            {#each Object.entries(summary.window_counts) as [workflow, count]}
+              <p class="text-xs text-[var(--text-secondary)]">{workflow} · {count ?? 'Unknown'} / {summary.max_runs_per_window} runs in {summary.window_hours}h</p>
+            {/each}
+          {/if}
+          {#if summary.pending_handbacks}
+            <p role="alert">{summary.pending_handbacks} unconfirmed lease returns</p>
+          {/if}
           {#if summary.last_error}
             <div class="mc-mono rounded-[var(--radius-ctrl)] border border-[var(--accent-red-border)] bg-[var(--accent-red-soft)] px-3 py-2 text-[11px] text-[var(--accent-red)]">
               LAST ERROR: {summary.last_error}
@@ -342,16 +360,28 @@
 
           <div class="grid grid-cols-2 gap-3 sm:grid-cols-3">
             <div>
-              <label for="trig-every" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
-                EVERY (MIN)
-              </label>
-              <input
-                id="trig-every"
-                type="number"
-                min="1"
-                bind:value={draftTrigger.every_minutes}
-                class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1.5 text-[12px] text-[var(--text-primary)]"
-              />
+              {#if draftTrigger.managed_poll_seconds != null}
+                <label for="trig-every" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
+                  MANAGED POLL
+                </label>
+                <input
+                  id="trig-every"
+                  readonly
+                  value={triggerInterval(draftTrigger)}
+                  class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1.5 text-[12px] text-[var(--text-primary)]"
+                />
+              {:else}
+                <label for="trig-every" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
+                  EVERY (MIN)
+                </label>
+                <input
+                  id="trig-every"
+                  type="number"
+                  min="1"
+                  bind:value={draftTrigger.every_minutes}
+                  class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1.5 text-[12px] text-[var(--text-primary)]"
+                />
+              {/if}
             </div>
             <div>
               <label for="trig-timeout" class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]">
@@ -421,17 +451,20 @@
                   PROVIDER
                 </label>
                 <select
-                  id="trig-prov"
+                  id="trig-prov" required
                   bind:value={draftTrigger.provider}
                   onchange={(e) => {
                     if (!draftTrigger) return;
-                    const first = modelsForProvider(e.currentTarget.value)[0]?.model_id;
-                    if (first) draftTrigger.model = first;
+                    draftTrigger.model = '';
                   }}
                   class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1.5 text-[11.5px] text-[var(--text-primary)]"
                 >
+                  <option value="" disabled>Choose a provider</option>
+                  {#if draftTrigger.provider && !cockpit.providers.some(p => p.id === draftTrigger?.provider)}
+                    <option value={draftTrigger.provider}>{draftTrigger.provider} · unavailable</option>
+                  {/if}
                   {#each cockpit.providers as p (p.id)}
-                    <option value={p.id}>{p.id}</option>
+                    <option value={p.id} disabled={!p.enabled}>{p.id}</option>
                   {/each}
                 </select>
               </div>
@@ -441,11 +474,16 @@
                 </label>
                 <input
                   id="trig-model"
-                  type="text"
+                  type="text" list="trig-models"
                   required
                   bind:value={draftTrigger.model}
                   class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1.5 text-[11.5px] text-[var(--text-primary)]"
                 />
+                <datalist id="trig-models">
+                  {#each modelsForProvider(draftTrigger.provider) as model}
+                    <option value={model.model_id}></option>
+                  {/each}
+                </datalist>
               </div>
             </div>
           </div>

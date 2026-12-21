@@ -36,10 +36,15 @@ createInterface({input:process.stdin}).on('line', async line => {
   if (!method) return replies.get(id)?.(result.outcome.optionId);
   if (id == null) return;
   const sid = params.sessionId || String(++seq);
-  if (method === 'session/new' || method === 'session/resume') sessions.set(sid, params.mcpServers[0]);
+  if (['session/new', 'session/resume', 'session/load'].includes(method)) {
+    sessions.set(sid, {server: params.mcpServers[0], fresh: method === 'session/new'});
+  }
   if (method !== 'session/prompt') return send({id, result:{sessionId:sid}});
   try {
-    const server = sessions.get(sid);
+    const {server, fresh} = sessions.get(sid);
+    if (params.prompt[0].text.startsWith('# Work Efficiently') !== fresh) {
+      throw Error('Expected Gemini rules exactly on new sessions');
+    }
     if (server) await consult(sid, server);
     const command = params.prompt[0].text.split('\n').at(-1);
     const decision = await permission(sid, {title:'Run command', kind:'execute', rawInput:{command}});

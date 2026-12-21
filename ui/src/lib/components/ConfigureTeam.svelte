@@ -8,7 +8,7 @@
   } = $props();
 
   const choices = $derived(cockpit.providers
-    .filter(p => ['READY', 'UNVERIFIED'].includes(cockpit.providerStatus(p)))
+    .filter(p => cockpit.canTryProvider(p))
     .flatMap(p => p.models.map(m => ({ provider: p.id, model: m.model_id, label: p.name + ' / ' + m.display_name }))));
   let selected = $state('');
   const planner = $derived(choices.find(c => JSON.stringify([c.provider, c.model]) === selected));

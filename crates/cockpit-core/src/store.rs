@@ -1,8 +1,13 @@
 use crate::{migrations, Mode};
+pub(crate) mod admission;
 pub mod approvals;
+pub mod code_index;
 pub mod consultations;
 pub mod knowledge;
 pub mod plan;
+mod run_summaries;
+mod trigger_ledger;
+pub use run_summaries::{RunSummary, RunSummaryError, RunSummaryPage, RunSummaryQuery};
 pub(crate) mod local_runs;
 use rusqlite::{params, Connection, OptionalExtension, Result as SqlResult};
 use serde::{Deserialize, Serialize};
@@ -93,7 +98,7 @@ fn validate_reasoning_effort(effort: Option<&str>) -> SqlResult<()> {
     }
 }
 
-fn format_unix_rfc3339(unix_secs: u64) -> String {
+pub(crate) fn format_unix_rfc3339(unix_secs: u64) -> String {
     let days = (unix_secs / 86_400) as i64;
     let rem = unix_secs % 86_400;
     let hour = rem / 3600;
@@ -399,6 +404,8 @@ pub struct WorkflowStepRunRecord {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowRunRecord {
+    #[serde(default)]
+    pub revision: i64,
     pub id: String,
     pub session_id: String,
     pub workspace_id: String,
@@ -1602,6 +1609,10 @@ impl CockpitDb {
                AND run_id IN (SELECT id FROM workflow_runs WHERE status = 'running')",
             params![&now],
         )?;
+        // Startup runs under the exclusive daemon lock. No process holds
+        // survive a restart, but unresolved workflow links are durable.
+        tx.execute("DELETE FROM writer_holds", [])?;
+        tx.execute("DELETE FROM writer_links WHERE NOT EXISTS(SELECT 1 FROM workflow_runs WHERE id=run_id)",[])?;
         let recovered_unknown = tx.execute(
             "UPDATE workflow_runs
              SET status = 'unknown', updated_at = ?1
@@ -1761,6 +1772,7 @@ impl CockpitDb {
             ],
         )?;
         Ok(WorkflowRunRecord {
+            revision: 1,
             id,
             session_id: session_id.into(),
             workspace_id: workspace_id.into(),
@@ -2516,7 +2528,7 @@ impl CockpitDb {
                     run_dir, trigger_dedupe_key, trigger_payload_json,
                     worktree_path, worktree_branch, worktree_base_ref,
                     worktree_cleanup, worktree_ttl_hours, worktree_status, worktree_cleaned_at,
-                    status, current_step_idx, created_at, updated_at, completed_at
+                    status, current_step_idx, created_at, updated_at, completed_at, revision
              FROM workflow_runs
              WHERE (?1 IS NULL OR status = ?1)
                AND (?2 IS NULL OR workspace_id = ?2)
@@ -2544,7 +2556,7 @@ impl CockpitDb {
                     run_dir, trigger_dedupe_key, trigger_payload_json,
                     worktree_path, worktree_branch, worktree_base_ref,
                     worktree_cleanup, worktree_ttl_hours, worktree_status, worktree_cleaned_at,
-                    status, current_step_idx, created_at, updated_at, completed_at
+                    status, current_step_idx, created_at, updated_at, completed_at, revision
              FROM workflow_runs {where_clause}"
         );
         let Some(mut run) = conn
@@ -2585,6 +2597,7 @@ impl CockpitDb {
             created_at: r.get(23)?,
             updated_at: r.get(24)?,
             completed_at: r.get(25)?,
+            revision: r.get(26)?,
             steps: Vec::new(),
         })
     }

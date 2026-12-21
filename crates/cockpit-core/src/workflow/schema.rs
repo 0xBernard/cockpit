@@ -161,6 +161,9 @@ pub struct TriggerDef {
     pub command: String,
     #[serde(default = "default_trigger_every_minutes")]
     pub every_minutes: u64,
+    /// Only for claims with a hard cutoff and ownership checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_poll_seconds: Option<u64>,
     #[serde(default = "default_trigger_timeout")]
     pub timeout_secs: u64,
     #[serde(default)]
@@ -202,6 +205,13 @@ impl TriggerDef {
         }
         if self.command.trim().is_empty() {
             return Err(format!("Trigger '{trigger_id}' command must not be empty."));
+        }
+        if self.managed_poll_seconds.is_some_and(|s| {
+            !(2..=60).contains(&s)
+                || self.on_start_failure.is_none()
+                || self.allowed_workflows.is_empty()
+        }) {
+            return Err(format!("Trigger '{trigger_id}' requires managed_poll_seconds within 2..60, allowed_workflows and on_start_failure."));
         }
         if self.every_minutes == 0 {
             return Err(format!(
@@ -295,6 +305,10 @@ pub struct FailureHookDef {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowDefinition {
+    /// Optional run-wide cap on check, count, structured output and artifact
+    /// retries. Omit to use only per-step limits. Zero disables automatic repairs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_auto_repairs: Option<u32>,
     pub id: String,
     pub title: String,
     #[serde(default)]
@@ -455,6 +469,8 @@ impl WorkflowStepDef {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkflowSummary {
+    #[serde(default)]
+    pub launch_requirements_v1: Option<LaunchRequirements>,
     pub id: String,
     pub title: String,
     pub description: String,
@@ -472,6 +488,21 @@ pub struct WorkflowSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_input_step: Option<String>,
     pub steps: Vec<WorkflowStepSummary>,
+}
+
+/// Structural launch requirements only. The runner revalidates settings and
+/// resource availability at admission. Unresolved provider choices stay null.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LaunchRequirements {
+    pub definition_sha256: String,
+    pub requires_trigger_input: bool,
+    pub manual_eligible: bool,
+    pub local_stack_eligible: bool,
+    pub gates: Vec<String>,
+    pub side_effecting_steps: Vec<String>,
+    pub repository_writer: bool,
+    pub ownership_check: bool,
+    pub resolved_models: Option<Vec<crate::plan_run::StageModel>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1042,6 +1073,9 @@ impl WorkflowDefinition {
         let mut out = String::new();
         let _ = writeln!(out, "id = {}", toml_str(&self.id));
         let _ = writeln!(out, "title = {}", toml_str(&self.title));
+        if let Some(limit) = self.max_auto_repairs {
+            let _ = writeln!(out, "max_auto_repairs = {limit}");
+        }
         if !self.description.trim().is_empty() {
             let _ = writeln!(
                 out,
@@ -1517,6 +1551,7 @@ impl WorkflowDefinition {
             |s| matches!(s, WorkflowStepDef::Check { command, .. } if command.trim() == "auto"),
         );
         WorkflowSummary {
+            launch_requirements_v1: None,
             id: self.id.clone(),
             title: self.title.clone(),
             description: self.description.clone(),
@@ -1862,6 +1897,9 @@ fn write_trigger_table(out: &mut String, trig: &TriggerDef) {
     let _ = writeln!(out, "kind = {}", toml_str(&trig.kind));
     let _ = writeln!(out, "command = {}", toml_str(&trig.command));
     let _ = writeln!(out, "every_minutes = {}", trig.every_minutes);
+    if let Some(seconds) = trig.managed_poll_seconds {
+        let _ = writeln!(out, "managed_poll_seconds = {seconds}");
+    }
     if trig.timeout_secs != default_trigger_timeout() {
         let _ = writeln!(out, "timeout_secs = {}", trig.timeout_secs);
     }

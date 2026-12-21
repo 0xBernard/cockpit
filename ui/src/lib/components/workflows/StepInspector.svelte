@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { triggerInterval } from '$lib/utils/workflows';
   import { untrack } from 'svelte';
   import TriggerRunSettings from './TriggerRunSettings.svelte';
   import FigurePlate from '$lib/components/FigurePlate.svelte';
@@ -230,12 +231,8 @@
     onMutateDefinition((def) => {
       if (enabled) {
         const wsPath = cockpit.workspaces.find((w) => w.id === projectId)?.root_path ?? '';
-        const prov = cockpit.activeProvider?.id ?? cockpit.providers[0]?.id ?? 'claude';
-        const mod = cockpit.activeModel?.model_id ?? cockpit.providers[0]?.models[0]?.model_id ?? '';
         def.trigger = createDefaultTriggerDef({
-          workspacePath: wsPath,
-          provider: prov,
-          model: mod
+          workspacePath: wsPath
         });
       } else {
         def.trigger = null;
@@ -713,42 +710,57 @@
                 </div>
                 <div class="grid grid-cols-2 gap-2">
                   <div>
-                    <label for="itrig-every" class={smallLabel}>
-                      EVERY (MIN)
-                    </label>
-                    <input
-                      id="itrig-every"
-                      type="number"
-                      min="1"
-                      value={definition.trigger.every_minutes}
-                      oninput={(e) => {
-                        const n = Math.max(1, Number((e.currentTarget as HTMLInputElement).value) || 5);
-                        updateInlineTrigger((t) => {
-                          t.every_minutes = n;
-                        });
-                      }}
-                      class={smallFocused}
-                    />
+                    {#if definition.trigger.managed_poll_seconds != null}
+                      <label for="itrig-every" class={smallLabel}>
+                        MANAGED POLL
+                      </label>
+                      <input
+                        id="itrig-every"
+                        readonly
+                        value={triggerInterval(definition.trigger)}
+                        class={smallFocused}
+                      />
+                    {:else}
+                      <label for="itrig-every" class={smallLabel}>
+                        EVERY (MIN)
+                      </label>
+                      <input
+                        id="itrig-every"
+                        type="number"
+                        min="1"
+                        value={definition.trigger.every_minutes}
+                        oninput={(e) => {
+                          const n = Math.max(1, Number((e.currentTarget as HTMLInputElement).value) || 5);
+                          updateInlineTrigger((t) => {
+                            t.every_minutes = n;
+                          });
+                        }}
+                        class={smallFocused}
+                      />
+                    {/if}
                   </div>
                   <div>
                     <label for="itrig-prov" class={smallLabel}>
                       PROVIDER
                     </label>
                     <select
-                      id="itrig-prov"
+                      id="itrig-prov" required
                       value={definition.trigger.provider}
                       onchange={(e) => {
                         const p = (e.currentTarget as HTMLSelectElement).value;
-                        const firstModel = modelsForProvider(p)[0]?.model_id ?? '';
                         updateInlineTrigger((t) => {
                           t.provider = p;
-                          if (firstModel) t.model = firstModel;
+                          t.model = '';
                         });
                       }}
                       class={smallFocused}
                     >
+                      <option value="" disabled>Choose a provider</option>
+                      {#if definition.trigger.provider && !cockpit.providers.some(p => p.id === definition.trigger?.provider)}
+                        <option value={definition.trigger.provider}>{definition.trigger.provider} · unavailable</option>
+                      {/if}
                       {#each cockpit.providers as p (p.id)}
-                        <option value={p.id}>{p.id}</option>
+                        <option value={p.id} disabled={!p.enabled}>{p.id}</option>
                       {/each}
                     </select>
                   </div>
@@ -759,7 +771,7 @@
                   </label>
                   <input
                     id="itrig-model"
-                    type="text"
+                    type="text" list="itrig-models"
                     value={definition.trigger.model}
                     oninput={(e) => {
                       const val = (e.currentTarget as HTMLInputElement).value;
@@ -769,6 +781,11 @@
                     }}
                     class={smallFocused}
                   />
+                  <datalist id="itrig-models">
+                    {#each modelsForProvider(definition.trigger.provider) as model}
+                      <option value={model.model_id}></option>
+                    {/each}
+                  </datalist>
                 </div>
                 <div>
                   <label for="itrig-ws" class={smallLabel}>

@@ -1477,6 +1477,7 @@ async fn script_step_exports_env_checks_required_artifacts_and_handles_timeouts(
         "printf '%s:%s:%s\\n' \"$COCKPIT_RUN_ID\" \"$COCKPIT_STEP_ID\" \"$COCKPIT_ATTEMPT\" > \"$COCKPIT_OUT/env.txt\"\nprintf '{\"ok\":true}\\n'",
     );
     let ok_def = WorkflowDefinition {
+        max_auto_repairs: None,
         id: "script-ok".into(),
         title: "Script OK".into(),
         description: String::new(),
@@ -1520,6 +1521,7 @@ async fn script_step_exports_env_checks_required_artifacts_and_handles_timeouts(
 
     // 2. Exit-0 script that forgets a required artifact must FAIL verification & park at escalation!
     let missing_art_def = WorkflowDefinition {
+        max_auto_repairs: None,
         id: "script-missing-art".into(),
         title: "Missing Artifact".into(),
         description: String::new(),
@@ -1571,6 +1573,7 @@ async fn script_step_exports_env_checks_required_artifacts_and_handles_timeouts(
         "sleep 5",
     );
     let timeout_def = WorkflowDefinition {
+        max_auto_repairs: None,
         id: "script-timeout".into(),
         title: "Script Timeout".into(),
         description: String::new(),
@@ -2515,7 +2518,7 @@ fn init_temp_git_repo(dir: &Path) {
 }
 
 #[tokio::test]
-async fn slice4_concurrent_worktree_runs_isolate_edits_and_propagate_workspace_env() {
+async fn slice4_parallel_worktree_runs_isolate_edits_and_propagate_workspace_env() {
     let root = std::env::temp_dir().join(format!("cockpit-slice4-wf-{}", new_id()));
     let repo = root.join("repo");
     let data_dir = root.join("data");
@@ -2584,6 +2587,7 @@ async fn slice4_concurrent_worktree_runs_isolate_edits_and_propagate_workspace_e
         .status();
 
     let def = WorkflowDefinition {
+        max_auto_repairs: None,
         id: "wt-iso".into(),
         title: "Worktree Isolation".into(),
         description: String::new(),
@@ -2631,7 +2635,7 @@ async fn slice4_concurrent_worktree_runs_isolate_edits_and_propagate_workspace_e
         ],
     };
 
-    // Start two concurrent runs on the SAME workspace; each gets its own worktree!
+    // Both scripts write, but each gets a distinct checkout and branch.
     let r1 = runner
         .start_custom_definition(
             def.clone(),
@@ -2645,9 +2649,9 @@ async fn slice4_concurrent_worktree_runs_isolate_edits_and_propagate_workspace_e
             },
         )
         .unwrap();
-    let r2 = runner
-        .start_custom_definition(
-            def,
+    let second = || {
+        runner.start_custom_definition(
+            def.clone(),
             StartWorkflowRequest {
                 workspace_id: Some(ws.id.clone()),
                 workflow_id: "wt-iso".into(),
@@ -2657,13 +2661,15 @@ async fn slice4_concurrent_worktree_runs_isolate_edits_and_propagate_workspace_e
                 ..Default::default()
             },
         )
-        .unwrap();
+    };
+    let r2 = second().unwrap();
+    let d1 = wait_for_run_status(&db, &sink, &r1.id, "completed").await;
+    assert_ne!(r1.worktree_branch, r2.worktree_branch);
 
     assert_ne!(r1.worktree_path, r2.worktree_path);
     assert!(r1.worktree_path.is_some());
     assert!(r2.worktree_path.is_some());
 
-    let d1 = wait_for_run_status(&db, &sink, &r1.id, "completed").await;
     let d2 = wait_for_run_status(&db, &sink, &r2.id, "completed").await;
 
     // Because each script dirtied `shared.txt` and `force_cleanup_dirty = false`, both are retained_dirty!
@@ -2789,6 +2795,7 @@ async fn slice4_session_worktree_inheritance_and_missing_worktree_fail_fast() {
 
     // Workflow started inside a session that already owns a worktree reuses it and leaves it intact!
     let def = WorkflowDefinition {
+        max_auto_repairs: None,
         id: "inherit-wt".into(),
         title: "Inherit WT".into(),
         description: String::new(),
@@ -4025,6 +4032,7 @@ async fn manual_run_writes_run_json_and_exports_run_meta_and_user_goal() {
         "printf '%s\\n' \"$COCKPIT_USER_GOAL\" > \"$COCKPIT_OUT/goal.txt\"\ncp \"$COCKPIT_RUN_META\" \"$COCKPIT_OUT/run-meta.json\"\n",
     );
     let def = WorkflowDefinition {
+        max_auto_repairs: None,
         id: "manual-meta".into(),
         title: "Manual Meta".into(),
         description: String::new(),
@@ -4120,6 +4128,7 @@ fn workflow_pretty_toml_roundtrip_and_validate_all() {
     assert!(validate_workflow_id("").is_err());
 
     let def = WorkflowDefinition {
+        max_auto_repairs: None,
         id: "roundtrip-wf".into(),
         title: "Roundtrip Workflow".into(),
         description: "Multi-line\ndescription with \"quotes\".".into(),
@@ -4221,6 +4230,7 @@ fn workflow_pretty_toml_roundtrip_and_validate_all() {
 
     // Schema mismatch warning + provider switch fix_hint check.
     let bad_def = WorkflowDefinition {
+        max_auto_repairs: None,
         id: "warn-wf".into(),
         title: "Warnings".into(),
         description: String::new(),
@@ -4302,6 +4312,7 @@ fn workflow_pretty_toml_roundtrip_and_validate_all() {
             kind: "script".into(),
             command: "echo '{}'".into(),
             every_minutes: 5,
+            managed_poll_seconds: None,
             timeout_secs: 45,
             workspace_id: None,
             workspace_path: Some("/tmp/repo".into()),

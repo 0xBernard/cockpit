@@ -93,6 +93,9 @@ pub struct ProviderBootstrap {
     pub capabilities: Option<BackendCapabilities>,
     pub health: BackendHealth,
     pub models: Vec<ModelSpec>,
+    pub health_stale: bool,
+    pub models_stale: bool,
+    pub checked_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -113,6 +116,8 @@ pub struct BootstrapPayload {
     pub quotas: Vec<ProviderQuota>,
     pub workflows: Vec<WorkflowSummary>,
     pub workflow_runs: Vec<WorkflowRunRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_runs: Option<cockpit_core::store::RunSummaryPage>,
     pub skill_dirs: Vec<String>,
     pub skills: Vec<SkillSummary>,
     pub timeouts: TimeoutsConfig,
@@ -597,6 +602,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         )
         .route("/api/skills", get(list_skills))
         .merge(local_runs::router())
+        .route("/api/run-summaries", get(list_run_summaries))
         .route("/api/runs", get(list_runs).post(start_run))
         .route("/api/runs/{id}", get(get_run))
         .route(
@@ -621,6 +627,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/worktrees/prune", post(prune_worktrees))
         // Workbench parity
         .route("/api/bootstrap", get(get_bootstrap))
+        .route("/api/bootstrap/providers", get(get_provider_snapshot))
         .route("/api/consult", post(consult))
         .route("/api/sessions/{id}/wiki", get(read_wiki).post(edit_wiki))
         .route(
@@ -770,7 +777,15 @@ async fn get_capabilities(State(state): State<Arc<DaemonState>>) -> impl IntoRes
             "workspace_env": true,
             "workspace_workflows": true,
             "workflow_stacks_v1": true,
+            "run_summaries_v1": true,
+            "compact_bootstrap_v1": true,
+            "launch_requirements_v1": true,
+            "stack_revision_v1": true,
+            "workflow_repair_budget_v1": true,
             "external_task_id_v1": true,
+            "run_started_webhook_v1": true,
+            "trigger_poll_v1": true,
+            "poll_observations_v1": true,
         },
         "providers": providers,
     }))
@@ -785,6 +800,19 @@ async fn list_workspaces(State(state): State<Arc<DaemonState>>) -> Response {
             e.to_string(),
         ),
     }
+}
+
+fn warm_workspace(state: &DaemonState, ws: &WorkspaceRecord, root: &StdPath) {
+    let cfg = state.config.read().unwrap();
+    let name = resolve_workspace_override_profile(&cfg, ws, &state.home_dir);
+    let profile = match name {
+        Some(name) => match cfg.effective_permission_profiles().remove(&name) {
+            Some(profile) => profile,
+            None => return,
+        },
+        None => cfg.resolve_permission_profile(None),
+    };
+    state.turns.code_index.activate(root.to_path_buf(), &profile);
 }
 
 async fn upsert_workspace(
@@ -807,7 +835,10 @@ async fn upsert_workspace(
         body.default_model.as_deref(),
         body.env.as_ref(),
     ) {
-        Ok(ws) => (StatusCode::OK, Json(ws)).into_response(),
+        Ok(ws) => {
+            warm_workspace(&state, &ws, StdPath::new(&ws.root_path));
+            (StatusCode::OK, Json(ws)).into_response()
+        }
         Err(e) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "storage_error",
@@ -1263,6 +1294,34 @@ async fn list_skills(
         _ => None,
     };
     Json(state.workflows.list_skills(ws_root.as_deref())).into_response()
+}
+
+async fn list_run_summaries(
+    State(state): State<Arc<DaemonState>>,
+    Query(query): Query<cockpit_core::store::RunSummaryQuery>,
+) -> Response {
+    use cockpit_core::store::RunSummaryError;
+    match tokio::task::spawn_blocking(move || state.db.run_summaries(&query)).await {
+        Ok(Ok(page)) => Json(page).into_response(),
+        Ok(Err(RunSummaryError::Invalid(message))) => {
+            error_response(StatusCode::BAD_REQUEST, "invalid_query", message)
+        }
+        Ok(Err(RunSummaryError::Ambiguous)) => error_response(
+            StatusCode::CONFLICT,
+            "ambiguous_run",
+            "Multiple runs have this trigger key and attempt",
+        ),
+        Ok(Err(RunSummaryError::Storage(e))) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_error",
+            e.to_string(),
+        ),
+        Err(_) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_error",
+            "Run lookup failed",
+        ),
+    }
 }
 
 async fn list_runs(
@@ -1800,18 +1859,16 @@ async fn tick_trigger(
     }
 }
 
-async fn get_bootstrap(State(state): State<Arc<DaemonState>>) -> Response {
-    let workspaces = match state.db.list_workspaces() {
-        Ok(v) => v,
-        Err(e) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "storage_error",
-                e.to_string(),
-            )
-        }
-    };
+async fn get_provider_snapshot(State(state): State<Arc<DaemonState>>) -> Response {
     let cfg = state.config.read().unwrap().clone();
+    Json(provider_snapshot(&state, &cfg, true).await).into_response()
+}
+
+async fn provider_snapshot(
+    state: &DaemonState,
+    cfg: &cockpit_core::config::Config,
+    probe: bool,
+) -> Vec<ProviderBootstrap> {
     let backends: Vec<(
         String,
         ProviderConfig,
@@ -1829,45 +1886,64 @@ async fn get_bootstrap(State(state): State<Arc<DaemonState>>) -> Response {
 
     let provider_futs = backends.into_iter().map(|(id, pcfg, backend)| async move {
         let capabilities = backend.as_ref().map(|b| b.capabilities());
-        let (health, models) = if !pcfg.enabled {
-            (
-                BackendHealth {
-                    reachable: false,
-                    authenticated: None,
-                    version: None,
-                    message: Some("Provider disabled".into()),
-                },
-                Vec::new(),
-            )
-        } else {
-            match backend {
-                Some(b) => {
-                    let (h_res, m_res) = tokio::join!(b.health_check(), b.list_models());
-                    let h = h_res.unwrap_or(BackendHealth {
-                        reachable: false,
-                        authenticated: None,
-                        version: None,
-                        message: Some("Health check failed".into()),
-                    });
-                    let m = m_res.unwrap_or_default();
-                    (h, m)
-                }
-                None => (
-                    BackendHealth {
-                        reachable: false,
-                        authenticated: None,
-                        version: None,
-                        message: Some("Adapter not enabled".into()),
-                    },
-                    Vec::new(),
-                ),
+        // A changed credential source, transport or base URL invalidates the old observation.
+        let fingerprint =
+            cockpit_core::store::sha256_hex(&serde_json::to_vec(&pcfg).unwrap_or_default());
+        let cached = state
+            .provider_cache
+            .read()
+            .unwrap()
+            .get(&id)
+            .filter(|(key, _)| key == &fingerprint)
+            .map(|(_, value)| value.clone());
+        let unavailable = |message: &str| BackendHealth {
+            reachable: false,
+            authenticated: None,
+            version: None,
+            message: Some(message.into()),
+        };
+        let mut checked_at = cached.as_ref().and_then(|p| p.checked_at.clone());
+        let (health, models, health_stale, models_stale) = if !pcfg.enabled {
+            (unavailable("Provider disabled"), vec![], false, false)
+        } else if let Some(b) = backend {
+            let (health, models) = if probe {
+                let (h, m) = tokio::join!(
+                    tokio::time::timeout(Duration::from_secs(3), b.health_check()),
+                    tokio::time::timeout(Duration::from_secs(5), b.list_models()),
+                );
+                (h.ok().and_then(Result::ok), m.ok().and_then(Result::ok))
+            } else {
+                (None, None)
+            };
+            let health_stale = health.is_none();
+            let models_stale = models.is_none();
+            if !health_stale {
+                checked_at = Some(now_iso());
             }
+            let health = health
+                .or_else(|| cached.as_ref().map(|p| p.health.clone()))
+                .unwrap_or_else(|| {
+                    unavailable(if probe {
+                        "Health check unavailable"
+                    } else {
+                        "Checking provider"
+                    })
+                });
+            let models = models
+                .or_else(|| cached.map(|p| p.models))
+                .unwrap_or_default();
+            (health, models, health_stale, models_stale)
+        } else {
+            (unavailable("Adapter not enabled"), vec![], false, false)
         };
         let display_name = pcfg.display_label(&id);
         let billing_mode = pcfg.resolved_billing_mode().to_string();
         let is_builtin = is_builtin_provider(&id);
-        ProviderBootstrap {
+        let snapshot = ProviderBootstrap {
             id,
+            health_stale,
+            models_stale,
+            checked_at,
             display_name,
             enabled: pcfg.enabled,
             is_builtin,
@@ -1887,10 +1963,42 @@ async fn get_bootstrap(State(state): State<Arc<DaemonState>>) -> Response {
             capabilities,
             health,
             models,
+        };
+        if probe {
+            state
+                .provider_cache
+                .write()
+                .unwrap()
+                .insert(snapshot.id.clone(), (fingerprint, snapshot.clone()));
         }
+        snapshot
     });
 
-    let providers = join_all(provider_futs).await;
+    join_all(provider_futs).await
+}
+
+#[derive(Default, Deserialize)]
+struct BootstrapQuery {
+    #[serde(default)]
+    compact: bool,
+}
+
+async fn get_bootstrap(
+    State(state): State<Arc<DaemonState>>,
+    Query(query): Query<BootstrapQuery>,
+) -> Response {
+    let workspaces = match state.db.list_workspaces() {
+        Ok(v) => v,
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            )
+        }
+    };
+    let cfg = state.config.read().unwrap().clone();
+    let providers = provider_snapshot(&state, &cfg, !query.compact).await;
     let quotas = state.quotas.snapshot(&cfg);
     // Provider probes may take seconds. Read the transcript afterwards so a
     // reconnect during a completed turn observes the final SQLite state.
@@ -1920,7 +2028,31 @@ async fn get_bootstrap(State(state): State<Arc<DaemonState>>) -> Response {
     };
 
     let workflows = state.workflows.list_available();
-    let workflow_runs = match state.db.list_workflow_runs() {
+    let active_runs = if query.compact {
+        match state
+            .db
+            .run_summaries(&cockpit_core::store::RunSummaryQuery {
+                active: Some(true),
+                limit: Some(100),
+                ..Default::default()
+            }) {
+            Ok(page) => Some(page),
+            Err(_) => {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "storage_error",
+                    "Could not load active workflows",
+                )
+            }
+        }
+    } else {
+        None
+    };
+    let workflow_runs = match if query.compact {
+        Ok(Vec::new())
+    } else {
+        state.db.list_workflow_runs()
+    } {
         Ok(v) => v,
         Err(e) => {
             return error_response(
@@ -1951,6 +2083,7 @@ async fn get_bootstrap(State(state): State<Arc<DaemonState>>) -> Response {
         quotas,
         workflows,
         workflow_runs,
+        active_runs,
         skill_dirs,
         skills,
         timeouts: cfg.timeouts,
@@ -2015,6 +2148,13 @@ async fn create_session(
             body.reasoning_effort.as_deref(),
         ) {
             Ok(session) => {
+                if body.mode == Mode::Work {
+                    if let Some(ws) = session.workspace_id.as_deref()
+                        .and_then(|id| state.db.get_workspace(id).ok().flatten())
+                    {
+                        warm_workspace(&state, &ws, StdPath::new(&ws.root_path));
+                    }
+                }
                 let cfg = state.config.read().unwrap().clone();
                 (StatusCode::CREATED, Json(build_session_view(&state, &cfg, session)))
                     .into_response()
@@ -2194,6 +2334,7 @@ async fn create_session(
         );
     }
 
+    warm_workspace(&state, &ws, StdPath::new(&wt_path_str));
     session.worktree_path = Some(wt_path_str);
     session.worktree_branch = prov.branch;
     session.worktree_base_ref = Some(base_ref);
@@ -5016,9 +5157,21 @@ async fn inspect_workspace(
             )
         }
     };
-    let home = state.home_dir.clone();
-    let root = PathBuf::from(ws.root_path);
-    match tokio::task::spawn_blocking(move || cockpit_core::inspect_workspace(&home, &root)).await {
+    let root = PathBuf::from(&ws.root_path);
+    warm_workspace(&state, &ws, &root);
+    match tokio::task::spawn_blocking(move || {
+        let snapshot = cockpit_core::inspect_workspace(&state.home_dir, &root);
+        let index = &state.turns.code_index;
+        let mut result = json!(snapshot);
+        result["code_index"] = json!({
+            "enabled": index.config.enabled,
+            "persistent": index.persistent(),
+            "auto_context": index.config.enabled && index.config.auto_context && index.config.context_tokens > 0,
+            "stats": index.stats(&root),
+            "usage": state.db.index_usage(&workspace_id).unwrap_or_default(),
+        });
+        result
+    }).await {
         Ok(snapshot) => Json(snapshot).into_response(),
         Err(e) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,

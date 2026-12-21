@@ -120,6 +120,9 @@
             <span>{activeRun.status.replace('_', ' ')}</span>
           </span>
 
+          {#if activeRun.summary_only && activeRun.current_step_id}
+            <span class="mc-mono text-xs">{activeRun.current_step_id}</span>
+          {/if}
           {#if currentActiveSkill}
             <span
               class="mc-mono inline-flex items-center gap-1 rounded-[var(--radius-ctrl)] border border-[var(--accent-paper-border)] bg-[var(--accent-paper-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent-paper)]"
@@ -195,7 +198,7 @@
               disabled={pending}
               onclick={() => cockpit.abortWorkflow(activeRun.id)}
             >
-              ABORT
+              {pending ? 'PENDING…' : 'ABORT'}
             </button>
           {:else if activeRun.status === 'running' || activeRun.status === 'awaiting_decision'}
             <button
@@ -204,7 +207,7 @@
               disabled={pending}
               onclick={() => cockpit.abortWorkflow(activeRun.id)}
             >
-              ABORT
+              {pending ? 'PENDING…' : 'ABORT'}
             </button>
           {/if}
         </div>
@@ -234,7 +237,7 @@
           <DecisionGateCard run={activeRun} gate={awaitingGate} />
         {/if}
       </div>
-    {:else if cockpit.bootstrapped && !cockpit.activeModelReady}
+    {:else if cockpit.bootstrapped && !cockpit.canTryActiveModel}
       <div class="grid h-full place-content-center gap-3 text-center">
         <p class="text-sm text-[var(--text-secondary)]">{cockpit.healthyProviderCount ? 'Choose a model for this chat' : 'No verified provider connected'}</p>
         <button class="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-4 py-2 text-sm hover:bg-[var(--bg-hover)]"

@@ -3,11 +3,11 @@ import { beforeEach, test } from 'node:test';
 import { cockpit, server, transport } from './workflow-test-env.mjs';
 
 const { render } = await server.ssrLoadModule('svelte/server');
-const { filterWorkflows, findWorkflow } = await server.ssrLoadModule('/src/lib/utils/workflows.ts');
+const { filterWorkflows, findWorkflow, triggerInterval } = await server.ssrLoadModule('/src/lib/utils/workflows.ts');
 const { default: WorkflowPreview } =
   await server.ssrLoadModule('/src/lib/components/workflows/WorkflowPreview.svelte');
 
-const { WORKFLOW_TEMPLATES, createDefaultStep } =
+const { WORKFLOW_TEMPLATES, createDefaultStep, createDefaultTriggerDef } =
   await server.ssrLoadModule('/src/lib/components/workflows/workflowTemplates.ts');
 
 const target = { id: 'report', scope: 'workspace', workspaceId: 'atlas' };
@@ -250,4 +250,36 @@ test('a disabled AI provider does not block script-only runs', async () => {
   assert.equal(await cockpit.startWorkflow(target.id, 'Test', opts), false);
   cockpit.workflows = [{ ...local, steps: [{ kind: 'script' }] }];
   assert.equal(await cockpit.startWorkflow(target.id, 'Test', opts), true);
+});
+
+test('managed trigger cadence takes precedence over the minute fallback', () => {
+  const trigger = { every_minutes: 1, managed_poll_seconds: 5 };
+  assert.equal(triggerInterval(trigger), '5s');
+  assert.equal(triggerInterval({ ...trigger, managed_poll_seconds: 17 }), '17s');
+  assert.equal(triggerInterval({ ...trigger, managed_poll_seconds: null }), '1m');
+  assert.equal(triggerInterval({ every_minutes: 20 }), '20m');
+});
+
+test('the flight plan shows the actual cadence of a managed trigger', async () => {
+  const { default: FlightPlanCanvas } =
+    await server.ssrLoadModule('/src/lib/components/workflows/FlightPlanCanvas.svelte');
+  const trigger = { enabled: true, every_minutes: 1, managed_poll_seconds: 5 };
+  const props = {
+    definition: { id: 'managed', title: 'Managed', description: '', trigger, steps: [] },
+    scope: 'global', selectedStepIdx: null, issues: []
+  };
+  const { body } = render(FlightPlanCanvas, { props });
+  assert.match(body, /EVERY 5s/);
+  assert.doesNotMatch(body, /EVERY 1m/i);
+});
+
+test('new polling triggers require independent account and model choices', () => {
+  const draft = createDefaultTriggerDef({
+    workspacePath: '/example', allowedWorkflows: ['example'],
+    provider: 'active-chat', model: 'first-in-catalog'
+  });
+  assert.equal(draft.provider, '');
+  assert.equal(draft.model, '');
+  assert.equal(draft.enabled, false);
+  assert.deepEqual(draft.allowed_workflows, ['example']);
 });
