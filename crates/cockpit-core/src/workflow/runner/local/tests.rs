@@ -417,3 +417,61 @@ fn review_commands_are_pinned_but_only_names_appear_in_preview_notes() {
     change("different");
     assert_ne!(pinned.identity, f.resolve().unwrap().identity);
 }
+
+#[test]
+fn default_workflows_keep_pre_provider_control_identities() {
+    // Captured from the previous runner with the same provider fixture.
+    let f = Fixture::new();
+    f.save(&format!("{READ}provider = 'first'"));
+    assert_eq!(
+        f.resolve().unwrap().identity,
+        "46a403858ccfb7445b4188650b2ab9ad56caebb6111be0aaeedda87cd56b54db"
+    );
+    f.save(&format!(
+        "{}provider = 'first'",
+        READ.replace("read_only", "workspace_write")
+    ));
+    assert_eq!(
+        f.resolve().unwrap().identity,
+        "55741a76e373f337c33485fb3dcf3737d5bd503131eb07d4c8c0850f20f51f6c"
+    );
+    f.save("[[steps]]\nkind = 'script'\nid = 'render'\ntitle = 'Render'\ncommand = 'echo hello'");
+    assert_eq!(
+        f.resolve().unwrap().identity,
+        "a182020f96e1f9b24eaae26b0a6f26e148f0bedfff8479fc0f549e7cae51ffba"
+    );
+}
+
+#[test]
+fn changed_permissions_and_ci_grants_invalidate_default_identity() {
+    let f = Fixture::new();
+    f.save(&format!(
+        "{}provider = 'first'",
+        READ.replace("read_only", "workspace_write")
+    ));
+    let original = f.resolve().unwrap().identity;
+    let update = |path: &str| {
+        let mut cfg = f.runner.config.write().unwrap();
+        let mut profile = crate::permissions::PermissionProfile::workspace_edit_supervised();
+        profile.protected_paths.push(path.into());
+        cfg.permission_profiles
+            .insert(profile.name.clone(), profile);
+    };
+    update("private/**");
+    let restricted = f.resolve().unwrap().identity;
+    assert_ne!(original, restricted);
+    update("secret/**");
+    assert_ne!(restricted, f.resolve().unwrap().identity);
+    f.runner.config.write().unwrap().permission_profiles.clear();
+    assert_eq!(original, f.resolve().unwrap().identity);
+    f.runner
+        .config
+        .write()
+        .unwrap()
+        .workspaces
+        .entry(f.request.workspace_id.clone())
+        .or_default()
+        .guarded_ci_files
+        .push(".github/workflows/build.yml".into());
+    assert_ne!(original, f.resolve().unwrap().identity);
+}

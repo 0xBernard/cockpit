@@ -244,6 +244,7 @@ impl PipelineRunner {
         // A stack creates a fresh session per plan. Resolve the same policy
         // as the driver before even the first script or provider can run.
         let mut permissions = BTreeMap::new();
+        let mut default_permissions = true;
         let mut permission_blocker = None;
         let mut permission_notes = Vec::new();
         let mut isolation_steps = req.isolate_guarded_failure.then(Vec::new);
@@ -346,6 +347,10 @@ impl PipelineRunner {
                             "Step '{id}' uses native permissions for '{name}'. {limits}"
                         ));
                     }
+                    let mut baseline =
+                        crate::permissions::PermissionProfile::workspace_edit_supervised();
+                    super::constrain_step_profile(&mut baseline, *sandbox);
+                    default_permissions &= profile == baseline;
                     permissions.insert(id.clone(), (name.to_owned(), profile));
                     // A preceding plan may have changed its own SKILL.md. Inline
                     // the same resolved Markdown the prompt builder would use.
@@ -419,8 +424,26 @@ impl PipelineRunner {
         // Only the digest crosses the preview boundary. Never send workspace
         // environment values or private provider settings to the client.
         let env = self.resolve_workspace_env_for(&workspace, workspace_root);
-        let identity = sha256_hex(
-            &serde_json::to_vec(&(
+        // Older journals pinned the eight fields below. Only use that encoding
+        // for the built-in policy. A different effective profile (including
+        // native trust) or a new grant must require fresh approval.
+        let settings = if default_permissions
+            && ci.is_empty()
+            && host.review_checks.is_empty()
+            && isolation_steps.is_none()
+        {
+            serde_json::to_vec(&(
+                scope,
+                &original,
+                &definition,
+                &provider_id,
+                &model_id,
+                &req.reasoning_effort,
+                providers,
+                env,
+            ))
+        } else {
+            serde_json::to_vec(&(
                 scope,
                 &original,
                 &definition,
@@ -432,9 +455,8 @@ impl PipelineRunner {
                 env,
                 permissions,
             ))
-            .map_err(|_| "Could not pin workflow settings")?,
-        );
-        // Preserve existing preview digests when no new option is in use.
+        };
+        let identity = sha256_hex(&settings.map_err(|_| "Could not pin workflow settings")?);
         let identity = if host.review_checks.is_empty() && isolation_steps.is_none() {
             identity
         } else {

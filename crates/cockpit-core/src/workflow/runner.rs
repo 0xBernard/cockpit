@@ -4988,6 +4988,15 @@ fn resolve_step_permissions(
                 .get(&workspace.id)
                 .is_some_and(|w| w.native_workflow_providers.iter().any(|p| p == id))
         });
+    constrain_step_profile(&mut profile, step_sandbox);
+    if native {
+        profile.name = "provider_native".into();
+        profile.strict_enforcement = false;
+    }
+    Ok((profile, session_rec.map(|r| r.overrides), has_explicit))
+}
+
+fn constrain_step_profile(profile: &mut PermissionProfile, step_sandbox: SandboxPolicy) {
     if step_sandbox == SandboxPolicy::ReadOnly {
         let ro = PermissionProfile::read_only();
         profile.workspace_write = profile.workspace_write.strictest(ro.workspace_write);
@@ -5001,12 +5010,6 @@ fn resolve_step_permissions(
         profile.git_write = profile.git_write.strictest(ro.git_write);
         profile.strict_enforcement = true;
     }
-
-    if native {
-        profile.name = "provider_native".into();
-        profile.strict_enforcement = false;
-    }
-    Ok((profile, session_rec.map(|r| r.overrides), has_explicit))
 }
 
 #[allow(clippy::too_many_arguments)]

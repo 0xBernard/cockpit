@@ -23,6 +23,7 @@ Cockpit wraps official AI CLIs and OpenAI-compatible HTTP endpoints behind a uni
 - Use **Sign in with CLI** on local Windows or run `agy login` on the daemon host. Cockpit checks `agy login --status` and lists the models returned by ACP.
 - Supports native tools, read-only sandboxing, streaming text and thoughts, exact token usage, and reasoning effort (`default_effort = "high"`).
 - When a stored ACP session expires, Cockpit falls back to a fresh session and emits a `stale_acp_session` warning.
+- Cockpit includes the bundled [GEMINI.md](../../crates/cockpit-core/src/adapters/GEMINI.md) in the first prompt of each new Antigravity conversation, including a fresh session after a failed resume. It asks Gemini to batch independent work and avoid repeated reads and checks. Successful resumes and loads reuse conversation history. This also applies to the legacy print CLI. Cockpit leaves your personal and project rule files alone.
 
 ### Direct ChatGPT (`chatgpt_plan`)
 - On local Windows, choose **Providers → ChatGPT → Continue with ChatGPT**. Approve plan use in your browser. Cockpit protects the session with Windows DPAPI. **Sign out** disconnects Cockpit independently of Codex.
@@ -146,10 +147,11 @@ When `binary` is a bare command name (e.g., `agy`, `codex`, `claude`, `opencode`
 
 ## Built-In Tools (In-Process Execution)
 
-For `openai_compat`, Cockpit executes built-in tools directly inside `cockpit-core` during Work mode (up to 16 tool rounds per turn):
+In Work mode, OpenAI-compatible providers and direct ChatGPT OAuth sessions use Cockpit’s built-in workspace tools. CLI providers keep their own tools.
 
 | Tool | Purpose & Limits |
 | --- | --- |
+| `CodeIndex` | Finds definitions, calls, type uses, imports and related tests. Can trace a call path or estimate which code a change affects. |
 | `Read` | Reads UTF-8 text files with line numbers (`offset`, `limit` 1..2000; 48 KiB output cap; rejects binary files). |
 | `Write` | Atomic write (`.cockpit-<id>.tmp` + rename; creates parent dirs; 5 MiB cap; blocked in `read_only`). |
 | `Edit` | Exact literal string replacement (`replace_all` optional; blocked in `read_only`). |
@@ -158,6 +160,31 @@ For `openai_compat`, Cockpit executes built-in tools directly inside `cockpit-co
 | `consult_role` | Calls an assigned Board role (up to 3 distinct roles per turn, once each; answer truncated at 12,000 chars). Offered when Board roles exist outside a swarm. |
 
 All file tools enforce strict canonical-path confinement inside the active workspace root (blocking path traversal and symlink escape beyond the workspace), strip unsafe terminal control characters, and enforce a 60-second timeout per file tool call.
+
+### Exploring a codebase
+
+Ask “Which adapters call `execute_call`, and how does it reach `grep`?” Cockpit can add a short list of relevant symbols and file locations to the current Work request. It uses the current task to select hints, leaves them out of saved chat history, and proceeds without hints if selection takes more than two seconds. CLI providers keep their own navigation tools. Chat and swarm planning skip the index. Consultations with workspace tools can query it explicitly.
+
+The model can use the following `CodeIndex` operations to follow up.
+
+| Goal | Example tool arguments |
+| --- | --- |
+| See prominent symbols across the workspace | `{"operation":"overview"}` |
+| Search a name or filename, including examples of links | `{"query":"execute_call"}` |
+| Find definitions or list a file in source order | `{"operation":"definition","query":"send_turn"}` or `{"operation":"outline","path":"src/lib.rs"}` |
+| Trace calls in either direction | `{"operation":"callers","query":"execute_call"}` or `{"operation":"callees","query":"execute_call"}` |
+| Follow calls, type uses and imports back to their sources | `{"operation":"references","query":"TurnRequest"}` |
+| Find modules that import a file | `{"operation":"importers","query":"src/lib.ts"}` |
+| Find potential dependents or related tests | `{"operation":"impact","query":"execute_call","depth":3}` or `{"operation":"tests","query":"execute_call"}` |
+| Find a shortest directed call path | `{"operation":"path","query":"execute_call","to":"grep"}` |
+
+Search accepts case-insensitive fragments. For graph queries, disambiguate an exact name with `Owner::name`, `file:line` or `file::Owner::name`. The optional `path` field restricts the entire graph to a file or subtree. Traversal goes one hop by default, four for impact and tests, and eight for call paths. The maximum is eight. Output defaults to 15 results and about 1,024 tokens. Set `limit` (1–50) and `token_budget` (128–2,048) to adjust it.
+
+Cockpit uses Tree-sitter locally for Rust, Go, Python, JavaScript, JSX, TypeScript, TSX and Svelte script blocks. Links are labeled by evidence, including local definitions, imports, qualified names and inferences. Aliases and typed receivers can resolve across files. Dynamic calls, macros and ambiguous names can leave gaps. Verify important links in the source and use `Grep` for other languages or text.
+
+Each query checks workspace visibility and file metadata. The index skips ignored and protected paths, symlinks, hidden files and common build and dependency directories. A scan covers up to 5,000 files, 32 MiB total, 512 KiB per file and 150,000 structural records. Narrow `path` if results are partial.
+
+Open **Wiki & Memory → Workspace → Code index** and refresh the workspace to see scan coverage, reuse, tool calls and reported input by provider and model. Hint and full-file sizes use four bytes per estimated token. They measure text volume only. Reported input includes the provider's rounds for each turn. See [code index settings](../reference/configuration.md#code_index) for storage and privacy controls.
 
 ## Default Model Tiers
 

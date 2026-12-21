@@ -124,7 +124,7 @@ impl Backend for AgyCliAdapter {
                 )
             })?;
 
-            let prompt = req.cli_prompt();
+            let prompt = antigravity::prompt(req.cli_prompt(), req.provider_session_id.is_none());
 
             #[cfg(windows)]
             if let Some(handle) = super::argv_limit_error(&prompt, "agy_cli. Use agy_acp instead.").await {
@@ -199,6 +199,7 @@ mod tests {
             mcp_binding: None,
             team: None,
             approvals: None,
+            code_index: None,
             tools: Vec::new(),
             reasoning_effort: None,
             env: Default::default(),

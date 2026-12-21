@@ -2,6 +2,10 @@
 
 use crate::backend::{SandboxPolicy, ToolSpec, TurnRequest};
 
+mod index;
+pub(crate) use index::Selection;
+pub use index::{CodeIndex, Stats as CodeIndexStats};
+
 /// All native tool adapters enforce the same offer list and workspace permissions.
 pub async fn execute_call(name: &str, args: &Value, req: &TurnRequest) -> ToolOutput {
     execute_with_policy(name, args, req, None).await
@@ -45,20 +49,29 @@ async fn execute_with_policy(
     if req.sandbox_policy == Some(SandboxPolicy::ReadOnly) && matches!(name, "Write" | "Edit") {
         return ToolOutput::error("workspace is read-only for this turn");
     }
+    let protected = if name == "CodeIndex" {
+        // Guarded turns only expose individually filtered file tools.
+        let profile = index::profile(req);
+        if ci.is_some() || profile.workspace_read != crate::permissions::PolicyAction::Allow {
+            return ToolOutput::error("workspace indexing not allowed");
+        }
+        Some(profile.protected_paths)
+    } else {
+        crate::adapters::effective_permission_profile(
+            req.permission_profile.as_ref(),
+            req.permission_overrides.as_ref(),
+        )
+        .map(|p| p.protected_paths)
+    };
+    let policy = FilePolicy {
+        protected,
+        write_scope: req.env.get("COCKPIT_WRITE_SCOPE").cloned(),
+        ci,
+        index: req.code_index.clone(),
+    };
     tokio::time::timeout(
         std::time::Duration::from_secs(60),
-        execute_filtered(
-            name,
-            args,
-            root,
-            crate::adapters::effective_permission_profile(
-                req.permission_profile.as_ref(),
-                req.permission_overrides.as_ref(),
-            )
-            .map(|p| p.protected_paths),
-            req.env.get("COCKPIT_WRITE_SCOPE").cloned(),
-            ci,
-        ),
+        execute_filtered(name, args, root, policy),
     )
     .await
     .unwrap_or_else(|_| ToolOutput::error("tool timed out after 60 seconds"))
@@ -121,6 +134,13 @@ pub fn builtin_specs() -> Vec<ToolSpec> {
     let path = json!({"type":"string","default":"."});
     let flag = json!({"type":"boolean","default":false});
     vec![
+        spec("CodeIndex", "Explore code before reading whole files. Search accepts a symbol or filename fragment. Graph operations use a name, Owner::name, file:line or relative file. For a directed call path set query (start) and to (end). The path field scopes all results to a subtree. Links are static estimates. Rust, Go, Python, JS/TS, JSX/TSX and Svelte scripts.", json!({
+            "operation":{"type":"string","enum":["search","overview","definition","outline","callers","callees","references","impact","tests","importers","path"]},
+            "query":text,"to":text,"path":path,
+            "depth":{"type":"integer","minimum":1,"maximum":8},
+            "token_budget":{"type":"integer","minimum":128,"maximum":2048,"default":1024},
+            "limit":{"type":"integer","minimum":1,"maximum":50,"default":15}
+        }), &[]),
         spec("Read", "Read numbered lines of a workspace text file.", json!({
             "file_path": text,
             "offset":{"type":"integer","minimum":1,"default":1},
@@ -145,7 +165,15 @@ pub fn builtin_specs() -> Vec<ToolSpec> {
 }
 
 pub async fn execute(name: &str, args_json: &Value, workspace_root: &Path) -> ToolOutput {
-    execute_filtered(name, args_json, workspace_root, None, None, None).await
+    execute_filtered(name, args_json, workspace_root, FilePolicy::default()).await
+}
+
+#[derive(Default)]
+struct FilePolicy {
+    protected: Option<Vec<String>>,
+    write_scope: Option<String>,
+    ci: Option<Vec<String>>,
+    index: Option<CodeIndex>,
 }
 
 // A recursive search must respect permissions for every file, not just the
@@ -154,27 +182,15 @@ async fn execute_filtered(
     name: &str,
     args_json: &Value,
     workspace_root: &Path,
-    protected: Option<Vec<String>>,
-    write_scope: Option<String>,
-    ci: Option<Vec<String>>,
+    policy: FilePolicy,
 ) -> ToolOutput {
     let name = name.to_owned();
     let args = args_json.clone();
     let root = workspace_root.to_owned();
     // Dropping the awaiting future (timeout or turn cancellation) closes this receiver.
     let (cancel, receiver) = oneshot::channel();
-    let result = tokio::task::spawn_blocking(move || {
-        dispatch(
-            &name,
-            &args,
-            &root,
-            &cancel,
-            protected.as_deref(),
-            write_scope.as_deref(),
-            ci.as_deref(),
-        )
-    })
-    .await;
+    let result =
+        tokio::task::spawn_blocking(move || dispatch(&name, &args, &root, &cancel, policy)).await;
     drop(receiver);
     match result {
         Ok(Ok(output)) => ToolOutput {
@@ -214,9 +230,7 @@ fn dispatch(
     args: &Value,
     workspace_root: &Path,
     cancel: &Cancellation,
-    protected: Option<&[String]>,
-    write_scope: Option<&str>,
-    ci: Option<&[String]>,
+    policy: FilePolicy,
 ) -> Result<String, String> {
     check_cancel(cancel)?;
     let root = workspace_root
@@ -228,9 +242,17 @@ fn dispatch(
     if !args.is_object() {
         return Err("tool arguments must be an object".into());
     }
-    let policy = protected.map(crate::permissions::ProtectedPaths::new);
+    let FilePolicy {
+        protected,
+        write_scope,
+        ci,
+        index,
+    } = policy;
+    let policy = protected
+        .as_deref()
+        .map(crate::permissions::ProtectedPaths::new);
     let disallowed = |path: &Path| {
-        if let Some(authorized) = ci {
+        if let Some(authorized) = ci.as_deref() {
             let Some(relative) = path.strip_prefix(&root).ok().and_then(Path::to_str) else {
                 return true;
             };
@@ -243,7 +265,7 @@ fn dispatch(
             .is_some_and(|p| p.contains(path, Some(&root), None))
     };
     match name {
-        "Grep" | "Glob" => {
+        "Grep" | "Glob" | "CodeIndex" => {
             let requested = if args.get("path").is_some() {
                 string(args, "path")?
             } else {
@@ -253,10 +275,20 @@ fn dispatch(
             if disallowed(&path) {
                 return Err("Protected workspace path".into());
             }
-            if name == "Grep" {
-                grep(args, &root, &path, cancel, &disallowed)
-            } else {
-                glob(args, &root, &path, cancel, &disallowed)
+            match name {
+                "CodeIndex" => {
+                    static LOCAL: std::sync::LazyLock<CodeIndex> =
+                        std::sync::LazyLock::new(CodeIndex::default);
+                    index.as_ref().unwrap_or(&LOCAL).query(
+                        args,
+                        &root,
+                        &path,
+                        protected.unwrap_or_default(),
+                        cancel,
+                    )
+                }
+                "Grep" => grep(args, &root, &path, cancel, &disallowed),
+                _ => glob(args, &root, &path, cancel, &disallowed),
             }
         }
         "Read" | "Write" | "Edit" => {
@@ -268,7 +300,7 @@ fn dispatch(
             if name == "Read" {
                 return read(args, &path, cancel);
             }
-            if let Some(scope) = write_scope {
+            if let Some(scope) = write_scope.as_deref() {
                 let within = serde_json::from_str::<Vec<String>>(scope).is_ok_and(|paths| {
                     crate::plan_run::validate_scope(&paths).is_ok()
                         && (crate::plan_run::whole_project(&paths)
@@ -607,7 +639,7 @@ mod tests {
     }
 
     async fn check_escape(root: &Path, path: &Path) {
-        for name in ["Read", "Write", "Edit", "Grep", "Glob"] {
+        for name in ["Read", "Write", "Edit", "Grep", "Glob", "CodeIndex"] {
             let args = json!({"file_path":path,"path":path,"content":"new","old_string":"x","new_string":"y","pattern":"x"});
             let result = execute(name, &args, root).await;
             assert!(result.is_error, "{name} accepted {}", path.display());
@@ -738,6 +770,14 @@ fn search_files<'a>(
     root: &'a Path,
     path: &Path,
 ) -> Result<impl Iterator<Item = Result<PathBuf, String>> + 'a, String> {
+    filtered_files(root, path, |_| true)
+}
+
+fn filtered_files<'a>(
+    root: &'a Path,
+    path: &Path,
+    keep: impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static,
+) -> Result<impl Iterator<Item = Result<PathBuf, String>> + 'a, String> {
     let metadata = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if !metadata.is_file() && !metadata.is_dir() {
         return Err(format!("not a file or directory: {}", path.display()));
@@ -751,7 +791,9 @@ fn search_files<'a>(
         .require_git(false)
         .follow_links(false)
         .sort_by_file_name(|a, b| a.cmp(b))
-        .filter_entry(move |e| e.path().starts_with(&start) || start.starts_with(e.path()))
+        .filter_entry(move |e| {
+            (e.path().starts_with(&start) || start.starts_with(e.path())) && keep(e)
+        })
         .build();
     Ok(walk.filter_map(move |entry| match entry {
         Ok(e) if e.file_type().is_some_and(|ty| ty.is_file()) => Some(confined(root, e.path())),

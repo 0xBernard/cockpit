@@ -522,7 +522,7 @@ pub(crate) fn evaluate_builtin_tool_call(
         "Read" => ActionRequest::WorkspaceRead {
             path: PathBuf::from(args["file_path"].as_str().unwrap_or(".")),
         },
-        "Grep" | "Glob" => ActionRequest::WorkspaceRead {
+        "Grep" | "Glob" | "CodeIndex" => ActionRequest::WorkspaceRead {
             path: PathBuf::from(args["path"].as_str().unwrap_or(".")),
         },
         "Write" | "Edit" => ActionRequest::WorkspaceWrite {

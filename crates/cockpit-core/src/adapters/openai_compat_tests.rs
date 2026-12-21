@@ -141,6 +141,7 @@ fn request() -> TurnRequest {
         mcp_binding: None,
         team: None,
         approvals: None,
+        code_index: None,
         tools: Vec::new(),
         reasoning_effort: None,
         env: std::collections::BTreeMap::new(),
@@ -404,6 +405,82 @@ async fn streams_two_reads_then_replies_with_their_ordered_results() {
     let mut expected_body = first;
     expected_body["messages"] = json!(expected_messages);
     assert_eq!(second, expected_body);
+}
+
+#[tokio::test]
+async fn code_index_rechecks_access_on_warm_cache_and_honors_offer_list() {
+    let root = std::env::temp_dir().join(format!("cockpit-index-{}", new_id()));
+    std::fs::create_dir_all(root.join("private")).unwrap();
+    std::fs::write(root.join("private/hidden.rs"), "fn hidden() { public(); }").unwrap();
+    std::fs::write(root.join("excluded.rs"), "fn excluded() { public(); }").unwrap();
+    std::fs::write(root.join("api.rs"), "fn public() {}").unwrap();
+    let mut turn = request();
+    turn.mode = Mode::Work;
+    turn.workspace_root = Some(root.clone());
+    turn.sandbox_policy = Some(crate::SandboxPolicy::ReadOnly);
+    turn.tools = crate::tools::builtin_specs();
+    let args = json!({"query":"public"});
+    let (base_url, listener) = stub_listener().await;
+    let server = tokio::spawn(async move {
+        let first = stub_request(&listener, |socket| sse_choices(socket, [json!({
+            "delta": {"tool_calls": [{
+                "index": 0, "id": "map", "function": {"name": "CodeIndex", "arguments": r#"{"query":"public"}"#}
+            }]}, "finish_reason": "tool_calls"
+        })])).await;
+        let second = stub_request(&listener, |socket| {
+            sse_choices(
+                socket,
+                [json!({
+                    "delta": {"content": "Found it."}, "finish_reason": "stop"
+                })],
+            )
+        })
+        .await;
+        [first, second].map(|request| serde_json::from_slice::<Value>(&request.body).unwrap())
+    });
+    let _ = events(
+        adapter(&config(base_url))
+            .send_turn(turn.clone())
+            .await
+            .unwrap(),
+    )
+    .await;
+    let [first, second] = server.await.unwrap();
+    assert!(first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["function"]["name"] == "CodeIndex"));
+    let result = second["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(result["tool_call_id"], "map");
+    assert!(result["content"].as_str().unwrap().contains("2 refs"));
+    let mut profile = crate::PermissionProfile::read_only();
+    profile.protected_paths.push("private/**".into());
+    turn.permission_profile = Some(profile);
+    turn.permission_overrides = Some(crate::PermissionOverride {
+        extra_protected_paths: vec!["excluded.rs".into()],
+        ..Default::default()
+    });
+    let limited = super::execute_call("CodeIndex", &args, &turn).await;
+    assert!(
+        limited.output.ends_with("api.rs:1 fn public"),
+        "{}",
+        limited.output
+    );
+    turn.permission_overrides.as_mut().unwrap().workspace_read = Some(crate::PolicyAction::Deny);
+    assert!(
+        super::execute_call("CodeIndex", &args, &turn)
+            .await
+            .is_error
+    );
+    turn.permission_overrides = None;
+    turn.tools.clear();
+    assert!(
+        super::execute_call("CodeIndex", &args, &turn)
+            .await
+            .is_error
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
