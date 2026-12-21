@@ -34,6 +34,12 @@ pub struct Request {
     pub provider_id: Option<String>,
     pub model_id: Option<String>,
     pub reasoning_effort: Option<String>,
+    /// One isolated branch. Only a live, guarded terminal failure can be classified.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub isolate_guarded_failure: bool,
+    /// Per-filesystem admission floor. Omit zero to retain existing request digests.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub min_free_bytes: u64,
     pub timeout_minutes: u64,
     pub start_at: Option<u64>,
     pub last_start: Option<u64>,
@@ -72,6 +78,11 @@ pub struct Preview {
     pub commands: Vec<String>,
     pub request: Request,
     pub readiness: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permission_notes: Vec<String>,
+    /// Absent on legacy guarded stacks, where every step had to qualify.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation_steps: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -109,6 +120,8 @@ pub struct Run {
     pub phase: String,
     pub reason: String,
     pub items: Vec<ItemResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolated_failure: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,6 +135,10 @@ pub(crate) struct Journal {
     /// Durable intent precedes creation of the local branch.
     pub candidate: Option<String>,
     pub requested: Option<String>,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 impl Request {
@@ -161,6 +178,9 @@ impl Request {
             if !Self::valid_external_task_id(id) {
                 return Err("Use 1–128 visible ASCII characters for the external task ID.".into());
             }
+        }
+        if self.isolate_guarded_failure && (self.mode != Mode::Linked || self.items.len() != 1) {
+            return Err("Guarded failure isolation requires one linked plan.".into());
         }
         if !(1..=1440).contains(&self.timeout_minutes) {
             return Err("Choose a time limit from 1 to 1440 minutes".into());
@@ -262,6 +282,7 @@ impl Journal {
             .into(),
             reason: String::new(),
             items,
+            isolated_failure: None,
         };
         Self {
             run,
@@ -285,6 +306,7 @@ impl Journal {
 
     pub(super) fn finish(&mut self, status: &str, reason: &str) {
         self.run.status = status.into();
+        self.run.isolated_failure = None;
         self.run.reason = reason.into();
         self.requested = None;
         if let Some(item) = self.run.items.get_mut(self.index) {

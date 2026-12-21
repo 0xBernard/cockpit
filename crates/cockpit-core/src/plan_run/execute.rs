@@ -173,7 +173,12 @@ impl Controller {
         Ok(child)
     }
 
-    fn launch(&self, job: &Journal, workflow: LocalWorkflow) -> Outcome<WorkflowRunRecord> {
+    fn launch(
+        &self,
+        job: &Journal,
+        workflow: LocalWorkflow,
+        receipt: Option<crate::workflow::diagnostics::FailureReceipt>,
+    ) -> Outcome<WorkflowRunRecord> {
         let base = job.run.items[job.index].base.clone();
         let req = StartWorkflowRequest {
             workspace_id: Some(job.run.workspace_id.clone()),
@@ -209,6 +214,7 @@ impl Controller {
                 req,
                 &job.run.id,
                 &job.snapshot.request.allowed,
+                receipt,
             )
             .map_err(|e| e.to_string())?;
         if started.replayed {
@@ -307,6 +313,97 @@ impl Controller {
         }
     }
 
+    /// Only the live initial driver can supply a matching guarded receipt.
+    /// No child resume, publication, deletion or direct lock manipulation.
+    fn isolate(
+        &self,
+        job: &mut Journal,
+        child: &WorkflowRunRecord,
+        cancel: &AtomicBool,
+        receipt: &crate::workflow::diagnostics::FailureReceipt,
+    ) -> Outcome<bool> {
+        if job.candidate.is_some()
+            || job.run.mode != Mode::Linked
+            || job.run.items.len() != 1
+            || job.run.items[0].head.is_some()
+            || !job.snapshot.request.isolate_guarded_failure
+        {
+            return Ok(false);
+        }
+        let Some((step_id, code)) = receipt.get() else {
+            return Ok(false);
+        };
+        let review_stop = *code == "review_limit";
+        let detail = if review_stop {
+            if child.status != "aborted" || job.snapshot.request.task_id().is_none() {
+                return Ok(false);
+            }
+            crate::workflow::diagnostics::REVIEW_STOP.to_string()
+        } else {
+            if child.status != "interrupted" {
+                return Ok(false);
+            }
+            crate::workflow::diagnostics::describe(code)
+        };
+        if !child.steps.last().is_some_and(|s| {
+            s.id == *step_id
+                && (review_stop
+                    || job
+                        .snapshot
+                        .isolation_steps
+                        .as_ref()
+                        .is_none_or(|steps| steps.contains(&s.step_id)))
+                && s.step_idx == child.current_step_idx
+                && s.step_kind == "skill"
+                && !s.is_escalation
+                && !s.side_effecting
+                && s.status == "failed"
+                && s.check_output.as_deref() == Some(detail.as_str())
+                && s.ended_at.is_some()
+                && (review_stop || s.assistant_message_id.is_some())
+        }) {
+            return Ok(false);
+        }
+        let stopping = || cancel.load(Ordering::Acquire) || self.closing.load(Ordering::Acquire);
+        for _ in 0..80 {
+            if !self.workflows.local_driver_active(child) || stopping() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        if stopping()
+            || self.workflows.local_driver_active(child)
+            || self.find_child(job)?.as_ref() != Some(child)
+        {
+            return Ok(false);
+        }
+        let (root, _) = self.verify(job)?;
+        job.assert_refs(&root)?;
+        let worktree = Path::new(
+            child
+                .worktree_path
+                .as_deref()
+                .ok_or("Missing workflow checkout")?,
+        );
+        let base = job
+            .snapshot
+            .base
+            .as_deref()
+            .ok_or("Missing approved base")?;
+        if git::detached(&root, worktree, base)? != base
+            || stopping()
+            || self.now() >= job.run.stop_at
+            || job.requested.is_some()
+        {
+            return Ok(false);
+        }
+        let reason = format!("{detail} Guarded step stopped. Partial work isolated.");
+        job.in_flight = false;
+        job.finish("blocked", &reason);
+        job.run.isolated_failure = Some((*code).to_owned());
+        Ok(true)
+    }
+
     fn complete_plan(
         &self,
         job: &mut Journal,
@@ -395,6 +492,11 @@ impl Controller {
                 self.publish_plan(job, &root)?;
                 job.run.items[i].status = "verified".into();
             } else {
+                let receipt = job
+                    .snapshot
+                    .request
+                    .isolate_guarded_failure
+                    .then(crate::workflow::diagnostics::FailureReceipt::default);
                 let child = if job.in_flight {
                     self.find_child(job)?
                         .ok_or("Missing workflow. Nothing was restarted.")?
@@ -416,10 +518,15 @@ impl Controller {
                         .map(|p| p.1)
                         .or_else(|| job.snapshot.base.clone());
                     job.run.items[i].base = base;
+                    self.check_storage(
+                        &root,
+                        &job.snapshot.request,
+                        job.run.items[i].base.is_some(),
+                    )?;
                     if !self.checkpoint(job, true)? {
                         return Ok(());
                     }
-                    match self.launch(job, workflow) {
+                    match self.launch(job, workflow, receipt.clone()) {
                         Ok(child) => child,
                         Err(e) => {
                             job.in_flight = self.find_child(job)?.is_some();
@@ -430,6 +537,11 @@ impl Controller {
                 let Some(child) = self.wait_for_workflow(job, child, cancel)? else {
                     return Ok(());
                 };
+                if let Some(proof) = receipt.as_ref() {
+                    if self.isolate(job, &child, cancel, proof)? {
+                        return Ok(());
+                    }
+                }
                 if matches!(child.status.as_str(), "unknown" | "interrupted") {
                     return Err(
                         crate::workflow::diagnostics::interruption(&child).unwrap_or_else(|| {

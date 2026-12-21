@@ -121,7 +121,9 @@ impl Controller {
             &workflow.identity,
         ))?;
         let mut readiness = (self.capacity()? == 0)
-            .then(|| "New local runs are disabled in daemon settings".to_string());
+            .then(|| "New local runs are disabled in daemon settings".to_string())
+            .or(workflow.permission_blocker)
+            .or_else(|| self.check_storage(&root, &q, base.is_some()).err());
         let mut branches = vec![];
         if q.mode != Mode::ReadOnly {
             for (index, item) in q.items.iter().enumerate() {
@@ -154,6 +156,8 @@ impl Controller {
             branches,
             request: q,
             readiness,
+            permission_notes: workflow.permission_notes,
+            isolation_steps: workflow.isolation_steps,
             workflow_title: def.title,
             step_count: def.steps.len(),
             provider_id: workflow.provider_id,
@@ -481,6 +485,9 @@ impl Controller {
         let workflow = self
             .workflows
             .resolve_local_workflow(&root, &snap.request)?;
+        if let Some(why) = workflow.permission_blocker {
+            return Err(why);
+        }
         let digest = hash((
             "local-stack-v2",
             &snap.request,

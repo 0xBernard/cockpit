@@ -168,6 +168,8 @@
       const result = await transport.previewLocalRun(request);
       if (result.request.external_task_id !== request.external_task_id)
         throw Error('The daemon did not confirm the external task ID. Check the version and preview again.');
+      if (result.request.min_free_bytes !== request.min_free_bytes)
+        throw Error('The daemon did not confirm the minimum free space. Check the version and preview again.');
       preview = result;
       await tick();
       content.scrollTop = 0;
@@ -225,6 +227,9 @@
           <strong class="text-base">{project?.name ?? 'Project unavailable'}</strong>
           <span class="run-caption">{modeLabels[r.mode]} · {r.items.length} {r.items.length === 1 ? 'plan' : 'plans'}</span>
         </div>
+        {#each preview.permission_notes ?? [] as note}
+          <p class="run-panel">{note}</p>
+        {/each}
         {#if preview.readiness !== null}<p role="alert">{preview.readiness || 'Update the daemon to check run readiness.'}</p>{/if}
         {#if unresolved && !busy}
           <p role="alert">Start unconfirmed. Check Stacks or retry this exact request. Editing it may create a separate run.</p>
@@ -270,6 +275,9 @@
             {:else}<dd>Now · {r.timeout_minutes} min limit</dd>{/if}
             {#if r.external_task_id}
               <dt>External task ID</dt><dd><code>{r.external_task_id}</code></dd>
+            {/if}
+            {#if r.min_free_bytes}
+              <dt>Minimum free space</dt><dd>{r.min_free_bytes / 1024 ** 2} MiB per volume</dd>
             {/if}
             {#if r.mode !== 'read_only'}
               <dt>Save changes from</dt>
@@ -443,9 +451,15 @@
               </select></label>
             </div>
             <p>Each stage keeps its workflow model. Base settings fill in missing choices.</p>
-            {#if !later}
-              <label>Time limit (minutes)<input type="number" min="1" max="1440" bind:value={settings.timeout_minutes}/></label>
-            {/if}
+            <div class="grid2">
+              {#if !later}
+                <label>Time limit (minutes)<input type="number" min="1" max="1440" bind:value={settings.timeout_minutes}/></label>
+              {/if}
+              <label>Minimum free space (MiB)
+                <input type="text" inputmode="numeric" placeholder="Off" bind:value={settings.minFreeMiB} aria-describedby="local-space-help"/>
+              </label>
+            </div>
+            <p id="local-space-help">Check each volume before starting a plan. Leave blank or enter 0 to skip this check.</p>
             <label>External task ID (optional)
               <input type="text" placeholder="ENG-42" autocomplete="off" bind:value={externalTaskId}/>
             </label>

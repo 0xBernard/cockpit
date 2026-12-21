@@ -10,6 +10,9 @@ use crate::{
 };
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+pub(super) mod guarded;
+
 pub fn build_codex_args(req: &TurnRequest, cwd: &Path) -> Vec<String> {
     build_codex_args_with_effort(req, cwd, None)
 }
@@ -165,6 +168,10 @@ impl CodexCliAdapter {
 }
 
 impl Backend for CodexCliAdapter {
+    fn supports_native_workflow(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> ProviderId {
         self.provider_id.clone()
     }
@@ -306,7 +313,7 @@ mod tests {
     use super::*;
     use crate::SessionId;
 
-    fn sample_request(
+    pub(super) fn sample_request(
         mode: Mode,
         sandbox_policy: Option<SandboxPolicy>,
         remote: Option<&str>,
@@ -334,6 +341,7 @@ mod tests {
             reasoning_effort: None,
             env: std::collections::BTreeMap::new(),
             timeouts: None,
+            review_checks: Default::default(),
             tool_limits: None,
             permission_profile: None,
             permission_overrides: None,

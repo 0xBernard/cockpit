@@ -372,6 +372,7 @@ export interface BackendCapabilities {
   supports_attachments: boolean;
   supports_tool_disable: boolean;
   supports_readonly_sandbox: boolean;
+  supports_guarded_failure_isolation?: boolean;
   usage_granularity: UsageGranularity;
   sandbox?: SandboxCapabilities;
 }
@@ -802,6 +803,7 @@ export interface WorkflowStepSummary {
 }
 
 export interface WorkflowSummary {
+  native_workflow_providers?: string[];
   id: string;
   title: string;
   description: string;

@@ -201,6 +201,22 @@ RUST_LOG = "info"
 - Always run matching `cockpit-desktop` and `cockpitd` versions.
 - Older binaries strictly refuse to open databases with a higher `user_version`. Back up `<data_dir>` while `cockpitd` is stopped before upgrading if you need to roll back later.
 
+### Trusted workflow settings
+
+Both settings below default to empty lists. Configure either independently on the host. Use the workspace ID and configured provider IDs.
+
+```toml
+[workspaces."example-workspace-id"]
+native_workflow_providers = ["codex", "claude"]
+guarded_ci_files = [".github/workflows/test.yml"]
+```
+
+Use native permissions only for trusted manual work and local stacks. The Codex CLI and Claude CLI adapters can run with their own sandbox or tool controls. They cannot promise Cockpit’s complete protected-path, Git, shell or network enforcement. Claude CLI also lacks an OS-level filesystem boundary. The adapter opt-in excludes Claude's bypass mode. The launcher shows the trusted providers and the stack preview explains the relevant limitations.
+
+Native execution applies to the built-in supervised default. Selecting an explicit workflow, workspace or session profile, changing the default profile or applying session overrides takes precedence. Automatic triggers keep their existing permissions. Read-only steps still request the provider’s read-only mode. A plan gate requires a planner with read-only support, a pinned definition and an editable decision before implementation. The provider name has no special role.
+
+Guarded CI permissions apply only to the listed files. Changes to CI can execute code on a future push. Grant only the files the workflow needs. The host grant, task scope, step permissions and additional protected-path rules must all permit the edit. Native provider permissions and guarded CI grants are independent.
+
 ### Optional review guard for triggered workflows
 
 To let an external queue authorize model reviews across hosts and restarts, set `WORKFLOW_REVIEW_GUARD` in the host's `[workspace_defaults.env]` to the absolute path of a trusted executable outside the checkout. Restart the host. Workflow scripts see `COCKPIT_REVIEW_GUARD_VERSION=1` when configured. Workspace overrides cannot choose this executable or override its environment.
@@ -217,3 +233,5 @@ The external policy owns the durable count and decision. A stop, timeout, nonzer
 Local stacks accept an `external_task_id`. Every child receives the same JSON trigger, for example `{"external_task_id":"ENG-42"}`. The ID is metadata. It grants no permissions, selects no provider and sets no review limit. Hosts with a review hook can use this reference and may return `skip` for unrelated tasks.
 
 To require a task ID and a positive authorization for selected reviews, list the workflow IDs in `WORKFLOW_EXTERNAL_TASK_ID_REQUIRED` in the host defaults, separated by commas. For these reviews a missing ID, missing policy or `skip` response stops the review. Use the same ID on fresh attempts. The external service determines whether the task exists and tracks any cross-run limits. See [local stack requests](../local-runs.md#api).
+
+Keep secrets out of workspace defaults. Only the host policy process should resolve credentials. With guarded failure isolation enabled, a confirmed policy stop returns `review_limit` and retains the worktree. Never retry a policy stop as a transport failure.

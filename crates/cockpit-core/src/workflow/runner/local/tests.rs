@@ -236,6 +236,120 @@ fn workspace_defaults_do_not_cross_providers_or_projects() {
         .contains("exact workflow ID"));
 }
 
+#[cfg(unix)]
+#[test]
+fn guarded_preview_checks_each_configured_backend_and_forbids_implicit_models() {
+    let mut f = Fixture::new();
+    f.request.isolate_guarded_failure = true;
+    f.request.provider_id = Some("first".into());
+    f.save(READ);
+    assert!(f.resolve().unwrap_err().contains("Select a model"));
+    f.request.model_id = Some("choice".into());
+    assert!(f.resolve().unwrap_err().contains("cannot isolate"));
+    // A transport name alone is insufficient if the registry still has the old adapter.
+    let change = |name: &str| {
+        f.runner
+            .config
+            .write()
+            .unwrap()
+            .providers
+            .get_mut(name)
+            .unwrap()
+            .transport = "codex_guarded".into();
+    };
+    let reload = || {
+        *f.runner.registry.write().unwrap() =
+            BackendRegistry::from_config(&f.runner.config.read().unwrap());
+    };
+    change("first");
+    assert!(f.resolve().unwrap_err().contains("cannot isolate"));
+    reload();
+    assert_eq!(f.resolve().unwrap().provider_id, "first");
+    f.save(&format!("{READ}provider = 'second'\nmodel = 'review'"));
+    assert!(f.resolve().unwrap_err().contains("cannot isolate"));
+    f.save(&format!(
+        "{READ}{}fresh_context = true\nprovider = 'second'\nmodel = 'review'",
+        READ.replace("id = \"read\"", "id = \"review\"")
+    ));
+    let mixed = f.resolve().unwrap();
+    assert_eq!(mixed.isolation_steps.unwrap(), ["read"]);
+    assert!(mixed
+        .permission_notes
+        .iter()
+        .any(|n| n.contains("review") && n.contains("manual recovery")));
+    change("second");
+    reload();
+    assert!(f.resolve().is_ok());
+}
+
+#[test]
+fn guarded_preview_rejects_default_model_from_request_step_or_tier() {
+    let mut f = Fixture::new();
+    f.request.isolate_guarded_failure = true;
+    f.request.provider_id = Some("first".into());
+    f.request.model_id = Some("default".into());
+    f.save(READ);
+    assert!(f.resolve().unwrap_err().contains("Select a model"));
+    f.request.model_id = Some("chosen".into());
+    f.save(&format!("{READ}model = ' DEFAULT '"));
+    assert!(f.resolve().unwrap_err().contains("Select a model"));
+    f.runner
+        .config
+        .write()
+        .unwrap()
+        .providers
+        .get_mut("first")
+        .unwrap()
+        .tiers
+        .heavy = Some("default".into());
+    f.save(&format!("{READ}tier = 'heavy'"));
+    assert!(f.resolve().unwrap_err().contains("Select a model"));
+}
+
+#[test]
+fn native_cli_access_requires_host_trust_and_respects_explicit_profiles() {
+    for transport in ["codex_cli", "claude_cli"] {
+        let f = Fixture::new();
+        let id = f.request.workspace_id.clone();
+        f.runner
+            .config
+            .write()
+            .unwrap()
+            .providers
+            .get_mut("first")
+            .unwrap()
+            .transport = transport.into();
+        *f.runner.registry.write().unwrap() =
+            BackendRegistry::from_config(&f.runner.config.read().unwrap());
+        for sandbox in ["read_only", "workspace_write"] {
+            f.save(&format!(
+                "{}provider = 'first'",
+                READ.replace("read_only", sandbox)
+            ));
+            let settings = |trust: bool, explicit: bool| {
+                let mut cfg = f.runner.config.write().unwrap();
+                let ws = cfg.workspaces.entry(id.clone()).or_default();
+                ws.native_workflow_providers = if trust {
+                    vec!["first".into()]
+                } else {
+                    Vec::new()
+                };
+                ws.permission_profile = explicit.then(|| "workspace_edit_supervised".into());
+            };
+            settings(false, false);
+            let strict = f.resolve().unwrap();
+            assert!(strict.permission_blocker.is_some());
+            settings(true, false);
+            let trusted = f.resolve().unwrap();
+            assert!(trusted.permission_blocker.is_none(), "{trusted:?}");
+            assert_ne!(strict.identity, trusted.identity);
+            assert_eq!(trusted.permission_notes.len(), 1);
+            settings(true, true);
+            assert!(f.resolve().unwrap().permission_blocker.is_some());
+        }
+    }
+}
+
 #[test]
 fn plan_approval_uses_readonly_capability_across_providers() {
     let f = Fixture::new();
@@ -274,4 +388,90 @@ inputs = ["approve_plan/decision.json"]
     let writable =
         WorkflowDefinition::parse_toml(&source.replace("read_only", "workspace_write")).unwrap();
     assert!(f.runner.plan_approval(&writable).is_none());
+}
+
+#[test]
+fn review_commands_are_pinned_but_only_names_appear_in_preview_notes() {
+    let mut f = Fixture::new();
+    f.request.provider_id = Some("first".into());
+    f.request.model_id = Some("chosen".into());
+    f.save(READ);
+    let initial = f.resolve().unwrap();
+    let change = |arg: &str| {
+        f.runner
+            .config
+            .write()
+            .unwrap()
+            .workspaces
+            .entry(f.request.workspace_id.clone())
+            .or_default()
+            .review_checks
+            .insert("unit".into(), vec!["/bin/check".into(), arg.into()]);
+    };
+    change("private-argument");
+    let pinned = f.resolve().unwrap();
+    assert_ne!(initial.identity, pinned.identity);
+    let notes = pinned.permission_notes.join(" ");
+    assert!(notes.contains("unit"));
+    assert!(!notes.contains("private-argument") && !notes.contains("/bin/check"));
+    change("different");
+    assert_ne!(pinned.identity, f.resolve().unwrap().identity);
+}
+
+#[test]
+fn default_workflows_keep_pre_provider_control_identities() {
+    // Captured from the previous runner with the same provider fixture.
+    let f = Fixture::new();
+    f.save(&format!("{READ}provider = 'first'"));
+    assert_eq!(
+        f.resolve().unwrap().identity,
+        "46a403858ccfb7445b4188650b2ab9ad56caebb6111be0aaeedda87cd56b54db"
+    );
+    f.save(&format!(
+        "{}provider = 'first'",
+        READ.replace("read_only", "workspace_write")
+    ));
+    assert_eq!(
+        f.resolve().unwrap().identity,
+        "55741a76e373f337c33485fb3dcf3737d5bd503131eb07d4c8c0850f20f51f6c"
+    );
+    f.save("[[steps]]\nkind = 'script'\nid = 'render'\ntitle = 'Render'\ncommand = 'echo hello'");
+    assert_eq!(
+        f.resolve().unwrap().identity,
+        "a182020f96e1f9b24eaae26b0a6f26e148f0bedfff8479fc0f549e7cae51ffba"
+    );
+}
+
+#[test]
+fn changed_permissions_and_ci_grants_invalidate_default_identity() {
+    let f = Fixture::new();
+    f.save(&format!(
+        "{}provider = 'first'",
+        READ.replace("read_only", "workspace_write")
+    ));
+    let original = f.resolve().unwrap().identity;
+    let update = |path: &str| {
+        let mut cfg = f.runner.config.write().unwrap();
+        let mut profile = crate::permissions::PermissionProfile::workspace_edit_supervised();
+        profile.protected_paths.push(path.into());
+        cfg.permission_profiles
+            .insert(profile.name.clone(), profile);
+    };
+    update("private/**");
+    let restricted = f.resolve().unwrap().identity;
+    assert_ne!(original, restricted);
+    update("secret/**");
+    assert_ne!(restricted, f.resolve().unwrap().identity);
+    f.runner.config.write().unwrap().permission_profiles.clear();
+    assert_eq!(original, f.resolve().unwrap().identity);
+    f.runner
+        .config
+        .write()
+        .unwrap()
+        .workspaces
+        .entry(f.request.workspace_id.clone())
+        .or_default()
+        .guarded_ci_files
+        .push(".github/workflows/build.yml".into());
+    assert_ne!(original, f.resolve().unwrap().identity);
 }

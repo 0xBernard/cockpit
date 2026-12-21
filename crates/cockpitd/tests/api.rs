@@ -697,6 +697,9 @@ async fn health_is_open_and_all_other_api_routes_require_bearer_auth() {
     let caps_json: Value = caps.json().await.unwrap();
     assert_eq!(caps_json["capabilities"]["can_dispatch"], true);
     assert_eq!(caps_json["capabilities"]["streaming_sse"], true);
+    assert_eq!(caps_json["capabilities"]["guarded_failure_isolation_v1"], true);
+    // Even a stub claiming a full sandbox cannot issue isolation receipts.
+    assert_eq!(caps_json["providers"]["stub"]["supports_guarded_failure_isolation"], false);
 
     daemon.shutdown().await.unwrap();
 }

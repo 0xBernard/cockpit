@@ -247,6 +247,13 @@
             </div>
           {/if}
 
+          {#if selectedWorkflow?.native_workflow_providers?.length}
+            <p class="text-[12px] text-[var(--text-secondary)]">
+              This workspace trusts {selectedWorkflow.native_workflow_providers.join(', ')} to use native permissions.
+              These providers may lack file, Git, shell or network restrictions.
+            </p>
+          {/if}
+
           {#if selectedWorkflow?.plan_approval}
             <p class="flex items-start gap-2 text-[12px] text-[var(--text-secondary)]">
               <Icon name="shield" size={14} class="mt-0.5" />

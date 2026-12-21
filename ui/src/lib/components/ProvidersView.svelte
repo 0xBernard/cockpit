@@ -600,7 +600,7 @@
                   <span
                     class="mc-mono min-w-0 truncate rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-input)] px-1.5 py-0.5 text-[10px] uppercase text-[var(--text-secondary)]"
                   >
-                    {provider.transport}
+                    {provider.transport === 'codex_guarded' ? 'Guarded Codex' : provider.transport}
                   </span>
                 </div>
 
@@ -642,9 +642,9 @@
               <div class="border-b border-[var(--line)] px-4 py-2">
                 <div class="mc-mono flex flex-wrap items-center justify-between gap-2 text-[10.5px] uppercase tracking-[0.04em] text-[var(--text-muted)]">
                   <span>{provider.health.version ?? 'VERSION —'}</span>
-                  <span>CHECKED · {formatRelativeTime(provider.health.checked_at)}</span>
+                  <span>{provider.health.stale ? 'STALE' : 'CHECKED'} · {provider.health.checked_at ? formatRelativeTime(provider.health.checked_at) : 'Awaiting probe'}{provider.health.models_stale ? ' · Model list stale' : ''}</span>
                 </div>
-                {#if provider.enabled && provider.transport === 'codex_cli' && provider.health.reachable}
+                {#if provider.enabled && (provider.transport === 'codex_cli' || provider.transport === 'codex_guarded') && provider.health.reachable}
                   <p class="mt-1 text-xs text-[var(--text-secondary)]">{provider.health.authenticated === true ? 'Signed in' : provider.health.authenticated === false ? 'Login required' : 'Login status unknown'}</p>
                 {/if}
                 {#if provider.health.message}
@@ -659,7 +659,12 @@
 
               <!-- Configuration fields -->
               <div class="space-y-3 p-4 text-xs">
-                {#if provider.available_transports}
+                {#if provider.transport === 'codex_guarded'}
+                  <p class="text-[var(--text-secondary)]">
+                    Enable Guarded Codex in the daemon configuration file on Unix.
+                    Run <code>codex login</code> on the daemon host and sign in with ChatGPT.
+                  </p>
+                {:else if provider.available_transports}
                   <div>
                     <label
                       for="transport-{provider.id}"
@@ -676,7 +681,7 @@
                         })}
                       class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
                     >
-                      {#each provider.available_transports as t (t.id)}
+                      {#each provider.available_transports.filter(t => t.id !== 'codex_guarded') as t (t.id)}
                         <option value={t.id}>
                           {t.label}
                         </option>
@@ -721,7 +726,7 @@
                   <AccountUsage quota={billing.quota} />
                 {:else if isCloudProfile(provider)}
                   <CloudKey {provider} />
-                {:else if provider.transport === 'openai_compat' || provider.base_url !== undefined}
+                {:else if provider.transport !== 'codex_guarded' && (provider.transport === 'openai_compat' || provider.base_url !== undefined)}
                   <div class="grid min-w-0 grid-cols-2 gap-3">
                     <div class="col-span-2 min-w-0 sm:col-span-1">
                       <label

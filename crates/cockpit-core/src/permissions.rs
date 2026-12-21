@@ -686,70 +686,55 @@ pub fn is_protected_path(
 ) -> bool {
     let resolved_path = resolve_path(path, workspace_root);
 
-    // 1. Built-in `.git` / `.git/**` component protection.
-    for comp in resolved_path.components() {
-        if let Component::Normal(seg) = comp {
-            if seg.to_string_lossy().eq_ignore_ascii_case(".git") {
-                return true;
-            }
-        }
+    ProtectedPaths::new(protected_paths).contains(
+        &resolved_path,
+        workspace_root.map(resolve_root).as_deref(),
+        git_common_dir,
+    )
+}
+
+/// Compile a policy once per file search. Every result must satisfy the
+/// same rules as an explicit Read, including resolved aliases.
+pub(crate) struct ProtectedPaths(Vec<(String, globset::GlobMatcher)>);
+
+impl ProtectedPaths {
+    pub(crate) fn new(patterns: &[String]) -> Self {
+        Self(
+            patterns
+                .iter()
+                .filter_map(|raw| {
+                    let pattern = normalize_slash(raw.trim());
+                    if pattern.is_empty() {
+                        return None;
+                    }
+                    let glob = Glob::new(&pattern).ok()?;
+                    Some((pattern, glob.compile_matcher()))
+                })
+                .collect(),
+        )
     }
 
-    // 2. Resolved gitdir / common-dir protection (covers external worktree gitdirs).
-    if let Some(common_dir) = git_common_dir {
-        let resolved_common = resolve_root(common_dir);
-        if path_starts_with(&resolved_path, &resolved_common) {
+    pub(crate) fn contains(&self, path: &Path, root: Option<&Path>, common: Option<&Path>) -> bool {
+        if path.components().any(|c| matches!(c,Component::Normal(p) if p.to_string_lossy().eq_ignore_ascii_case(".git")))
+            || common.is_some_and(|p| path_starts_with(path,&resolve_root(p))) {
             return true;
         }
-    }
-
-    // 3. Profile and session protected_paths globs.
-    let rel_str = if let Some(root) = workspace_root {
-        let resolved_root = resolve_root(root);
-        resolved_path
-            .strip_prefix(&resolved_root)
-            .ok()
-            .map(|rel| normalize_slash(&rel.to_string_lossy()))
-    } else {
-        None
-    };
-    let full_str = normalize_slash(&resolved_path.to_string_lossy());
-    let file_name = resolved_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned());
-
-    for raw_pattern in protected_paths {
-        let pat = normalize_slash(raw_pattern.trim());
-        if pat.is_empty() {
-            continue;
+        if self.0.is_empty() {
+            return false;
         }
-        let dir_target = pat.strip_suffix("/**");
-        if let Ok(glob) = Glob::new(&pat) {
-            let matcher = glob.compile_matcher();
-            if let Some(ref rel) = rel_str {
-                if matcher.is_match(rel.as_str()) {
-                    return true;
-                }
-                if let Some(dir) = dir_target {
-                    if rel == dir {
-                        return true;
-                    }
-                }
-            }
-            if matcher.is_match(full_str.as_str()) {
-                return true;
-            }
-            if !pat.contains('/') {
-                if let Some(ref name) = file_name {
-                    if matcher.is_match(name.as_str()) {
-                        return true;
-                    }
-                }
-            }
-        }
+        let relative = root
+            .and_then(|root| path.strip_prefix(root).ok())
+            .map(|p| normalize_slash(&p.to_string_lossy()));
+        let full = normalize_slash(&path.to_string_lossy());
+        let name = path.file_name().map(|n| n.to_string_lossy());
+        self.0.iter().any(|(pat, matcher)| {
+            relative
+                .as_deref()
+                .is_some_and(|r| matcher.is_match(r) || pat.strip_suffix("/**") == Some(r))
+                || matcher.is_match(&full)
+                || (!pat.contains('/') && name.as_deref().is_some_and(|n| matcher.is_match(n)))
+        })
     }
-
-    false
 }
 
 /// Returns `true` only if `command` contains NO shell metacharacters and its leading tokens match

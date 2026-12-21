@@ -51,7 +51,7 @@ All routes below require `Authorization: Bearer <token>` except `GET /api/health
 | Method | Path | Description |
 | --- | --- | --- |
 | `GET` | `/api/health` | *(Unauthenticated)* Returns `{ ok, version, pid, uptime_secs }`. |
-| `GET` | `/api/capabilities` | Returns daemon `version` and feature flags (`can_observe`, `can_dispatch`, `can_cancel`, `can_answer_gate`, `streaming_sse`, `webhooks`, `typed_gates`, `triggers`, `worktrees`, `workspace_env`, `workspace_workflows`, `workflow_stacks_v1`, `workflow_repair_budget_v1`, `run_started_webhook_v1`, `run_summaries_v1`, `compact_bootstrap_v1`, `stack_revision_v1`, `trigger_poll_v1`, `poll_observations_v1`, `launch_requirements_v1`). |
+| `GET` | `/api/capabilities` | Returns daemon `version` and feature flags (`can_observe`, `can_dispatch`, `can_cancel`, `can_answer_gate`, `streaming_sse`, `webhooks`, `typed_gates`, `triggers`, `worktrees`, `workspace_env`, `workspace_workflows`, `workflow_stacks_v1`, `guarded_failure_isolation_v1`, `step_failure_isolation_v1`, `workflow_repair_budget_v1`, `run_started_webhook_v1`, `run_summaries_v1`, `compact_bootstrap_v1`, `stack_revision_v1`, `trigger_poll_v1`, `poll_observations_v1`, `launch_requirements_v1`). |
 | `GET` | `/api/bootstrap` | Full initial state snapshot (returns cached `quotas` without spawning live probes). |
 | `GET` | `/api/bootstrap?compact=true` | Returns persisted sessions, cached provider observations, an empty `workflow_runs` array and the first page of `active_runs`. A missing `active_runs` indicates a legacy daemon. |
 | `GET` | `/api/bootstrap/providers` | Refreshes provider observations separately. Health checks time out after 3 seconds and model lists after 5 seconds. Check `health_stale`, `models_stale` and `checked_at` before treating cached values as current. |
@@ -129,11 +129,11 @@ All routes below require `Authorization: Bearer <token>` except `GET /api/health
 | `GET` | `/api/workflows/{id}` | Query `?scope=&workspace_id=`; returns definition, `raw_toml`, and validation `issues`. |
 | `PUT` | `/api/workflows/{id}` | Saves workflow TOML (preserving comments when `source_toml` is supplied; `create_only` returns `409 already_exists`). |
 | `DELETE` | `/api/workflows/{id}` | Query `?scope=&workspace_id=` (`204`). |
-| `POST` | `/api/local-runs/preview` | Preview a [workflow stack](../local-runs.md) and get the pinned request and digest. |
+| `POST` | `/api/local-runs/preview` | Preview a [workflow stack](../local-runs.md) and get the pinned request and digest. For `isolate_guarded_failure`, verify both `capabilities.guarded_failure_isolation_v1` and `providers[id].supports_guarded_failure_isolation` via `GET /api/capabilities`. With `step_failure_isolation_v1`, inspect `isolation_steps` for eligible skills. Otherwise every selected provider must qualify. |
 | `POST` | `/api/local-runs` | Submit `{ request, digest, key }`. Reuse the same key and payload on retry. A conflicting reuse returns `409`. |
 | `GET` | `/api/local-runs` | List stacks and any warnings about unreadable completed records. |
 | `GET` | `/api/local-runs?since=0` | Returns `{ revision, runs }`. Supply the last revision for subsequent checks. An unchanged revision returns `runs: null`. Use zero after reconnect. |
-| `GET` | `/api/local-runs/{id}` | Get progress and results for one stack. |
+| `GET` | `/api/local-runs/{id}` | Get progress and results for one stack. A blocked guarded plan can return an [isolated_failure](../guarded-workflows.md) code. |
 | `POST` | `/api/local-runs/{id}/{action}` | Send `pause`, `resume`, or `stop` with an empty body. |
 | `GET` | `/api/run-summaries` | Returns `{ runs, next_cursor }` without definitions, goals, paths, step evidence or raw trigger payloads. |
 | `GET` | `/api/runs` | Query `?status=&workspace_id=`; lists workflow runs. |

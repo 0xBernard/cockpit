@@ -79,7 +79,7 @@ test('authenticated local preview, submission retries and controls use isolated 
     calls.push([new URL(url).pathname, init.method, init.body && JSON.parse(init.body)]);
     return Response.json({});
   });
-  const request = { mode:'read_only' };
+  const request = { mode:'read_only', min_free_bytes: 3 * 1024 ** 3 };
   const preview = { request,digest:'pin',readiness:null,branches:[] };
   await transport.previewLocalRun(request);
   await transport.startLocalRun(preview, 'key-1');
@@ -136,6 +136,23 @@ test('workflow stacks use one full document per plan, in order, with workflow de
   assert.notEqual(workflowKey(workflow),workflowKey({...workflow, scope:'global'}));
   assert.throws(() => stackRequest('other',workflow,list,defaults()), /project/);
   assert.throws(() => stackRequest('p',{...workflow,trigger_input_step:'dispatch'},list,defaults()), /trigger/);
+});
+
+test('optional disk floor is exact, preserved in presets and never rounded or silently disabled', () => {
+  const settings = defaults();
+  const build = (options, window) => stackRequest('p',workflow,list,options,window);
+  for (const value of ['', '0', ' 0 '])
+    assert.ok(!('min_free_bytes' in build({ ...settings, minFreeMiB: value })));
+  delete settings.minFreeMiB;
+  assert.equal(preset('Earlier',settings).settings.minFreeMiB, '');
+  const saved = preset('Keep space',{ ...settings, minFreeMiB: ' 3072 ' }).settings;
+  assert.equal(build(saved).min_free_bytes, 3 * 1024 ** 3);
+  assert.equal(build(saved,{ start_at:60, last_start:120, stop_at:180 }).min_free_bytes, 3 * 1024 ** 3);
+  for (const value of ['-1', '1.5', '4e2', '12MB', '8589934592', null]) {
+    const invalid = { ...settings, minFreeMiB: value };
+    assert.throws(() => build(invalid), /minimum free space/);
+    assert.throws(() => preset('Invalid',invalid), /minimum free space/);
+  }
 });
 
 test('explicit overrides and schedule are sent without fixed roles or scripts', () => {

@@ -987,6 +987,7 @@ mod policy_and_timeout_tests {
             reasoning_effort: None,
             env: Default::default(),
             timeouts: Some(DeadlineConfig::new(Some(1), Some(30))),
+            review_checks: Default::default(),
             tool_limits: None,
             permission_profile: None,
             permission_overrides: None,
@@ -1041,6 +1042,7 @@ mod policy_and_timeout_tests {
             reasoning_effort: None,
             env: Default::default(),
             timeouts: None,
+            review_checks: Default::default(),
             tool_limits: None,
             permission_profile: Some(PermissionProfile::read_only()),
             permission_overrides: Some(PermissionOverride {

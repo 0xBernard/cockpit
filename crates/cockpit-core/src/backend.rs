@@ -160,6 +160,9 @@ pub struct TurnRequest {
     pub timeouts: Option<DeadlineConfig>,
     #[serde(default)]
     pub tool_limits: Option<ToolLimitPolicy>,
+    /// Resolved only by the host. Never accept commands from a serialized turn.
+    #[serde(skip)]
+    pub review_checks: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub permission_profile: Option<PermissionProfile>,
     #[serde(default)]
@@ -273,10 +276,48 @@ impl Drop for TurnHandle {
 pub trait Backend: Send + Sync {
     fn id(&self) -> ProviderId;
     fn capabilities(&self) -> BackendCapabilities;
+    /// This adapter maps workflow sandbox modes to its own native permissions.
+    fn supports_native_workflow(&self) -> bool {
+        false
+    }
+    /// Explicit adapter contract, never inferred from a provider name. Implementors
+    /// must mediate all file calls and emit guarded_terminal_* only for a matching
+    /// terminal failure after the writer has stopped. A guarded_unstarted_auth
+    /// or guarded_unstarted_quota receipt requires an explicit refusal before
+    /// submitting the turn and cleanup of any process the adapter started.
+    /// No native or external tools.
+    fn guarded_transport(&self) -> Option<&'static str> {
+        None
+    }
     fn health_check(&self) -> BackendFuture<'_, BackendHealth>;
     fn list_models(&self) -> BackendFuture<'_, Vec<ModelSpec>>;
     fn send_turn(&self, req: TurnRequest) -> BackendFuture<'_, TurnHandle>;
     fn close_session<'a>(&'a self, provider_session_id: &'a str) -> BackendFuture<'a, ()>;
+}
+
+/// The configured transport must match the live adapter, including after reload.
+/// A strict sandbox by itself cannot prove a turn ended.
+pub fn supports_guarded_failure_isolation(
+    backend: &dyn Backend,
+    config: Option<&crate::config::ProviderConfig>,
+) -> bool {
+    let Some(transport) = backend.guarded_transport() else {
+        return false;
+    };
+    if transport.is_empty() || !config.is_some_and(|c| c.enabled && c.transport == transport) {
+        return false;
+    }
+    let caps = backend.capabilities();
+    caps.supports_readonly_sandbox
+        && caps.supports_tool_disable
+        && !caps.supports_native_tools
+        && !caps.supports_mcp_injection
+        && !caps.supports_attachments
+        && caps.sandbox.enforces_filesystem_boundary
+        && caps.sandbox.enforces_network_isolation
+        && caps.sandbox.enforces_protected_paths
+        && caps.sandbox.enforces_git_restrictions
+        && caps.sandbox.enforces_shell_allowlist
 }
 
 #[cfg(test)]

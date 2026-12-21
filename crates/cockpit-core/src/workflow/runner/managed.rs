@@ -17,6 +17,29 @@ pub(in crate::workflow) fn deadline(payload: Option<&str>) -> Option<u64> {
     )
 }
 
+/// Missing scope on a managed claim means no writes. Only an explicit
+/// singleton "." can authorize the whole workspace.
+pub(super) fn write_scope(run: &WorkflowRunRecord, orch: &RunOrchContext) -> Option<String> {
+    let payload = run.trigger_payload_json.as_deref();
+    if deadline(payload).is_some() {
+        let paths = payload
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|p| p.get("cockpit_allowed_paths").cloned())
+            .unwrap_or_else(|| serde_json::json!([]));
+        return Some(paths.to_string());
+    }
+    if run
+        .idempotency_key
+        .as_deref()
+        .is_some_and(|key| key.starts_with("local-stack:"))
+    {
+        return Some(
+            serde_json::json!(orch.stack_paths.as_deref().unwrap_or_default()).to_string(),
+        );
+    }
+    None
+}
+
 impl PipelineRunner {
     pub(super) fn require_managed_policy(
         &self,

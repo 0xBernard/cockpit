@@ -169,6 +169,7 @@ mod tests {
             reasoning_effort: None,
             env: Default::default(),
             timeouts: None,
+            review_checks: Default::default(),
             tool_limits: None,
             permission_profile: Some(PermissionProfile::workspace_edit_supervised()),
             permission_overrides: None,
