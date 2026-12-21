@@ -2104,6 +2104,7 @@ class CockpitStore {
   }
 
   private applyWorkspaceSnapshot(ws: Workspace, snap: WorkspaceSnapshot) {
+    if (snap.code_index) ws.code_index = snap.code_index;
     ws.branch = snap.branch;
     ws.git_changes = snap.git_changes;
     ws.indexed_files = snap.files;

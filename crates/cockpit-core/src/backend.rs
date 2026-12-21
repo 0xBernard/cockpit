@@ -149,6 +149,9 @@ pub struct TurnRequest {
     pub team: Option<crate::team::Team>,
     #[serde(skip)]
     pub approvals: Option<crate::store::approvals::ApprovalQueue>,
+    /// Shared local index. Never serialize the cache or its location to providers.
+    #[serde(skip)]
+    pub code_index: Option<crate::tools::CodeIndex>,
     pub tools: Vec<ToolSpec>,
     pub reasoning_effort: Option<String>,
     #[serde(default)]

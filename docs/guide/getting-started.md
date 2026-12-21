@@ -61,7 +61,7 @@ Toggle between **Chat** and **Work** in the session header:
 | Behavior | Chat Mode | Work Mode |
 | --- | --- | --- |
 | **Workspace** | Unattached; runs in `<temp_dir>/cockpit-chat-scratch` | Bound to a project root directory (or isolated Git worktree) |
-| **Tools** | Disabled / read-only scratch | Full workspace tools (`Read`, `Write`, `Edit`, `Grep`, `Glob`, or native CLI tools) |
+| **Tools** | Disabled / read-only scratch | Full workspace tools ([`CodeIndex`](providers.md#exploring-a-codebase), `Read`, `Write`, `Edit`, `Grep`, `Glob`, or native CLI tools) |
 | **Memory & Instructions** | Global instructions + Harness SQLite wiki pages only | Global + project `AGENTS.md`/`CLAUDE.md`, `.cockpit/wiki/*.md`, and both Harness & Project SQLite wiki pages |
 | **Composer Extras** | Model picker, Consult, Context, `/swarm` | Adds `@` file mentions, **Chain** (workflow launcher), and **Manual / YOLO** approval policy toggle |
 

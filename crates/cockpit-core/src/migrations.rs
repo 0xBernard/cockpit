@@ -25,6 +25,7 @@ const MIGRATIONS: &[(u32, &str)] = &[
         15,
         include_str!("../migrations/015_effort_and_tool_limits.sql"),
     ),
+    (16, include_str!("../migrations/016_code_index.sql")),
 ];
 
 /// Applies each version atomically. Application storage location is owned by Tauri / cockpitd.
@@ -361,7 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn upgrades_v14_database_to_v15() {
+    fn upgrades_v14_database_with_effort_and_index_metrics() {
         let mut db = Connection::open_in_memory().unwrap();
         db.pragma_update(None, "foreign_keys", true).unwrap();
         for &(v, sql) in &MIGRATIONS[..14] {
@@ -380,8 +381,9 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
                 .unwrap(),
-            15
+            MIGRATIONS.last().unwrap().0 as i32
         );
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM code_index_turns", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
 
         let effort: Option<String> = db
             .query_row(

@@ -1516,6 +1516,8 @@ impl Backend for AgyAcpAdapter {
                     }
                 }
 
+                // A stale binding also takes the session/new path and needs fresh rules.
+                let fresh = active_sid.is_none();
                 let sid = match active_sid {
                     Some(s) => s,
                     None => match client
@@ -1634,7 +1636,7 @@ impl Backend for AgyAcpAdapter {
                 );
 
                 // 4. Build prompt content (preserving Antigravity's native prompt & tools)
-                let prompt_text = req.cli_prompt();
+                let prompt_text = antigravity::prompt(req.cli_prompt(), fresh);
 
                 let prompt_req = client
                     .send_request(

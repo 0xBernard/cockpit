@@ -74,7 +74,7 @@ All routes below require `Authorization: Bearer <token>` except `GET /api/health
 | `GET` | `/api/workspaces` | Lists `WorkspaceRecord[]`. |
 | `POST` | `/api/workspaces` | Body `{ name, root_path, default_provider?, default_model?, env? }` (`422` if `env` contains `COCKPIT_*`). |
 | `PATCH` | `/api/workspaces/{id}` | Updates `name`, `default_provider`, `default_model`, or `env`. |
-| `GET` | `/api/workspaces/{id}/snapshot` | Returns Git branch/status, file index (max 400 files), instructions, and `.cockpit/wiki/*.md`. |
+| `GET` | `/api/workspaces/{id}/snapshot` | Returns Git branch/status, files for @ mentions (max 400), instructions, `.cockpit/wiki/*.md` and `code_index`. The latter includes `enabled`, `persistent`, `auto_context`, the latest available scan `stats` (nullable) and aggregate `usage` by provider, model and selection status. |
 | `PUT` | `/api/workspaces/{id}/wiki/{slug}` | Body `{ content }`; writes `<repo>/.cockpit/wiki/<slug>.md` and returns updated snapshot. |
 | `DELETE` | `/api/workspaces/{id}/wiki/{slug}` | Deletes a project wiki file and returns updated snapshot. |
 

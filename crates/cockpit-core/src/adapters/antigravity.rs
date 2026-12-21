@@ -3,6 +3,16 @@ use regex::Regex;
 use serde_json::Value;
 use std::sync::{Mutex, OnceLock};
 
+// Seed the provider conversation once. ACP and the print CLI retain this on resume.
+pub(super) fn prompt(text: String, fresh: bool) -> String {
+    let rules = include_str!("GEMINI.md").trim();
+    if fresh && !text.contains(rules) {
+        format!("{rules}\n\n{text}")
+    } else {
+        text
+    }
+}
+
 // Both transports share one account. Rebuilding the registry must not reset it.
 pub(crate) static LIMIT: Limit = Limit(Mutex::new(0));
 pub(super) const PAUSED: &str =
@@ -103,6 +113,16 @@ pub(crate) fn is_429(value: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn fresh_conversations_get_one_copy_of_the_efficiency_rule() {
+        let text = "project instructions\n\ncurrent request";
+        let first = prompt(text.into(), true);
+        assert!(first.starts_with("# Work Efficiently"));
+        assert!(first.ends_with(text));
+        assert_eq!(prompt(first.clone(), true), first);
+        assert_eq!(prompt(text.into(), false), text);
+    }
 
     #[test]
     fn success_clears_one_strike_but_cannot_reopen_after_two() {

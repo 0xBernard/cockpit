@@ -240,7 +240,7 @@ impl Backend for OpenAiCompatAdapter {
                 enforces_shell_allowlist: true,
                 enforces_protected_paths: true,
                 limitations: vec![
-                    "Only Cockpit's local workspace tools (Read/Write/Edit/Grep/Glob/consult_role) are exposed; no shell, git CLI, or web-fetch tools exist. Model API traffic still goes to the configured base_url.".into(),
+                    "Only Cockpit's local workspace tools (CodeIndex/Read/Write/Edit/Grep/Glob/consult_role) are exposed. No shell, git CLI, or web-fetch tools exist. Model API traffic still goes to the configured base_url.".into(),
                 ],
             },
         }
@@ -982,6 +982,7 @@ mod policy_and_timeout_tests {
             mcp_binding: None,
             team: None,
             approvals: None,
+            code_index: None,
             tools: Vec::new(),
             reasoning_effort: None,
             env: Default::default(),
@@ -1035,6 +1036,7 @@ mod policy_and_timeout_tests {
             mcp_binding: None,
             team: None,
             approvals: None,
+            code_index: None,
             tools: crate::tools::builtin_specs(),
             reasoning_effort: None,
             env: Default::default(),
@@ -1051,6 +1053,8 @@ mod policy_and_timeout_tests {
         };
 
         assert!(evaluate_builtin_tool_call("Read", &json!({"file_path": "README.md"}), &req).is_ok());
+        assert!(evaluate_builtin_tool_call("CodeIndex", &json!({}), &req).is_ok());
+        assert!(evaluate_builtin_tool_call("CodeIndex", &json!({"path": ".env.local"}), &req).is_err());
         assert!(evaluate_builtin_tool_call("Read", &json!({"file_path": ".env.local"}), &req).is_err());
         assert!(evaluate_builtin_tool_call("Write", &json!({"file_path": "src/a.rs"}), &req).is_err());
 

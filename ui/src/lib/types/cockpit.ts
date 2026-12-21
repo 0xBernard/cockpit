@@ -488,7 +488,36 @@ export interface InstructionDoc {
   editable: boolean;
 }
 
+export interface CodeIndexReport {
+  enabled: boolean;
+  persistent: boolean;
+  auto_context: boolean;
+  stats: {
+    files: number;
+    definitions: number;
+    references: number;
+    parsed: number;
+    reused: number;
+    partial: boolean;
+    elapsed_ms: number;
+  } | null;
+  usage: {
+    provider: string;
+    model: string;
+    status: string;
+    turns: number;
+    context_tokens_estimate: number;
+    full_file_tokens_estimate: number;
+    selection_ms: number;
+    index_calls: number;
+    other_read_calls: number;
+    reported_turns: number;
+    reported_input_tokens: number | null;
+  }[];
+}
+
 export interface WorkspaceSnapshot {
+  code_index?: CodeIndexReport;
   branch: string;
   git_changes: GitChange[];
   files: string[];
@@ -498,6 +527,7 @@ export interface WorkspaceSnapshot {
 }
 
 export interface Workspace {
+  code_index?: CodeIndexReport;
   id: string;
   name: string;
   root_path: string;

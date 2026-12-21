@@ -3188,3 +3188,71 @@ mod manual;
 mod local_runs;
 #[path = "api/orchestration.rs"]
 mod orchestration;
+
+#[tokio::test]
+async fn code_index_warms_reports_and_recovers_without_storing_source() {
+    let dir = TempDir::new("index");
+    let root = dir.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    fs::write(
+        root.join("lib.rs"),
+        "fn fetch_order() {}\n// unusual-private-comment",
+    )
+    .unwrap();
+    let client = reqwest::Client::new();
+    for round in 0..2 {
+        let daemon = spawn_test_daemon(dir.path(), vec![]).await;
+        let ws: Value = client
+            .post(format!("{}/api/workspaces", daemon.base_url))
+            .bearer_auth(&daemon.token)
+            .json(&json!({"name":"orders","root_path":root}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let id = ws["id"].as_str().unwrap();
+        let url = format!("{}/api/workspaces/{id}/snapshot", daemon.base_url);
+        assert_eq!(
+            client.get(&url).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if daemon.state.turns.code_index.stats(&root).is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let snapshot: Value = client
+            .get(&url)
+            .bearer_auth(&daemon.token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let index = &snapshot["code_index"];
+        assert_eq!(index["enabled"], true);
+        assert_eq!(index["persistent"], true);
+        assert_eq!(index["stats"]["definitions"], 1);
+        assert_eq!(index["stats"]["reused"], round);
+        assert_eq!(index["usage"], json!([]));
+        assert!(!index.to_string().contains("fetch_order"));
+        let cache = daemon.state.data_dir.join("code-index.sqlite3");
+        daemon.shutdown().await.unwrap();
+        assert!(
+            !String::from_utf8_lossy(&fs::read(cache).unwrap()).contains("unusual-private-comment")
+        );
+    }
+    assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+}

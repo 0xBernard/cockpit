@@ -1,5 +1,6 @@
 use crate::{migrations, Mode};
 pub mod approvals;
+pub mod code_index;
 pub mod consultations;
 pub mod knowledge;
 pub mod plan;
