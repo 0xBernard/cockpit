@@ -149,6 +149,7 @@ Credential resolution order for `openai_compat`: **`api_key_file` → `api_key_e
 - Define multi-step TOML pipelines (`skill`, `gate`, `check`, `script`, `count`) globally in `~/.config/cockpit/workflows/*.toml` or per-repo in `.cockpit/workflows/*.toml`, and edit them visually in **Workflows** (**Flight Plan**).
 - Launch from **Chain** in Work mode with workflow search, expandable **Review steps** permission previews, optional `trigger.json` inputs, and definition-pinned `plan_approval` verification.
 - Monitor attempts, 256 KiB artifact previews, crash recovery (`interrupted` vs. `unknown`), and scheduled script triggers in **Workflow runs**.
+- Set [Codex workflow speed](docs/guide/workflows.md#codex-workflow-speed) for a run or script event. You can request Standard throughout or Fast until a deadline. Existing workflows and chats keep their configured defaults.
 - Open **Workflow runs → Stack plans** to run an existing workflow on a series of plans. In **Stacked branches** mode, each successful plan gets a local branch and the next plan starts from that commit. Preview the branch order and models before starting. Track progress and approvals in **Stacks**. See the [stack guide](docs/local-runs.md) for Git behavior and recovery.
 - See [Workflows, Skills, Triggers & Live Runs](docs/guide/workflows.md).
 

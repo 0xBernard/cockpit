@@ -273,6 +273,13 @@ impl StreamParser {
         }
     }
 
+    pub(crate) fn feed_codex_event(&mut self, event: &Value) -> Vec<TurnEvent> {
+        let candidate = self.codex_last_message.take();
+        let mut events = Vec::new();
+        self.handle_codex(event, candidate, &mut events);
+        events
+    }
+
     fn handle_codex(
         &mut self,
         value: &Value,

@@ -316,6 +316,10 @@ struct StartRunBody {
     model_id: String,
     #[serde(default)]
     lock_provider: bool,
+    #[serde(default)]
+    codex_fast_until: Option<cockpit_core::CodexFastUntil>,
+    #[serde(default)]
+    codex_standard_speed: bool,
     user_goal: String,
     #[serde(default)]
     approved_plan_md: Option<String>,
@@ -779,6 +783,7 @@ async fn get_capabilities(State(state): State<Arc<DaemonState>>) -> impl IntoRes
             "worktrees": true,
             "workspace_env": true,
             "workspace_workflows": true,
+            "codex_speed_v1": true,
             "workflow_stacks_v1": true,
             "guarded_failure_isolation_v1": true,
             "step_failure_isolation_v1": true,
@@ -1405,6 +1410,8 @@ async fn start_run(
         provider_id: body.provider_id,
         model_id: body.model_id,
         lock_provider: body.lock_provider,
+        codex_fast_until: body.codex_fast_until,
+        codex_standard_speed: body.codex_standard_speed,
         user_goal: body.user_goal,
         approved_plan_md: body.approved_plan_md,
         idempotency_key,

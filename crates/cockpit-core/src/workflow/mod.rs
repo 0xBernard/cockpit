@@ -130,6 +130,10 @@ pub struct StartWorkflowRequest {
     /// Optional caller-supplied idempotency key preventing duplicate runs on retry.
     pub idempotency_key: Option<String>,
     pub reasoning_effort: Option<String>,
+    /// Applies to Codex steps, irrespective of the launch provider.
+    pub codex_fast_until: Option<crate::CodexFastUntil>,
+    /// Explicit Standard when no Fast window is set. Otherwise inherit host preferences.
+    pub codex_standard_speed: bool,
     /// Per-step verification command overrides keyed by `check` step ID.
     pub check_commands: HashMap<String, String>,
     /// Optional `check` step IDs to skip for this run.

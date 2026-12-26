@@ -19,6 +19,18 @@ identifier!(ProviderId);
 identifier!(SessionId);
 identifier!(WorkspaceId);
 
+/// Absolute deadline for one workflow's Codex speed override. A timestamp,
+/// rather than a session setting, lets retries and resumed runs expire too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CodexFastUntil(chrono::DateTime<chrono::Utc>);
+
+impl CodexFastUntil {
+    pub(crate) fn active(self) -> bool {
+        self.0 > chrono::DateTime::from(std::time::SystemTime::now())
+    }
+}
+
 pub type BackendResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub type BackendFuture<'a, T> = Pin<Box<dyn Future<Output = BackendResult<T>> + Send + 'a>>;
 
@@ -154,6 +166,11 @@ pub struct TurnRequest {
     pub code_index: Option<crate::tools::CodeIndex>,
     pub tools: Vec<ToolSpec>,
     pub reasoning_effort: Option<String>,
+    /// Only workflow orchestration may request the paid speed override.
+    #[serde(skip)]
+    pub codex_fast_until: Option<CodexFastUntil>,
+    #[serde(skip)]
+    pub codex_standard_speed: bool,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default)]
@@ -176,6 +193,17 @@ pub struct TurnRequest {
 }
 
 impl TurnRequest {
+    /// Omit the tier unless this workflow opted in. Re-evaluate just before
+    /// each turn so a slow handshake cannot extend the priority window.
+    pub(crate) fn codex_service_tier(&self) -> Option<&'static str> {
+        match self.codex_fast_until {
+            Some(until) if until.active() => Some("priority"),
+            Some(_) => Some("default"),
+            None if self.codex_standard_speed => Some("default"),
+            None => None,
+        }
+    }
+
     pub(crate) fn cli_prompt(&self) -> String {
         let mut prompt = String::new();
         for part in [&self.seed_prefix, &self.context_delta].into_iter().flatten() {

@@ -49,6 +49,11 @@ impl PipelineRunner {
         let Some(end) = deadline(req.trigger_payload_json.as_deref()) else {
             return Ok(());
         };
+        if req.codex_fast_until.is_some() || req.codex_standard_speed {
+            return Err(WorkflowError::InvalidDefinition(
+                "Managed work cannot override Codex speed.".into(),
+            ));
+        }
         let cfg = self.config.read().unwrap();
         if end <= now_unix_secs()
             || req

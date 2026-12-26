@@ -2,7 +2,7 @@
 use super::*;
 use crate::{backend::ToolSpec, permissions::ProtectedPaths, tools::ToolOutput};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use tokio::io::AsyncRead;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 const UNAVAILABLE: &str = "Isolated verification unavailable. No result.";
 const MAX_COPY: u64 = 512 * 1024 * 1024;

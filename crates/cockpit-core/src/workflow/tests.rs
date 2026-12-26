@@ -1161,6 +1161,8 @@ async fn autonomous_start_idempotency_and_checked_gate_revision_concurrency() {
         approved_plan_md: Some("# Initial plan".into()),
         idempotency_key: Some("dispatch-42".into()),
         reasoning_effort: Some("medium".into()),
+        codex_standard_speed: true,
+        codex_fast_until: serde_json::from_value(serde_json::json!("2099-01-01T00:00:00Z")).unwrap(),
         ..Default::default()
     };
 
@@ -1191,6 +1193,19 @@ async fn autonomous_start_idempotency_and_checked_gate_revision_concurrency() {
         );
     }
 
+    let deadline = base_req.codex_fast_until;
+    let mut changed_standard = base_req.clone();
+    changed_standard.codex_standard_speed = false;
+    assert!(matches!(
+        runner.start_run_idempotent(changed_standard),
+        Err(WorkflowError::IdempotencyConflict(_))
+    ));
+    let mut changed_speed = base_req.clone();
+    changed_speed.codex_fast_until = None;
+    assert!(matches!(
+        runner.start_run_idempotent(changed_speed),
+        Err(WorkflowError::IdempotencyConflict(_))
+    ));
     // Mismatched payload with same key returns IdempotencyConflict.
     let mut conflicting = base_req;
     conflicting.user_goal = "Different goal".into();
@@ -1263,6 +1278,9 @@ async fn autonomous_start_idempotency_and_checked_gate_revision_concurrency() {
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[0].reasoning_effort.as_deref(), Some("medium"));
     assert_eq!(reqs[1].reasoning_effort.as_deref(), Some("medium"));
+    assert_eq!(reqs[0].codex_fast_until, deadline);
+    assert_eq!(reqs[1].codex_fast_until, deadline);
+    assert!(reqs.iter().all(|req| req.codex_standard_speed));
 
     let _ = std::fs::remove_dir_all(&tmp_ws);
 }
@@ -4647,6 +4665,11 @@ enabled = true
     let seen_models: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_clone = seen_models.clone();
     let (codex_backend, _) = ScriptedBackend::new("codex", move |_idx, req| {
+        assert!(req.codex_standard_speed);
+        assert_eq!(
+            serde_json::json!(req.codex_fast_until),
+            "2099-01-01T00:00:00Z"
+        );
         seen_clone.lock().unwrap().push(req.model_id.clone());
         Box::pin(async move {
             let (handle, tx, _cancel) = TurnHandle::channel(8);
@@ -4695,6 +4718,8 @@ enabled = true
             "provider_id": "codex",
             "model_id": "gpt-6.3-astra",
             "lock_provider": true,
+            "codex_fast_until": "2099-01-01T00:00:00Z",
+            "codex_standard_speed": true,
             "user_goal": "Burn Codex quota before reset"
         })
         .to_string(),

@@ -105,6 +105,13 @@ async fn managed_admission_requires_real_deadline_authority_and_global_isolation
     let mut req = f.req.clone();
     req.worktree = Some(Default::default());
     assert!(runner.start_run(req).is_err());
+    let mut req = f.req.clone();
+    req.codex_standard_speed = true;
+    assert!(runner.start_run(req).is_err());
+    let mut req = f.req.clone();
+    req.codex_fast_until =
+        serde_json::from_value(serde_json::json!("2099-01-01T00:00:00Z")).unwrap();
+    assert!(runner.start_run(req).is_err());
     f.req.expected_scope = None;
     assert!(runner.start_run(f.req.clone()).is_err());
     assert!(!f.ws.parent().unwrap().join("worktrees").exists());

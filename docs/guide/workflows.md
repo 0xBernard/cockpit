@@ -253,6 +253,41 @@ Open **Chain** in a Work session (or **Workflows** in the sidebar):
 - **Draft handoff**: The goal pre-fills from your current chat draft (cleared on start only if unchanged); chat attachments are not forwarded to workflows.
 - **Definition-pinned `plan_approval` workflows**: Workflows whose step 0 is a read-only `draft_plan` on a pinned provider with `codex_cli` or a compatible [guarded transport](../guarded-workflows.md) (`output.schema = "edit_drafts"`, containing a `"plan"` draft) followed by an `approve_plan` (`edit_text`) gate before any write step automatically send `expected_definition_sha256` and `expected_scope` on launch. If the TOML changed on disk, refresh and review again before starting. Pinned runs lock out `lock_provider = true` and per-run check/worktree overrides, and regenerate `approve_plan/decision.json` from committed SQLite state on continuation.
 
+### Codex workflow speed
+
+Check `capabilities.codex_speed_v1` on `GET /api/capabilities` before sending
+speed options. Ordinary [run requests](../reference/daemon-api.md#workflows-runs-gates--triggers)
+and script trigger events accept two optional top-level fields. This example
+asks for Fast on Codex turns before 18:00 in UTC−04:00 on the specified day.
+
+```json
+{
+  "fire": true,
+  "dedupe_key": "issue-42",
+  "user_goal": "Review the fix for issue 42",
+  "codex_fast_until": "2027-08-30T18:00:00-04:00"
+}
+```
+
+- `codex_fast_until` accepts an RFC 3339 timestamp with a time zone. Each
+  Codex turn starting before the deadline requests Fast. Later turns use
+  Standard, including when the deadline has passed at launch.
+- `codex_standard_speed: true` requests Standard throughout the run. A Fast
+  deadline takes precedence while active. With no deadline, omitting the flag
+  or setting it to `false` keeps the host's speed preferences.
+
+Cockpit saves these options with the run and checks the time again on retries,
+after a gate, and after a daemon restart. An in-progress turn can finish.
+Speed does not change model routing, reasoning effort, or chat settings.
+Fields inside `payload` are ordinary input data. Managed claims reject speed
+overrides.
+
+Fast may consume more quota. The capability describes daemon support.
+Availability also depends on the selected model, account and Codex CLI.
+Use a CLI with app-server `serviceTierForTurn` support for Fast and with
+`fast_mode` and `ultrafast_mode` feature controls for Standard on native
+`exec` turns, including resumed threads.
+
 ### Stacking Plans on Local Branches
 
 Open **Workflow runs → Stack plans**, put the plans in order, and choose a trusted workflow. Preview the models, commands, and approval steps before starting or scheduling the stack. In **Stacked branches** mode, each successful plan creates a local branch that becomes the starting point for the next plan.

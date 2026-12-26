@@ -51,7 +51,7 @@ All routes below require `Authorization: Bearer <token>` except `GET /api/health
 | Method | Path | Description |
 | --- | --- | --- |
 | `GET` | `/api/health` | *(Unauthenticated)* Returns `{ ok, version, pid, uptime_secs }`. |
-| `GET` | `/api/capabilities` | Returns daemon `version` and feature flags (`can_observe`, `can_dispatch`, `can_cancel`, `can_answer_gate`, `streaming_sse`, `webhooks`, `typed_gates`, `triggers`, `worktrees`, `workspace_env`, `workspace_workflows`, `workflow_stacks_v1`, `guarded_failure_isolation_v1`, `step_failure_isolation_v1`, `workflow_repair_budget_v1`, `run_started_webhook_v1`, `run_summaries_v1`, `compact_bootstrap_v1`, `stack_revision_v1`, `trigger_poll_v1`, `poll_observations_v1`, `launch_requirements_v1`). |
+| `GET` | `/api/capabilities` | Returns daemon `version` and feature flags (`can_observe`, `can_dispatch`, `can_cancel`, `can_answer_gate`, `streaming_sse`, `webhooks`, `typed_gates`, `triggers`, `worktrees`, `workspace_env`, `workspace_workflows`, `codex_speed_v1`, `workflow_stacks_v1`, `guarded_failure_isolation_v1`, `step_failure_isolation_v1`, `workflow_repair_budget_v1`, `run_started_webhook_v1`, `run_summaries_v1`, `compact_bootstrap_v1`, `stack_revision_v1`, `trigger_poll_v1`, `poll_observations_v1`, `launch_requirements_v1`). |
 | `GET` | `/api/bootstrap` | Full initial state snapshot (returns cached `quotas` without spawning live probes). |
 | `GET` | `/api/bootstrap?compact=true` | Returns persisted sessions, cached provider observations, an empty `workflow_runs` array and the first page of `active_runs`. A missing `active_runs` indicates a legacy daemon. |
 | `GET` | `/api/bootstrap/providers` | Refreshes provider observations separately. Health checks time out after 3 seconds and model lists after 5 seconds. Check `health_stale`, `models_stale` and `checked_at` before treating cached values as current. |
@@ -137,7 +137,7 @@ All routes below require `Authorization: Bearer <token>` except `GET /api/health
 | `POST` | `/api/local-runs/{id}/{action}` | Send `pause`, `resume`, or `stop` with an empty body. |
 | `GET` | `/api/run-summaries` | Returns `{ runs, next_cursor }` without definitions, goals, paths, step evidence or raw trigger payloads. |
 | `GET` | `/api/runs` | Query `?status=&workspace_id=`; lists workflow runs. |
-| `POST` | `/api/runs` | Starts a workflow run (`201 Created`, or `200 OK` on idempotent replay via `Idempotency-Key` header / `idempotency_key` body; supports `expected_scope` and `expected_definition_sha256`; `409` on mismatch, `422` if header and body keys disagree). |
+| `POST` | `/api/runs` | Starts a workflow run (`201 Created`, or `200 OK` on idempotent replay via `Idempotency-Key` header / `idempotency_key` body; supports `expected_scope` and `expected_definition_sha256`; `409` on mismatch, `422` if header and body keys disagree). Ordinary runs accept [`codex_fast_until` and `codex_standard_speed`](../guide/workflows.md#codex-workflow-speed). |
 | `GET` | `/api/runs/{id}` | Returns `WorkflowRunDetail` (including `open_gate` when awaiting decision). |
 | `GET` | `/api/runs/{id}/artifacts/{*rel_path}` | Streams raw artifact bytes with inferred `Content-Type` (strictly confined to `run_dir`). |
 | `POST` | `/api/runs/{id}/gates/{gate_id}` | Body `{ gate_revision, action, note?, choice?, drafts?, items? }` (`409 gate_conflict`, `422 invalid_gate_answer`). |
