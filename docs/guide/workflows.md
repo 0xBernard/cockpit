@@ -175,6 +175,8 @@ Scripts receive `COCKPIT_REPAIR_CONTEXT` as JSON. It is null on the first pass a
 
 Look up the earlier files under `$COCKPIT_RUN_DIR/steps/$COCKPIT_STEP_ID/attempt-<previous_attempt>`. The value comes from persisted step history. It does not authorize execution or consume another repair.
 
+A check between the writer and the original failure can pause an automatic repair by returning a nonzero status with `max_auto_fix_attempts = 0`. Set its `fix_step` to the same writer. The failed check keeps its own result. The escalation shows the original command and status along with the pause reason and the earlier failure output or matching findings. Choosing **Revise** sends that context to the writer. The script environment contains only the repair identifiers and attempt numbers.
+
 ---
 
 ### `kind = "count"` (Structured Count & Triage Escalation)
