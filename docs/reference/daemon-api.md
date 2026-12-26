@@ -60,6 +60,8 @@ All routes below require `Authorization: Bearer <token>` except `GET /api/health
 
 | Method | Path | Description |
 | --- | --- | --- |
+| `GET` | `/api/model-tiers` | On hosts advertising `capabilities.model_tiers`, lists effective heavy, medium and light models, defaults and model suggestions without running adapters or exposing connection settings. |
+| `PUT` | `/api/model-tiers` | Save one provider’s tiers. Supply `provider`, the current `expected` tiers from GET and the complete replacement `tiers` object. An omitted or null tier resets that tier to its default. Reload on HTTP 409 if another edit won. Future runs use the new settings. |
 | `GET` | `/api/providers/quotas` | Query `?mode=visible\|active\|manual` (default `visible`, 60 s / 300 s / 0 s cache; shares probes across clients and honors HTTP `Retry-After`). |
 | `POST` | `/api/providers/{id}/health` | Runs adapter health check (`BackendHealth`). |
 | `POST` | `/api/providers/{id}/models/refresh` | Refreshes and returns `ModelSpec[]`. |

@@ -575,6 +575,7 @@ fn build_cors() -> CorsLayer {
 }
 
 mod local_runs;
+mod model_tiers;
 
 pub fn build_router(state: Arc<DaemonState>) -> Router {
     let auth_token = AuthToken(state.token.clone());
@@ -582,6 +583,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
     let protected = Router::new()
         // Health & Capabilities
         .route("/api/capabilities", get(get_capabilities))
+        .merge(model_tiers::router())
         // Automation core
         .route(
             "/api/workspaces",
@@ -791,6 +793,7 @@ async fn get_capabilities(State(state): State<Arc<DaemonState>>) -> impl IntoRes
             "run_started_webhook_v1": true,
             "trigger_poll_v1": true,
             "poll_observations_v1": true,
+            "model_tiers": true,
         },
         "providers": providers,
     }))
