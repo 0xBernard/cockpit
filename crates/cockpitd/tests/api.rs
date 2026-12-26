@@ -43,10 +43,18 @@ impl Drop for TempDir {
     }
 }
 
+#[derive(Default)]
+struct BlockedHealthProbe {
+    calls: AtomicUsize,
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
 struct StubBackend {
     id: String,
     slow_health: bool,
     turn_counter: AtomicUsize,
+    health_probe: Option<Arc<BlockedHealthProbe>>,
 }
 
 impl StubBackend {
@@ -55,6 +63,7 @@ impl StubBackend {
             id: id.into(),
             slow_health: false,
             turn_counter: AtomicUsize::new(0),
+            health_probe: None,
         }
     }
 }
@@ -82,6 +91,11 @@ impl Backend for StubBackend {
         Box::pin(async {
             if self.slow_health {
                 tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+            if let Some(probe) = &self.health_probe {
+                probe.calls.fetch_add(1, Ordering::SeqCst);
+                probe.started.notify_one();
+                probe.release.notified().await;
             }
             Ok(BackendHealth {
                 reachable: true,
@@ -258,6 +272,14 @@ prompt = "Implement the approved plan: {{approved_plan}}"
 }
 
 async fn spawn_test_daemon(root: &Path, webhooks: Vec<WebhookConfig>) -> RunningDaemon {
+    spawn_test_daemon_with_stub(root, webhooks, StubBackend::new("stub")).await
+}
+
+async fn spawn_test_daemon_with_stub(
+    root: &Path,
+    webhooks: Vec<WebhookConfig>,
+    stub: StubBackend,
+) -> RunningDaemon {
     let data_dir = root.join("data");
     let home_dir = root.join("home");
     let workflows_dir = home_dir.join(".config/cockpit/workflows");
@@ -276,7 +298,7 @@ async fn spawn_test_daemon(root: &Path, webhooks: Vec<WebhookConfig>) -> Running
     cfg.daemon.webhooks = webhooks;
 
     let mut registry = BackendRegistry::new();
-    registry.register(Arc::new(StubBackend::new("stub")));
+    registry.register(Arc::new(stub));
 
     RunningDaemon::start_with_config_and_registry(
         DaemonOptions {
@@ -930,6 +952,155 @@ async fn end_to_end_automation_idempotency_concurrent_gates_and_step_outputs() {
     assert!(skill_outputs[0].contains("Detailed markdown output for step 1"));
     assert!(skill_outputs[1].contains("Detailed markdown output for step 2"));
 
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn bootstrap_coalesces_slow_provider_checks_and_reads_fresh_sessions() {
+    let dir = TempDir::new("bootstrap-probes");
+    let probe = Arc::new(BlockedHealthProbe::default());
+    let mut stub = StubBackend::new("stub");
+    stub.health_probe = Some(probe.clone());
+    let daemon = spawn_test_daemon_with_stub(dir.path(), vec![], stub).await;
+    let client = reqwest::Client::new();
+    let mut events = client
+        .get(format!("{}/api/events", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let read = |path: &str| {
+        client
+            .get(format!("{}{path}", daemon.base_url))
+            .bearer_auth(&daemon.token)
+            .timeout(Duration::from_millis(1500))
+    };
+    let bootstrap = || async {
+        read("/api/bootstrap")
+            .send()
+            .await
+            .expect("bootstrap should return while the health check is blocked")
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+
+    let compact = || async {
+        let response: Value = read("/api/bootstrap?compact=true")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        response["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "stub")
+            .unwrap()
+            .clone()
+    };
+    let cold = compact().await;
+    assert_eq!(cold["refreshing"], false);
+    assert_eq!(cold["health_stale"], true);
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
+    let (first, second) = tokio::join!(bootstrap(), bootstrap());
+    assert_eq!(first["sessions"], json!([]));
+    assert_eq!(second["sessions"], json!([]));
+    let pending = first["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "stub")
+        .unwrap();
+    assert_eq!(pending["refreshing"], true);
+    assert!(pending["checked_at"].is_null());
+    tokio::time::timeout(Duration::from_secs(2), probe.started.notified())
+        .await
+        .expect("background health check should start");
+    let session = daemon
+        .state
+        .db
+        .create_session(None, cockpit_core::Mode::Chat, "new chat", None, None)
+        .unwrap();
+    assert_eq!(bootstrap().await["sessions"][0]["id"], session.id);
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+
+    probe.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut buf = String::new();
+        while !buf.contains("event: resync_required") {
+            let chunk = events.chunk().await.unwrap().expect("SSE stream ended");
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    })
+    .await
+    .expect("provider refresh should tell connected desktops to resync");
+    let ready = bootstrap().await;
+    let provider = ready["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "stub")
+        .unwrap();
+    assert_eq!(provider["health"]["reachable"], true);
+    assert_eq!(provider["health"]["authenticated"], true);
+    assert_eq!(provider["models"][0]["model_id"], "stub-model");
+    assert_eq!(provider["refreshing"], false);
+    assert!(provider["checked_at"].is_string());
+    daemon
+        .state
+        .db
+        .rename_session(&session.id, "updated")
+        .unwrap();
+    assert_eq!(bootstrap().await["sessions"][0]["title"], "updated");
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+
+    // Explicit requests always check the live adapter and invalidate the display snapshot.
+    probe.release.notify_one();
+    client
+        .post(format!("{}/api/providers/stub/health", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
+    probe.release.notify_one();
+    let _ = bootstrap().await;
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 3);
+    // A compact read never starts work. The dedicated endpoint still refreshes
+    // a warm provider and returns both observations without marking them stale.
+    let warm = compact().await;
+    assert_eq!(warm["health"]["reachable"], true);
+    assert_eq!(warm["health_stale"], true);
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 3);
+    probe.release.notify_one();
+    let results: Vec<Value> = read("/api/bootstrap/providers")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let fresh = results.iter().find(|p| p["id"] == "stub").unwrap();
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 4);
+    assert_eq!(fresh["health_stale"], false);
+    assert_eq!(fresh["models_stale"], false);
+    assert_eq!(fresh["refreshing"], false);
+    assert_eq!(compact().await["checked_at"], fresh["checked_at"]);
+    drop(events);
     daemon.shutdown().await.unwrap();
 }
 
