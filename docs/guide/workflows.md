@@ -167,6 +167,16 @@ Shell outputs are captured with a 16 KiB tail-biased cap (2 KiB head + 14 KiB ta
 | `required_artifacts` | `string[]` | `[]` | Relative paths under `$COCKPIT_OUT` that must exist and be non-empty. |
 | `revise_to` | `string` | self `id` | Target step for **Retry / Revise** if the script fails and parks an escalation gate. |
 
+Scripts receive `COCKPIT_REPAIR_CONTEXT` as JSON. It is null on the first pass and after a human decision. When an automatic repair for a failed check or count repeats a script between the writer and that failure, the value identifies the failed step, the writer and the earlier completed attempt of this script. For example, a packaging script can compare its output to the package produced before a failed validation.
+
+```json
+{"failed_step":"validate","failed_kind":"check","failed_attempt":1,"repair_step":"edit","previous_attempt":1}
+```
+
+Look up the earlier files under `$COCKPIT_RUN_DIR/steps/$COCKPIT_STEP_ID/attempt-<previous_attempt>`. The value comes from persisted step history. It does not authorize execution or consume another repair.
+
+A check between the writer and the original failure can pause an automatic repair by returning a nonzero status with `max_auto_fix_attempts = 0`. Set its `fix_step` to the same writer. The failed check keeps its own result. The escalation shows the original command and status along with the pause reason and the earlier failure output or matching findings. Choosing **Revise** sends that context to the writer. The script environment contains only the repair identifiers and attempt numbers.
+
 ---
 
 ### `kind = "count"` (Structured Count & Triage Escalation)

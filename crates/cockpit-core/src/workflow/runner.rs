@@ -35,7 +35,10 @@ use crate::{
     permissions::{
         check_enforcement, PermissionOverride, PermissionProfile, SandboxCapabilities,
     },
-    store::{new_id, now_iso, sha256_hex, SessionMeta, WorkflowRunRecord, WorkspaceRecord},
+    store::{
+        new_id, now_iso, sha256_hex, SessionMeta, WorkflowRunRecord, WorkflowStepRunRecord,
+        WorkspaceRecord,
+    },
     timeouts::{ActivityWatchdog, DeadlineConfig, TimeoutKind, TimeoutSource},
     worktree::{
         ResolvedWorktreePlan, WorktreeCleanupOptions, WorktreeCleanupOutcome, WorktreeManager,
@@ -4065,6 +4068,22 @@ impl PipelineRunner {
                                 };
                                 step_idx = fix_idx;
                             } else {
+                                // A progress check can pause the repair before the original
+                                // check or count runs again. Carry the cause into Revise
+                                // without handing its contents to a shell or another writer.
+                                let prior = automatic_repair(&run_after_fail, &updated_step.id)
+                                    .map(|(failure, _)| failure)
+                                    .filter(|f| f.revise_to_step_id.as_deref() == fix_target);
+                                let detail = prior.map(|failure| {
+                                    format!(
+                                        "{}\n\nOriginal {} failure ({} attempt {})\n{}",
+                                        check_res.output.trim_end(),
+                                        failure.step_kind,
+                                        failure.step_id,
+                                        failure.attempt,
+                                        failure.check_output.as_deref().unwrap_or_default(),
+                                    )
+                                });
                                 park_escalation_gate(
                                     &db,
                                     &sink,
@@ -4077,9 +4096,11 @@ impl PipelineRunner {
                                     fix_target,
                                     GateForm::Approve,
                                     None,
-                                    Some(command.as_str()),
-                                    check_res.exit_code,
-                                    Some(check_res.output.as_str()),
+                                    prior.map_or(Some(command.as_str()), |s| {
+                                        s.check_command.as_deref()
+                                    }),
+                                    prior.map_or(check_res.exit_code, |s| s.check_exit_code),
+                                    Some(detail.as_deref().unwrap_or(&check_res.output)),
                                 );
                                 return;
                             }
@@ -4124,11 +4145,7 @@ impl PipelineRunner {
                             return;
                         };
 
-                        if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
-                            sink.on_workflow_event(WorkflowEvent::RunUpdated { run: r });
-                        }
-
-                        let envs = build_step_env(
+                        let mut envs = build_step_env(
                             &base_env,
                             &run_id,
                             id,
@@ -4137,6 +4154,18 @@ impl PipelineRunner {
                             &attempt_dir,
                             &workspace_root,
                         );
+                        // Derive context from durable attempts, including after a restart.
+                        // Never pass model text, shell output, or the trigger payload here.
+                        if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
+                            let repair = script_repair_context(&r, &script_rec.id);
+                            envs.insert(
+                                "COCKPIT_REPAIR_CONTEXT".into(),
+                                repair.unwrap_or(serde_json::Value::Null).to_string(),
+                            );
+                            sink.on_workflow_event(WorkflowEvent::RunUpdated { run: r });
+                        } else {
+                            envs.insert("COCKPIT_REPAIR_CONTEXT".into(), "null".into());
+                        }
                         if !authority.verify().await {
                             authority::pause(&db, &sink, &run_id, &script_rec.id, step_idx, false);
                             return;
@@ -4886,6 +4915,49 @@ fn build_run_base_env(
         env.insert("COCKPIT_WORKTREE_BASE_REF".into(), base.to_string());
     }
     env
+}
+
+/// Find what triggered the repair and the last successful attempt of this
+/// intermediate step. A manual revision has an intervening gate.
+fn automatic_repair<'a>(
+    run: &'a WorkflowRunRecord,
+    step_run_id: &str,
+) -> Option<(&'a WorkflowStepRunRecord, u32)> {
+    let (current, history) = run.steps.split_last()?;
+    if current.id != step_run_id || current.attempt <= 1 {
+        return None;
+    }
+    let failure_index = history.iter().rposition(|s| {
+        (s.step_kind == "gate" && s.status != "skipped")
+            || (matches!(s.step_kind.as_str(), "check" | "count") && s.status == "failed")
+    })?;
+    let failure = &history[failure_index];
+    let writer = history.get(failure_index + 1)?;
+    if failure.step_kind == "gate"
+        || failure.revise_to_step_id.as_deref() != Some(&writer.step_id)
+        || writer.step_kind != "skill"
+        || writer.status != "completed"
+        || current.step_idx <= writer.step_idx
+        || current.step_idx >= failure.step_idx
+    {
+        return None;
+    }
+    let previous = history[..failure_index]
+        .iter()
+        .rev()
+        .find(|s| s.step_id == current.step_id && s.status == "completed")?;
+    Some((failure, previous.attempt))
+}
+
+fn script_repair_context(run: &WorkflowRunRecord, step_run_id: &str) -> Option<serde_json::Value> {
+    let (failure, previous_attempt) = automatic_repair(run, step_run_id)?;
+    Some(serde_json::json!({
+        "failed_step": failure.step_id,
+        "failed_attempt": failure.attempt,
+        "failed_kind": failure.step_kind,
+        "repair_step": failure.revise_to_step_id,
+        "previous_attempt": previous_attempt,
+    }))
 }
 
 fn build_step_env(
