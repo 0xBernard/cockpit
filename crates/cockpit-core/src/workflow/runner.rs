@@ -59,6 +59,40 @@ mod local;
 mod review_guard;
 pub(crate) use local::LocalWorkflow;
 
+// Apply the same host opt-in at preview, trigger admission and dispatch,
+// including after a gate or restart. This adapter enforces file policy
+// without claiming the failure-isolation guarantees of codex_guarded.
+fn workflow_backend(
+    backend: Arc<dyn crate::Backend>,
+    provider: Option<&ProviderConfig>,
+    config: &Config,
+    workspace: &WorkspaceRecord,
+    workflow: &str,
+) -> Result<(Arc<dyn crate::Backend>, bool), WorkflowError> {
+    let Some(provider) = provider.filter(|p| {
+        matches!(p.transport.as_str(), "claude_cli" | "codex_cli")
+            && config
+                .workspaces
+                .get(&workspace.id)
+                .is_some_and(|w| w.guarded_cli_workflows.iter().any(|id| id == workflow))
+    }) else {
+        return Ok((backend, false));
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let guarded = crate::adapters::guarded_cli::for_workflow(backend, provider)
+            .map_err(|message| WorkflowError::ProviderUnavailable(message.into()))?;
+        Ok((guarded, true))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = provider;
+        Err(WorkflowError::ProviderUnavailable(
+            "Guarded CLI workflows require a macOS host.".into(),
+        ))
+    }
+}
+
 struct ActiveRunEntry {
     run_id: String,
     cancel_tx: watch::Sender<bool>,
@@ -2025,6 +2059,23 @@ impl PipelineRunner {
         Ok((backend, transport_kind, pcfg))
     }
 
+    fn resolve_workflow_provider(
+        &self,
+        provider_id: &str,
+        workspace: &WorkspaceRecord,
+        workflow: &str,
+    ) -> Result<(Arc<dyn crate::Backend>, Option<ProviderConfig>, bool), WorkflowError> {
+        let (backend, _, provider) = self.resolve_provider(provider_id)?;
+        let (backend, guarded_cli) = workflow_backend(
+            backend,
+            provider.as_ref(),
+            &self.config.read().unwrap(),
+            workspace,
+            workflow,
+        )?;
+        Ok((backend, provider, guarded_cli))
+    }
+
     /// Freeze the effective model on each skill before checking provider transitions
     /// and saving the run, so a later decision does not change the model selection.
     fn resolve_step_models(
@@ -2629,6 +2680,17 @@ impl PipelineRunner {
                             } else {
                                 let b = registry.read().unwrap().get(&eff_provider);
                                 b.and_then(|backend| {
+                                    let (backend, guarded_cli) = workflow_backend(
+                                        backend,
+                                        pcfg.as_ref(),
+                                        &config.read().unwrap(),
+                                        &workspace,
+                                        &def.id,
+                                    )
+                                    .ok()?;
+                                    if guarded_cli && *network {
+                                        return None;
+                                    }
                                     let guarded = crate::supports_guarded_failure_isolation(
                                         backend.as_ref(), pcfg.as_ref(),
                                     );
@@ -2647,7 +2709,7 @@ impl PipelineRunner {
                                     let effort = default_effort
                                         .clone()
                                         .or_else(|| pcfg.and_then(|p| p.default_effort));
-                                    Some((backend, transport, effort, guarded))
+                                    Some((backend, transport, effort, guarded, guarded_cli))
                                 })
                             }
                         };
@@ -2655,7 +2717,7 @@ impl PipelineRunner {
                         // A replacement backend must still enforce read-only decisions
                         // after a gate or restart, even if preview used a different one.
                         let backend_and_transport =
-                            backend_and_transport.filter(|(backend, _, _, _)| {
+                            backend_and_transport.filter(|(backend, _, _, _, _)| {
                                 if local_read_only
                                     && (*sandbox != SandboxPolicy::ReadOnly
                                         || !backend.capabilities().supports_readonly_sandbox)
@@ -2692,7 +2754,9 @@ impl PipelineRunner {
                             return;
                         };
 
-                        let Some((backend, transport_kind, effort, guarded)) = backend_and_transport else {
+                        let Some((backend, transport_kind, effort, guarded, guarded_cli)) =
+                            backend_and_transport
+                        else {
                             let _ = db.fail_workflow_skill(
                                 &step_rec.id,
                                 None,
@@ -2722,6 +2786,7 @@ impl PipelineRunner {
                             return;
                         };
 
+                        let guarded_tools = guarded || guarded_cli;
                         let feedback = std::mem::replace(&mut pending_feedback, StepFeedback::None);
                         let skill_dirs = config.read().unwrap().skill_dirs.clone();
                         let mut turn_input = match build_skill_turn_input(
@@ -2739,7 +2804,7 @@ impl PipelineRunner {
                             prompt,
                             instructions,
                             *sandbox,
-                            *fresh_context,
+                            *fresh_context || guarded_cli,
                             *captures_plan,
                             *include_diff,
                             orch.stack_paths.as_deref().filter(|_| !local_read_only)
@@ -2750,7 +2815,7 @@ impl PipelineRunner {
                             attempt,
                             &eff_provider,
                             &transport_kind,
-                            guarded,
+                            guarded_tools,
                             &eff_model,
                             effort,
                             &feedback,
@@ -2799,7 +2864,7 @@ impl PipelineRunner {
 
                         // Keep credentials and host variables out of file turns.
                         // Scope comes from the claim or the saved stack preview.
-                        if guarded {
+                        if guarded_tools {
                             turn_input.env.clear();
                             if let Some(host) = config.read().unwrap().workspaces.get(&workspace.id)
                             {
@@ -2960,9 +3025,9 @@ impl PipelineRunner {
                         let watchdog = Arc::new(ActivityWatchdog::from_deadline(&step_deadline));
 
                         turn_input.timeouts = Some(step_deadline);
-                        if guarded {
+                        if guarded_tools {
                             let cfg = config.read().unwrap();
-                            if *sandbox == SandboxPolicy::ReadOnly
+                            if guarded && *sandbox == SandboxPolicy::ReadOnly
                                 && review_guard::is_review(&review_env,id,skill.as_deref(),output.as_ref()) {
                                 if let Some(host) = cfg.workspaces.get(&workspace.id) {
                                     turn_input.review_checks = host.review_checks.clone();
