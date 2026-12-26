@@ -4013,7 +4013,9 @@ impl PipelineRunner {
                                     fix_target,
                                     GateForm::Approve,
                                     None,
-                                    prior.map_or(Some(command.as_str()), |s| s.check_command.as_deref()),
+                                    prior.map_or(Some(command.as_str()), |s| {
+                                        s.check_command.as_deref()
+                                    }),
                                     prior.map_or(check_res.exit_code, |s| s.check_exit_code),
                                     Some(detail.as_deref().unwrap_or(&check_res.output)),
                                 );
