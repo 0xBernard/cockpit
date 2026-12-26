@@ -3027,8 +3027,15 @@ impl PipelineRunner {
                         turn_input.timeouts = Some(step_deadline);
                         if guarded_tools {
                             let cfg = config.read().unwrap();
-                            if guarded && *sandbox == SandboxPolicy::ReadOnly
-                                && review_guard::is_review(&review_env,id,skill.as_deref(),output.as_ref()) {
+                            if guarded
+                                && *sandbox == SandboxPolicy::ReadOnly
+                                && review_guard::is_review(
+                                    &review_env,
+                                    id,
+                                    skill.as_deref(),
+                                    output.as_ref(),
+                                )
+                            {
                                 if let Some(host) = cfg.workspaces.get(&workspace.id) {
                                     turn_input.review_checks = host.review_checks.clone();
                                 }
