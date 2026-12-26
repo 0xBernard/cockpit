@@ -1162,7 +1162,8 @@ async fn autonomous_start_idempotency_and_checked_gate_revision_concurrency() {
         idempotency_key: Some("dispatch-42".into()),
         reasoning_effort: Some("medium".into()),
         codex_standard_speed: true,
-        codex_fast_until: serde_json::from_value(serde_json::json!("2099-01-01T00:00:00Z")).unwrap(),
+        codex_fast_until: serde_json::from_value(serde_json::json!("2099-01-01T00:00:00Z"))
+            .unwrap(),
         ..Default::default()
     };
 
