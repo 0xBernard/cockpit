@@ -252,7 +252,9 @@ impl PipelineRunner {
         let mut providers = BTreeMap::new();
         let mut pin_provider =
             |id: &str, require_read_only: bool, network: bool| -> Result<(), String> {
-                let (backend, _, config) = self.resolve_provider(id).map_err(|e| e.to_string())?;
+                let (backend, config, guarded_cli) = self
+                    .resolve_workflow_provider(id, &workspace, &original.id)
+                    .map_err(|e| e.to_string())?;
                 let config = config.ok_or_else(|| format!("Provider '{id}' is not configured"))?;
                 if req.isolate_guarded_failure
                     && (backend.guarded_transport().is_some()
@@ -261,7 +263,7 @@ impl PipelineRunner {
                 {
                     return Err(format!("Provider '{id}' cannot isolate guarded failures."));
                 }
-                if network && backend.guarded_transport().is_some() {
+                if network && (guarded_cli || backend.guarded_transport().is_some()) {
                     return Err(format!(
                         "Guarded provider '{id}' cannot grant network access."
                     ));
@@ -314,8 +316,9 @@ impl PipelineRunner {
                     }
                     let name = provider.as_deref().ok_or("Missing step provider")?;
                     pin_provider(name, *sandbox == SandboxPolicy::ReadOnly, *network)?;
-                    let (backend, _, pcfg) =
-                        self.resolve_provider(name).map_err(|e| e.to_string())?;
+                    let (backend, pcfg, guarded_cli) = self
+                        .resolve_workflow_provider(name, &workspace, &original.id)
+                        .map_err(|e| e.to_string())?;
                     if let Some(steps) = &mut isolation_steps {
                         if crate::supports_guarded_failure_isolation(
                             backend.as_ref(),
@@ -328,7 +331,7 @@ impl PipelineRunner {
                         }
                     }
                     guarded_writer |= *sandbox == SandboxPolicy::WorkspaceWrite
-                        && backend.guarded_transport().is_some();
+                        && (guarded_cli || backend.guarded_transport().is_some());
                     let (profile, _, _) = super::resolve_step_permissions(
                         &*self
                             .config

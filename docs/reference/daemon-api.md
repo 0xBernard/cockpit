@@ -51,8 +51,8 @@ All routes below require `Authorization: Bearer <token>` except `GET /api/health
 | Method | Path | Description |
 | --- | --- | --- |
 | `GET` | `/api/health` | *(Unauthenticated)* Returns `{ ok, version, pid, uptime_secs }`. |
-| `GET` | `/api/capabilities` | Returns daemon `version` and feature flags (`can_observe`, `can_dispatch`, `can_cancel`, `can_answer_gate`, `streaming_sse`, `webhooks`, `typed_gates`, `triggers`, `worktrees`, `workspace_env`, `workspace_workflows`, `workflow_stacks_v1`, `guarded_failure_isolation_v1`, `step_failure_isolation_v1`, `workflow_repair_budget_v1`, `run_started_webhook_v1`, `run_summaries_v1`, `compact_bootstrap_v1`, `stack_revision_v1`, `trigger_poll_v1`, `poll_observations_v1`, `launch_requirements_v1`). |
-| `GET` | `/api/bootstrap` | Full initial state snapshot (returns cached `quotas` without spawning live probes). |
+| `GET` | `/api/capabilities` | Returns daemon `version` and feature flags (`can_observe`, `can_dispatch`, `can_cancel`, `can_answer_gate`, `streaming_sse`, `webhooks`, `typed_gates`, `triggers`, `worktrees`, `workspace_env`, `workspace_workflows`, `codex_speed_v1`, `workflow_stacks_v1`, `guarded_failure_isolation_v1`, `step_failure_isolation_v1`, `workflow_repair_budget_v1`, `run_started_webhook_v1`, `run_summaries_v1`, `compact_bootstrap_v1`, `stack_revision_v1`, `trigger_poll_v1`, `poll_observations_v1`, `launch_requirements_v1`, `provider_roles_v1`, `model_tiers`). |
+| `GET` | `/api/bootstrap` | Returns current sessions and workspaces, cached quotas and provider observations. Slow checks continue in the background. Check `refreshing` and freshness flags before displaying availability. |
 | `GET` | `/api/bootstrap?compact=true` | Returns persisted sessions, cached provider observations, an empty `workflow_runs` array and the first page of `active_runs`. A missing `active_runs` indicates a legacy daemon. |
 | `GET` | `/api/bootstrap/providers` | Refreshes provider observations separately. Health checks time out after 3 seconds and model lists after 5 seconds. Check `health_stale`, `models_stale` and `checked_at` before treating cached values as current. |
 
@@ -60,6 +60,8 @@ All routes below require `Authorization: Bearer <token>` except `GET /api/health
 
 | Method | Path | Description |
 | --- | --- | --- |
+| `GET` | `/api/model-tiers` | On hosts advertising `capabilities.model_tiers`, lists effective heavy, medium and light models, defaults and model suggestions without running adapters or exposing connection settings. |
+| `PUT` | `/api/model-tiers` | Save one provider’s tiers. Supply `provider`, the current `expected` tiers from GET and the complete replacement `tiers` object. An omitted or null tier resets that tier to its default. Reload on HTTP 409 if another edit won. Future runs use the new settings. |
 | `GET` | `/api/providers/quotas` | Query `?mode=visible\|active\|manual` (default `visible`, 60 s / 300 s / 0 s cache; shares probes across clients and honors HTTP `Retry-After`). |
 | `POST` | `/api/providers/{id}/health` | Runs adapter health check (`BackendHealth`). |
 | `POST` | `/api/providers/{id}/models/refresh` | Refreshes and returns `ModelSpec[]`. |
@@ -137,7 +139,7 @@ All routes below require `Authorization: Bearer <token>` except `GET /api/health
 | `POST` | `/api/local-runs/{id}/{action}` | Send `pause`, `resume`, or `stop` with an empty body. |
 | `GET` | `/api/run-summaries` | Returns `{ runs, next_cursor }` without definitions, goals, paths, step evidence or raw trigger payloads. |
 | `GET` | `/api/runs` | Query `?status=&workspace_id=`; lists workflow runs. |
-| `POST` | `/api/runs` | Starts a workflow run (`201 Created`, or `200 OK` on idempotent replay via `Idempotency-Key` header / `idempotency_key` body; supports `expected_scope` and `expected_definition_sha256`; `409` on mismatch, `422` if header and body keys disagree). |
+| `POST` | `/api/runs` | Starts a workflow run (`201 Created`, or `200 OK` on idempotent replay via `Idempotency-Key` header / `idempotency_key` body; supports `expected_scope` and `expected_definition_sha256`; `409` on mismatch, `422` if header and body keys disagree). Ordinary runs accept [`codex_fast_until` and `codex_standard_speed`](../guide/workflows.md#codex-workflow-speed). |
 | `GET` | `/api/runs/{id}` | Returns `WorkflowRunDetail` (including `open_gate` when awaiting decision). |
 | `GET` | `/api/runs/{id}/artifacts/{*rel_path}` | Streams raw artifact bytes with inferred `Content-Type` (strictly confined to `run_dir`). |
 | `POST` | `/api/runs/{id}/gates/{gate_id}` | Body `{ gate_revision, action, note?, choice?, drafts?, items? }` (`409 gate_conflict`, `422 invalid_gate_answer`). |
@@ -149,6 +151,20 @@ All routes below require `Authorization: Bearer <token>` except `GET /api/health
 | `PUT` | `/api/triggers/{trigger_id}` | Creates/updates a standalone trigger (`409 inline_trigger` if defined inline in a workflow). |
 | `DELETE` | `/api/triggers/{trigger_id}` | Deletes a standalone trigger (`409 inline_trigger` if inline). |
 | `POST` | `/api/triggers/{trigger_id}/tick` | Immediately runs a trigger tick and returns `TriggerTickOutcome`. |
+
+### Assigning workflow providers
+
+Check `capabilities.provider_roles_v1` on `GET /api/capabilities` before dispatch.
+The `steps` in `GET /api/workflows` include `provider_role` where declared.
+A `POST /api/runs` body or a script event can supply a top-level
+`"provider_roles": {"builder":"codex","reviewer":"gemini"}` map.
+Only assigned steps use the selected provider's model for their tier.
+See [provider roles](../guide/workflows.md) for validation and examples.
+
+Preserve the map on retries. Reusing a run's idempotency key with a different
+assignment returns HTTP 409. The run stores the requested map in `run.json`
+and the resolved step providers and models in `definition_json`.
+The approval hash always covers the original workflow, including role declarations.
 
 ### Finding one workflow run
 
@@ -176,7 +192,7 @@ Connect with `Authorization: Bearer <token>` and `Accept: text/event-stream`. `c
 | --- | --- |
 | `turn_event` | `{ session_id, message_id, event }` where `event` is `session_bound`, `text_delta`, `reasoning_delta`, `tool_call_start`, `tool_call_result`, `usage_report`, `warning`, `turn_complete`, or `turn_error`. |
 | `workflow_event` | `session_created`, `step_turn_started`, `run_updated`, `gate_awaiting_decision`, or `check_completed`. |
-| `resync_required` | `{ "skipped": <count> }` — emitted when a slow consumer lags past 512 buffered events; clients should re-fetch `GET /api/bootstrap`. |
+| `resync_required` | `{ "skipped": <count> }` — emitted after 512 buffered events are missed or when a background provider refresh finishes. A refresh uses a zero skipped count. Fetch a compact bootstrap to read cached observations without launching more checks. |
 
 ---
 

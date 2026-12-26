@@ -10,7 +10,7 @@ use crate::{
     SandboxPolicy,
 };
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 pub(super) const PLAN_GATE: &str = "approve_plan";
 pub(super) const DECISION: &str = "approve_plan/decision.json";
@@ -153,13 +153,39 @@ pub(super) fn approved_decision(run: &WorkflowRunRecord) -> Result<String, Strin
 }
 
 // The run record hashes the resolved snapshot. Keep the original catalog pin
-// separately in run.json so the same key cannot replay a different definition.
-pub(super) fn matches_pin(run: &WorkflowRunRecord, req: &StartWorkflowRequest) -> bool {
-    let meta = run
-        .run_dir
+// and role assignments separately so retries can check the caller's intent.
+pub(super) fn run_meta(run: &WorkflowRunRecord) -> Option<serde_json::Value> {
+    run.run_dir
         .as_ref()
         .and_then(|dir| std::fs::read(Path::new(dir).join("run.json")).ok())
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+}
+
+pub(super) fn matches_roles(
+    meta: Option<&serde_json::Value>,
+    roles: &BTreeMap<String, String>,
+) -> bool {
+    match meta.and_then(|m| m.get("provider_roles")) {
+        None => roles.is_empty(), // Runs created before provider roles.
+        Some(saved) => *saved == serde_json::json!(roles),
+    }
+}
+
+pub(super) fn matches_pin(run: &WorkflowRunRecord, req: &StartWorkflowRequest) -> bool {
+    let meta = run_meta(run);
+    let saved_deadline = meta
+        .as_ref()
+        .and_then(|m| m["orchestration"].get("codex_fast_until"));
+    let requested = req.codex_fast_until.map(|until| serde_json::json!(until));
+    let saved_standard = meta
+        .as_ref()
+        .is_some_and(|m| m["orchestration"]["codex_standard_speed"] == true);
+    if !matches_roles(meta.as_ref(), &req.provider_roles)
+        || saved_deadline != requested.as_ref()
+        || saved_standard != req.codex_standard_speed
+    {
+        return false;
+    }
     match req.expected_definition_sha256.as_deref() {
         Some(pin) => meta.is_some_and(|m| {
             m["expected_definition_sha256"] == pin

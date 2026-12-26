@@ -35,7 +35,10 @@ use crate::{
     permissions::{
         check_enforcement, PermissionOverride, PermissionProfile, SandboxCapabilities,
     },
-    store::{new_id, now_iso, sha256_hex, SessionMeta, WorkflowRunRecord, WorkspaceRecord},
+    store::{
+        new_id, now_iso, sha256_hex, SessionMeta, WorkflowRunRecord, WorkflowStepRunRecord,
+        WorkspaceRecord,
+    },
     timeouts::{ActivityWatchdog, DeadlineConfig, TimeoutKind, TimeoutSource},
     worktree::{
         ResolvedWorktreePlan, WorktreeCleanupOptions, WorktreeCleanupOutcome, WorktreeManager,
@@ -58,6 +61,40 @@ pub(super) mod managed;
 mod local;
 mod review_guard;
 pub(crate) use local::LocalWorkflow;
+
+// Apply the same host opt-in at preview, trigger admission and dispatch,
+// including after a gate or restart. This adapter enforces file policy
+// without claiming the failure-isolation guarantees of codex_guarded.
+fn workflow_backend(
+    backend: Arc<dyn crate::Backend>,
+    provider: Option<&ProviderConfig>,
+    config: &Config,
+    workspace: &WorkspaceRecord,
+    workflow: &str,
+) -> Result<(Arc<dyn crate::Backend>, bool), WorkflowError> {
+    let Some(provider) = provider.filter(|p| {
+        matches!(p.transport.as_str(), "claude_cli" | "codex_cli")
+            && config
+                .workspaces
+                .get(&workspace.id)
+                .is_some_and(|w| w.guarded_cli_workflows.iter().any(|id| id == workflow))
+    }) else {
+        return Ok((backend, false));
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let guarded = crate::adapters::guarded_cli::for_workflow(backend, provider)
+            .map_err(|message| WorkflowError::ProviderUnavailable(message.into()))?;
+        Ok((guarded, true))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = provider;
+        Err(WorkflowError::ProviderUnavailable(
+            "Guarded CLI workflows require a macOS host.".into(),
+        ))
+    }
+}
 
 struct ActiveRunEntry {
     run_id: String,
@@ -498,7 +535,7 @@ impl PipelineRunner {
                 delegation_id: None,
                 permission_profile,
                 timeouts,
-                stack_paths: None,
+                ..Default::default()
             },
             None,
         )
@@ -604,6 +641,7 @@ impl PipelineRunner {
             }
         }
 
+        self.apply_provider_roles(def, &req)?;
         def.normalize_finding_filters();
         let uses_skills = def.uses_skills();
         if uses_skills {
@@ -1026,6 +1064,10 @@ impl PipelineRunner {
             }
         }
 
+        // Keep this with the other per-run overrides across approvals and
+        // restarts. It must never be inferred from a prompt or trigger payload.
+        orch.codex_fast_until = req.codex_fast_until;
+        orch.codex_standard_speed = req.codex_standard_speed;
         let run_meta_json = serde_json::json!({
             "run_id": run_id,
             "workflow_id": def.id,
@@ -1033,6 +1075,7 @@ impl PipelineRunner {
             "provider_id": req.provider_id,
             "model_id": req.model_id,
             "lock_provider": req.lock_provider,
+            "provider_roles": req.provider_roles,
             "user_goal": goal,
             "approved_plan_md": clean_plan,
             "trigger_dedupe_key": clean_dedupe,
@@ -2025,6 +2068,90 @@ impl PipelineRunner {
         Ok((backend, transport_kind, pcfg))
     }
 
+    fn resolve_workflow_provider(
+        &self,
+        provider_id: &str,
+        workspace: &WorkspaceRecord,
+        workflow: &str,
+    ) -> Result<(Arc<dyn crate::Backend>, Option<ProviderConfig>, bool), WorkflowError> {
+        let (backend, _, provider) = self.resolve_provider(provider_id)?;
+        let (backend, guarded_cli) = workflow_backend(
+            backend,
+            provider.as_ref(),
+            &self.config.read().unwrap(),
+            workspace,
+            workflow,
+        )?;
+        Ok((backend, provider, guarded_cli))
+    }
+
+    /// Apply only explicit role assignments, after checking the catalog pin and
+    /// before validating provider transitions or creating a session. Save both
+    /// choices on the step so retries and gate resumes never consult live tiers.
+    fn apply_provider_roles(
+        &self,
+        def: &mut WorkflowDefinition,
+        req: &StartWorkflowRequest,
+    ) -> Result<(), WorkflowError> {
+        if req.provider_roles.is_empty() {
+            return Ok(());
+        }
+        if req.lock_provider || managed::deadline(req.trigger_payload_json.as_deref()).is_some() {
+            return Err(WorkflowError::InvalidDefinition(
+                "provider_roles cannot be combined with lock_provider or managed claims.".into(),
+            ));
+        }
+
+        let pinned_planner = def.has_plan_gate();
+        let mut assigned = HashSet::new();
+        for (idx, step) in def.steps.iter_mut().enumerate() {
+            let WorkflowStepDef::Skill {
+                id,
+                provider_role: Some(role),
+                provider,
+                model,
+                tier,
+                ..
+            } = step
+            else {
+                continue;
+            };
+            let Some(selected) = req.provider_roles.get(role) else {
+                continue;
+            };
+            if idx == 0 && pinned_planner {
+                return Err(WorkflowError::InvalidDefinition(
+                    "A provider role cannot override the pinned read-only planner.".into(),
+                ));
+            }
+            if selected.is_empty() || selected.trim() != selected {
+                return Err(WorkflowError::InvalidDefinition(format!(
+                    "Invalid provider ID for role '{role}'."
+                )));
+            }
+            let (_, _, config) = self.resolve_provider(selected)?;
+            let resolved = tier
+                .and_then(|t| config.as_ref()?.tiers.resolve(t.as_str()))
+                .ok_or_else(|| {
+                    WorkflowError::InvalidDefinition(format!(
+                        "Step '{id}' needs a tier configured for provider '{selected}' to assign role '{role}'."
+                    ))
+                })?;
+            *provider = Some(selected.clone());
+            *model = Some(resolved.to_owned());
+            assigned.insert(role.as_str());
+        }
+        for role in req.provider_roles.keys() {
+            if !assigned.contains(role.as_str()) {
+                return Err(WorkflowError::InvalidDefinition(format!(
+                    "Workflow '{}' does not declare provider role '{role}'.",
+                    def.id
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Freeze the effective model on each skill before checking provider transitions
     /// and saving the run, so a later decision does not change the model selection.
     fn resolve_step_models(
@@ -2595,6 +2722,7 @@ impl PipelineRunner {
                         captures_plan,
                         include_diff,
                         provider,
+                        provider_role: _,
                         model,
                         tier: _,
                         verify: _,
@@ -2629,6 +2757,17 @@ impl PipelineRunner {
                             } else {
                                 let b = registry.read().unwrap().get(&eff_provider);
                                 b.and_then(|backend| {
+                                    let (backend, guarded_cli) = workflow_backend(
+                                        backend,
+                                        pcfg.as_ref(),
+                                        &config.read().unwrap(),
+                                        &workspace,
+                                        &def.id,
+                                    )
+                                    .ok()?;
+                                    if guarded_cli && *network {
+                                        return None;
+                                    }
                                     let guarded = crate::supports_guarded_failure_isolation(
                                         backend.as_ref(), pcfg.as_ref(),
                                     );
@@ -2647,7 +2786,7 @@ impl PipelineRunner {
                                     let effort = default_effort
                                         .clone()
                                         .or_else(|| pcfg.and_then(|p| p.default_effort));
-                                    Some((backend, transport, effort, guarded))
+                                    Some((backend, transport, effort, guarded, guarded_cli))
                                 })
                             }
                         };
@@ -2655,7 +2794,7 @@ impl PipelineRunner {
                         // A replacement backend must still enforce read-only decisions
                         // after a gate or restart, even if preview used a different one.
                         let backend_and_transport =
-                            backend_and_transport.filter(|(backend, _, _, _)| {
+                            backend_and_transport.filter(|(backend, _, _, _, _)| {
                                 if local_read_only
                                     && (*sandbox != SandboxPolicy::ReadOnly
                                         || !backend.capabilities().supports_readonly_sandbox)
@@ -2692,7 +2831,9 @@ impl PipelineRunner {
                             return;
                         };
 
-                        let Some((backend, transport_kind, effort, guarded)) = backend_and_transport else {
+                        let Some((backend, transport_kind, effort, guarded, guarded_cli)) =
+                            backend_and_transport
+                        else {
                             let _ = db.fail_workflow_skill(
                                 &step_rec.id,
                                 None,
@@ -2722,6 +2863,7 @@ impl PipelineRunner {
                             return;
                         };
 
+                        let guarded_tools = guarded || guarded_cli;
                         let feedback = std::mem::replace(&mut pending_feedback, StepFeedback::None);
                         let skill_dirs = config.read().unwrap().skill_dirs.clone();
                         let mut turn_input = match build_skill_turn_input(
@@ -2739,7 +2881,7 @@ impl PipelineRunner {
                             prompt,
                             instructions,
                             *sandbox,
-                            *fresh_context,
+                            *fresh_context || guarded_cli,
                             *captures_plan,
                             *include_diff,
                             orch.stack_paths.as_deref().filter(|_| !local_read_only)
@@ -2750,7 +2892,7 @@ impl PipelineRunner {
                             attempt,
                             &eff_provider,
                             &transport_kind,
-                            guarded,
+                            guarded_tools,
                             &eff_model,
                             effort,
                             &feedback,
@@ -2799,7 +2941,7 @@ impl PipelineRunner {
 
                         // Keep credentials and host variables out of file turns.
                         // Scope comes from the claim or the saved stack preview.
-                        if guarded {
+                        if guarded_tools {
                             turn_input.env.clear();
                             if let Some(host) = config.read().unwrap().workspaces.get(&workspace.id)
                             {
@@ -2960,10 +3102,24 @@ impl PipelineRunner {
                         let watchdog = Arc::new(ActivityWatchdog::from_deadline(&step_deadline));
 
                         turn_input.timeouts = Some(step_deadline);
-                        if guarded {
+                        if matches!(
+                            transport_kind.as_str(),
+                            "codex_cli" | "codex_guarded" | "codex"
+                        ) {
+                            turn_input.codex_fast_until = orch.codex_fast_until;
+                            turn_input.codex_standard_speed = orch.codex_standard_speed;
+                        }
+                        if guarded_tools {
                             let cfg = config.read().unwrap();
-                            if *sandbox == SandboxPolicy::ReadOnly
-                                && review_guard::is_review(&review_env,id,skill.as_deref(),output.as_ref()) {
+                            if guarded
+                                && *sandbox == SandboxPolicy::ReadOnly
+                                && review_guard::is_review(
+                                    &review_env,
+                                    id,
+                                    skill.as_deref(),
+                                    output.as_ref(),
+                                )
+                            {
                                 if let Some(host) = cfg.workspaces.get(&workspace.id) {
                                     turn_input.review_checks = host.review_checks.clone();
                                 }
@@ -3982,6 +4138,22 @@ impl PipelineRunner {
                                 };
                                 step_idx = fix_idx;
                             } else {
+                                // A progress check can pause the repair before the original
+                                // check or count runs again. Carry the cause into Revise
+                                // without handing its contents to a shell or another writer.
+                                let prior = automatic_repair(&run_after_fail, &updated_step.id)
+                                    .map(|(failure, _)| failure)
+                                    .filter(|f| f.revise_to_step_id.as_deref() == fix_target);
+                                let detail = prior.map(|failure| {
+                                    format!(
+                                        "{}\n\nOriginal {} failure ({} attempt {})\n{}",
+                                        check_res.output.trim_end(),
+                                        failure.step_kind,
+                                        failure.step_id,
+                                        failure.attempt,
+                                        failure.check_output.as_deref().unwrap_or_default(),
+                                    )
+                                });
                                 park_escalation_gate(
                                     &db,
                                     &sink,
@@ -3994,9 +4166,11 @@ impl PipelineRunner {
                                     fix_target,
                                     GateForm::Approve,
                                     None,
-                                    Some(command.as_str()),
-                                    check_res.exit_code,
-                                    Some(check_res.output.as_str()),
+                                    prior.map_or(Some(command.as_str()), |s| {
+                                        s.check_command.as_deref()
+                                    }),
+                                    prior.map_or(check_res.exit_code, |s| s.check_exit_code),
+                                    Some(detail.as_deref().unwrap_or(&check_res.output)),
                                 );
                                 return;
                             }
@@ -4041,11 +4215,7 @@ impl PipelineRunner {
                             return;
                         };
 
-                        if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
-                            sink.on_workflow_event(WorkflowEvent::RunUpdated { run: r });
-                        }
-
-                        let envs = build_step_env(
+                        let mut envs = build_step_env(
                             &base_env,
                             &run_id,
                             id,
@@ -4054,6 +4224,18 @@ impl PipelineRunner {
                             &attempt_dir,
                             &workspace_root,
                         );
+                        // Derive context from durable attempts, including after a restart.
+                        // Never pass model text, shell output, or the trigger payload here.
+                        if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
+                            let repair = script_repair_context(&r, &script_rec.id);
+                            envs.insert(
+                                "COCKPIT_REPAIR_CONTEXT".into(),
+                                repair.unwrap_or(serde_json::Value::Null).to_string(),
+                            );
+                            sink.on_workflow_event(WorkflowEvent::RunUpdated { run: r });
+                        } else {
+                            envs.insert("COCKPIT_REPAIR_CONTEXT".into(), "null".into());
+                        }
                         if !authority.verify().await {
                             authority::pause(&db, &sink, &run_id, &script_rec.id, step_idx, false);
                             return;
@@ -4805,6 +4987,49 @@ fn build_run_base_env(
     env
 }
 
+/// Find what triggered the repair and the last successful attempt of this
+/// intermediate step. A manual revision has an intervening gate.
+fn automatic_repair<'a>(
+    run: &'a WorkflowRunRecord,
+    step_run_id: &str,
+) -> Option<(&'a WorkflowStepRunRecord, u32)> {
+    let (current, history) = run.steps.split_last()?;
+    if current.id != step_run_id || current.attempt <= 1 {
+        return None;
+    }
+    let failure_index = history.iter().rposition(|s| {
+        (s.step_kind == "gate" && s.status != "skipped")
+            || (matches!(s.step_kind.as_str(), "check" | "count") && s.status == "failed")
+    })?;
+    let failure = &history[failure_index];
+    let writer = history.get(failure_index + 1)?;
+    if failure.step_kind == "gate"
+        || failure.revise_to_step_id.as_deref() != Some(&writer.step_id)
+        || writer.step_kind != "skill"
+        || writer.status != "completed"
+        || current.step_idx <= writer.step_idx
+        || current.step_idx >= failure.step_idx
+    {
+        return None;
+    }
+    let previous = history[..failure_index]
+        .iter()
+        .rev()
+        .find(|s| s.step_id == current.step_id && s.status == "completed")?;
+    Some((failure, previous.attempt))
+}
+
+fn script_repair_context(run: &WorkflowRunRecord, step_run_id: &str) -> Option<serde_json::Value> {
+    let (failure, previous_attempt) = automatic_repair(run, step_run_id)?;
+    Some(serde_json::json!({
+        "failed_step": failure.step_id,
+        "failed_attempt": failure.attempt,
+        "failed_kind": failure.step_kind,
+        "repair_step": failure.revise_to_step_id,
+        "previous_attempt": previous_attempt,
+    }))
+}
+
 fn build_step_env(
     base_env: &BTreeMap<String, String>,
     run_id: &str,
@@ -4868,6 +5093,10 @@ pub(crate) fn count_failed_steps_since_last_gate(
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct RunOrchContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    codex_fast_until: Option<crate::CodexFastUntil>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    codex_standard_speed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stack_paths: Option<Vec<String>>,
     #[serde(default)]

@@ -199,8 +199,9 @@ impl PipelineRunner {
             else {
                 continue;
             };
-            let (backend, _, _) = self.resolve_provider(name)?;
-            if *network && backend.guarded_transport().is_some() {
+            let (backend, _, guarded_cli) =
+                self.resolve_workflow_provider(name, workspace, &def.id)?;
+            if *network && (guarded_cli || backend.guarded_transport().is_some()) {
                 return Err(WorkflowError::ProviderUnavailable(format!(
                     "Guarded provider '{name}' cannot grant network access at step '{id}'."
                 )));

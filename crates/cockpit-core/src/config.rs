@@ -119,6 +119,9 @@ pub struct WorkspaceOverrideConfig {
     /// Optional additional writer exclusion across independent clones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_id: Option<String>,
+    /// Use host-mediated file operations for these Claude and Codex CLI workflows on macOS.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guarded_cli_workflows: Vec<String>,
     #[serde(default)]
     pub root_path: Option<PathBuf>,
     #[serde(default)]

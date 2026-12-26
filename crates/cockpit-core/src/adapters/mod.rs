@@ -9,6 +9,8 @@ pub mod cloud;
 #[cfg(windows)]
 mod cloud_legacy;
 pub mod codex;
+#[cfg(target_os = "macos")]
+pub(crate) mod guarded_cli;
 pub mod openai_compat;
 pub mod opencode;
 

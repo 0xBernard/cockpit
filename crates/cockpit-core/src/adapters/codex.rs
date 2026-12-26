@@ -10,18 +10,12 @@ use crate::{
 };
 use std::path::{Path, PathBuf};
 
+mod app_server;
+mod fast;
 #[cfg(unix)]
 pub(super) mod guarded;
 
-pub fn build_codex_args(req: &TurnRequest, cwd: &Path) -> Vec<String> {
-    build_codex_args_with_effort(req, cwd, None)
-}
-
-pub fn build_codex_args_with_effort(
-    req: &TurnRequest,
-    cwd: &Path,
-    default_effort: Option<&str>,
-) -> Vec<String> {
+fn sandbox_and_network(req: &TurnRequest) -> (&'static str, bool) {
     let effective_profile = effective_permission_profile(
         req.permission_profile.as_ref(),
         req.permission_overrides.as_ref(),
@@ -60,7 +54,19 @@ pub fn build_codex_args_with_effort(
         SandboxPolicy::ReadOnly => "read-only",
         SandboxPolicy::WorkspaceWrite => "workspace-write",
     };
+    (sandbox_str, effective_network)
+}
 
+pub fn build_codex_args(req: &TurnRequest, cwd: &Path) -> Vec<String> {
+    build_codex_args_with_effort(req, cwd, None)
+}
+
+pub fn build_codex_args_with_effort(
+    req: &TurnRequest,
+    cwd: &Path,
+    default_effort: Option<&str>,
+) -> Vec<String> {
+    let (sandbox_str, effective_network) = sandbox_and_network(req);
     let mut args: Vec<String> = vec!["exec".into()];
 
     let explicit_model =
@@ -86,7 +92,7 @@ pub fn build_codex_args_with_effort(
             args.push("-c".into());
             args.push(format!("model_reasoning_effort=\"{effort}\""));
         }
-        if effective_sandbox == SandboxPolicy::WorkspaceWrite && effective_network {
+        if effective_network {
             args.push("-c".into());
             args.push("sandbox_workspace_write.network_access=true".into());
         }
@@ -111,10 +117,23 @@ pub fn build_codex_args_with_effort(
             args.push("-c".into());
             args.push(format!("model_reasoning_effort=\"{effort}\""));
         }
-        if effective_sandbox == SandboxPolicy::WorkspaceWrite && effective_network {
+        if effective_network {
             args.push("-c".into());
             args.push("sandbox_workspace_write.network_access=true".into());
         }
+    }
+
+    // exec resume ignores a service_tier override on a priority thread.
+    // Disable speed features for this process only when Standard is requested.
+    if req.codex_service_tier() == Some("default") {
+        args.extend([
+            "--disable".into(),
+            "fast_mode".into(),
+            "--disable".into(),
+            "ultrafast_mode".into(),
+        ]);
+    }
+    if req.provider_session_id.is_none() {
         args.push("-".into());
     }
 
@@ -285,9 +304,19 @@ impl Backend for CodexCliAdapter {
                 )
             })?;
 
-            let prompt = req.cli_prompt();
-
             let cwd = select_cwd(req.mode, req.workspace_root.as_ref());
+            // `exec -c service_tier=...` persists on the thread, and `exec resume`
+            // ignores later overrides. Only turn/start can scope Fast to one turn.
+            if req.codex_service_tier() == Some("priority") {
+                return Ok(fast::launch(
+                    resolved,
+                    cwd,
+                    req,
+                    self.default_effort.clone(),
+                    self.provider_id.0.clone(),
+                ));
+            }
+            let prompt = req.cli_prompt();
             let args = build_codex_args_with_effort(&req, &cwd, self.default_effort.as_deref());
 
             Ok(spawn_streaming_cli_with_parser_and_timeout(
@@ -339,6 +368,8 @@ mod tests {
             code_index: None,
             tools: Vec::new(),
             reasoning_effort: None,
+            codex_fast_until: None,
+            codex_standard_speed: false,
             env: std::collections::BTreeMap::new(),
             timeouts: None,
             review_checks: Default::default(),
@@ -394,6 +425,7 @@ mod tests {
         assert!(rw_args
             .windows(2)
             .any(|w| w == ["-c", "approval_policy=\"never\""]));
+        assert!(!rw_args.iter().any(|a| a == "--disable"));
 
         let ro_req = sample_request(Mode::Work, Some(SandboxPolicy::ReadOnly), Some("thr_plan"));
         let ro_args = build_codex_args(&ro_req, Path::new("/repo"));

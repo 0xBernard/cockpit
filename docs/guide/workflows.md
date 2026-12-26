@@ -77,7 +77,8 @@ Each step has a unique `id`, `title`, and `kind` (`"skill"`, `"gate"`, `"check"`
 | `prompt` | `string` | `""` | Primary prompt when `skill` is omitted, or fallback if the skill file cannot be loaded. |
 | `instructions` | `string` | `""` | Extra per-step directions **always** appended in `<step_instructions>` on every attempt alongside `skill` or `prompt`. |
 | `provider` | `string` | run provider | Optional step-level provider override. |
-| `model` | `string` | resolved | Explicit pinned model (takes priority over `tier`; ignored when `lock_provider = true`). |
+| `provider_role` | `string` | — | Optional name for assigning a provider to this step at launch. |
+| `model` | `string` | resolved | Explicit model. A provider lock or an assignment to this step's role overrides it. |
 | `tier` | `"heavy"` \| `"medium"` \| `"light"` | — | Resolved via `[providers.<id>.tiers]`. |
 | `fresh_context` | `bool` | `false` | Disables binding reuse. **Required (`true`)** when switching providers relative to the previous skill step. |
 | `captures_plan` | `bool` | `false` | Saves latest output before an approved gate to `approved_plan_md` and injects it into later non-`captures_plan` steps. |
@@ -90,9 +91,38 @@ Each step has a unique `id`, `title`, and `kind` (`"skill"`, `"gate"`, `"check"`
 | `timeout_secs` | `u64` | `600` | Step timeout (`>= 1`). |
 | `side_effecting` | `bool` | `false` | Marks crash recovery as `unknown` (requires confirmation) instead of `interrupted`; timeout parks an escalation gate. |
 
-**Model resolution order** (frozen at run start):
-1. If `lock_provider = true` at launch, `selected_provider` is forced to the run's launch provider and `step.model` is ignored; otherwise `step.provider` (or run provider) is used.
-2. Model picks `step.model` (if not locked) → `step.tier` from `[providers.<selected>.tiers]` → run model (only if `selected == run_provider`) → `[providers.<selected>.tiers].medium`.
+**Provider roles**
+
+Use `provider_role` to let a caller choose who handles one or more skill steps. For example, a workflow could declare `builder` on implementation and repair steps and `reviewer` on the review step.
+
+```toml
+[[steps]]
+id = "review"
+kind = "skill"
+title = "Review changes"
+prompt = "Review the patch for regressions."
+sandbox = "read_only"
+fresh_context = true
+provider = "codex"
+model = "gpt-6.3-astra"
+provider_role = "reviewer"
+tier = "heavy"
+```
+
+In a `POST /api/runs` body or script trigger event, set `"provider_roles": {"reviewer": "gemini"}` at the top level. This example sends reviews to Gemini using its configured heavy model. The builder keeps its defaults. Assignments in `payload` have no effect. The base `provider_id` and `model_id` are still required for API launches with skill steps.
+
+- Role names are case sensitive. Use up to 80 ASCII letters, digits, hyphens or underscores, starting with a letter or digit.
+- Every key must match a role declared by the workflow. Every assigned step needs a `tier` configured on the selected, enabled provider. Assignment overrides both pins even when the selected provider matches the default.
+- Set `fresh_context = true` on steps that may switch providers. The runner validates the resulting sequence before launch.
+- Assignments cannot override a pinned read-only planner, run under `lock_provider = true`, or change providers on managed claims.
+- Trigger preflight still checks the workflow defaults before polling. A poll script can check for `COCKPIT_PROVIDER_ROLES_VERSION=1` before claiming work that needs role assignments.
+
+**Model resolution**
+
+The runner saves each resolved provider and model at launch. Retries, approvals and restarts use that snapshot. For a step without an assigned role, the usual rules apply.
+
+1. With `lock_provider = true`, use the launch provider and ignore the step model. Otherwise use the step provider or the launch provider.
+2. Prefer the explicit model when unlocked, then the provider's configured model for the step tier. Fall back to the run model for the launch provider or the medium tier for a different provider.
 
 **Context & binding reuse**:
 - `read_only` steps never modify `session_bindings` (a `captures_plan` or schema-retry attempt resumes its own prior step thread unless `fresh_context = true`).
@@ -166,6 +196,16 @@ Shell outputs are captured with a 16 KiB tail-biased cap (2 KiB head + 14 KiB ta
 | `output` | `{ file, schema }` | — | Validates an existing file under `$COCKPIT_OUT` against an `OutputSchema`. |
 | `required_artifacts` | `string[]` | `[]` | Relative paths under `$COCKPIT_OUT` that must exist and be non-empty. |
 | `revise_to` | `string` | self `id` | Target step for **Retry / Revise** if the script fails and parks an escalation gate. |
+
+Scripts receive `COCKPIT_REPAIR_CONTEXT` as JSON. It is null on the first pass and after a human decision. When an automatic repair for a failed check or count repeats a script between the writer and that failure, the value identifies the failed step, the writer and the earlier completed attempt of this script. For example, a packaging script can compare its output to the package produced before a failed validation.
+
+```json
+{"failed_step":"validate","failed_kind":"check","failed_attempt":1,"repair_step":"edit","previous_attempt":1}
+```
+
+Look up the earlier files under `$COCKPIT_RUN_DIR/steps/$COCKPIT_STEP_ID/attempt-<previous_attempt>`. The value comes from persisted step history. It does not authorize execution or consume another repair.
+
+A check between the writer and the original failure can pause an automatic repair by returning a nonzero status with `max_auto_fix_attempts = 0`. Set its `fix_step` to the same writer. The failed check keeps its own result. The escalation shows the original command and status along with the pause reason and the earlier failure output or matching findings. Choosing **Revise** sends that context to the writer. The script environment contains only the repair identifiers and attempt numbers.
 
 ---
 
@@ -252,6 +292,46 @@ Open **Chain** in a Work session (or **Workflows** in the sidebar):
 - **Review steps**: Expand **Review N steps** to inspect gates, check/script commands, and requested skill file/network permissions before starting. (Skill permissions are requests; enforcement depends on the provider.)
 - **Draft handoff**: The goal pre-fills from your current chat draft (cleared on start only if unchanged); chat attachments are not forwarded to workflows.
 - **Definition-pinned `plan_approval` workflows**: Workflows whose step 0 is a read-only `draft_plan` on a pinned provider with `codex_cli` or a compatible [guarded transport](../guarded-workflows.md) (`output.schema = "edit_drafts"`, containing a `"plan"` draft) followed by an `approve_plan` (`edit_text`) gate before any write step automatically send `expected_definition_sha256` and `expected_scope` on launch. If the TOML changed on disk, refresh and review again before starting. Pinned runs lock out `lock_provider = true` and per-run check/worktree overrides, and regenerate `approve_plan/decision.json` from committed SQLite state on continuation.
+
+### Codex workflow speed
+
+HTTP clients can check `capabilities.codex_speed_v1` on `GET /api/capabilities`.
+For script polls, the worker sets `COCKPIT_CODEX_SPEED_VERSION=1` after resolving
+workspace variables. Check for this exact value before claiming work that
+requires a speed override. Older workers may set `COCKPIT_TRIGGER_ID` without
+advertising speed support.
+
+Ordinary [run requests](../reference/daemon-api.md#workflows-runs-gates--triggers)
+and script trigger events accept two optional top-level fields. This example
+asks for Fast on Codex turns before 18:00 in UTC−04:00 on the specified day.
+
+```json
+{
+  "fire": true,
+  "dedupe_key": "issue-42",
+  "user_goal": "Review the fix for issue 42",
+  "codex_fast_until": "2027-08-30T18:00:00-04:00"
+}
+```
+
+- `codex_fast_until` accepts an RFC 3339 timestamp with a time zone. Each
+  Codex turn starting before the deadline requests Fast. Later turns use
+  Standard, including when the deadline has passed at launch.
+- `codex_standard_speed: true` requests Standard throughout the run. A Fast
+  deadline takes precedence while active. With no deadline, omitting the flag
+  or setting it to `false` keeps the host's speed preferences.
+
+Cockpit saves these options with the run and checks the time again on retries,
+after a gate, and after a daemon restart. An in-progress turn can finish.
+Speed does not change model routing, reasoning effort, or chat settings.
+Fields inside `payload` are ordinary input data. Managed claims reject speed
+overrides.
+
+Fast may consume more quota. The capability describes daemon support.
+Availability also depends on the selected model, account and Codex CLI.
+Use a CLI with app-server `serviceTierForTurn` support for Fast and with
+`fast_mode` and `ultrafast_mode` feature controls for Standard on native
+`exec` turns, including resumed threads.
 
 ### Stacking Plans on Local Branches
 

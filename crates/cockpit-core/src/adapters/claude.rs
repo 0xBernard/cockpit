@@ -357,6 +357,8 @@ mod tests {
             code_index: None,
             tools: Vec::new(),
             reasoning_effort: None,
+            codex_fast_until: None,
+            codex_standard_speed: false,
             env: std::collections::BTreeMap::new(),
             timeouts: None,
             review_checks: Default::default(),

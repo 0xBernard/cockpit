@@ -16,6 +16,9 @@ use tokio::sync::Notify;
 
 mod correctness;
 mod error_reporting;
+#[cfg(target_os = "macos")]
+mod guarded_cli;
+mod provider_roles;
 
 type TurnScript =
     Box<dyn Fn(usize, TurnRequest) -> BackendFuture<'static, TurnHandle> + Send + Sync>;
@@ -1161,6 +1164,9 @@ async fn autonomous_start_idempotency_and_checked_gate_revision_concurrency() {
         approved_plan_md: Some("# Initial plan".into()),
         idempotency_key: Some("dispatch-42".into()),
         reasoning_effort: Some("medium".into()),
+        codex_standard_speed: true,
+        codex_fast_until: serde_json::from_value(serde_json::json!("2099-01-01T00:00:00Z"))
+            .unwrap(),
         ..Default::default()
     };
 
@@ -1191,6 +1197,19 @@ async fn autonomous_start_idempotency_and_checked_gate_revision_concurrency() {
         );
     }
 
+    let deadline = base_req.codex_fast_until;
+    let mut changed_standard = base_req.clone();
+    changed_standard.codex_standard_speed = false;
+    assert!(matches!(
+        runner.start_run_idempotent(changed_standard),
+        Err(WorkflowError::IdempotencyConflict(_))
+    ));
+    let mut changed_speed = base_req.clone();
+    changed_speed.codex_fast_until = None;
+    assert!(matches!(
+        runner.start_run_idempotent(changed_speed),
+        Err(WorkflowError::IdempotencyConflict(_))
+    ));
     // Mismatched payload with same key returns IdempotencyConflict.
     let mut conflicting = base_req;
     conflicting.user_goal = "Different goal".into();
@@ -1263,6 +1282,9 @@ async fn autonomous_start_idempotency_and_checked_gate_revision_concurrency() {
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[0].reasoning_effort.as_deref(), Some("medium"));
     assert_eq!(reqs[1].reasoning_effort.as_deref(), Some("medium"));
+    assert_eq!(reqs[0].codex_fast_until, deadline);
+    assert_eq!(reqs[1].codex_fast_until, deadline);
+    assert!(reqs.iter().all(|req| req.codex_standard_speed));
 
     let _ = std::fs::remove_dir_all(&tmp_ws);
 }
@@ -2611,6 +2633,7 @@ async fn slice4_parallel_worktree_runs_isolate_edits_and_propagate_workspace_env
                 captures_plan: false,
                 include_diff: false,
                 provider: None,
+                provider_role: None,
                 model: None,
                 tier: None,
                 verify: None,
@@ -2813,6 +2836,7 @@ async fn slice4_session_worktree_inheritance_and_missing_worktree_fail_fast() {
             captures_plan: false,
             include_diff: false,
             provider: None,
+            provider_role: None,
             model: None,
             tier: None,
             verify: None,
@@ -4062,6 +4086,7 @@ async fn manual_run_writes_run_json_and_exports_run_meta_and_user_goal() {
                 captures_plan: false,
                 include_diff: false,
                 provider: None,
+                provider_role: None,
                 model: None,
                 tier: None,
                 verify: None,
@@ -4174,6 +4199,7 @@ fn workflow_pretty_toml_roundtrip_and_validate_all() {
                 captures_plan: false,
                 include_diff: true,
                 provider: Some("claude".into()),
+                provider_role: None,
                 tier: Some(super::schema::ModelTier::Light),
                 model: Some("claude-sonnet-5-5".into()),
                 verify: Some("auto".into()),
@@ -4249,6 +4275,7 @@ fn workflow_pretty_toml_roundtrip_and_validate_all() {
                 captures_plan: false,
                 include_diff: false,
                 provider: Some("codex".into()),
+                provider_role: None,
                 tier: Some(super::schema::ModelTier::Light),
                 model: None,
                 verify: None,
@@ -4273,6 +4300,7 @@ fn workflow_pretty_toml_roundtrip_and_validate_all() {
                 captures_plan: false,
                 include_diff: false,
                 provider: Some("claude".into()),
+                provider_role: None,
                 tier: Some(super::schema::ModelTier::Light),
                 model: None,
                 verify: None,
@@ -4615,8 +4643,14 @@ prompt = "Summarize"
     let trig_cmd = write_test_script(
         &root,
         "pull_locked",
-        &format!("type \"{}\"", payload_file.display()),
-        &format!("cat \"{}\"", payload_file.display()),
+        &format!(
+            "if not \"%COCKPIT_CODEX_SPEED_VERSION%\"==\"1\" exit /b 1\r\ntype \"{}\"",
+            payload_file.display()
+        ),
+        &format!(
+            "test \"$COCKPIT_CODEX_SPEED_VERSION\" = 1 && cat \"{}\"",
+            payload_file.display()
+        ),
     );
     std::fs::write(
         triggers_dir.join("locked-pull.toml"),
@@ -4647,6 +4681,11 @@ enabled = true
     let seen_models: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_clone = seen_models.clone();
     let (codex_backend, _) = ScriptedBackend::new("codex", move |_idx, req| {
+        assert!(req.codex_standard_speed);
+        assert_eq!(
+            serde_json::json!(req.codex_fast_until),
+            "2099-01-01T00:00:00Z"
+        );
         seen_clone.lock().unwrap().push(req.model_id.clone());
         Box::pin(async move {
             let (handle, tx, _cancel) = TurnHandle::channel(8);
@@ -4668,6 +4707,10 @@ enabled = true
     let mut reg = BackendRegistry::new();
     reg.register(codex_backend);
     let mut cfg = Config::default_providers();
+    // A workspace cannot supply or override the worker's version marker.
+    cfg.workspace_defaults
+        .env
+        .insert("COCKPIT_CODEX_SPEED_VERSION".into(), "0".into());
     cfg.providers.get_mut("claude").unwrap().enabled = false;
     cfg.providers.get_mut("gemini").unwrap().enabled = false;
 
@@ -4695,6 +4738,8 @@ enabled = true
             "provider_id": "codex",
             "model_id": "gpt-6.3-astra",
             "lock_provider": true,
+            "codex_fast_until": "2099-01-01T00:00:00Z",
+            "codex_standard_speed": true,
             "user_goal": "Burn Codex quota before reset"
         })
         .to_string(),

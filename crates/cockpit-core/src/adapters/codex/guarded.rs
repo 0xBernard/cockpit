@@ -1,7 +1,7 @@
 //! Subscription-only Codex app-server transport for supervised workflows.
 //! The server runs in a fresh, empty directory with native environments
 //! disabled. The checkout is only reachable via Cockpit's typed file tools.
-use super::*;
+use super::{app_server::Wire, *};
 use crate::{
     adapters::{evaluate_builtin_tool_call, kill_process_tree},
     config::{ToolLimitBehavior, ToolLimitsConfig},
@@ -17,11 +17,7 @@ use std::{
     process::Stdio,
     time::{Duration, Instant},
 };
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::{ChildStdin, ChildStdout, Command},
-    sync::mpsc::Sender,
-};
+use tokio::{process::Command, sync::mpsc::Sender};
 
 pub(crate) struct Guarded(pub CodexCliAdapter);
 type Result<T> = std::result::Result<T, &'static str>;
@@ -30,7 +26,6 @@ const IO: &str = "stream_closed";
 const POLICY: &str = "codex_guarded_policy";
 const LOGIN: &str = "guarded_unstarted_auth";
 const QUOTA: &str = "guarded_unstarted_quota";
-const MAX_FRAME: u64 = 8 * 1024 * 1024;
 
 mod verify;
 
@@ -76,50 +71,9 @@ fn login_file(home: &Path) -> Result<PathBuf> {
     Ok(auth)
 }
 
-struct Wire {
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
-}
 impl Wire {
-    async fn send(&mut self, frame: Value) -> Result<()> {
-        let mut encoded = serde_json::to_vec(&frame).map_err(|_| PROTOCOL)?;
-        encoded.push(b'\n');
-        self.input.write_all(&encoded).await.map_err(|_| IO)
-    }
-    async fn read(&mut self) -> Result<Value> {
-        let mut bytes = Vec::new();
-        (&mut self.output)
-            .take(MAX_FRAME)
-            .read_until(b'\n', &mut bytes)
-            .await
-            .map_err(|_| IO)?;
-        if bytes.last() != Some(&b'\n') {
-            return Err(IO);
-        }
-        serde_json::from_slice(&bytes).map_err(|_| PROTOCOL)
-    }
-    async fn call(&mut self, id: u32, method: &str, params: Value) -> Result<Value> {
-        self.send(json!({"method":method,"id":id,"params":params}))
-            .await?;
-        loop {
-            let frame = self.read().await?;
-            if frame.get("id").is_none() {
-                continue;
-            }
-            if frame.get("method").is_some() || frame["id"] != id {
-                return Err(POLICY);
-            }
-            return match (frame.get("result"), frame.get("error")) {
-                (Some(result), None) => Ok(result.clone()),
-                (None, Some(error)) => Err(rpc_failure(method, error)),
-                _ => Err(PROTOCOL),
-            };
-        }
-    }
     async fn setup(&mut self) -> Result<()> {
-        self.call(1,"initialize",json!({"clientInfo":{"name":"cockpit","title":"Cockpit","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}})).await?;
-        self.send(json!({"method":"initialized","params":{}}))
-            .await?;
+        self.initialize().await?;
         let account = self
             .call(2, "account/read", json!({"refreshToken":false}))
             .await?;
@@ -313,6 +267,12 @@ fn terminal_error(info: &Value) -> &'static str {
     }
 }
 
+fn turn_params(req: &TurnRequest, tid: &str, default_effort: Option<&str>) -> Value {
+    let mut params = app_server::turn_params(req, tid, default_effort);
+    params["environments"] = json!([]);
+    params
+}
+
 async fn run(
     wire: &mut Wire,
     wd: &Path,
@@ -342,13 +302,7 @@ async fn run(
     }
     let tid = required(&thread["thread"], "id")?;
     let turn = wire
-        .call(
-            4,
-            "turn/start",
-            json!({"threadId":tid,"environments":[],
-        "effort":req.reasoning_effort.as_deref().or(default_effort),
-        "input":[{"type":"text","text":req.cli_prompt(),"text_elements":[]}]}),
-        )
+        .call(4, "turn/start", turn_params(req, tid, default_effort))
         .await?;
     let turn_id = required(&turn["turn"], "id")?;
     let mut answer = None;
@@ -622,10 +576,7 @@ async fn launch(
         .spawn()
         .map_err(|_| IO)?;
     let pid = child.id();
-    let mut wire = Wire {
-        input: child.stdin.take().ok_or(IO)?,
-        output: BufReader::new(child.stdout.take().ok_or(IO)?),
-    };
+    let mut wire = Wire::new(&mut child, PROTOCOL, POLICY, rpc_failure)?;
     let result = if let (Some((req, tx)), Some(rx)) = (request, cancel.as_mut()) {
         let deadline = TimeoutsConfig::default().resolve_provider_deadline(
             provider,

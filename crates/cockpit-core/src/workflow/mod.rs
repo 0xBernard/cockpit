@@ -51,7 +51,10 @@ use crate::{
     TurnEventEnvelope,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fmt};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -124,12 +127,18 @@ pub struct StartWorkflowRequest {
     /// When true, every skill step in the workflow is locked to `provider_id` and resolves
     /// its model via `[providers.<provider_id>.tiers]` (falling back to `model_id`).
     pub lock_provider: bool,
+    /// Optional provider IDs keyed by role names declared on skill steps.
+    pub provider_roles: BTreeMap<String, String>,
     pub user_goal: String,
     /// Optional pre-approved Markdown plan persisted on the run at start time.
     pub approved_plan_md: Option<String>,
     /// Optional caller-supplied idempotency key preventing duplicate runs on retry.
     pub idempotency_key: Option<String>,
     pub reasoning_effort: Option<String>,
+    /// Applies to Codex steps, irrespective of the launch provider.
+    pub codex_fast_until: Option<crate::CodexFastUntil>,
+    /// Explicit Standard when no Fast window is set. Otherwise inherit host preferences.
+    pub codex_standard_speed: bool,
     /// Per-step verification command overrides keyed by `check` step ID.
     pub check_commands: HashMap<String, String>,
     /// Optional `check` step IDs to skip for this run.

@@ -797,6 +797,7 @@ export interface WorkflowStepSummary {
   kind: WorkflowStepKind | string;
   default_command?: string | null;
   skill?: string | null;
+  provider_role?: string | null;
   sandbox?: SandboxPolicy;
   network?: boolean;
   skipped?: boolean;
@@ -993,6 +994,7 @@ export interface SkillStepDef {
   captures_plan: boolean;
   include_diff: boolean;
   provider?: string | null;
+  provider_role?: string | null;
   model?: string | null;
   tier?: 'heavy' | 'medium' | 'light' | null;
   verify?: string | null;

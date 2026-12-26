@@ -1,6 +1,7 @@
 pub mod auth;
 mod editor_toml;
 pub mod lock;
+mod provider_probes;
 pub mod routes;
 pub mod webhooks;
 
@@ -28,7 +29,7 @@ use webhooks::{DaemonBroadcastEvent, DaemonEventSink};
 pub const EVENT_CHANNEL_CAPACITY: usize = 512;
 
 pub struct DaemonState {
-    provider_cache: RwLock<std::collections::HashMap<String, (String, routes::ProviderBootstrap)>>,
+    provider_probes: provider_probes::ProviderProbes,
     quotas: cockpit_core::quota::QuotaCache,
     consult_locks: std::sync::Mutex<std::collections::HashSet<String>>,
     pub db: Arc<CockpitDb>,
@@ -88,7 +89,7 @@ impl DaemonState {
 
         let local_runs = Controller::new(db.clone(), workflows.clone(), config.clone());
         Arc::new(Self {
-            provider_cache: Default::default(),
+            provider_probes: Default::default(),
             quotas: Default::default(),
             consult_locks: Default::default(),
             db,

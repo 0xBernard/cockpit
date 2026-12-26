@@ -1,5 +1,6 @@
 use crate::{
     auth::{require_bearer_auth, AuthToken},
+    provider_probes::ReadMode,
     webhooks::{
         open_gate_envelope_from_record, open_gate_envelope_from_run, DaemonBroadcastEvent,
         NotificationEvent, NotificationKind, NotificationSeverity, OpenGateEnvelope,
@@ -91,6 +92,7 @@ pub struct ProviderBootstrap {
     pub timeouts: Option<DeadlineConfig>,
     pub tool_limits: Option<ToolLimitPolicy>,
     pub capabilities: Option<BackendCapabilities>,
+    pub refreshing: bool,
     pub health: BackendHealth,
     pub models: Vec<ModelSpec>,
     pub health_stale: bool,
@@ -316,6 +318,12 @@ struct StartRunBody {
     model_id: String,
     #[serde(default)]
     lock_provider: bool,
+    #[serde(default)]
+    codex_fast_until: Option<cockpit_core::CodexFastUntil>,
+    #[serde(default)]
+    codex_standard_speed: bool,
+    #[serde(default)]
+    provider_roles: BTreeMap<String, String>,
     user_goal: String,
     #[serde(default)]
     approved_plan_md: Option<String>,
@@ -575,6 +583,7 @@ fn build_cors() -> CorsLayer {
 }
 
 mod local_runs;
+mod model_tiers;
 
 pub fn build_router(state: Arc<DaemonState>) -> Router {
     let auth_token = AuthToken(state.token.clone());
@@ -582,6 +591,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
     let protected = Router::new()
         // Health & Capabilities
         .route("/api/capabilities", get(get_capabilities))
+        .merge(model_tiers::router())
         // Automation core
         .route(
             "/api/workspaces",
@@ -779,18 +789,21 @@ async fn get_capabilities(State(state): State<Arc<DaemonState>>) -> impl IntoRes
             "worktrees": true,
             "workspace_env": true,
             "workspace_workflows": true,
+            "codex_speed_v1": true,
             "workflow_stacks_v1": true,
             "guarded_failure_isolation_v1": true,
             "step_failure_isolation_v1": true,
             "run_summaries_v1": true,
             "compact_bootstrap_v1": true,
             "launch_requirements_v1": true,
+            "provider_roles_v1": true,
             "stack_revision_v1": true,
             "workflow_repair_budget_v1": true,
             "external_task_id_v1": true,
             "run_started_webhook_v1": true,
             "trigger_poll_v1": true,
             "poll_observations_v1": true,
+            "model_tiers": true,
         },
         "providers": providers,
     }))
@@ -1405,6 +1418,9 @@ async fn start_run(
         provider_id: body.provider_id,
         model_id: body.model_id,
         lock_provider: body.lock_provider,
+        codex_fast_until: body.codex_fast_until,
+        codex_standard_speed: body.codex_standard_speed,
+        provider_roles: body.provider_roles,
         user_goal: body.user_goal,
         approved_plan_md: body.approved_plan_md,
         idempotency_key,
@@ -1866,13 +1882,13 @@ async fn tick_trigger(
 
 async fn get_provider_snapshot(State(state): State<Arc<DaemonState>>) -> Response {
     let cfg = state.config.read().unwrap().clone();
-    Json(provider_snapshot(&state, &cfg, true).await).into_response()
+    Json(provider_snapshot(&state, &cfg, ReadMode::Refresh).await).into_response()
 }
 
 async fn provider_snapshot(
     state: &DaemonState,
     cfg: &cockpit_core::config::Config,
-    probe: bool,
+    mode: ReadMode,
 ) -> Vec<ProviderBootstrap> {
     let backends: Vec<(
         String,
@@ -1889,97 +1905,73 @@ async fn provider_snapshot(
             .collect()
     };
 
-    let provider_futs = backends.into_iter().map(|(id, pcfg, backend)| async move {
-        let capabilities = backend.as_ref().map(|b| b.capabilities());
-        // A changed credential source, transport or base URL invalidates the old observation.
-        let fingerprint =
-            cockpit_core::store::sha256_hex(&serde_json::to_vec(&pcfg).unwrap_or_default());
-        let cached = state
-            .provider_cache
-            .read()
-            .unwrap()
-            .get(&id)
-            .filter(|(key, _)| key == &fingerprint)
-            .map(|(_, value)| value.clone());
-        let unavailable = |message: &str| BackendHealth {
-            reachable: false,
-            authenticated: None,
-            version: None,
-            message: Some(message.into()),
-        };
-        let mut checked_at = cached.as_ref().and_then(|p| p.checked_at.clone());
-        let (health, models, health_stale, models_stale) = if !pcfg.enabled {
-            (unavailable("Provider disabled"), vec![], false, false)
-        } else if let Some(b) = backend {
-            let (health, models) = if probe {
-                let (h, m) = tokio::join!(
-                    tokio::time::timeout(Duration::from_secs(3), b.health_check()),
-                    tokio::time::timeout(Duration::from_secs(5), b.list_models()),
-                );
-                (h.ok().and_then(Result::ok), m.ok().and_then(Result::ok))
-            } else {
-                (None, None)
-            };
-            let health_stale = health.is_none();
-            let models_stale = models.is_none();
-            if !health_stale {
-                checked_at = Some(now_iso());
-            }
-            let health = health
-                .or_else(|| cached.as_ref().map(|p| p.health.clone()))
-                .unwrap_or_else(|| {
-                    unavailable(if probe {
-                        "Health check unavailable"
+    let results = crate::provider_probes::read(
+        state,
+        mode,
+        backends.iter().filter_map(|(id, cfg, backend)| {
+            backend
+                .as_ref()
+                .filter(|_| cfg.enabled)
+                .map(|b| (id.as_str(), cfg, b))
+        }),
+    )
+    .await;
+    backends
+        .into_iter()
+        .map(|(id, pcfg, backend)| {
+            let capabilities = backend.as_ref().map(|b| b.capabilities());
+            let reading = results.get(&id);
+            let refreshing = reading.is_some_and(|r| r.refreshing);
+            let snapshot = reading.and_then(|r| r.value.as_deref());
+            let checked_at = snapshot.and_then(|s| s.checked_at.clone());
+            let enabled = pcfg.enabled && backend.is_some();
+            let stale = mode == ReadMode::Cached || refreshing;
+            let health_stale = enabled && (stale || snapshot.is_none_or(|s| s.health_stale));
+            let models_stale = enabled && (stale || snapshot.is_none_or(|s| s.models_stale));
+            let (health, models) = match snapshot {
+                Some(s) => (s.health.clone(), s.models.clone()),
+                None => {
+                    let message = if !pcfg.enabled {
+                        "Provider disabled"
+                    } else if backend.is_none() {
+                        "Adapter not enabled"
                     } else {
                         "Checking provider"
-                    })
-                });
-            let models = models
-                .or_else(|| cached.map(|p| p.models))
-                .unwrap_or_default();
-            (health, models, health_stale, models_stale)
-        } else {
-            (unavailable("Adapter not enabled"), vec![], false, false)
-        };
-        let display_name = pcfg.display_label(&id);
-        let billing_mode = pcfg.resolved_billing_mode().to_string();
-        let is_builtin = is_builtin_provider(&id);
-        let snapshot = ProviderBootstrap {
-            id,
-            health_stale,
-            models_stale,
-            checked_at,
-            display_name,
-            enabled: pcfg.enabled,
-            is_builtin,
-            transport: pcfg.transport,
-            billing_mode,
-            binary: pcfg.binary.map(|p| p.display().to_string()),
-            base_url: pcfg.base_url,
-            api_key_env: pcfg.api_key_env,
-            api_key_file: pcfg.api_key_file,
-            default_effort: pcfg.default_effort,
-            model_catalog: pcfg.model_catalog,
-            credits_balance_usd: pcfg.credits_balance_usd,
-            input_price_per_mtok: pcfg.input_price_per_mtok,
-            output_price_per_mtok: pcfg.output_price_per_mtok,
-            timeouts: pcfg.timeouts,
-            tool_limits: pcfg.tool_limits,
-            capabilities,
-            health,
-            models,
-        };
-        if probe {
-            state
-                .provider_cache
-                .write()
-                .unwrap()
-                .insert(snapshot.id.clone(), (fingerprint, snapshot.clone()));
-        }
-        snapshot
-    });
-
-    join_all(provider_futs).await
+                    };
+                    (crate::provider_probes::unavailable(message), Vec::new())
+                }
+            };
+            let display_name = pcfg.display_label(&id);
+            let billing_mode = pcfg.resolved_billing_mode().to_string();
+            let is_builtin = is_builtin_provider(&id);
+            ProviderBootstrap {
+                id,
+                display_name,
+                enabled: pcfg.enabled,
+                is_builtin,
+                transport: pcfg.transport,
+                billing_mode,
+                binary: pcfg.binary.map(|p| p.display().to_string()),
+                base_url: pcfg.base_url,
+                api_key_env: pcfg.api_key_env,
+                api_key_file: pcfg.api_key_file,
+                default_effort: pcfg.default_effort,
+                model_catalog: pcfg.model_catalog,
+                credits_balance_usd: pcfg.credits_balance_usd,
+                input_price_per_mtok: pcfg.input_price_per_mtok,
+                output_price_per_mtok: pcfg.output_price_per_mtok,
+                timeouts: pcfg.timeouts,
+                tool_limits: pcfg.tool_limits,
+                capabilities,
+                health,
+                models,
+                checked_at,
+                refreshing,
+                health_stale,
+                models_stale,
+            }
+        })
+        .collect()
 }
 
 #[derive(Default, Deserialize)]
@@ -2003,10 +1995,14 @@ async fn get_bootstrap(
         }
     };
     let cfg = state.config.read().unwrap().clone();
-    let providers = provider_snapshot(&state, &cfg, !query.compact).await;
+    let mode = if query.compact {
+        ReadMode::Cached
+    } else {
+        ReadMode::Background
+    };
+    let providers = provider_snapshot(&state, &cfg, mode).await;
     let quotas = state.quotas.snapshot(&cfg);
-    // Provider probes may take seconds. Read the transcript afterwards so a
-    // reconnect during a completed turn observes the final SQLite state.
+    // Never cache transcripts. Reconnects must see turns completed since the last request.
     let raw_sessions = match state.db.list_sessions() {
         Ok(v) => v,
         Err(e) => {
@@ -5109,14 +5105,18 @@ async fn check_provider_health(
     }
     let backend = state.registry.read().unwrap().get(&provider_id);
     match backend {
-        Some(b) => match b.health_check().await {
-            Ok(h) => Json(h).into_response(),
-            Err(e) => error_response(
-                StatusCode::BAD_GATEWAY,
-                "health_check_failed",
-                e.to_string(),
-            ),
-        },
+        Some(b) => {
+            let result = b.health_check().await;
+            state.provider_probes.invalidate(&provider_id);
+            match result {
+                Ok(h) => Json(h).into_response(),
+                Err(e) => error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "health_check_failed",
+                    e.to_string(),
+                ),
+            }
+        }
         None => Json(BackendHealth {
             reachable: false,
             authenticated: None,
@@ -5133,10 +5133,16 @@ async fn refresh_provider_models(
 ) -> Response {
     let backend = state.registry.read().unwrap().get(&provider_id);
     match backend {
-        Some(b) => match b.list_models().await {
-            Ok(models) => Json(models).into_response(),
-            Err(e) => error_response(StatusCode::BAD_GATEWAY, "list_models_failed", e.to_string()),
-        },
+        Some(b) => {
+            let result = b.list_models().await;
+            state.provider_probes.invalidate(&provider_id);
+            match result {
+                Ok(models) => Json(models).into_response(),
+                Err(e) => {
+                    error_response(StatusCode::BAD_GATEWAY, "list_models_failed", e.to_string())
+                }
+            }
+        }
         None => Json(Vec::<ModelSpec>::new()).into_response(),
     }
 }
@@ -5437,6 +5443,7 @@ async fn update_provider_config(
     state.quotas.invalidate(provider_id.trim()).await;
     let new_reg = BackendRegistry::from_config(&updated_cfg);
     *state.registry.write().unwrap() = new_reg;
+    state.provider_probes.clear();
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -5465,6 +5472,7 @@ async fn remove_provider(
     }
     let new_reg = BackendRegistry::from_config(&updated_cfg);
     *state.registry.write().unwrap() = new_reg;
+    state.provider_probes.clear();
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -5509,10 +5517,23 @@ async fn update_skill_dirs(
     Json(state.workflows.list_skills(ws_root.as_deref())).into_response()
 }
 
+fn provider_resync() -> Event {
+    Event::default()
+        .event("resync_required")
+        .data(r#"{"skipped":0}"#)
+}
+
 async fn events_sse(
     State(state): State<Arc<DaemonState>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    use futures_util::StreamExt;
     let rx = state.events_tx.subscribe();
+    // The desktop opens its first stream concurrently with bootstrap. If a
+    // provider finished before it subscribed, cover that gap on this stream.
+    let initial = state
+        .provider_probes
+        .has_results()
+        .then(|| Ok(provider_resync()));
     let shutdown_rx = state.shutdown_tx.subscribe();
     let stream = stream::unfold((rx, shutdown_rx), |(mut rx, mut shutdown_rx)| async move {
         loop {
@@ -5547,6 +5568,9 @@ async fn events_sse(
                                 return Some((Ok(ev), (rx, shutdown_rx)));
                             }
                         }
+                        Ok(DaemonBroadcastEvent::ProvidersRefreshed) => {
+                            return Some((Ok(provider_resync()), (rx, shutdown_rx)));
+                        }
                         Err(RecvError::Lagged(skipped)) => {
                             if let Ok(ev) = Event::default()
                                 .event("resync_required")
@@ -5562,7 +5586,7 @@ async fn events_sse(
         }
     });
 
-    Sse::new(stream).keep_alive(
+    Sse::new(stream::iter(initial).chain(stream)).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
             .text("keepalive"),

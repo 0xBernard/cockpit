@@ -103,6 +103,7 @@ pub struct DelegationEvent {
 
 #[derive(Clone, Debug)]
 pub enum DaemonBroadcastEvent {
+    ProvidersRefreshed,
     TurnEvent(TurnEventEnvelope),
     WorkflowEvent(WorkflowEvent),
     DelegationEvent(DelegationEvent),
