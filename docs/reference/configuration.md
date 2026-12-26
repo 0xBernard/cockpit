@@ -203,13 +203,16 @@ RUST_LOG = "info"
 
 ### Trusted workflow settings
 
-Both settings below default to empty lists. Configure either independently on the host. Use the workspace ID and configured provider IDs.
+These settings default to empty lists. Configure each independently on the host using the workspace ID, provider IDs and workflow IDs.
 
 ```toml
 [workspaces."example-workspace-id"]
 native_workflow_providers = ["codex", "claude"]
 guarded_ci_files = [".github/workflows/test.yml"]
+guarded_cli_workflows = ["document-change"]
 ```
+
+On macOS, `guarded_cli_workflows` selects [Cockpit file tools for Claude and Codex CLI steps](../guarded-cli.md). Configure the absolute path to each trusted executable. The CLI receives no workspace environment variables.
 
 Use native permissions only for trusted manual work and local stacks. The Codex CLI and Claude CLI adapters can run with their own sandbox or tool controls. They cannot promise Cockpit’s complete protected-path, Git, shell or network enforcement. Claude CLI also lacks an OS-level filesystem boundary. The adapter opt-in excludes Claude's bypass mode. The launcher shows the trusted providers and the stack preview explains the relevant limitations.
 

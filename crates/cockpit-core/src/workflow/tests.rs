@@ -16,6 +16,8 @@ use tokio::sync::Notify;
 
 mod correctness;
 mod error_reporting;
+#[cfg(target_os = "macos")]
+mod guarded_cli;
 
 type TurnScript =
     Box<dyn Fn(usize, TurnRequest) -> BackendFuture<'static, TurnHandle> + Send + Sync>;
