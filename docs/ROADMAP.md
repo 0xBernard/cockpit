@@ -1,6 +1,6 @@
 # Cockpit roadmap
 
-**December 26, 2026** · Local worker `cdf130f` · Integration base `62a9464` on main
+**December 26, 2026** · Next milestone · Verify recovery of a single workflow attempt
 
 ## Current priority — Recover a workflow without launching it twice
 
@@ -14,10 +14,10 @@ Reproduce a gap in the full sequence before proposing a change. Keep existing ap
 
 ## What the worker includes
 
-| Version | Available behavior |
+| Area | Available behavior |
 | --- | --- |
-| Main at `62a9464` | Workflow preview, [approval tied to the reviewed definition](../crates/cockpit-core/src/workflow/approval.rs), [editable Board plans](../ui/src/lib/components/BoardPlan.svelte), ordered local branches, concurrent worktrees, shared repair limits and run lookup. |
-| Local integration at `cdf130f` | Background provider checks, [model tier editing](../crates/cockpitd/src/routes/model_tiers.rs), [provider roles, Codex speed and repair context](guide/workflows.md), and opt-in [restricted CLI file tools on macOS](guarded-cli.md). These six additions await upstream review. |
+| Planning and execution | Workflow preview, [approval tied to the reviewed definition](../crates/cockpit-core/src/workflow/approval.rs), [editable Board plans](../ui/src/lib/components/BoardPlan.svelte), ordered local branches, concurrent worktrees, shared repair limits and run lookup. |
+| Providers and workflow controls | Background provider checks, [model tier editing](../crates/cockpitd/src/routes/model_tiers.rs), [provider roles, Codex speed and repair context](guide/workflows.md), and opt-in [restricted CLI file tools on macOS](guarded-cli.md). |
 
 A caller can request Standard or set a Fast deadline. The next Codex call after expiry uses Standard. Omitting both controls preserves host preferences. External schedulers own their queue policy, working hours and provider choices.
 
