@@ -255,8 +255,13 @@ Open **Chain** in a Work session (or **Workflows** in the sidebar):
 
 ### Codex workflow speed
 
-Check `capabilities.codex_speed_v1` on `GET /api/capabilities` before sending
-speed options. Ordinary [run requests](../reference/daemon-api.md#workflows-runs-gates--triggers)
+HTTP clients can check `capabilities.codex_speed_v1` on `GET /api/capabilities`.
+For script polls, the worker sets `COCKPIT_CODEX_SPEED_VERSION=1` after resolving
+workspace variables. Check for this exact value before claiming work that
+requires a speed override. Older workers may set `COCKPIT_TRIGGER_ID` without
+advertising speed support.
+
+Ordinary [run requests](../reference/daemon-api.md#workflows-runs-gates--triggers)
 and script trigger events accept two optional top-level fields. This example
 asks for Fast on Codex turns before 18:00 in UTC−04:00 on the specified day.
 

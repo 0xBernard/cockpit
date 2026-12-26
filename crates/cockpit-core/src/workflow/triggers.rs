@@ -686,6 +686,8 @@ async fn evaluate_inner(
         ack.0.display().to_string(),
     );
     envs.insert("COCKPIT_TRIGGER_ID".into(), def.trigger_id.clone());
+    // Let pull scripts check support before they claim work from a queue.
+    envs.insert("COCKPIT_CODEX_SPEED_VERSION".into(), "1".into());
     if let Some(ref wf_id) = def.default_workflow_id {
         envs.insert("COCKPIT_WORKFLOW_ID".into(), wf_id.clone());
     }

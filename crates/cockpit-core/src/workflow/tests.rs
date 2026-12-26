@@ -4633,8 +4633,14 @@ prompt = "Summarize"
     let trig_cmd = write_test_script(
         &root,
         "pull_locked",
-        &format!("type \"{}\"", payload_file.display()),
-        &format!("cat \"{}\"", payload_file.display()),
+        &format!(
+            "if not \"%COCKPIT_CODEX_SPEED_VERSION%\"==\"1\" exit /b 1\r\ntype \"{}\"",
+            payload_file.display()
+        ),
+        &format!(
+            "test \"$COCKPIT_CODEX_SPEED_VERSION\" = 1 && cat \"{}\"",
+            payload_file.display()
+        ),
     );
     std::fs::write(
         triggers_dir.join("locked-pull.toml"),
@@ -4691,6 +4697,10 @@ enabled = true
     let mut reg = BackendRegistry::new();
     reg.register(codex_backend);
     let mut cfg = Config::default_providers();
+    // A workspace cannot supply or override the worker's version marker.
+    cfg.workspace_defaults
+        .env
+        .insert("COCKPIT_CODEX_SPEED_VERSION".into(), "0".into());
     cfg.providers.get_mut("claude").unwrap().enabled = false;
     cfg.providers.get_mut("gemini").unwrap().enabled = false;
 
