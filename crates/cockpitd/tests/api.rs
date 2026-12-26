@@ -719,6 +719,7 @@ async fn health_is_open_and_all_other_api_routes_require_bearer_auth() {
     assert_eq!(caps.status(), StatusCode::OK);
     let caps_json: Value = caps.json().await.unwrap();
     assert_eq!(caps_json["capabilities"]["can_dispatch"], true);
+    assert_eq!(caps_json["capabilities"]["codex_speed_v1"], true);
     assert_eq!(caps_json["capabilities"]["streaming_sse"], true);
     assert_eq!(caps_json["capabilities"]["guarded_failure_isolation_v1"], true);
     // Even a stub claiming a full sandbox cannot issue isolation receipts.
@@ -2561,8 +2562,21 @@ required_artifacts = ["trigger.json", "run.json"]
         "model_id": "stub-model",
         "user_goal": "Check PR 4501",
         "idempotency_key": "payload-idem-1",
+        "codex_fast_until": "2099-08-30T18:00:00-04:00",
+        "codex_standard_speed": true,
         "payload": { "pr_id": 4501, "source": "api" }
     });
+
+    let mut invalid = start_body.clone();
+    invalid["codex_fast_until"] = json!("tonight");
+    let rejected = client
+        .post(format!("{}/api/runs", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&invalid)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
     let created = client
         .post(format!("{}/api/runs", daemon.base_url))
@@ -2588,18 +2602,12 @@ required_artifacts = ["trigger.json", "run.json"]
     assert_eq!(replayed_json["id"].as_str(), Some(run_id.as_str()));
 
     // Same idempotency_key + different payload returns 409 Conflict.
+    let mut changed = start_body.clone();
+    changed["payload"] = json!({ "pr_id": 9999 });
     let conflict = client
         .post(format!("{}/api/runs", daemon.base_url))
         .bearer_auth(&daemon.token)
-        .json(&json!({
-            "workspace_id": ws_id,
-            "workflow_id": "payload-capture",
-            "provider_id": "stub",
-            "model_id": "stub-model",
-            "user_goal": "Check PR 4501",
-            "idempotency_key": "payload-idem-1",
-            "payload": { "pr_id": 9999 }
-        }))
+        .json(&changed)
         .send()
         .await
         .unwrap();
@@ -2644,6 +2652,11 @@ required_artifacts = ["trigger.json", "run.json"]
         .unwrap();
     assert_eq!(meta_art["run_id"], json!(run_id));
     assert_eq!(meta_art["user_goal"], json!("Check PR 4501"));
+    assert_eq!(meta_art["orchestration"]["codex_standard_speed"], true);
+    assert_eq!(
+        meta_art["orchestration"]["codex_fast_until"],
+        json!("2099-08-30T22:00:00Z")
+    );
 
     daemon.shutdown().await.unwrap();
 }

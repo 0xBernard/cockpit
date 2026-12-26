@@ -58,6 +58,10 @@ pub struct TriggerEventItem {
     /// Optional per-event exclusive provider lock (defaults to `trigger.lock_provider`).
     #[serde(default)]
     pub lock_provider: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_fast_until: Option<crate::CodexFastUntil>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_standard_speed: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -682,6 +686,8 @@ async fn evaluate_inner(
         ack.0.display().to_string(),
     );
     envs.insert("COCKPIT_TRIGGER_ID".into(), def.trigger_id.clone());
+    // Let pull scripts check support before they claim work from a queue.
+    envs.insert("COCKPIT_CODEX_SPEED_VERSION".into(), "1".into());
     if let Some(ref wf_id) = def.default_workflow_id {
         envs.insert("COCKPIT_WORKFLOW_ID".into(), wf_id.clone());
     }
@@ -963,6 +969,8 @@ async fn evaluate_inner(
                 || event.provider_id.is_some()
                 || event.model_id.is_some()
                 || event.lock_provider.is_some()
+                || event.codex_fast_until.is_some()
+                || event.codex_standard_speed.is_some()
                 || deadline.is_some_and(|end| window.is_some_and(|w| w > end)))
         {
             if let Err(error) = handback("managed_claim_required".into()).await {
@@ -1093,6 +1101,8 @@ async fn evaluate_inner(
             provider_id: event_provider_id,
             model_id: event_model_id,
             lock_provider: event_lock_provider,
+            codex_fast_until: event.codex_fast_until,
+            codex_standard_speed: event.codex_standard_speed.unwrap_or(false),
             user_goal: event.user_goal.clone(),
             approved_plan_md: event.approved_plan_md.clone(),
             idempotency_key: Some(idempotency_key.clone()),

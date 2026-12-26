@@ -160,6 +160,16 @@ pub(super) fn matches_pin(run: &WorkflowRunRecord, req: &StartWorkflowRequest) -
         .as_ref()
         .and_then(|dir| std::fs::read(Path::new(dir).join("run.json")).ok())
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    let saved_deadline = meta
+        .as_ref()
+        .and_then(|m| m["orchestration"].get("codex_fast_until"));
+    let requested = req.codex_fast_until.map(|until| serde_json::json!(until));
+    let saved_standard = meta
+        .as_ref()
+        .is_some_and(|m| m["orchestration"]["codex_standard_speed"] == true);
+    if saved_deadline != requested.as_ref() || saved_standard != req.codex_standard_speed {
+        return false;
+    }
     match req.expected_definition_sha256.as_deref() {
         Some(pin) => meta.is_some_and(|m| {
             m["expected_definition_sha256"] == pin

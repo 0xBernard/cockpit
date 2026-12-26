@@ -18,6 +18,25 @@ fn request(root: &Path, sandbox: SandboxPolicy) -> TurnRequest {
     req
 }
 
+#[test]
+fn fast_override_only_applies_to_the_current_guarded_turn() {
+    let mut req = sample_request(Mode::Work, Some(SandboxPolicy::ReadOnly), None);
+    let params = |req: &TurnRequest| turn_params(req, "thread", Some("high"));
+    assert!(params(&req).get("serviceTierForTurn").is_none());
+    req.codex_standard_speed = true;
+    let normal = params(&req);
+    assert_eq!(normal["serviceTierForTurn"], "default");
+    assert!(normal.get("serviceTier").is_none());
+    req.codex_fast_until = serde_json::from_value(json!("2099-01-01T00:00:00Z")).unwrap();
+    let fast = params(&req);
+    assert_eq!(fast["serviceTierForTurn"], "priority");
+    assert!(fast.get("serviceTier").is_none());
+    assert_eq!(fast["effort"], "high");
+    req.codex_standard_speed = false;
+    req.codex_fast_until = serde_json::from_value(json!("2000-01-01T00:00:00Z")).unwrap();
+    assert_eq!(params(&req), normal);
+}
+
 #[tokio::test]
 async fn guarded_tools_honor_scope_protected_search_and_readonly() {
     let f = fixture();
@@ -153,10 +172,7 @@ async fn replay_policy(
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let mut wire = Wire {
-        input: child.stdin.take().unwrap(),
-        output: BufReader::new(child.stdout.take().unwrap()),
-    };
+    let mut wire = Wire::new(&mut child, PROTOCOL, POLICY, rpc_failure).unwrap();
     let (tx, _rx) = tokio::sync::mpsc::channel(20);
     let watchdog = ActivityWatchdog::from_deadline(
         &TimeoutsConfig::default().resolve_provider_deadline("codex", None, None),

@@ -498,7 +498,7 @@ impl PipelineRunner {
                 delegation_id: None,
                 permission_profile,
                 timeouts,
-                stack_paths: None,
+                ..Default::default()
             },
             None,
         )
@@ -1026,6 +1026,10 @@ impl PipelineRunner {
             }
         }
 
+        // Keep this with the other per-run overrides across approvals and
+        // restarts. It must never be inferred from a prompt or trigger payload.
+        orch.codex_fast_until = req.codex_fast_until;
+        orch.codex_standard_speed = req.codex_standard_speed;
         let run_meta_json = serde_json::json!({
             "run_id": run_id,
             "workflow_id": def.id,
@@ -2960,6 +2964,13 @@ impl PipelineRunner {
                         let watchdog = Arc::new(ActivityWatchdog::from_deadline(&step_deadline));
 
                         turn_input.timeouts = Some(step_deadline);
+                        if matches!(
+                            transport_kind.as_str(),
+                            "codex_cli" | "codex_guarded" | "codex"
+                        ) {
+                            turn_input.codex_fast_until = orch.codex_fast_until;
+                            turn_input.codex_standard_speed = orch.codex_standard_speed;
+                        }
                         if guarded {
                             let cfg = config.read().unwrap();
                             if *sandbox == SandboxPolicy::ReadOnly
@@ -4868,6 +4879,10 @@ pub(crate) fn count_failed_steps_since_last_gate(
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct RunOrchContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    codex_fast_until: Option<crate::CodexFastUntil>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    codex_standard_speed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stack_paths: Option<Vec<String>>,
     #[serde(default)]
