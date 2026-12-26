@@ -4041,11 +4041,7 @@ impl PipelineRunner {
                             return;
                         };
 
-                        if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
-                            sink.on_workflow_event(WorkflowEvent::RunUpdated { run: r });
-                        }
-
-                        let envs = build_step_env(
+                        let mut envs = build_step_env(
                             &base_env,
                             &run_id,
                             id,
@@ -4054,6 +4050,18 @@ impl PipelineRunner {
                             &attempt_dir,
                             &workspace_root,
                         );
+                        // Derive context from durable attempts, including after a restart.
+                        // Never pass model text, shell output, or the trigger payload here.
+                        if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
+                            let repair = script_repair_context(&r, &script_rec.id);
+                            envs.insert(
+                                "COCKPIT_REPAIR_CONTEXT".into(),
+                                repair.unwrap_or(serde_json::Value::Null).to_string(),
+                            );
+                            sink.on_workflow_event(WorkflowEvent::RunUpdated { run: r });
+                        } else {
+                            envs.insert("COCKPIT_REPAIR_CONTEXT".into(), "null".into());
+                        }
                         if !authority.verify().await {
                             authority::pause(&db, &sink, &run_id, &script_rec.id, step_idx, false);
                             return;
@@ -4803,6 +4811,41 @@ fn build_run_base_env(
         env.insert("COCKPIT_WORKTREE_BASE_REF".into(), base.to_string());
     }
     env
+}
+
+/// Find the automatic repair that led back to this script. A manual revision
+/// has an intervening gate, even when it targets the same writer.
+fn script_repair_context(run: &WorkflowRunRecord, step_run_id: &str) -> Option<serde_json::Value> {
+    let (current, history) = run.steps.split_last()?;
+    if current.id != step_run_id || current.attempt <= 1 {
+        return None;
+    }
+    let failure_index = history.iter().rposition(|s| {
+        (s.step_kind == "gate" && s.status != "skipped")
+            || (matches!(s.step_kind.as_str(), "check" | "count") && s.status == "failed")
+    })?;
+    let failure = &history[failure_index];
+    let writer = history.get(failure_index + 1)?;
+    if failure.step_kind == "gate"
+        || failure.revise_to_step_id.as_deref() != Some(&writer.step_id)
+        || writer.step_kind != "skill"
+        || writer.status != "completed"
+        || current.step_idx <= writer.step_idx
+        || current.step_idx >= failure.step_idx
+    {
+        return None;
+    }
+    let previous = history[..failure_index]
+        .iter()
+        .rev()
+        .find(|s| s.step_id == current.step_id && s.status == "completed")?;
+    Some(serde_json::json!({
+        "failed_step": failure.step_id,
+        "failed_attempt": failure.attempt,
+        "failed_kind": failure.step_kind,
+        "repair_step": writer.step_id,
+        "previous_attempt": previous.attempt,
+    }))
 }
 
 fn build_step_env(

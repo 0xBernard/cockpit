@@ -1252,3 +1252,5 @@ fn a_delayed_resume_cannot_replace_a_new_failure_or_gate() {
 
 #[cfg(unix)]
 mod managed;
+
+mod repair_context;
