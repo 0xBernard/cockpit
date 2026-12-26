@@ -18,6 +18,7 @@ mod correctness;
 mod error_reporting;
 #[cfg(target_os = "macos")]
 mod guarded_cli;
+mod provider_roles;
 
 type TurnScript =
     Box<dyn Fn(usize, TurnRequest) -> BackendFuture<'static, TurnHandle> + Send + Sync>;
@@ -2632,6 +2633,7 @@ async fn slice4_parallel_worktree_runs_isolate_edits_and_propagate_workspace_env
                 captures_plan: false,
                 include_diff: false,
                 provider: None,
+                provider_role: None,
                 model: None,
                 tier: None,
                 verify: None,
@@ -2834,6 +2836,7 @@ async fn slice4_session_worktree_inheritance_and_missing_worktree_fail_fast() {
             captures_plan: false,
             include_diff: false,
             provider: None,
+            provider_role: None,
             model: None,
             tier: None,
             verify: None,
@@ -4083,6 +4086,7 @@ async fn manual_run_writes_run_json_and_exports_run_meta_and_user_goal() {
                 captures_plan: false,
                 include_diff: false,
                 provider: None,
+                provider_role: None,
                 model: None,
                 tier: None,
                 verify: None,
@@ -4195,6 +4199,7 @@ fn workflow_pretty_toml_roundtrip_and_validate_all() {
                 captures_plan: false,
                 include_diff: true,
                 provider: Some("claude".into()),
+                provider_role: None,
                 tier: Some(super::schema::ModelTier::Light),
                 model: Some("claude-sonnet-5-5".into()),
                 verify: Some("auto".into()),
@@ -4270,6 +4275,7 @@ fn workflow_pretty_toml_roundtrip_and_validate_all() {
                 captures_plan: false,
                 include_diff: false,
                 provider: Some("codex".into()),
+                provider_role: None,
                 tier: Some(super::schema::ModelTier::Light),
                 model: None,
                 verify: None,
@@ -4294,6 +4300,7 @@ fn workflow_pretty_toml_roundtrip_and_validate_all() {
                 captures_plan: false,
                 include_diff: false,
                 provider: Some("claude".into()),
+                provider_role: None,
                 tier: Some(super::schema::ModelTier::Light),
                 model: None,
                 verify: None,

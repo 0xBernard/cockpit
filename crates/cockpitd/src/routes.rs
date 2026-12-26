@@ -322,6 +322,8 @@ struct StartRunBody {
     codex_fast_until: Option<cockpit_core::CodexFastUntil>,
     #[serde(default)]
     codex_standard_speed: bool,
+    #[serde(default)]
+    provider_roles: BTreeMap<String, String>,
     user_goal: String,
     #[serde(default)]
     approved_plan_md: Option<String>,
@@ -794,6 +796,7 @@ async fn get_capabilities(State(state): State<Arc<DaemonState>>) -> impl IntoRes
             "run_summaries_v1": true,
             "compact_bootstrap_v1": true,
             "launch_requirements_v1": true,
+            "provider_roles_v1": true,
             "stack_revision_v1": true,
             "workflow_repair_budget_v1": true,
             "external_task_id_v1": true,
@@ -1417,6 +1420,7 @@ async fn start_run(
         lock_provider: body.lock_provider,
         codex_fast_until: body.codex_fast_until,
         codex_standard_speed: body.codex_standard_speed,
+        provider_roles: body.provider_roles,
         user_goal: body.user_goal,
         approved_plan_md: body.approved_plan_md,
         idempotency_key,

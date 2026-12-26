@@ -1131,7 +1131,23 @@
           </select>
         </div>
 
-        {#if skillStep.tier && skillStep.model}
+        <div>
+          <label for="skill-provider-role" class={fieldLabel}>PROVIDER ROLE</label>
+          <input
+            id="skill-provider-role"
+            type="text"
+            placeholder="Optional, e.g. reviewer"
+            value={skillStep.provider_role ?? ''}
+            oninput={(e) => patchStep('skill', { provider_role: e.currentTarget.value || null })}
+            class="mc-mono w-full rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1.5 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+          />
+        </div>
+
+        {#if skillStep.provider_role}
+          <p class="text-[11px] leading-snug text-[var(--text-muted)]">
+            Select a tier so a launch can assign this role to a provider. Without an assignment, the usual provider and model settings apply.
+          </p>
+        {:else if skillStep.tier && skillStep.model}
           <p class="text-[11px] leading-snug text-[var(--text-muted)]">
             The model override takes priority over the tier unless you lock the provider at launch.
           </p>

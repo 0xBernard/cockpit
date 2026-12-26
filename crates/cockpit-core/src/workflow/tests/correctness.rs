@@ -1,6 +1,6 @@
 use super::*;
 
-fn recording_backend(
+pub(super) fn recording_backend(
     replies: &'static [&'static str],
 ) -> (Arc<ScriptedBackend>, Arc<Mutex<Vec<TurnRequest>>>) {
     ScriptedBackend::new("codex", move |idx, _| {
@@ -25,7 +25,7 @@ fn recording_backend(
     })
 }
 
-fn request(session_id: &str, workflow_id: &str) -> StartWorkflowRequest {
+pub(super) fn request(session_id: &str, workflow_id: &str) -> StartWorkflowRequest {
     StartWorkflowRequest {
         session_id: session_id.into(),
         workflow_id: workflow_id.into(),

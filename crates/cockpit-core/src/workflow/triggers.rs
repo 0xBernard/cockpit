@@ -62,6 +62,9 @@ pub struct TriggerEventItem {
     pub codex_fast_until: Option<crate::CodexFastUntil>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_standard_speed: Option<bool>,
+    /// Per-event assignments for roles declared on skill steps.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_roles: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -696,6 +699,7 @@ async fn evaluate_inner(
         workspace_root.display().to_string(),
     );
     envs.insert("COCKPIT_BASE_REPO_ROOT".into(), workspace.root_path.clone());
+    envs.insert("COCKPIT_PROVIDER_ROLES_VERSION".into(), "1".into());
     envs.insert(
         "COCKPIT_TRIGGER_STATE_FILE".into(),
         state_file.display().to_string(),
@@ -881,6 +885,15 @@ async fn evaluate_inner(
             }
             match db.get_workflow_run_by_idempotency_key(&idempotency_key) {
                 Ok(Some(run)) => {
+                    // An accepted lease must never be handed back or acknowledged
+                    // as a launch with different provider assignments.
+                    if !super::approval::matches_roles(
+                        super::approval::run_meta(&run).as_ref(),
+                        &event.provider_roles,
+                    ) {
+                        outcome.error = Some("Provider roles changed on claim replay.".into());
+                        continue;
+                    }
                     if db
                         .acknowledge_launch(
                             &def.trigger_id,
@@ -971,6 +984,7 @@ async fn evaluate_inner(
                 || event.lock_provider.is_some()
                 || event.codex_fast_until.is_some()
                 || event.codex_standard_speed.is_some()
+                || !event.provider_roles.is_empty()
                 || deadline.is_some_and(|end| window.is_some_and(|w| w > end)))
         {
             if let Err(error) = handback("managed_claim_required".into()).await {
@@ -1103,6 +1117,7 @@ async fn evaluate_inner(
             lock_provider: event_lock_provider,
             codex_fast_until: event.codex_fast_until,
             codex_standard_speed: event.codex_standard_speed.unwrap_or(false),
+            provider_roles: event.provider_roles,
             user_goal: event.user_goal.clone(),
             approved_plan_md: event.approved_plan_md.clone(),
             idempotency_key: Some(idempotency_key.clone()),
