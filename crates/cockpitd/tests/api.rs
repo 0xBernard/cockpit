@@ -676,6 +676,7 @@ async fn health_is_open_and_all_other_api_routes_require_bearer_auth() {
     // Every protected route rejects missing or wrong token without echoing token.
     for path in [
         "/api/capabilities",
+        "/api/model-tiers",
         "/api/workspaces",
         "/api/workflows",
         "/api/runs",
@@ -722,6 +723,7 @@ async fn health_is_open_and_all_other_api_routes_require_bearer_auth() {
     assert_eq!(caps_json["capabilities"]["guarded_failure_isolation_v1"], true);
     // Even a stub claiming a full sandbox cannot issue isolation receipts.
     assert_eq!(caps_json["providers"]["stub"]["supports_guarded_failure_isolation"], false);
+    assert_eq!(caps_json["capabilities"]["model_tiers"], true);
 
     daemon.shutdown().await.unwrap();
 }
@@ -3386,6 +3388,8 @@ mod approval;
 mod local_runs;
 #[path = "api/manual.rs"]
 mod manual;
+#[path = "api/model_tiers.rs"]
+mod model_tiers;
 #[path = "api/orchestration.rs"]
 mod orchestration;
 #[path = "api/run_summaries.rs"]
