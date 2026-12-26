@@ -344,10 +344,13 @@ pub enum WorkflowStepDef {
         include_diff: bool,
         #[serde(default)]
         provider: Option<String>,
+        /// A launch may assign this role to a provider and resolve its model by tier.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_role: Option<String>,
         #[serde(default)]
         model: Option<String>,
         /// Optional model tier (`"heavy"`, `"medium"`, `"light"`) resolved via
-        /// `[providers.<id>.tiers]` when `lock_provider` is set or when no explicit model is pinned.
+        /// `[providers.<id>.tiers]` for assigned roles, locked providers, or steps without a model pin.
         #[serde(default)]
         tier: Option<ModelTier>,
         /// Optional inline verification command shorthand (e.g. `"auto"` or `"cargo check"`).
@@ -517,6 +520,8 @@ pub struct WorkflowStepSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<SandboxPolicy>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub network: bool,
@@ -532,6 +537,7 @@ impl From<&WorkflowStepDef> for WorkflowStepSummary {
             kind: step.kind_str().to_owned(),
             default_command: None,
             skill: None,
+            provider_role: None,
             sandbox: None,
             network: false,
             skipped: false,
@@ -539,11 +545,13 @@ impl From<&WorkflowStepDef> for WorkflowStepSummary {
         match step {
             WorkflowStepDef::Skill {
                 skill,
+                provider_role,
                 sandbox,
                 network,
                 ..
             } => {
                 summary.skill = skill.clone();
+                summary.provider_role = provider_role.clone();
                 summary.sandbox = Some(*sandbox);
                 summary.network = *network && *sandbox == SandboxPolicy::WorkspaceWrite;
             }
@@ -795,6 +803,7 @@ impl WorkflowDefinition {
                     skill,
                     prompt,
                     provider,
+                    provider_role,
                     fresh_context,
                     inputs,
                     output,
@@ -802,6 +811,16 @@ impl WorkflowDefinition {
                     timeout_secs,
                     ..
                 } => {
+                    if let Some(role) = provider_role {
+                        if role != role.trim() || validate_workflow_id(role).is_err() {
+                            issues.push(error(
+                                "provider_role",
+                                format!(
+                                    "Step '{id}' has an invalid provider_role '{role}'. Use the same format as a workflow ID."
+                                ),
+                            ));
+                        }
+                    }
                     if skill.as_deref().map(str::trim).unwrap_or("").is_empty()
                         && prompt.trim().is_empty()
                     {
@@ -1149,6 +1168,7 @@ impl WorkflowDefinition {
                     captures_plan,
                     include_diff,
                     provider,
+                    provider_role,
                     model,
                     tier,
                     verify,
@@ -1181,6 +1201,9 @@ impl WorkflowDefinition {
                     }
                     if let Some(p) = provider.as_deref().filter(|v| !v.trim().is_empty()) {
                         let _ = writeln!(out, "provider = {}", toml_str(p));
+                    }
+                    if let Some(role) = provider_role {
+                        let _ = writeln!(out, "provider_role = {}", toml_str(role));
                     }
                     if let Some(m) = model.as_deref().filter(|v| !v.trim().is_empty()) {
                         let _ = writeln!(out, "model = {}", toml_str(m));
@@ -1397,6 +1420,7 @@ impl WorkflowDefinition {
                     captures_plan,
                     include_diff,
                     provider,
+                    provider_role,
                     model,
                     tier,
                     verify,
@@ -1423,6 +1447,7 @@ impl WorkflowDefinition {
                         captures_plan,
                         include_diff,
                         provider,
+                        provider_role,
                         model,
                         tier,
                         verify: None,

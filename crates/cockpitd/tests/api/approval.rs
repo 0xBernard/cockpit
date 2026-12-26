@@ -347,3 +347,83 @@ async fn abort_and_missing_decision_file_do_not_start_the_writer() {
     assert_eq!(saved["drafts"][0]["text"], "Recover this exact answer");
     f.daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn provider_roles_keep_the_catalog_pin_and_freeze_the_selected_model_across_approval() {
+    let f = Fixture::new().await;
+    let other = Arc::new(RecordingStubBackend::new("gemini"));
+    f.daemon
+        .state
+        .registry
+        .write()
+        .unwrap()
+        .register(other.clone());
+    let definition = PLAN
+        .replace(
+            r#"title = "Draft""#,
+            "title = 'Draft'\nprovider_role = 'planner'\ntier = 'light'",
+        )
+        .replace(
+            r#"title = "Implement""#,
+            r#"title = "Implement"
+provider_role = "writer"
+tier = "heavy"
+provider = "codex"
+model = "writer-pin"
+fresh_context = true"#,
+        )
+        .replace(
+            r#"title = "Review""#,
+            r#"title = "Review"
+provider_role = "auditor"
+tier = "medium"
+provider = "codex"
+model = "review-pin""#,
+        );
+    fs::write(f.tmp.path().join("workflows/plan.toml"), definition).unwrap();
+    let catalog = f.get("workflows").await;
+    assert_eq!(catalog[0]["steps"][2]["provider_role"], "writer");
+    let mut body = f.start.clone();
+    body["provider_roles"] = json!({"writer":"gemini"});
+    // Existing clients must review the new role declarations before launching.
+    f.post("runs", &body, StatusCode::UNPROCESSABLE_ENTITY)
+        .await;
+    body["expected_definition_sha256"] = catalog[0]["plan_approval"]["definition_sha256"].clone();
+    let mut unsafe_body = body.clone();
+    unsafe_body["provider_roles"] = json!({"planner":"codex"});
+    f.post("runs", &unsafe_body, StatusCode::UNPROCESSABLE_ENTITY)
+        .await;
+    let set_heavy = |model| {
+        let mut config = f.daemon.state.config.write().unwrap();
+        let tiers = &mut config.providers.get_mut("gemini").unwrap().tiers;
+        std::mem::replace(&mut tiers.heavy, model)
+    };
+    let original = set_heavy(None).unwrap();
+    f.post("runs", &body, StatusCode::UNPROCESSABLE_ENTITY)
+        .await;
+    assert!(f.daemon.state.db.list_sessions().unwrap().is_empty());
+    set_heavy(Some(original.clone()));
+
+    let run = f.post("runs", &body, StatusCode::CREATED).await;
+    let gate = f.gate(&run).await;
+    set_heavy(Some("changed-after-launch".into()));
+    let replay = f.post("runs", &body, StatusCode::OK).await;
+    assert_eq!(replay["id"], run["id"]);
+    for different in [json!({}), json!({"writer":"codex"})] {
+        let mut conflict = body.clone();
+        conflict["provider_roles"] = different;
+        f.post("runs", &conflict, StatusCode::CONFLICT).await;
+    }
+    f.post(&gate, &edit("Approved"), StatusCode::OK).await;
+    f.wait(&run, "completed").await;
+    {
+        let seen = f.backend.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].model_id, "fixed");
+        assert_eq!(seen[1].model_id, "review-pin");
+        let writer = other.seen.lock().unwrap();
+        assert_eq!(writer.len(), 1);
+        assert_eq!(writer[0].model_id, original);
+    }
+    f.daemon.shutdown().await.unwrap();
+}

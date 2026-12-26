@@ -604,6 +604,7 @@ impl PipelineRunner {
             }
         }
 
+        self.apply_provider_roles(def, &req)?;
         def.normalize_finding_filters();
         let uses_skills = def.uses_skills();
         if uses_skills {
@@ -1033,6 +1034,7 @@ impl PipelineRunner {
             "provider_id": req.provider_id,
             "model_id": req.model_id,
             "lock_provider": req.lock_provider,
+            "provider_roles": req.provider_roles,
             "user_goal": goal,
             "approved_plan_md": clean_plan,
             "trigger_dedupe_key": clean_dedupe,
@@ -2025,6 +2027,73 @@ impl PipelineRunner {
         Ok((backend, transport_kind, pcfg))
     }
 
+    /// Apply only explicit role assignments, after checking the catalog pin and
+    /// before validating provider transitions or creating a session. Save both
+    /// choices on the step so retries and gate resumes never consult live tiers.
+    fn apply_provider_roles(
+        &self,
+        def: &mut WorkflowDefinition,
+        req: &StartWorkflowRequest,
+    ) -> Result<(), WorkflowError> {
+        if req.provider_roles.is_empty() {
+            return Ok(());
+        }
+        if req.lock_provider || managed::deadline(req.trigger_payload_json.as_deref()).is_some() {
+            return Err(WorkflowError::InvalidDefinition(
+                "provider_roles cannot be combined with lock_provider or managed claims.".into(),
+            ));
+        }
+
+        let pinned_planner = def.has_plan_gate();
+        let mut assigned = HashSet::new();
+        for (idx, step) in def.steps.iter_mut().enumerate() {
+            let WorkflowStepDef::Skill {
+                id,
+                provider_role: Some(role),
+                provider,
+                model,
+                tier,
+                ..
+            } = step
+            else {
+                continue;
+            };
+            let Some(selected) = req.provider_roles.get(role) else {
+                continue;
+            };
+            if idx == 0 && pinned_planner {
+                return Err(WorkflowError::InvalidDefinition(
+                    "A provider role cannot override the pinned read-only planner.".into(),
+                ));
+            }
+            if selected.is_empty() || selected.trim() != selected {
+                return Err(WorkflowError::InvalidDefinition(format!(
+                    "Invalid provider ID for role '{role}'."
+                )));
+            }
+            let (_, _, config) = self.resolve_provider(selected)?;
+            let resolved = tier
+                .and_then(|t| config.as_ref()?.tiers.resolve(t.as_str()))
+                .ok_or_else(|| {
+                    WorkflowError::InvalidDefinition(format!(
+                        "Step '{id}' needs a tier configured for provider '{selected}' to assign role '{role}'."
+                    ))
+                })?;
+            *provider = Some(selected.clone());
+            *model = Some(resolved.to_owned());
+            assigned.insert(role.as_str());
+        }
+        for role in req.provider_roles.keys() {
+            if !assigned.contains(role.as_str()) {
+                return Err(WorkflowError::InvalidDefinition(format!(
+                    "Workflow '{}' does not declare provider role '{role}'.",
+                    def.id
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Freeze the effective model on each skill before checking provider transitions
     /// and saving the run, so a later decision does not change the model selection.
     fn resolve_step_models(
@@ -2595,6 +2664,7 @@ impl PipelineRunner {
                         captures_plan,
                         include_diff,
                         provider,
+                        provider_role: _,
                         model,
                         tier: _,
                         verify: _,

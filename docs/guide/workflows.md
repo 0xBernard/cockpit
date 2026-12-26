@@ -77,7 +77,8 @@ Each step has a unique `id`, `title`, and `kind` (`"skill"`, `"gate"`, `"check"`
 | `prompt` | `string` | `""` | Primary prompt when `skill` is omitted, or fallback if the skill file cannot be loaded. |
 | `instructions` | `string` | `""` | Extra per-step directions **always** appended in `<step_instructions>` on every attempt alongside `skill` or `prompt`. |
 | `provider` | `string` | run provider | Optional step-level provider override. |
-| `model` | `string` | resolved | Explicit pinned model (takes priority over `tier`; ignored when `lock_provider = true`). |
+| `provider_role` | `string` | — | Optional name for assigning a provider to this step at launch. |
+| `model` | `string` | resolved | Explicit model. A provider lock or an assignment to this step's role overrides it. |
 | `tier` | `"heavy"` \| `"medium"` \| `"light"` | — | Resolved via `[providers.<id>.tiers]`. |
 | `fresh_context` | `bool` | `false` | Disables binding reuse. **Required (`true`)** when switching providers relative to the previous skill step. |
 | `captures_plan` | `bool` | `false` | Saves latest output before an approved gate to `approved_plan_md` and injects it into later non-`captures_plan` steps. |
@@ -90,9 +91,38 @@ Each step has a unique `id`, `title`, and `kind` (`"skill"`, `"gate"`, `"check"`
 | `timeout_secs` | `u64` | `600` | Step timeout (`>= 1`). |
 | `side_effecting` | `bool` | `false` | Marks crash recovery as `unknown` (requires confirmation) instead of `interrupted`; timeout parks an escalation gate. |
 
-**Model resolution order** (frozen at run start):
-1. If `lock_provider = true` at launch, `selected_provider` is forced to the run's launch provider and `step.model` is ignored; otherwise `step.provider` (or run provider) is used.
-2. Model picks `step.model` (if not locked) → `step.tier` from `[providers.<selected>.tiers]` → run model (only if `selected == run_provider`) → `[providers.<selected>.tiers].medium`.
+**Provider roles**
+
+Use `provider_role` to let a caller choose who handles one or more skill steps. For example, a workflow could declare `builder` on implementation and repair steps and `reviewer` on the review step.
+
+```toml
+[[steps]]
+id = "review"
+kind = "skill"
+title = "Review changes"
+prompt = "Review the patch for regressions."
+sandbox = "read_only"
+fresh_context = true
+provider = "codex"
+model = "gpt-6.3-astra"
+provider_role = "reviewer"
+tier = "heavy"
+```
+
+In a `POST /api/runs` body or script trigger event, set `"provider_roles": {"reviewer": "gemini"}` at the top level. This example sends reviews to Gemini using its configured heavy model. The builder keeps its defaults. Assignments in `payload` have no effect. The base `provider_id` and `model_id` are still required for API launches with skill steps.
+
+- Role names are case sensitive. Use up to 80 ASCII letters, digits, hyphens or underscores, starting with a letter or digit.
+- Every key must match a role declared by the workflow. Every assigned step needs a `tier` configured on the selected, enabled provider. Assignment overrides both pins even when the selected provider matches the default.
+- Set `fresh_context = true` on steps that may switch providers. The runner validates the resulting sequence before launch.
+- Assignments cannot override a pinned read-only planner, run under `lock_provider = true`, or change providers on managed claims.
+- Trigger preflight still checks the workflow defaults before polling. A poll script can check for `COCKPIT_PROVIDER_ROLES_VERSION=1` before claiming work that needs role assignments.
+
+**Model resolution**
+
+The runner saves each resolved provider and model at launch. Retries, approvals and restarts use that snapshot. For a step without an assigned role, the usual rules apply.
+
+1. With `lock_provider = true`, use the launch provider and ignore the step model. Otherwise use the step provider or the launch provider.
+2. Prefer the explicit model when unlocked, then the provider's configured model for the step tier. Fall back to the run model for the launch provider or the medium tier for a different provider.
 
 **Context & binding reuse**:
 - `read_only` steps never modify `session_bindings` (a `captures_plan` or schema-retry attempt resumes its own prior step thread unless `fresh_context = true`).

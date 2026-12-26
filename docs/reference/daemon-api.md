@@ -51,7 +51,7 @@ All routes below require `Authorization: Bearer <token>` except `GET /api/health
 | Method | Path | Description |
 | --- | --- | --- |
 | `GET` | `/api/health` | *(Unauthenticated)* Returns `{ ok, version, pid, uptime_secs }`. |
-| `GET` | `/api/capabilities` | Returns daemon `version` and feature flags (`can_observe`, `can_dispatch`, `can_cancel`, `can_answer_gate`, `streaming_sse`, `webhooks`, `typed_gates`, `triggers`, `worktrees`, `workspace_env`, `workspace_workflows`, `workflow_stacks_v1`, `guarded_failure_isolation_v1`, `step_failure_isolation_v1`, `workflow_repair_budget_v1`, `run_started_webhook_v1`, `run_summaries_v1`, `compact_bootstrap_v1`, `stack_revision_v1`, `trigger_poll_v1`, `poll_observations_v1`, `launch_requirements_v1`). |
+| `GET` | `/api/capabilities` | Returns daemon `version` and feature flags (`can_observe`, `can_dispatch`, `can_cancel`, `can_answer_gate`, `streaming_sse`, `webhooks`, `typed_gates`, `triggers`, `worktrees`, `workspace_env`, `workspace_workflows`, `workflow_stacks_v1`, `guarded_failure_isolation_v1`, `step_failure_isolation_v1`, `workflow_repair_budget_v1`, `run_started_webhook_v1`, `run_summaries_v1`, `compact_bootstrap_v1`, `stack_revision_v1`, `trigger_poll_v1`, `poll_observations_v1`, `launch_requirements_v1`, `provider_roles_v1`). |
 | `GET` | `/api/bootstrap` | Full initial state snapshot (returns cached `quotas` without spawning live probes). |
 | `GET` | `/api/bootstrap?compact=true` | Returns persisted sessions, cached provider observations, an empty `workflow_runs` array and the first page of `active_runs`. A missing `active_runs` indicates a legacy daemon. |
 | `GET` | `/api/bootstrap/providers` | Refreshes provider observations separately. Health checks time out after 3 seconds and model lists after 5 seconds. Check `health_stale`, `models_stale` and `checked_at` before treating cached values as current. |
@@ -149,6 +149,20 @@ All routes below require `Authorization: Bearer <token>` except `GET /api/health
 | `PUT` | `/api/triggers/{trigger_id}` | Creates/updates a standalone trigger (`409 inline_trigger` if defined inline in a workflow). |
 | `DELETE` | `/api/triggers/{trigger_id}` | Deletes a standalone trigger (`409 inline_trigger` if inline). |
 | `POST` | `/api/triggers/{trigger_id}/tick` | Immediately runs a trigger tick and returns `TriggerTickOutcome`. |
+
+### Assigning workflow providers
+
+Check `capabilities.provider_roles_v1` on `GET /api/capabilities` before dispatch.
+The `steps` in `GET /api/workflows` include `provider_role` where declared.
+A `POST /api/runs` body or a script event can supply a top-level
+`"provider_roles": {"builder":"codex","reviewer":"gemini"}` map.
+Only assigned steps use the selected provider's model for their tier.
+See [provider roles](../guide/workflows.md) for validation and examples.
+
+Preserve the map on retries. Reusing a run's idempotency key with a different
+assignment returns HTTP 409. The run stores the requested map in `run.json`
+and the resolved step providers and models in `definition_json`.
+The approval hash always covers the original workflow, including role declarations.
 
 ### Finding one workflow run
 
