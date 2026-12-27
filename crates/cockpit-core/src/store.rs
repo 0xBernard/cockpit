@@ -1,5 +1,7 @@
 use crate::{migrations, Mode};
 pub(crate) mod admission;
+mod assignment_summaries;
+pub use assignment_summaries::{AssignmentEvidence, AssignmentSummary};
 pub mod approvals;
 pub mod code_index;
 pub mod consultations;

@@ -273,6 +273,24 @@ impl CockpitDb {
         actual_cost_usd: Option<f64>,
         usage_available: bool,
     ) -> Result<usize> {
+        self.end_assignment_with_evidence(
+            id, run, name, status, used, reservation_id, actual_cost_usd, usage_available, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn end_assignment_with_evidence(
+        &self,
+        id: &str,
+        run: &str,
+        name: &str,
+        status: &str,
+        used: u64,
+        reservation_id: Option<&str>,
+        actual_cost_usd: Option<f64>,
+        usage_available: bool,
+        evidence: Option<&super::AssignmentEvidence>,
+    ) -> Result<usize> {
         let mut db = self.conn.lock().unwrap();
         let tx = db.transaction()?;
         let updated = tx.execute(
@@ -280,6 +298,15 @@ impl CockpitDb {
             params![id, run, name, status, used, now_iso()],
         )?;
         if updated > 0 && status != "stopping" {
+            // Store counts alongside this exact attempt. The existing wake
+            // path replaces the saved call and clears any prior evidence.
+            if let Some(evidence) = evidence {
+                tx.execute(
+                    "UPDATE assignments SET payload=json_set(payload,'$.evidence_v1',json(?4))
+                     WHERE driver=?1 AND run=?2 AND name=?3 AND status='done'",
+                    params![id, run, name, json!(evidence).to_string()],
+                )?;
+            }
             let release_only = matches!(status, "stopped" | "interrupted") && used == 0;
             if let Some(res_id) = reservation_id {
                 if release_only {

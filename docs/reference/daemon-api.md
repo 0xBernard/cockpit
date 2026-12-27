@@ -111,6 +111,28 @@ All routes below require `Authorization: Bearer <token>` except `GET /api/health
 | `POST` | `/api/sessions/{id}/board/configure` | Send `{"action":"preview","planner":{"provider":"…","model":"…"},"goal":"…"}` to propose driver and role changes in an isolated model call. After review, send `{"action":"apply","preview":…}` with the returned object to save changes together. A busy session, stale roster, changed driver or unavailable model rejects the update. |
 | `POST` | `/api/sessions/{id}/board/plan` | Executes `plan::Change` (`op`: `"save"`, `"delete"`, `"send"`, `"approve"`, `"revise"`); returns updated `Board` or `409 plan_conflict`. |
 | `POST` | `/api/sessions/{id}/collaboration` | Tagged `action`: `"progress"`, `"branch"`, `"background"` (`{ turn, workers: 2..=16, tokens: >0 }`), `"preset"` (`{ name, save }`), `"review"` (`{ call, approval?, undo? }`), `"stop"` (`{ run, name }`), `"wake"` (`{ run, name, instruction }`). |
+| `GET` | `/api/sessions/{id}/assignments` | Compact read-only swarm status for exactly this driver session. Requires `session_assignments_v1` support. |
+
+### Assignment status
+
+Use the driver ID for an inline swarm or the returned child ID for a background
+swarm. The response is `{session_id, assignments}` with up to 100 current and
+recent assignments. A session without a swarm returns an empty list. A missing
+session returns 404. No other session, sibling branch or chat history is read.
+
+Identify a job by `(session_id, run, name)`. Its `role`, `kind`, `model` and
+`provider` describe who took it. The `depends_on` and `checks` lists refer to
+worker names in that same run. While streaming an inline plan, undispatched jobs
+show `status: waiting` with empty provider and model. An explicitly skipped job
+shows `skipped_missing_prereqs` during that turn. The ordinary assignment state
+`done` means the call returned, without asserting approval or successful tests.
+
+`updated` is UTC. `used` counts reported input and output tokens across attempts.
+Zero can also mean unreported. `evidence` contains a verifier's reported counts
+`inspected`, `omitted` and nullable `complete`. A missing report, a running
+attempt or a pre-feature record has unknown coverage. Omitted files always force
+incomplete coverage. The response excludes prompts, private reasoning, replies,
+file names and worktree paths. Treat all labels as untrusted display text.
 
 ### Worktrees
 

@@ -25,6 +25,7 @@ pub(super) struct Assignment {
     name: String,
     reservation_id: Option<String>,
     active: bool,
+    verifier: bool,
 }
 // This is also the on-disk payload for resuming one assignment. Job.worker
 // is skipped by serde and must travel separately in both directions.
@@ -116,6 +117,7 @@ impl Call {
                 name: self.job.name.clone(),
                 reservation_id: outcome.reservation_id,
                 active: true,
+                verifier: !self.job.checks.is_empty(),
             })
         } else {
             None
@@ -265,9 +267,14 @@ impl Assignment {
             .saturating_add(output_tokens.unwrap_or(0));
         let usage_available = input_tokens.is_some() || output_tokens.is_some();
         let actual_cost = actual["estimated_cost_usd"].as_f64();
+        let evidence = if self.verifier && status == "done" {
+            data["answer"].as_str().and_then(coverage_counts)
+        } else {
+            None
+        };
         self.state
             .db
-            .end_assignment_with_budget(
+            .end_assignment_with_evidence(
                 &self.driver,
                 &self.run,
                 &self.name,
@@ -276,6 +283,7 @@ impl Assignment {
                 self.reservation_id.as_deref(),
                 actual_cost,
                 usage_available,
+                evidence.as_ref(),
             )
             .map_err(err)?;
         self.active = false;
@@ -298,6 +306,43 @@ impl Drop for Assignment {
         }
     }
 }
+// Parse only explicit coverage. A successful call says nothing about how
+// many files were inspected or whether all of them were readable.
+fn coverage_counts(reply: &str) -> Option<cockpit_core::store::AssignmentEvidence> {
+    #[derive(Deserialize)]
+    struct Report {
+        coverage: cockpit_core::team::VerificationCoverage,
+    }
+    let data = reply
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    let coverage = serde_json::from_str::<Report>(data).ok()?.coverage;
+    Some(cockpit_core::store::AssignmentEvidence {
+        inspected: coverage.inspected_files.len(),
+        omitted: coverage.omitted_files.len(),
+        complete: Some(coverage.complete && coverage.omitted_files.is_empty()),
+    })
+}
+
+pub(super) async fn assignments(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let session = id.clone();
+    match tokio::task::spawn_blocking(move || state.db.assignment_summaries(&session)).await {
+        Ok(Ok(Some(rows))) => Json(json!({"session_id":id, "assignments":rows})).into_response(),
+        Ok(Ok(None)) => error_response(StatusCode::NOT_FOUND, "not_found", "Session missing."),
+        _ => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_error",
+            "Cannot load assignments.",
+        ),
+    }
+}
+
 pub(super) async fn stopped(g: &Option<Assignment>) {
     if let Some(g) = g {
         loop {
