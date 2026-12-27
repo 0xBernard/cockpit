@@ -146,11 +146,39 @@ All routes below require `Authorization: Bearer <token>` except `GET /api/health
 | `POST` | `/api/runs/{id}/abort` | Optional `{ note? }`; cancels active step/run, runs `[on_failure]`, cleans `on_finish` worktree. |
 | `POST` | `/api/runs/{id}/resume` | Optional `{ confirm_unknown?: bool }`; resumes standalone `interrupted` or confirmed `unknown` runs. |
 | `GET` | `/api/gates` | Query `?status=open` (optional); lists all open `OpenGateEnvelope[]`. |
+| `GET` | `/api/worker-offer` | Read trigger availability, independent of schedule and provider readiness. |
+| `PUT` | `/api/worker-offer` | Set `{"until":<Unix seconds>}` or close with `{"until":null}`. |
 | `GET` | `/api/triggers` | Lists inline and standalone triggers, redacted `poll_v1`, `last_upstream_at`, per-workflow `window_counts`, active keys and pending lease returns. Read the trigger detail for the saved command. |
 | `GET` | `/api/triggers/{trigger_id}` | Returns trigger config, source, `is_inline`, and `raw_toml`. |
 | `PUT` | `/api/triggers/{trigger_id}` | Creates/updates a standalone trigger (`409 inline_trigger` if defined inline in a workflow). |
 | `DELETE` | `/api/triggers/{trigger_id}` | Deletes a standalone trigger (`409 inline_trigger` if inline). |
 | `POST` | `/api/triggers/{trigger_id}/tick` | Immediately runs a trigger tick and returns `TriggerTickOutcome`. |
+
+### Lending a temporary worker
+
+Dedicated daemons can set `COCKPIT_WORKER_OFFER=manual` in the service environment.
+On macOS use `ac` to require AC power too. An unsupported value or unreadable power
+source blocks polling. Omit this variable to retain normal, unrestricted operation.
+Use a dedicated data directory and configure only trusted triggers on this host.
+
+Check `worker_offer_v1` for API support and `worker_offer_managed` for host opt-in.
+An opted-in daemon advertises `can_dispatch=false`. Direct workflow and local stack
+submissions return `403 trigger_only`. This controls new workflow admission only.
+Chat sessions, previously accepted runs, resume and gate actions remain available
+to authenticated clients. Keep the daemon token private.
+
+The offer starts closed on every daemon launch. Supply an absolute expiry in the
+next 24 hours. The two endpoints return `{managed, until, accepting, reason}`.
+Reasons are `unmanaged`, `closed`, `expired`, `power`, `busy` and `open`. Only
+managed hosts accept updates. Ordinary hosts return `409 unmanaged` on PUT.
+
+All trigger IDs share one slot. An active poll or a running, undecided or unknown
+workflow occupies it. Scheduled and manual ticks check availability before polling
+and before admission. The script receives `COCKPIT_WORKER_OFFER_UNTIL` in Unix seconds.
+Use `claim_v1` and a return hook for external leases. Closing an offer or changing
+its deadline invalidates pending polls. A late lease is returned using the existing
+handback protocol. Already accepted work keeps running. Check active runs before
+putting the host to sleep.
 
 ### Assigning workflow providers
 

@@ -93,6 +93,9 @@ async fn start(
     headers: HeaderMap,
     body: Result<Json<Submission>, JsonRejection>,
 ) -> Response {
+    if state.workflows.trigger_only() {
+        return worker_offer::trigger_only();
+    }
     let request = match body {
         Ok(Json(request)) => request,
         Err(e) => return error_response(e.status(), "invalid_request", e.body_text()),

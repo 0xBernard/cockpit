@@ -28,6 +28,29 @@ use webhooks::{DaemonBroadcastEvent, DaemonEventSink};
 
 pub const EVENT_CHANNEL_CAPACITY: usize = 512;
 
+// Only the service operator may opt this daemon in. A typo or unavailable
+// power probe must never silently turn a voluntary worker into a permanent one.
+fn worker_policy() -> Option<fn() -> bool> {
+    let mode = std::env::var_os("COCKPIT_WORKER_OFFER")?;
+    Some(match mode.to_str() {
+        Some("manual") => || true,
+        #[cfg(target_os = "macos")]
+        Some("ac") => || {
+            std::process::Command::new("/usr/bin/pmset")
+                .args(["-g", "batt"])
+                .output()
+                .is_ok_and(|out| {
+                    out.status.success()
+                        && out.stdout.starts_with(b"Now drawing from 'AC Power'")
+                })
+        },
+        _ => {
+            eprintln!("cockpitd: unsupported COCKPIT_WORKER_OFFER, blocking trigger polls");
+            || false
+        }
+    })
+}
+
 pub struct DaemonState {
     provider_probes: provider_probes::ProviderProbes,
     quotas: cockpit_core::quota::QuotaCache,
@@ -83,6 +106,7 @@ impl DaemonState {
                 workflows_dir,
             )
             .with_data_dir(data_dir.clone())
+            .with_worker_offer(worker_policy())
             .with_worktree_manager(worktrees.clone())
             .with_event_sink(sink.clone()),
         );

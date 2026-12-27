@@ -584,6 +584,7 @@ fn build_cors() -> CorsLayer {
 
 mod local_runs;
 mod model_tiers;
+mod worker_offer;
 
 pub fn build_router(state: Arc<DaemonState>) -> Router {
     let auth_token = AuthToken(state.token.clone());
@@ -592,6 +593,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         // Health & Capabilities
         .route("/api/capabilities", get(get_capabilities))
         .merge(model_tiers::router())
+        .merge(worker_offer::router())
         // Automation core
         .route(
             "/api/workspaces",
@@ -779,7 +781,9 @@ async fn get_capabilities(State(state): State<Arc<DaemonState>>) -> impl IntoRes
         "version": DAEMON_VERSION,
         "capabilities": {
             "can_observe": true,
-            "can_dispatch": true,
+            "can_dispatch": !state.workflows.trigger_only(),
+            "worker_offer_v1": true,
+            "worker_offer_managed": state.workflows.trigger_only(),
             "can_cancel": true,
             "can_answer_gate": true,
             "streaming_sse": true,
@@ -1371,6 +1375,9 @@ async fn start_run(
     headers: HeaderMap,
     Json(body): Json<StartRunBody>,
 ) -> Response {
+    if state.workflows.trigger_only() {
+        return worker_offer::trigger_only();
+    }
     let header_idem = headers
         .get("idempotency-key")
         .and_then(|v| v.to_str().ok())
