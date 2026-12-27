@@ -1,12 +1,23 @@
 # Cockpit roadmap
 
-**December 26, 2026** · Next milestone · Verify recovery of a single workflow attempt
+**December 27, 2026** · P0 · Shared recovery test with Luopan
 
 ## Current priority — Recover a workflow without launching it twice
 
 After a lost start response or a daemon restart, I can find the original attempt, see whether it needs a decision or inspection, and continue safely. A second launch must never be the way to find out what happened.
 
-**How to verify it.** In a disposable workspace, discard the start response, let the workflow reach a decision and restart the daemon. Reconnect with the original request key. Check that the same run ID and open decision appear, a stale event cannot replace a newer revision, and the approved step runs exactly once. Repeat with a trigger key and attempt ID. An ambiguous match must stop recovery. Inspect uncertain steps for possible side effects before repeating them.
+**Week 1 · December 28, 2026–January 3, 2027.** On day one, launch a test workflow from the [desktop](../ui/src/lib/transport/client.ts#L1307) in a disposable workspace. The launcher omits the request key that the [daemon accepts](../crates/cockpitd/src/routes.rs#L1375). Drop the start reply, restart the daemon at an open decision and deliver an older event after reconnect. Check whether the desktop can find the original run and latest decision without launching again. In parallel, Luopan will test how clearly it explains a changed destination.
+
+If the desktop loses the run, save one request key for that launch before sending it. Offer **Find my run** after an uncertain start. Look up the key and fetch the matching run before acting. An ambiguous match must stop recovery. Never retry a start to discover its outcome.
+
+**Week 2 · January 4–10, 2027.** Run the shared drill after both week-one checks. Luopan owns the signed selection and queue order. Cockpit owns the attempt and its open decision.
+
+1. In a disposable project, approve two builds and skip a third suggestion. Verify that the skipped suggestion creates no task and the second build waits.
+2. Lose the first build’s start reply. Restart the daemon at the decision and deliver a stale event after reconnect. Recover the same run ID and latest decision. Approve the edited instruction and count exactly one test write.
+3. Change the destination before the second build can start. Expect no second launch. Check that Luopan names the changed destination on iPad and web. Record the run ID, decision revision, write count and reason for the pause. Stop on any ambiguous match.
+4. Repeat in a fresh fixture using the trigger key and attempt ID for a leased run. Apply the same pass criteria.
+
+**Next, after recovery.** Compare the one-click confirmation in [Chat](../ui/src/lib/components/MessageStream.svelte#L173) with the warning in [Runs](../ui/src/lib/components/workflows/RunDetail.svelte#L267) on the same uncertain step. Give both paths one inspection panel showing the workspace, last confirmed step and any evidence of a write. Cancelling must leave the step untouched. Require explicit confirmation before repeating a step with an unknown outcome. Do this before expanding Board or roster controls.
 
 **What already works.** The [run lookup API](reference/daemon-api.md#finding-one-workflow-run) supports both kinds of lookup. The [API tests](../crates/cockpitd/tests/api/run_summaries.rs) cover exact matches and conflicts. [Trigger recovery tests](../crates/cockpit-core/src/workflow/trigger_recovery_tests.rs) cover a late claim and the exact receipt needed to return it. [Stack recovery](local-runs.md#git-and-recovery) already preserves uncertain work for inspection.
 
