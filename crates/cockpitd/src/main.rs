@@ -6,15 +6,16 @@ struct CliArgs {
     bind: Option<String>,
     data_dir: Option<PathBuf>,
     config: Option<PathBuf>,
+    workflows_dir: Option<PathBuf>,
     print_token: bool,
 }
 
-fn parse_args() -> Result<CliArgs, String> {
-    let mut args = std::env::args().skip(1);
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<CliArgs, String> {
     let mut parsed = CliArgs {
         bind: None,
         data_dir: None,
         config: None,
+        workflows_dir: None,
         print_token: false,
     };
 
@@ -38,6 +39,14 @@ fn parse_args() -> Result<CliArgs, String> {
                     .ok_or_else(|| "--config requires a file path".to_string())?;
                 parsed.config = Some(PathBuf::from(val));
             }
+            "--workflows-dir" => {
+                let path =
+                    PathBuf::from(args.next().ok_or("--workflows-dir requires a directory")?);
+                if !path.is_absolute() || !path.is_dir() {
+                    return Err("--workflows-dir must be an existing absolute directory".into());
+                }
+                parsed.workflows_dir = Some(path);
+            }
             "--print-token" => {
                 parsed.print_token = true;
             }
@@ -48,6 +57,7 @@ fn parse_args() -> Result<CliArgs, String> {
                      OPTIONS:\n  --bind <ADDR>       Bind address override (default: config.daemon.bind or 127.0.0.1:7420)\n  \
                      --data-dir <DIR>    Data directory override (default: COCKPIT_DATA_DIR or app data dir)\n  \
                      --config <FILE>     Config file override (default: ~/.config/cockpit/config.toml)\n  \
+                     --workflows-dir <DIR> Override global workflows and triggers (absolute directory)\n  \
                      --print-token       Print auth token source/path status and exit\n  \
                      -h, --help          Show this help"
                 );
@@ -95,7 +105,7 @@ async fn main() {
             1
         });
     }
-    let cli = match parse_args() {
+    let cli = match parse_args(std::env::args().skip(1)) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("cockpitd: {e}");
@@ -127,7 +137,7 @@ async fn main() {
         data_dir: data_dir.clone(),
         config_path,
         home_dir,
-        workflows_dir: None,
+        workflows_dir: cli.workflows_dir,
     })
     .await
     {
@@ -151,5 +161,42 @@ async fn main() {
     if let Err(e) = running.shutdown().await {
         eprintln!("cockpitd shutdown error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_directory_is_explicit_and_independent_of_config() {
+        let args = parse_args(["--config", "worker.toml"].map(String::from).into_iter()).unwrap();
+        assert!(args.workflows_dir.is_none());
+        let dir = std::env::current_dir().unwrap();
+        let args =
+            parse_args(["--workflows-dir".into(), dir.to_string_lossy().into_owned()].into_iter())
+                .unwrap();
+        assert_eq!(args.workflows_dir.as_ref(), Some(&dir));
+    }
+
+    #[test]
+    fn bad_worker_directory_never_falls_back_to_personal_triggers() {
+        for value in [None, Some("."), Some("--print-token"), Some("")] {
+            assert!(parse_args(
+                std::iter::once("--workflows-dir")
+                    .chain(value)
+                    .map(String::from)
+            )
+            .is_err());
+        }
+        let file = std::env::current_exe().unwrap();
+        assert!(parse_args(
+            [
+                "--workflows-dir".into(),
+                file.to_string_lossy().into_owned()
+            ]
+            .into_iter()
+        )
+        .is_err());
     }
 }
