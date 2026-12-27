@@ -57,6 +57,7 @@ use tokio::sync::{watch, Notify};
 
 mod admission;
 mod authority;
+mod offer;
 pub(super) mod managed;
 mod local;
 mod review_guard;
@@ -144,6 +145,7 @@ pub struct PipelineRunner {
     sink: Arc<dyn WorkflowEventSink>,
     active_runs: Arc<Mutex<HashMap<String, ActiveRunEntry>>>,
     polling: Mutex<HashSet<String>>,
+    worker_offer: Option<offer::Offer>,
     // New stacks and answers to parked gates compete for the same slots.
     stack_admission: Mutex<()>,
 }
@@ -170,6 +172,7 @@ impl PipelineRunner {
             sink: Arc::new(NoopEventSink),
             active_runs: Arc::new(Mutex::new(HashMap::new())),
             polling: Mutex::new(HashSet::new()),
+            worker_offer: None,
             stack_admission: Mutex::new(()),
         }
     }
@@ -474,8 +477,11 @@ impl PipelineRunner {
             .ok_or_else(|| WorkflowError::NotFound(format!("Trigger '{trigger_id}' not found.")))?;
         // A manual tick and a scheduled tick must not both claim the same
         // payload while one of them is deciding whether to give it back.
-        let _poll = if def.trigger.on_start_failure.is_some() {
-            if !self.polling.lock().unwrap().insert(trigger_id.to_owned()) {
+        let _poll = if self.trigger_only() || def.trigger.on_start_failure.is_some() {
+            // Temporary workers share one slot across all trigger IDs.
+            let mut polling = self.polling.lock().unwrap();
+            if (self.trigger_only() && !polling.is_empty()) || !polling.insert(trigger_id.to_owned())
+            {
                 return Ok(TriggerTickOutcome {
                     trigger_id: trigger_id.to_owned(),
                     checked_at: now_iso(),

@@ -682,6 +682,7 @@ async fn health_is_open_and_all_other_api_routes_require_bearer_auth() {
         "/api/runs",
         "/api/gates?status=open",
         "/api/triggers",
+        "/api/worker-offer",
         "/api/bootstrap",
         "/api/bootstrap/providers",
         "/api/run-summaries",
@@ -3404,6 +3405,8 @@ mod local_runs;
 mod manual;
 #[path = "api/model_tiers.rs"]
 mod model_tiers;
+#[path = "api/worker_offer.rs"]
+mod worker_offer;
 #[path = "api/orchestration.rs"]
 mod orchestration;
 #[path = "api/run_summaries.rs"]

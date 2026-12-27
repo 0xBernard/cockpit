@@ -1,6 +1,15 @@
 use super::*;
 
 impl CockpitDb {
+    pub(crate) fn has_open_workflow(&self) -> SqlResult<bool> {
+        self.conn.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM workflow_runs
+             WHERE status IN ('running', 'awaiting_decision', 'unknown'))",
+            [],
+            |row| row.get(0),
+        )
+    }
+
     pub(crate) fn record_poll(
         &self,
         id: &str,

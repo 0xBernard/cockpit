@@ -445,6 +445,7 @@ pub async fn evaluate_trigger_tick(
                 | "handback_confirmed"
                 | "start_error"
                 | "window_ended"
+                | "worker_unavailable"
         ) {
             outcome.poll_v1.reason = reason.into();
         }
@@ -489,6 +490,16 @@ async fn evaluate_inner(
         outcome.skipped_reasons.push("disabled".into());
         return outcome;
     }
+
+    let offer = match runner.poll_window() {
+        Ok(window) => window,
+        Err(reason) => {
+            outcome
+                .skipped_reasons
+                .push(format!("worker_unavailable:{reason}"));
+            return outcome;
+        }
+    };
 
     let (workspace, workspace_root) = match resolve_trigger_workspace(db, def) {
         Ok(pair) => pair,
@@ -719,6 +730,15 @@ async fn evaluate_inner(
         );
     }
 
+    // Validation and filesystem work can cross the operator's cutoff.
+    if let Some(until) = offer.until {
+        if runner.poll_window().ok() != Some(offer) {
+            let _ = std::fs::remove_file(&state_file);
+            outcome.skipped_reasons.push("worker_unavailable".into());
+            return outcome;
+        }
+        envs.insert("COCKPIT_WORKER_OFFER_UNTIL".into(), until.to_string());
+    }
     let (_tx, mut cancel_rx) = watch::channel(false);
     let res = run_shell_check(
         &workspace_root,
@@ -995,7 +1015,9 @@ async fn evaluate_inner(
                 .push("managed_claim_required".into());
             continue;
         }
-        let deadline = window.or(deadline);
+        // The ledger checks the earliest deadline inside the launch transaction.
+        // Never shorten a running workflow's own lease or external schedule.
+        let deadline = window.or(deadline).into_iter().chain(offer.until).min();
         if event.claim_v1 && deadline.is_some_and(|end| end <= crate::store::now_unix_secs()) {
             if let Err(error) = handback("window_ended".into()).await {
                 outcome.error = Some(error);
@@ -1144,7 +1166,19 @@ async fn evaluate_inner(
                 continue;
             }
         }
-        match runner.start_run_idempotent(req) {
+        let start = match runner.admit_poll(offer, || runner.start_run_idempotent(req)) {
+            Ok(start) => start,
+            Err(reason) => {
+                if let Err(error) = handback("worker_unavailable".into()).await {
+                    outcome.error = Some(error);
+                }
+                outcome
+                    .skipped_reasons
+                    .push(format!("worker_unavailable:{reason}"));
+                continue;
+            }
+        };
+        match start {
             Ok(started) if started.replayed => {
                 outcome.skipped_reasons.push(format!(
                     "idempotent_replay:{target_workflow_id}:{}",
