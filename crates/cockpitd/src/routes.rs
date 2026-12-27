@@ -655,6 +655,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         )
         .route("/api/sessions/{id}/board", get(read_board).post(edit_board))
         .route("/api/sessions", post(create_session))
+        .route("/api/sessions/{id}/assignments", get(collaboration::assignments))
         .route(
             "/api/sessions/{id}",
             get(get_session).patch(patch_session).delete(delete_session),
@@ -794,6 +795,7 @@ async fn get_capabilities(State(state): State<Arc<DaemonState>>) -> impl IntoRes
             "guarded_failure_isolation_v1": true,
             "step_failure_isolation_v1": true,
             "run_summaries_v1": true,
+            "session_assignments_v1": true,
             "compact_bootstrap_v1": true,
             "launch_requirements_v1": true,
             "provider_roles_v1": true,

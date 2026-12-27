@@ -206,7 +206,7 @@ impl Backend for StubBackend {
                         } else if req.user_text.contains("Recheck corrections against") {
                             assert!(req.user_text.contains("correct spelling"));
                             assert!(req.user_text.contains("Detailed markdown"));
-                            r#"{"summary":"spelling checked","verified":["a"]}"#.into()
+                            r#"{"summary":"spelling checked","verified":["a"],"coverage":{"complete":true,"inspected_files":["private.md"],"omitted_files":["omitted.md"]}}"#.into()
                         } else {
                             format!("# Step {n} Output\n\nDetailed markdown output for step {n}.\n\nSTATUS: completed")
                         },
@@ -3398,6 +3398,8 @@ async fn long_cross_provider_preview_keeps_recent_complete_turns() {
 
 #[path = "api/approval.rs"]
 mod approval;
+#[path = "api/assignments.rs"]
+mod assignments;
 #[path = "api/local_runs.rs"]
 mod local_runs;
 #[path = "api/manual.rs"]
