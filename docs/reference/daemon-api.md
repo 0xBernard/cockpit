@@ -16,6 +16,7 @@ cockpitd [OPTIONS]
 | `--bind <ADDR>` | Override TCP bind address (default `config.daemon.bind`, i.e., `127.0.0.1:7420`). |
 | `--data-dir <DIR>` | Override data directory (default `COCKPIT_DATA_DIR` or platform app data dir). |
 | `--config <FILE>` | Override config file path (default `~/.config/cockpit/config.toml`). |
+| `--workflows-dir <DIR>` | Use an existing absolute directory for global workflows and its `triggers/` subdirectory for script triggers. Defaults to `~/.config/cockpit/workflows` even with a custom config. |
 | `--print-token` | Ensure a token exists, print its source description (`configured=true`, never printing the secret), and exit `0`. |
 | `--role-mcp` | Internal stdio MCP relay spawned by `agy_acp` for opt-in `consult_role` calls over `COCKPIT_ROLE_PIPE`. |
 | `-h`, `--help` | Print usage and exit `0`. |
