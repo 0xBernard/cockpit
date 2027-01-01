@@ -11,7 +11,7 @@ Published Windows releases ship two unsigned x64 builds along with `SHA256SUMS.t
 1. **Per-user NSIS Installer (`Cockpit_<version>_x64-setup.exe`)**
    - Installs per-user without administrator rights.
    - Silently bootstraps the Microsoft Edge WebView2 runtime if missing.
-   - Bundles `cockpit-desktop.exe`, `cockpitd.exe`, `consult.mjs`, `Connect-Cockpit.ps1`, `dev-box.md`, and `config.example.toml`.
+   - Bundles `cockpit-desktop.exe`, `cockpitd.exe`, `consult.mjs`, `model-policy.mjs`, `Connect-Cockpit.ps1`, `dev-box.md`, and `config.example.toml`. If you move the bridge, keep `model-policy.mjs` next to `consult.mjs`.
 2. **Portable ZIP (`Cockpit_<version>_x64-portable.zip`)**
    - Extract the entire archive and run `cockpit-desktop.exe` from the extracted folder alongside `cockpitd.exe` and any bundled DLLs (`WebView2Loader.dll`).
    - Also includes `cockpit-source.tar.gz` for deploying a matching Linux dev box.
@@ -62,7 +62,7 @@ Toggle between **Chat** and **Work** in the session header:
 | --- | --- | --- |
 | **Workspace** | Unattached; runs in `<temp_dir>/cockpit-chat-scratch` | Bound to a project root directory (or isolated Git worktree) |
 | **Tools** | Disabled / read-only scratch | Full workspace tools ([`CodeIndex`](providers.md#exploring-a-codebase), `Read`, `Write`, `Edit`, `Grep`, `Glob`, or native CLI tools) |
-| **Memory & Instructions** | Global instructions + Harness SQLite wiki pages only | Global + project `AGENTS.md`/`CLAUDE.md`, `.cockpit/wiki/*.md`, and both Harness & Project SQLite wiki pages |
+| **Memory & Instructions** | Global instructions + Harness SQLite wiki pages only | Global + project `AGENTS.md`, `.cockpit/wiki/*.md`, and both Harness & Project SQLite wiki pages |
 | **Composer Extras** | Model picker, Consult, Context, `/swarm` | Adds `@` file mentions, **Chain** (workflow launcher), and **Manual / YOLO** approval policy toggle |
 
 Switching an existing Chat session to **Work** attaches it to your first configured project (or prompts you to add one via `+` next to **Projects**). Switching a Work session with an active Git worktree back to Chat or to a different workspace is blocked until the worktree is cleaned up.
@@ -77,7 +77,7 @@ In Work mode, the composer toggle sets the per-turn approval policy (default con
 
 Open the **Model Selector** (`Ctrl+M`) to switch provider or model mid-conversation, and adjust reasoning effort (`low`, `medium`, `high`, `xhigh`) when supported by the selected model.
 
-- **Warm Bindings (`WARM`)**: Stateful CLIs (`agy_acp`, `codex_cli`, `claude_cli`, `opencode_cli`) bind a remote session/thread ID so subsequent turns reuse provider-side prompt caches.
+- **Warm Bindings (`WARM`)**: Stateful CLIs (`agy_acp`, `codex_cli`, `opencode_cli`) bind a remote session/thread ID so subsequent turns reuse provider-side prompt caches.
 - **Cross-Provider Catch-Up**: When you switch to another CLI provider, Cockpit replays missed user/assistant messages since that provider's last synced sequence number.
 - **Stateless Replay**: `openai_compat` replays recent conversation history on each turn.
 - **History Bounds**: Both catch-up and stateless replay are capped at **40 messages** and **100,000 characters** (stopping before an oversized message). Handoff dividers, empty messages, and raw tool outputs are never replayed.
@@ -111,7 +111,7 @@ From **Board** (the **RunDesk** section inside the Whiteboard modal):
 
 ### Right Inspector Drawer (`Ctrl+\`)
 - **SUBAGENTS tab**: Inspects dispatched swarm workers, `consult_role` calls, and subagent runs (status, duration, telemetry, prompt, and rendered Markdown output).
-- **WIKI & MEMORY tab**: Manage the SQLite **Shared wiki** (recall toggles, search, editor, pinning, links/backlinks), inspect workspace Git branch/status, edit on-disk `.cockpit/wiki/*.md` pages (with a 16 KiB context budget gauge), view/edit global `AGENTS.md`/`CLAUDE.md` instructions, and reset active provider session bindings.
+- **WIKI & MEMORY tab**: Manage the SQLite **Shared wiki** (recall toggles, search, editor, pinning, links/backlinks), inspect workspace Git branch/status, edit on-disk `.cockpit/wiki/*.md` pages (with a 16 KiB context budget gauge), view/edit global `AGENTS.md` instructions, and reset active provider session bindings.
 
 ### Settings, Themes & Windows Updates
 Open **Settings** from the sidebar footer or Command Palette:

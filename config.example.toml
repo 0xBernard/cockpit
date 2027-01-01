@@ -67,15 +67,6 @@ base_url = "http://localhost:11434/v1"
 # api_key_file = "/absolute/path/to/openrouter-api-key"
 # Keychain integration is future work.
 
-# Claude Code CLI adapter (disabled by default; inherits local `claude` auth).
-# [providers.claude]
-# enabled = true
-# transport = "claude_cli"
-# binary = "claude"
-# default_effort = "high"
-# permission_mode = "acceptEdits"   # or "dontAsk" / "bypassPermissions" (opt-in)
-# allowed_tools = ["Read", "Edit", "Write", "Glob", "Grep"]
-
 # Headless daemon settings (cockpitd).
 # [daemon]
 # Number of projects allowed to run local presets simultaneously. 0 pauses new starts.

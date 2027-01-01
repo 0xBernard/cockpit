@@ -129,7 +129,7 @@ output = { file = "verdicts.json", schema = "triage_items" }
 - `markdown`: non-empty Markdown text (writes raw final assistant text to `<file>`)
 
 **How `read_only` skill output works without sandbox holes:**
-1. `build_skill_turn_input` appends a deterministic `<cockpit_output_contract>` block describing the required schema and instructing the model to end its response with a single fenced ```` ```json ```` block (or raw JSON). Where an adapter supports native schema enforcement (e.g., `codex exec --output-schema` or `claude --json-schema`), adapters may opt into passing it as defense-in-depth, but Cockpit's own Rust validator is always authoritative.
+1. `build_skill_turn_input` appends a deterministic `<cockpit_output_contract>` block describing the required schema and instructing the model to end its response with a single fenced ```` ```json ```` block (or raw JSON). Where an adapter supports native schema enforcement (e.g., `codex exec --output-schema`), adapters may opt into passing it as defense-in-depth, but Cockpit's own Rust validator is always authoritative.
 2. When the turn completes, `extract_and_validate_output(&assistant_text, &output_spec)`:
    - For `markdown`: writes the assistant reply directly to `$COCKPIT_OUT/<file>`.
    - For JSON schemas: attempts direct `serde_json::from_str` on the trimmed reply; if that fails, extracts the **last** ```` ```json ```` (or ```` ``` ````) fenced block; parses and validates against the named schema.
@@ -259,8 +259,8 @@ command = "ado-quiet-check --quiet-minutes 20"
 every_minutes = 5
 timeout_secs = 30
 workspace_path = "C:/Users/me/repos/orders-api"   # or workspace_id
-provider = "claude"
-model = "sonnet"
+provider = "codex"
+model = "gpt-6.3-astra"
 # Optional allowlist when a trigger event routes to multiple workflows via event.workflow_id:
 # allowed_workflows = ["research", "draft-plan"]
 max_concurrent_runs = 1                           # optional: defaults to 1 (also bounded by daemon-level cap)

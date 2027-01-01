@@ -27,9 +27,9 @@ Explicit, user-approved Markdown pages stored in `cockpit.db` (`wiki_pages`):
 Automatically assembled into `<cockpit_memory>` (capped at **16 KiB** total, **6 KiB** per file) on fresh bindings (and every turn for stateless `openai_compat`):
 - **Project Wiki**: `<workspace_root>/.cockpit/wiki/*.md` (`index.md` and `log.md` are always surfaced first; custom topic pages can be created/deleted in the Right Drawer).
 - **Instruction Files** (deduplicated by canonical path):
-  - Global (editable in Cockpit): `~/.config/cockpit/AGENTS.md`, `~/.config/cockpit/CLAUDE.md`
-  - Global (read-only): `~/.agents/AGENTS.md`, `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`
-  - Project (read-only): `<repo>/AGENTS.md`, `<repo>/CLAUDE.md`
+  - Global (editable in Cockpit): `~/.config/cockpit/AGENTS.md`
+  - Global (read-only): `~/.agents/AGENTS.md`, `~/.codex/AGENTS.md`
+  - Project (read-only): `<repo>/AGENTS.md`
 
 ---
 
@@ -67,7 +67,7 @@ After dispatch, expand **Routing decision** to compare the forecast against actu
 
 ### MCP & CLI Bridge (`scripts/consult.mjs`)
 
-For external CLI drivers (such as Codex or Claude) to consult other models themselves, register the Node 22+ stdio MCP server `scripts/consult.mjs` against your running local `cockpitd`.
+For external CLI drivers (such as Codex) to consult other models themselves, register the Node 22+ stdio MCP server `scripts/consult.mjs` against your running local `cockpitd`.
 
 Example Codex MCP configuration:
 
@@ -85,7 +85,7 @@ tool_timeout_sec = 200
 ```
 
 - Exposes a single MCP tool: **`consult_models`** (`targets`: 1–3 aliases, `prompt`, optional `agent` defaulting to alias, `session_policy`, `thread`, `preview`).
-- Interactive `codex_cli`, `opencode_cli`, and `claude_cli` turns automatically receive `COCKPIT_DRIVER_SESSION_ID`; forwarding it links MCP consultations directly to the active driver chat and Board. When absent, the bridge returns an opaque `thread` token to pass back on follow-ups.
+- Interactive `codex_cli` and `opencode_cli` turns automatically receive `COCKPIT_DRIVER_SESSION_ID`; forwarding it links MCP consultations directly to the active driver chat and Board. When absent, the bridge returns an opaque `thread` token to pass back on follow-ups.
 - Child consultation processes receive `COCKPIT_CONSULT=1`, which causes the bridge to hide `consult_models` to prevent recursive fan-out.
 - **Standalone CLI mode (`--ask`)**:
   ```sh

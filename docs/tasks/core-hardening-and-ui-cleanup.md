@@ -2,14 +2,14 @@
 
 - **Date:** 2026-12-03
 - **Author:** Mitchell / Antigravity
-- **Status:** Implemented (Prerequisite hardening before Slice 1 [`claude-cli-adapter.md`](claude-cli-adapter.md) and Slice 2 [`cockpitd-daemon-and-http-api.md`](cockpitd-daemon-and-http-api.md))
+- **Status:** Implemented (Prerequisite hardening before Slice 2 [`cockpitd-daemon-and-http-api.md`](cockpitd-daemon-and-http-api.md))
 - **Repo:** root of `cockpit`
 
 ---
 
 ## Goal
 
-Fix concrete security, process-lifecycle, database-performance, and UI-honesty defects discovered in `cockpit-core` and `ui/` before building `claude_cli` (Slice 1) and extracting `cockpitd` (Slice 2):
+Fix concrete security, process-lifecycle, database-performance, and UI-honesty defects discovered in `cockpit-core` and `ui/` before extracting `cockpitd` (Slice 2):
 
 1. Enforce `SandboxPolicy::ReadOnly` in `agy_acp` and expose read-only sandbox support honestly via `BackendCapabilities`.
 2. Prevent orphaned CLI subprocesses on Windows cancel/drop by sharing `kill_process_tree` across `spawn_streaming_cli` and `run_shell_check`, and fix Windows binary resolution in `quota.rs`.
@@ -51,7 +51,7 @@ Currently `ActiveSessionSink` only tracks `mode: Mode` (`agy_acp.rs:23-27`), so 
 
 #### 1.2 `crates/cockpit-core/src/backend.rs`, `adapters/*.rs`, and `workflow.rs`
 - Add `pub supports_readonly_sandbox: bool` to `BackendCapabilities` (`backend.rs`):
-  - `true`: `codex_cli`, `agy_acp` (and `claude_cli` in Slice 1).
+  - `true`: `codex_cli`, `agy_acp`.
   - `false`: `opencode_cli`, `agy_cli`, `openai_compat`.
 - In `PipelineRunner` (`workflow.rs`), before starting a `skill` step with `sandbox == SandboxPolicy::ReadOnly`, check `backend.capabilities().supports_readonly_sandbox`. If `false`, emit a `TurnEvent::Warning` (and log/record a clear notice) with `code: "sandbox_not_enforced"` stating that the selected transport does not enforce read-only sandboxing, rather than silently claiming read-only isolation.
 
@@ -101,7 +101,7 @@ Currently `decide_gate` (`workflow.rs:906-912`) and `resume_interrupted_run` (`w
       user_text.push_str(&format!("\n/{name}"));
   }
   ```
-  The resolved `SKILL.md` contents are already injected verbatim inside `<cockpit_skill>` in `seed_prefix`; appending `/<skill_name>` to `user_text` is redundant and can collide with built-in CLI slash-command parsers (`codex`, `opencode`, `agy`, and upcoming `claude`).
+  The resolved `SKILL.md` contents are already injected verbatim inside `<cockpit_skill>` in `seed_prefix`; appending `/<skill_name>` to `user_text` is redundant and can collide with built-in CLI slash-command parsers (`codex`, `opencode` and `agy`).
 - Update any unit test in `workflow.rs` that asserted `\n/<skill_name>` in `user_text`.
 
 #### 3.3 Honest `reasoning_effort` Fallback Across Gates (Zero Migration)
@@ -129,7 +129,7 @@ Keep every visible control backed by real Rust behavior:
    - Today this toggle only mutates client JS state and is never sent to Rust or any CLI adapter. Remove the header button and Settings section (or replace with a single non-interactive note indicating approvals follow each CLI's/workflow's sandbox policy) until per-session approval policy is actually wired into `TurnRequest` and adapters.
 3. **Replace fake in-memory Memory editor (`RightDrawer.svelte:234-295`, `cockpit.svelte.ts:1054-1069`):**
    - Today clicking **Save** toasts `"Memory saved."` while mutating JS memory only (discarded on reload, never injected into turns), and `branch` is hardcoded to `'main'` (`cockpit.svelte.ts:390`).
-   - Keep the **Bindings** section (`RightDrawer.svelte:321-358`, which is real and wired to `invalidate_binding`) and the workspace root path card, remove the fake `'main'` branch badge, and replace the unwired `memory.md` / `project.md` textareas + Save/Compact buttons with a compact informational block (`"Shared workspace memory is not enabled yet. Workflows automatically read AGENTS.md / CLAUDE.md / README.md from the workspace root."`).
+   - Keep the **Bindings** section (`RightDrawer.svelte:321-358`, which is real and wired to `invalidate_binding`) and the workspace root path card, remove the fake `'main'` branch badge, and replace the unwired `memory.md` / `project.md` textareas + Save/Compact buttons with a compact informational block (`"Shared workspace memory is not enabled yet. Workflows automatically read AGENTS.md / README.md from the workspace root."`).
 4. **Honest mid-thread model switch divider (`MessageItem.svelte:85-96`, `cockpit.svelte.ts:703-739`):**
    - Today `MessageItem.svelte:94` prints `Fresh binding seeded from #1..#N`, even though no seeding happens for CLI adapters.
    - Change the copy to accurately reflect reality:
@@ -175,7 +175,7 @@ Keep every visible control backed by real Rust behavior:
 ## Explicit Non-Goals (Out of Scope for This Pass)
 
 - No SQLite schema migration (`003_daemon_gates.sql` belongs to Slice 2).
-- No `claude_cli` adapter (Slice 1) or `cockpitd` daemon / HTTP API (Slice 2).
+- No `cockpitd` daemon / HTTP API (Slice 2).
 - No splitting `workflow.rs` into submodules yet (do as a dedicated mechanical refactor right before Slice 3 adds `script`/`count`/gate forms/triggers).
 - No Tier 1/2 shared workspace memory persistence or mid-thread handoff-delta seeding (Phase 2 chat feature; keep hidden until built for real).
 - No MCP `SubagentBroker` implementation (Phase 3 chat feature).
