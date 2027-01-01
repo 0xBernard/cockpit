@@ -19,7 +19,7 @@ fn valid_model(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._/+:@-".contains(&b))
-        && !id.eq_ignore_ascii_case("default")
+        && model_policy::validate_explicit_selection("tier", id).is_ok()
         && id.split('/').all(|part| !part.is_empty() && part != "..")
 }
 
@@ -28,6 +28,7 @@ fn effective(tiers: &ModelTiersConfig, defaults: &ModelTiersConfig) -> ModelTier
         tiers
             .resolve(key)
             .or_else(|| defaults.resolve(key))
+            .filter(|id| valid_model(id))
             .map(str::to_owned)
     };
     ModelTiersConfig {
@@ -41,6 +42,7 @@ fn snapshot(config: &Config, builtins: &Config) -> Json<Value> {
     let providers: Vec<_> = config
         .providers
         .iter()
+        .filter(|(id, _)| !model_policy::retired_provider(id))
         .map(|(id, provider)| {
             let defaults = builtins
                 .providers
@@ -104,7 +106,8 @@ impl Update {
                 }
             }
         }
-        serde_json::from_value(body).ok()
+        let update: Self = serde_json::from_value(body).ok()?;
+        (!model_policy::retired_provider(&update.provider)).then_some(update)
     }
 }
 
@@ -119,6 +122,11 @@ async fn update(
             "Provide a provider, expected tiers and replacement tiers. Use heavy, medium or light with a model ID or null.",
         );
     };
+    for model in TIERS.iter().filter_map(|tier| request.tiers.resolve(tier)) {
+        if let Err(message) = check_choice(&state, &request.provider, model) {
+            return model_policy_error(message);
+        }
+    }
     match tokio::task::spawn_blocking(move || save(&state, request)).await {
         Ok(Ok(view)) => view.into_response(),
         Ok(Err(SaveError::UnknownProvider)) => error_response(

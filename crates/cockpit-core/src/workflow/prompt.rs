@@ -47,6 +47,8 @@ pub(crate) async fn build_skill_turn_input(
     reasoning_effort: Option<String>,
     feedback: &StepFeedback,
 ) -> Result<TurnInput, String> {
+    crate::model_policy::validate_explicit_selection(provider_id, model_id)?;
+    crate::model_policy::validate_selection(transport_kind, "")?;
     let skill_body = resolve_skill_markdown(
         workspace_root,
         home_dir,
@@ -96,6 +98,9 @@ pub(crate) async fn build_skill_turn_input(
                     .latest_step_provider_session_id(&run.id, step_id)
                     .ok()
                     .flatten();
+                if let Some(id) = &prev_sid {
+                    db.validate_provider_session(id)?;
+                }
                 let has_prev = prev_sid.is_some();
                 (false, prev_sid, has_prev)
             } else {
@@ -110,6 +115,9 @@ pub(crate) async fn build_skill_turn_input(
                     .get_active_binding(&run.session_id, provider_id, transport_kind, model_id)
                     .ok()
                     .flatten();
+                if let Some(binding) = &warm {
+                    db.validate_provider_session(&binding.provider_session_id)?;
+                }
                 (true, None, warm.is_some())
             }
         }
@@ -377,7 +385,7 @@ pub(crate) async fn build_skill_turn_input(
 }
 
 fn read_repo_instructions_fallback(workspace_root: &Path) -> Option<String> {
-    for filename in ["AGENTS.md", "CLAUDE.md", "README.md"] {
+    for filename in ["AGENTS.md", "README.md"] {
         let path = workspace_root.join(filename);
         if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
             continue;
@@ -659,4 +667,24 @@ mod untracked_review {
         assert!(text.len() <= MAX_DIFF_PATCH_BYTES);
         fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn repo_instructions_read_agents_then_readme_only() {
+    let dir = std::env::temp_dir().join(crate::store::new_id());
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("CLAUDE.md"), "retired").unwrap();
+    assert!(read_repo_instructions_fallback(&dir).is_none());
+    std::fs::write(dir.join("README.md"), "fallback").unwrap();
+    assert_eq!(
+        read_repo_instructions_fallback(&dir).unwrap(),
+        "# README.md\nfallback"
+    );
+    std::fs::write(dir.join("AGENTS.md"), "primary").unwrap();
+    assert_eq!(
+        read_repo_instructions_fallback(&dir).unwrap(),
+        "# AGENTS.md\nprimary"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -82,7 +82,7 @@ prompt = "Review the changes."
                 session_id: sid,
                 workflow_id: "review-only".into(),
                 provider_id: "codex".into(),
-                model_id: "default".into(),
+                model_id: "launch-model".into(),
                 user_goal: "Check this change".into(),
                 ..Default::default()
             },

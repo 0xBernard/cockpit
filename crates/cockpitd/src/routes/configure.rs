@@ -29,7 +29,7 @@ async fn catalog(state: &DaemonState) -> Catalog {
         let reg = state.registry.read().unwrap();
         cfg.providers
             .iter()
-            .filter(|(_, p)| p.enabled)
+            .filter(|(id, p)| p.enabled && !model_policy::retired_provider(id))
             .filter_map(|(id, _)| Some((id.clone(), reg.get(id)?)))
             .collect()
     };
@@ -46,6 +46,7 @@ async fn catalog(state: &DaemonState) -> Catalog {
         let models: Vec<_> = models
             .ok()?
             .into_iter()
+            .filter(model_policy::allowed_model)
             .map(|m| m.model_id)
             .filter(|m| !m.trim().is_empty() && m.len() <= 512)
             .collect();
@@ -84,6 +85,7 @@ async fn propose(
     goal: &str,
     planner: DriverModel,
 ) -> Result<Preview, String> {
+    model_policy::validate_explicit_selection(&planner.provider, &planner.model)?;
     if goal.trim().is_empty() || goal.chars().count() > 4000 {
         return Err("Describe your team in 1–4000 characters.".into());
     }
@@ -238,6 +240,7 @@ async fn apply(state: &DaemonState, id: &str, p: Preview) -> Result<(), String> 
     if p.session != id {
         return Err("This proposal belongs to a different chat.".into());
     }
+    p.changes.validate(&p.expected)?;
     validate(&p, &catalog(state).await)?;
     state
         .db
@@ -269,7 +272,9 @@ pub(super) async fn configure(
             local_response(
                 tokio::time::timeout(timeout_dur, propose(&state, &id, &goal, planner))
                     .await
-                    .unwrap_or_else(|_| Err("Team planning timed out. No settings changed.".into())),
+                    .unwrap_or_else(
+                        |_| Err("Team planning timed out. No settings changed.".into()),
+                    ),
             )
         }
         Request::Apply { preview } => local_response(apply(&state, &id, preview).await),

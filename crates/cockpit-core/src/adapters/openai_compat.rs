@@ -25,6 +25,7 @@ use tokio::sync::{mpsc, watch};
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct OpenAiCompatAdapter {
+    aliases: crate::model_policy::RetiredAliases,
     provider_id: ProviderId,
     base_url: Option<String>,
     key_source: Option<KeySource>,
@@ -95,6 +96,10 @@ struct ListedModels {
 struct ListedModel {
     id: String,
     #[serde(default)]
+    name: Option<String>,
+    #[serde(default, alias = "displayName")]
+    display_name: Option<String>,
+    #[serde(default)]
     recommended_api: Option<String>,
 }
 
@@ -122,6 +127,7 @@ impl OpenAiCompatAdapter {
             super::cloud::Cloud::bound(&provider_id, cfg.base_url.as_deref()).map(KeySource::Windows)
         });
         Self {
+            aliases: Default::default(),
             provider_id: ProviderId(provider_id),
             base_url: cfg
                 .base_url
@@ -142,6 +148,7 @@ impl OpenAiCompatAdapter {
         method: Method,
         path: &str,
     ) -> BackendResult<(RequestBuilder, Option<Credential>)> {
+        crate::model_policy::validate_endpoint(&self.provider_id.0, self.base_url.as_deref())?;
         let base_url = self
             .base_url
             .as_deref()
@@ -187,7 +194,7 @@ impl OpenAiCompatAdapter {
     async fn fetch_models(&self) -> BackendResult<Vec<String>> {
         #[cfg(windows)]
         if let Some(KeySource::Windows(cloud)) = &self.key_source {
-            return Ok(cloud.catalog(&cloud.read()?).await?);
+            return Ok(cloud.catalog(&cloud.read()?, &self.aliases).await?);
         }
         let (request, credential) = self.request(Method::GET, "models").await?;
         let response = request
@@ -213,6 +220,14 @@ impl OpenAiCompatAdapter {
                     Some("embeddings" | "systemone" | "decisions")
                 )
             })
+            .inspect(|m| {
+                for label in [m.name.as_deref(), m.display_name.as_deref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    self.aliases.observe(&m.id, label);
+                }
+            })
             .map(|model| model.id)
             .collect())
     }
@@ -221,6 +236,10 @@ impl OpenAiCompatAdapter {
 impl Backend for OpenAiCompatAdapter {
     fn id(&self) -> ProviderId {
         self.provider_id.clone()
+    }
+
+    fn validate_model(&self, id: &str) -> Result<(), String> {
+        self.aliases.validate(&self.provider_id.0, id)
     }
 
     fn capabilities(&self) -> BackendCapabilities {
@@ -317,12 +336,14 @@ impl Backend for OpenAiCompatAdapter {
                     context_window: None,
                     supports_reasoning: None,
                 })
+                .filter(|m| self.aliases.validate(&m.provider_id.0, &m.model_id).is_ok())
                 .collect())
         })
     }
 
     fn send_turn(&self, req: TurnRequest) -> BackendFuture<'_, TurnHandle> {
         Box::pin(async move {
+            self.validate_model(&req.model_id)?;
             let caps = self.capabilities().sandbox;
             check_profile_enforcement(
                 req.permission_profile.as_ref(),

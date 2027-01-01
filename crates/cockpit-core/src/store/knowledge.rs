@@ -148,7 +148,11 @@ impl TeamChanges {
         {
             return Err("Choose a driver or change 1–24 roles.".into());
         }
+        if let Some(driver) = &self.driver {
+            crate::model_policy::validate_explicit_selection(&driver.provider, &driver.model)?;
+        }
         for role in &self.roles {
+            crate::model_policy::validate_explicit_selection(&role.provider, &role.model)?;
             if !names.insert(&role.name)
                 || role.name == "@driver"
                 || role.name.chars().any(char::is_control)
@@ -510,6 +514,7 @@ impl CockpitDb {
                     params![id, card],
                 ),
                 BoardEdit::Role { role: r } => {
+                    crate::model_policy::validate_explicit_selection(&r.provider, &r.model)?;
                     if r.name.trim()=="@driver" || r.name.chars().any(char::is_control) {
                         return Err("Invalid name".into());
                     }

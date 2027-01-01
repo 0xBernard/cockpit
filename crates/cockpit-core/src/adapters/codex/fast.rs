@@ -102,9 +102,7 @@ pub(super) fn launch(
 fn thread_params(req: &TurnRequest, cwd: &Path) -> (&'static str, Value) {
     let (sandbox, _) = sandbox_and_network(req);
     let mut params = json!({"cwd":cwd, "sandbox":sandbox, "approvalPolicy":"never"});
-    if !req.model_id.is_empty() && req.model_id != "default" {
-        params["model"] = json!(req.model_id);
-    }
+    params["model"] = json!(req.model_id);
     if let Some(id) = &req.provider_session_id {
         params["threadId"] = json!(id);
         params["excludeTurns"] = json!(true);

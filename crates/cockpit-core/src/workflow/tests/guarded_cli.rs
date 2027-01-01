@@ -21,8 +21,6 @@ case "$1" in
   exec)
     echo '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
     echo '{"type":"turn.completed"}' ;;
-  -p)
-    echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}' ;;
   *) exit 1 ;;
 esac
 "#,
@@ -36,14 +34,17 @@ esac
         .unwrap();
     let mut config = Config::default_providers();
     let mut registry = BackendRegistry::new();
-    for name in ["codex", "claude"] {
+    config
+        .providers
+        .insert("reader".into(), config.providers["codex"].clone());
+    for name in ["codex", "reader"] {
         let p = config.providers.get_mut(name).unwrap();
         p.enabled = true;
         p.binary = Some(cli.clone());
         let (backend, _) = ScriptedBackend::new(name, |_, _| panic!("unexpected native call"));
         registry.register(backend);
     }
-    config.providers.get_mut("claude").unwrap().binary = Some("relative".into());
+    config.providers.get_mut("reader").unwrap().binary = Some("relative".into());
     let host = config.workspaces.entry(ws.id.clone()).or_default();
     host.permission_profile = Some("workspace_edit_supervised".into());
     host.env
@@ -79,7 +80,7 @@ title = "Check"
 prompt = "Check the document"
 sandbox = "read_only"
 fresh_context = true
-provider = "claude"
+provider = "reader"
 model = "test-reader"
 "#,
     )
@@ -113,7 +114,7 @@ model = "test-reader"
     cfg.write()
         .unwrap()
         .providers
-        .get_mut("claude")
+        .get_mut("reader")
         .unwrap()
         .binary = Some(cli.clone());
     let mut network = def.clone();
@@ -165,8 +166,8 @@ model = "test-reader"
                 "{label}"
             );
         }
-        assert!(calls[1].contains("--model=test-reader"));
-        assert!(!calls[1].contains("service_tier="));
+        assert!(calls[1].contains("test-reader"));
+        assert!(calls[1].contains("--ephemeral"));
     }
     fs::remove_dir_all(root).unwrap();
 }

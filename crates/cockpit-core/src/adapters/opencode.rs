@@ -73,6 +73,7 @@ impl Backend for OpenCodeCliAdapter {
                                 supports_reasoning: Some(true),
                             }
                         })
+                        .filter(crate::model_policy::allowed_model)
                         .collect();
                     if !parsed.is_empty() {
                         return Ok(parsed);
@@ -85,6 +86,7 @@ impl Backend for OpenCodeCliAdapter {
 
     fn send_turn(&self, req: TurnRequest) -> BackendFuture<'_, TurnHandle> {
         Box::pin(async move {
+            self.validate_model(&req.model_id)?;
             let caps = self.capabilities().sandbox;
             check_profile_enforcement(
                 req.permission_profile.as_ref(),
@@ -108,10 +110,8 @@ impl Backend for OpenCodeCliAdapter {
             }
 
             let mut args: Vec<String> = vec!["run".into(), "--format".into(), "json".into()];
-            if !req.model_id.is_empty() {
-                args.push("-m".into());
-                args.push(req.model_id);
-            }
+            args.push("-m".into());
+            args.push(req.model_id);
             if let Some(sess_id) = req.provider_session_id {
                 args.push("-s".into());
                 args.push(sess_id);
@@ -142,6 +142,46 @@ mod tests {
     use super::*;
     use crate::{permissions::PermissionProfile, ApprovalPolicy, Mode, SessionId};
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mixed_catalog_keeps_permitted_model_and_launches_it_explicitly() {
+        use crate::TurnEvent;
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("opencode-{}", uuid::Uuid::now_v7()));
+        fs::create_dir(&dir).unwrap();
+        let binary = dir.join("model");
+        fs::write(
+            &binary,
+            r#"#!/bin/sh
+if [ "$1" = models ]; then
+    echo opencode-go/claude-haiku-5-5
+    echo opencode-go/qwen
+    exit 0
+fi
+[ "$4" = "-m" ] && [ "$5" = "opencode-go/qwen" ] || exit 1
+echo '{"type":"text","part":{"text":"OK"}}'
+echo '{"type":"step_finish","part":{"reason":"stop"}}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        let adapter = OpenCodeCliAdapter::new("opencode".into(), binary);
+        let models = adapter.list_models().await.unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].model_id, "opencode-go/qwen");
+        let mut req = crate::adapters::codex::tests::sample_request(Mode::Chat, None, None);
+        req.model_id = models[0].model_id.clone();
+        let mut handle = adapter.send_turn(req).await.unwrap();
+        assert!(
+            matches!(handle.events.recv().await, Some(TurnEvent::TextDelta { text }) if text == "OK")
+        );
+        assert!(matches!(
+            handle.events.recv().await,
+            Some(TurnEvent::TurnComplete { .. })
+        ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn strict_permission_profile_fails_closed_before_spawning() {
         let adapter =
@@ -149,7 +189,7 @@ mod tests {
         let req = TurnRequest {
             session_id: SessionId("s1".into()),
             provider_session_id: None,
-            model_id: "default".into(),
+            model_id: "test-model".into(),
             mode: Mode::Work,
             approval_policy: ApprovalPolicy::Manual,
             sandbox_policy: None,

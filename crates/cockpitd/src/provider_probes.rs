@@ -157,7 +157,10 @@ async fn check(
             .unwrap_or_else(|| unavailable("Health check unavailable")),
         models: models
             .or_else(|| cached.as_ref().map(|s| s.models.clone()))
-            .unwrap_or_default(),
+            .unwrap_or_default()
+            .into_iter()
+            .filter(cockpit_core::model_policy::allowed_model)
+            .collect(),
         completed: Instant::now(),
     }
 }

@@ -25,6 +25,7 @@ const BLOCKED: &str = r#"{"items":[{"id":"1","title":"Incorrect limit","severity
 enum ResultKind {
     Reply(&'static str),
     Error(&'static str),
+    PolicyRefusal,
     Cancel,
 }
 
@@ -53,6 +54,7 @@ fn reviewer(result: ResultKind) -> (Arc<ScriptedBackend>, Calls) {
                     message: "test provider error".into(),
                     retryable: false,
                 },
+                ResultKind::PolicyRefusal => return Err("model_policy: denied".into()),
                 ResultKind::Cancel => TurnEvent::TurnComplete {
                     stop_reason: Some("cancelled".into()),
                 },
@@ -61,6 +63,28 @@ fn reviewer(result: ResultKind) -> (Arc<ScriptedBackend>, Calls) {
             Ok(handle)
         })
     })
+}
+
+#[test]
+fn invalid_reviewer_and_fallback_pins_are_refused_even_under_a_lock() {
+    let (primary, first) = reviewer(ResultKind::Reply(CLEAN));
+    let (backup, second) = correctness::recording_backend(&[]);
+    let (db, _, runner, _, ws, sid) = setup_harness_with_guard(primary, None, Some(backup));
+    for source in [
+        REVIEW.replace("gemini", "claude"),
+        REVIEW.replace("codex", "claude"),
+        REVIEW.replacen("tier = \"medium\"", "model = \"claude-opus-5-5\"", 1),
+        REVIEW.replacen("tier = \"medium\"", "model = \"retired-catalog-alias\"", 1),
+    ] {
+        let def: WorkflowDefinition = toml::from_str(&source).unwrap();
+        let mut req = correctness::request(&sid, "review-check");
+        req.lock_provider = true;
+        assert!(matches!(runner.start_custom_definition(def, req),
+            Err(WorkflowError::InvalidDefinition(ref error)) if error.starts_with("model_policy:")));
+    }
+    assert_eq!(db.get_session_meta(&sid).unwrap().unwrap().message_count, 0);
+    assert!(first.lock().unwrap().is_empty() && second.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
 }
 
 #[tokio::test]
@@ -76,6 +100,8 @@ async fn review_fallback_gets_one_fresh_turn_or_stops_safely() {
         (Reply(BLOCKED), CLEAN, "completed", 0),
         (Reply("MAJOR: bad patch"), CLEAN, "awaiting_decision", 0),
         (Error("stream_closed"), CLEAN, "interrupted", 0),
+        (Error("model_policy"), CLEAN, "interrupted", 0),
+        (PolicyRefusal, CLEAN, "interrupted", 0),
         (Error("persistence_error"), CLEAN, "interrupted", 0),
         (Cancel, CLEAN, "aborted", 0),
     ] {

@@ -465,6 +465,10 @@ impl Backend for Guarded {
     fn guarded_transport(&self) -> Option<&'static str> {
         Some("codex_guarded")
     }
+    fn validate_model(&self, id: &str) -> std::result::Result<(), String> {
+        self.0.validate_model(id)
+    }
+
     fn capabilities(&self) -> BackendCapabilities {
         BackendCapabilities{
             supports_resume:false,supports_streaming:false,supports_native_tools:false,
@@ -488,6 +492,7 @@ impl Backend for Guarded {
     }
     fn send_turn(&self, mut req: TurnRequest) -> BackendFuture<'_, TurnHandle> {
         Box::pin(async move {
+            self.validate_model(&req.model_id)?;
             prepare(&mut req)?;
             let (handle, tx, rx) = TurnHandle::channel(128);
             let binary = self.0.binary.clone();

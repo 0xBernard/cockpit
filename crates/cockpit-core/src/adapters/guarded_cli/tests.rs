@@ -31,7 +31,7 @@ async fn exercise(sandbox: SandboxPolicy, scope: Option<&str>, limit: Option<Too
         {"name":"Bash","arguments":{"command":"exit 1"}},
         {"name":"Read","arguments":{"file_path":"test.txt"}}
     ]});
-    let answer = |result: &str| json!({"type":"result","subtype":"success","is_error":false,"result":result});
+    let answer = |result: &str| json!({"type":"item.completed","item":{"type":"agent_message","text":result}});
     let code = format!(
         r#"#!/bin/sh
 set -e
@@ -42,6 +42,7 @@ if /usr/bin/grep -q '"exchanges":\[\]' ; then
 else
   echo '{}'
 fi
+echo '{{"type":"turn.completed"}}'
 "#,
         answer(&calls.to_string()),
         answer("done")
@@ -49,13 +50,13 @@ fi
     fs::write(&binary, code).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
     let cfg = ProviderConfig {
-        transport: "claude_cli".into(),
+        transport: "codex_cli".into(),
         binary: Some(binary),
         enabled: true,
         ..Default::default()
     };
     let backend = for_workflow(
-        crate::adapters::build_backend_for_config("claude", &cfg).unwrap(),
+        crate::adapters::build_backend_for_config("codex", &cfg).unwrap(),
         &cfg,
     )
     .unwrap();
@@ -166,6 +167,6 @@ fn usage_covers_all_file_rounds() {
     let mut totals = Usage::default();
     assert!(totals.report().is_none());
     totals.add(&json!({"input_tokens":20,"output_tokens":4,"cached_input_tokens":6}));
-    totals.add(&json!({"input_tokens":19,"cache_read_input_tokens":5}));
-    assert_eq!(totals.0, [Some(39), Some(4), Some(11), None, None]);
+    totals.add(&json!({"input_tokens":19,"cached_input_tokens":5}));
+    assert_eq!(totals.0, [Some(39), Some(4), Some(11), None]);
 }

@@ -19,6 +19,7 @@ use axum::{
     routing::{delete, get, patch, post, put},
     Json, Router,
 };
+use cockpit_core::model_policy;
 use cockpit_core::{
     accounting::{
         export_milestone_usage_csv, export_milestone_usage_json, AttemptStatus,
@@ -766,14 +767,18 @@ async fn get_capabilities(State(state): State<Arc<DaemonState>>) -> impl IntoRes
     let mut providers = BTreeMap::new();
     for backend in backends {
         let id = backend.id().0;
-        let supported = cockpit_core::supports_guarded_failure_isolation(
-            backend.as_ref(),
-            config.get(&id),
+        if model_policy::retired_provider(&id) {
+            continue;
+        }
+        let supported =
+            cockpit_core::supports_guarded_failure_isolation(backend.as_ref(), config.get(&id));
+        providers.insert(
+            id,
+            ProviderCapabilities {
+                backend: backend.capabilities(),
+                supports_guarded_failure_isolation: supported,
+            },
         );
-        providers.insert(id, ProviderCapabilities {
-            backend: backend.capabilities(),
-            supports_guarded_failure_isolation: supported,
-        });
     }
     Json(json!({
         "version": DAEMON_VERSION,
@@ -798,6 +803,7 @@ async fn get_capabilities(State(state): State<Arc<DaemonState>>) -> impl IntoRes
             "launch_requirements_v1": true,
             "provider_roles_v1": true,
             "review_fallback_v1": true,
+            "model_policy_v1": true,
             "stack_revision_v1": true,
             "workflow_repair_budget_v1": true,
             "external_task_id_v1": true,
@@ -831,13 +837,37 @@ fn warm_workspace(state: &DaemonState, ws: &WorkspaceRecord, root: &StdPath) {
         },
         None => cfg.resolve_permission_profile(None),
     };
-    state.turns.code_index.activate(root.to_path_buf(), &profile);
+    state
+        .turns
+        .code_index
+        .activate(root.to_path_buf(), &profile);
+}
+
+fn check_choice(state: &DaemonState, provider: &str, model: &str) -> Result<(), String> {
+    model_policy::validate_selection(provider, model)?;
+    if !model.trim().is_empty() {
+        if let Some(backend) = state.registry.read().unwrap().get(provider) {
+            backend.validate_model(model)?;
+        }
+    }
+    Ok(())
+}
+
+fn model_policy_error(message: String) -> Response {
+    error_response(StatusCode::UNPROCESSABLE_ENTITY, "model_policy", message)
 }
 
 async fn upsert_workspace(
     State(state): State<Arc<DaemonState>>,
     Json(body): Json<UpsertWorkspaceBody>,
 ) -> Response {
+    if let Err(message) = check_choice(
+        &state,
+        body.default_provider.as_deref().unwrap_or_default(),
+        body.default_model.as_deref().unwrap_or_default(),
+    ) {
+        return model_policy_error(message);
+    }
     if let Some(ref env) = body.env {
         if let Err(msg) = validate_env_map(env) {
             return error_response(
@@ -871,6 +901,19 @@ async fn patch_workspace(
     Path(workspace_id): Path<String>,
     Json(body): Json<PatchWorkspaceBody>,
 ) -> Response {
+    if let Err(message) = check_choice(
+        &state,
+        body.default_provider
+            .as_ref()
+            .and_then(|v| v.as_deref())
+            .unwrap_or_default(),
+        body.default_model
+            .as_ref()
+            .and_then(|v| v.as_deref())
+            .unwrap_or_default(),
+    ) {
+        return model_policy_error(message);
+    }
     if let Some(ref env) = body.env {
         if let Err(msg) = validate_env_map(env) {
             return error_response(
@@ -1372,6 +1415,9 @@ async fn start_run(
     headers: HeaderMap,
     Json(body): Json<StartRunBody>,
 ) -> Response {
+    if let Err(message) = model_policy::validate_selection(&body.provider_id, &body.model_id) {
+        return model_policy_error(message);
+    }
     let header_idem = headers
         .get("idempotency-key")
         .and_then(|v| v.to_str().ok())
@@ -1899,6 +1945,7 @@ async fn provider_snapshot(
         let reg = state.registry.read().unwrap();
         cfg.providers
             .iter()
+            .filter(|(id, _)| !model_policy::retired_provider(id))
             .map(|(id, pcfg)| {
                 let backend = reg.get(id);
                 (id.clone(), pcfg.clone(), backend)
@@ -1929,7 +1976,7 @@ async fn provider_snapshot(
             let stale = mode == ReadMode::Cached || refreshing;
             let health_stale = enabled && (stale || snapshot.is_none_or(|s| s.health_stale));
             let models_stale = enabled && (stale || snapshot.is_none_or(|s| s.models_stale));
-            let (health, models) = match snapshot {
+            let (health, mut models) = match snapshot {
                 Some(s) => (s.health.clone(), s.models.clone()),
                 None => {
                     let message = if !pcfg.enabled {
@@ -1942,11 +1989,12 @@ async fn provider_snapshot(
                     (crate::provider_probes::unavailable(message), Vec::new())
                 }
             };
+            models.retain(model_policy::allowed_model);
             let display_name = pcfg.display_label(&id);
             let billing_mode = pcfg.resolved_billing_mode().to_string();
             let is_builtin = is_builtin_provider(&id);
             ProviderBootstrap {
-                id,
+                id: id.clone(),
                 display_name,
                 enabled: pcfg.enabled,
                 is_builtin,
@@ -1957,7 +2005,14 @@ async fn provider_snapshot(
                 api_key_env: pcfg.api_key_env,
                 api_key_file: pcfg.api_key_file,
                 default_effort: pcfg.default_effort,
-                model_catalog: pcfg.model_catalog,
+                model_catalog: pcfg
+                    .model_catalog
+                    .into_iter()
+                    .filter(|m| {
+                        model_policy::validate_explicit_selection(&id, m).is_ok()
+                            && backend.as_ref().is_none_or(|b| b.validate_model(m).is_ok())
+                    })
+                    .collect(),
                 credits_balance_usd: pcfg.credits_balance_usd,
                 input_price_per_mtok: pcfg.input_price_per_mtok,
                 output_price_per_mtok: pcfg.output_price_per_mtok,
@@ -2127,6 +2182,13 @@ async fn create_session(
     State(state): State<Arc<DaemonState>>,
     Json(body): Json<CreateSessionBody>,
 ) -> Response {
+    if let Err(message) = check_choice(
+        &state,
+        body.active_provider.as_deref().unwrap_or_default(),
+        body.active_model.as_deref().unwrap_or_default(),
+    ) {
+        return model_policy_error(message);
+    }
     if let Some(ref eff) = body.reasoning_effort {
         if !is_valid_reasoning_effort(eff) {
             return error_response(
@@ -2625,6 +2687,13 @@ async fn patch_session(
     Path(session_id): Path<String>,
     Json(body): Json<PatchSessionBody>,
 ) -> Response {
+    if let Err(message) = check_choice(
+        &state,
+        body.provider_id.as_deref().unwrap_or_default(),
+        body.model_id.as_deref().unwrap_or_default(),
+    ) {
+        return model_policy_error(message);
+    }
     if let Some(ref effort_opt) = body.reasoning_effort {
         if let Some(ref eff) = effort_opt {
             if !is_valid_reasoning_effort(eff) {
@@ -2801,6 +2870,7 @@ async fn invalidate_binding(
 fn local_response<T: Serialize>(result: Result<T, String>) -> Response {
     match result {
         Ok(value) => Json(value).into_response(),
+        Err(error) if error.starts_with("model_policy:") => model_policy_error(error),
         Err(error) => error_response(StatusCode::BAD_REQUEST, "invalid_edit", error),
     }
 }
@@ -2940,6 +3010,7 @@ fn board_response(state: &DaemonState, id: &str) -> Response {
             let val = serde_json::to_value(&board).unwrap_or(serde_json::Value::Null);
             Json(augment_board_or_progress(state, id, val)).into_response()
         }
+        Err(error) if error.starts_with("model_policy:") => model_policy_error(error),
         Err(error) => error_response(StatusCode::BAD_REQUEST, "invalid_edit", error),
     }
 }
@@ -2952,6 +3023,11 @@ async fn edit_board(
     Path(id): Path<String>,
     Json(edit): Json<cockpit_core::store::knowledge::BoardEdit>,
 ) -> Response {
+    if let cockpit_core::store::knowledge::BoardEdit::Role { role } = &edit {
+        if let Err(message) = check_choice(&state, &role.provider, &role.model) {
+            return model_policy_error(message);
+        }
+    }
     match state.db.edit_board(&id, edit) {
         Ok(board) => {
             let val = serde_json::to_value(&board).unwrap_or(serde_json::Value::Null);
@@ -3143,6 +3219,11 @@ async fn consult_inner(
     plan_task: Option<&str>,
     ctx: ConsultInvocationContext,
 ) -> Response {
+    if let Err(message) =
+        model_policy::validate_explicit_selection(&body.provider_id, &body.model_id)
+    {
+        return model_policy_error(message);
+    }
     use cockpit_core::store::{consultations::Thread, sha256_hex};
     let ConsultBody {
         driver_id,
@@ -3209,6 +3290,9 @@ async fn consult_inner(
         );
     };
 
+    if let Err(message) = backend.validate_model(&model_id) {
+        return model_policy_error(message);
+    }
     let mut adviser_context = String::new();
     let mut scope = serde_json::Value::Null;
     let mut effective_workspace_access = workspace_access.unwrap_or(RoleWorkspaceAccess::None);
@@ -4132,6 +4216,11 @@ async fn preview_context(
     Path(id): Path<String>,
     Json(body): Json<SendTurnBody>,
 ) -> Response {
+    if let Err(message) =
+        model_policy::validate_explicit_selection(&body.provider_id, &body.model_id)
+    {
+        return model_policy_error(message);
+    }
     let transport = state
         .config
         .read()
@@ -4188,6 +4277,11 @@ async fn send_turn_with_parent_delegation(
     body: SendTurnBody,
     parent_delegation_id: Option<String>,
 ) -> Response {
+    if let Err(message) =
+        model_policy::validate_explicit_selection(&body.provider_id, &body.model_id)
+    {
+        return model_policy_error(message);
+    }
     match state.db.has_blocking_workflow_run(&session_id) {
         Ok(true) => {
             return error_response(
@@ -4231,6 +4325,9 @@ async fn send_turn_with_parent_delegation(
         }
     };
 
+    if let Err(message) = backend.validate_model(&body.model_id) {
+        return model_policy_error(message);
+    }
     let transport_kind = provider_cfg
         .as_ref()
         .map(|p| p.transport.clone())
@@ -4339,10 +4436,7 @@ async fn send_turn_with_parent_delegation(
         body.user_text,
     );
     input.approval_policy = body.approval_policy;
-    if matches!(
-        input.transport_kind.as_str(),
-        "codex_cli" | "opencode_cli" | "claude_cli"
-    ) {
+    if matches!(input.transport_kind.as_str(), "codex_cli" | "opencode_cli") {
         input
             .env
             .insert("COCKPIT_DRIVER_SESSION_ID".into(), session_id.clone());
@@ -4648,6 +4742,7 @@ async fn send_turn_with_parent_delegation(
             let status = match err {
                 cockpit_core::TurnStartError::SessionNotFound(_) => StatusCode::NOT_FOUND,
                 cockpit_core::TurnStartError::SessionBusy(_) => StatusCode::CONFLICT,
+                cockpit_core::TurnStartError::ModelPolicy(_) => StatusCode::UNPROCESSABLE_ENTITY,
                 cockpit_core::TurnStartError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
             };
             return error_response(status, "turn_start_error", err.to_string());
@@ -5087,6 +5182,9 @@ async fn check_provider_health(
     State(state): State<Arc<DaemonState>>,
     Path(provider_id): Path<String>,
 ) -> Response {
+    if let Err(message) = model_policy::validate_selection(&provider_id, "") {
+        return model_policy_error(message);
+    }
     let is_enabled = state
         .config
         .read()
@@ -5132,13 +5230,19 @@ async fn refresh_provider_models(
     State(state): State<Arc<DaemonState>>,
     Path(provider_id): Path<String>,
 ) -> Response {
+    if let Err(message) = model_policy::validate_selection(&provider_id, "") {
+        return model_policy_error(message);
+    }
     let backend = state.registry.read().unwrap().get(&provider_id);
     match backend {
         Some(b) => {
             let result = b.list_models().await;
             state.provider_probes.invalidate(&provider_id);
             match result {
-                Ok(models) => Json(models).into_response(),
+                Ok(mut models) => {
+                    models.retain(model_policy::allowed_model);
+                    Json(models).into_response()
+                }
                 Err(e) => {
                     error_response(StatusCode::BAD_GATEWAY, "list_models_failed", e.to_string())
                 }
@@ -5326,11 +5430,12 @@ async fn update_provider_config(
             "provider_id cannot be empty.",
         );
     }
-    let updated_cfg = {
-        let mut cfg = state.config.write().unwrap();
+    {
+        let mut live = state.config.write().unwrap();
+        let mut cfg = live.clone();
         let entry = cfg
             .providers
-            .entry(clean_id)
+            .entry(clean_id.clone())
             .or_insert_with(|| ProviderConfig {
                 enabled: patch.enabled.unwrap_or(true),
                 transport: patch
@@ -5431,19 +5536,25 @@ async fn update_provider_config(
                 p
             });
         }
-        cfg.clone()
-    };
-
-    if let Err(e) = updated_cfg.save(&state.config_path) {
-        return error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "config_save_failed",
-            e.to_string(),
-        );
+        if let Err(message) = model_policy::validate_provider(&clean_id, entry) {
+            return model_policy_error(message);
+        }
+        for model in &entry.model_catalog {
+            if let Err(message) = check_choice(&state, &clean_id, model) {
+                return model_policy_error(message);
+            }
+        }
+        if let Err(e) = cfg.save(&state.config_path) {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "config_save_failed",
+                e.to_string(),
+            );
+        }
+        *state.registry.write().unwrap() = BackendRegistry::from_config(&cfg);
+        *live = cfg;
     }
-    state.quotas.invalidate(provider_id.trim()).await;
-    let new_reg = BackendRegistry::from_config(&updated_cfg);
-    *state.registry.write().unwrap() = new_reg;
+    state.quotas.invalidate(&clean_id).await;
     state.provider_probes.clear();
     StatusCode::NO_CONTENT.into_response()
 }
@@ -6385,16 +6496,19 @@ fn try_trigger_continuation(
                     return;
                 };
                 let cfg = state.config.read().unwrap().clone();
-                let provider_id = meta.active_provider.unwrap_or_else(|| {
+                let provider_id = meta.active_provider.unwrap_or_else(|| "codex".into());
+                let Some(model_id) = meta.active_model.or_else(|| {
                     cfg.providers
-                        .iter()
-                        .find(|(_, p)| p.enabled)
-                        .map(|(k, _)| k.clone())
-                        .unwrap_or_else(|| "codex".into())
-                });
-                let model_id = meta
-                    .active_model
-                    .unwrap_or_else(|| "default".into());
+                        .get(&provider_id)?
+                        .tiers
+                        .resolve("medium")
+                        .map(str::to_owned)
+                }) else {
+                    return;
+                };
+                if model_policy::validate_explicit_selection(&provider_id, &model_id).is_err() {
+                    return;
+                }
                 let mode = if meta.mode == "work" {
                     Mode::Work
                 } else {

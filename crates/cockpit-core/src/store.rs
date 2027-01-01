@@ -4,6 +4,7 @@ pub mod approvals;
 pub mod code_index;
 pub mod consultations;
 pub mod knowledge;
+mod model_migration;
 pub mod plan;
 mod run_summaries;
 mod trigger_ledger;
@@ -649,6 +650,7 @@ impl CockpitDb {
         default_model: Option<&str>,
         env: Option<&BTreeMap<String, String>>,
     ) -> SqlResult<WorkspaceRecord> {
+        model_migration::validate_choice(default_provider, default_model)?;
         let conn = self.conn.lock().unwrap();
         let now = now_iso();
         if let Some(existing_id) = conn
@@ -708,6 +710,7 @@ impl CockpitDb {
         default_model: Option<Option<&str>>,
         env: Option<&BTreeMap<String, String>>,
     ) -> SqlResult<Option<WorkspaceRecord>> {
+        model_migration::validate_choice(default_provider.flatten(), default_model.flatten())?;
         let conn = self.conn.lock().unwrap();
         let Some(existing) = conn
             .query_row(
@@ -808,6 +811,7 @@ impl CockpitDb {
         active_model: Option<&str>,
         reasoning_effort: Option<&str>,
     ) -> SqlResult<SessionRecord> {
+        model_migration::validate_choice(active_provider, active_model)?;
         validate_reasoning_effort(reasoning_effort)?;
         let conn = self.conn.lock().unwrap();
         let id = id_override.map(String::from).unwrap_or_else(new_id);
@@ -899,6 +903,7 @@ impl CockpitDb {
         provider_id: &str,
         model_id: &str,
     ) -> SqlResult<()> {
+        model_migration::validate_choice(Some(provider_id), Some(model_id))?;
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE sessions SET active_provider = ?1, active_model = ?2, updated_at = ?3 WHERE id = ?4",
@@ -1143,6 +1148,10 @@ impl CockpitDb {
         provider_session_id: &str,
         last_synced_msg_seq: i64,
     ) -> SqlResult<SessionBindingRecord> {
+        model_migration::validate_choice(Some(provider_id), Some(model_id))?;
+        model_migration::validate_choice(Some(transport_kind), None)?;
+        self.validate_provider_session(provider_session_id)
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
         let conn = self.conn.lock().unwrap();
         let now = now_iso();
         if let Some(existing_id) = conn

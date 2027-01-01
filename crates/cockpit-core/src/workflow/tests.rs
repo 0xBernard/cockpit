@@ -18,6 +18,7 @@ mod correctness;
 mod error_reporting;
 #[cfg(target_os = "macos")]
 mod guarded_cli;
+mod model_policy;
 mod provider_roles;
 mod review_fallback;
 
@@ -59,6 +60,13 @@ impl ScriptedBackend {
 }
 
 impl Backend for ScriptedBackend {
+    fn validate_model(&self, id: &str) -> Result<(), String> {
+        if id == "retired-catalog-alias" {
+            return Err("model_policy: blocked catalog alias".into());
+        }
+        crate::model_policy::validate_explicit_selection(&self.id.0, id)
+    }
+
     fn id(&self) -> ProviderId {
         self.id.clone()
     }
@@ -3554,8 +3562,8 @@ async fn trigger_prevalidates_workflows_allows_step1_override_and_runs_start_fai
     std::fs::create_dir_all(&triggers_dir).unwrap();
     std::fs::create_dir_all(&data_dir).unwrap();
 
-    // 1. Step 1 overriding trigger base provider ("gemini" -> "claude") without fresh_context is valid;
-    //    step 2 switching providers ("claude" -> "codex") without fresh_context is still invalid.
+    // 1. Step 1 overriding trigger base provider ("gemini" -> "opencode") without fresh_context is valid;
+    //    step 2 switching providers ("opencode" -> "codex") without fresh_context is still invalid.
     let step1_override = WorkflowDefinition::parse_toml(
         r#"
 id = "multi-lab"
@@ -3566,8 +3574,8 @@ id = "implement"
 kind = "skill"
 title = "Implement"
 sandbox = "workspace_write"
-provider = "claude"
-model = "claude-opus-5-5"
+provider = "opencode"
+model = "openai/gpt-5.3-codex"
 prompt = "Implement"
 
 [[steps]]
@@ -3594,8 +3602,8 @@ id = "implement"
 kind = "skill"
 title = "Implement"
 sandbox = "workspace_write"
-provider = "claude"
-model = "claude-opus-5-5"
+provider = "opencode"
+model = "openai/gpt-5.3-codex"
 prompt = "Implement"
 
 [[steps]]
@@ -3661,8 +3669,8 @@ id = "implement"
 kind = "skill"
 title = "Implement"
 sandbox = "workspace_write"
-provider = "claude"
-model = "claude-opus-5-5"
+provider = "opencode"
+model = "openai/gpt-5.3-codex"
 prompt = "Implement"
 "#,
         hook_cmd = serde_json::to_string(&hook_cmd).unwrap(),
@@ -3695,7 +3703,7 @@ enabled = true
     let sink = RecordingSink::new();
     let turns = Arc::new(TurnExecutor::new(db.clone()));
 
-    // Register ONLY gemini (claude missing) -> pre-validation must fail without executing trig_cmd.
+    // Register ONLY gemini (opencode missing) -> pre-validation must fail without executing trig_cmd.
     let (gem_backend, _) = ScriptedBackend::new("gemini", |_idx, _req| {
         Box::pin(async move {
             let (handle, tx, _cancel) = TurnHandle::channel(8);
@@ -3736,7 +3744,7 @@ enabled = true
         "trigger script must NOT run when workflow pre-validation fails"
     );
 
-    // 3. Now register both gemini and claude; script claims an item, start_run fails on non-git worktree.
+    // 3. Now register both gemini and opencode; script claims an item, start_run fails on non-git worktree.
     //    Verify on_failure hook runs with COCKPIT_FAILURE_STATUS=start_failed + COCKPIT_TRIGGER_JSON,
     //    and last_error remains visible after a subsequent fire=false poll.
     let (gem_backend2, _) = ScriptedBackend::new("gemini", |_idx, _req| {
@@ -3752,7 +3760,7 @@ enabled = true
             Ok(handle)
         })
     });
-    let (claude_backend, _) = ScriptedBackend::new("claude", |_idx, _req| {
+    let (opencode_backend, _) = ScriptedBackend::new("opencode", |_idx, _req| {
         Box::pin(async move {
             let (handle, tx, _cancel) = TurnHandle::channel(8);
             tokio::spawn(async move {
@@ -3767,8 +3775,8 @@ enabled = true
     });
     let mut reg_ok = BackendRegistry::new();
     reg_ok.register(gem_backend2);
-    reg_ok.register(claude_backend);
-    if let Some(p) = cfg.write().unwrap().providers.get_mut("claude") {
+    reg_ok.register(opencode_backend);
+    if let Some(p) = cfg.write().unwrap().providers.get_mut("opencode") {
         p.enabled = true;
     }
     let runner_ok = PipelineRunner::new(
@@ -4210,10 +4218,10 @@ fn workflow_pretty_toml_roundtrip_and_validate_all() {
                 fresh_context: true,
                 captures_plan: false,
                 include_diff: true,
-                provider: Some("claude".into()),
+                provider: Some("opencode".into()),
                 provider_role: None,
                 tier: Some(super::schema::ModelTier::Light),
-                model: Some("claude-sonnet-5-5".into()),
+                model: Some("openai/gpt-5.3-codex".into()),
                 verify: Some("auto".into()),
                 network: false,
                 inputs: vec!["fetch/items.json".into(), "run.json".into()],
@@ -4312,7 +4320,7 @@ fn workflow_pretty_toml_roundtrip_and_validate_all() {
                 fresh_context: false,
                 captures_plan: false,
                 include_diff: false,
-                provider: Some("claude".into()),
+                provider: Some("opencode".into()),
                 provider_role: None,
                 tier: Some(super::schema::ModelTier::Light),
                 model: None,
@@ -4357,8 +4365,8 @@ fn workflow_pretty_toml_roundtrip_and_validate_all() {
             timeout_secs: 45,
             workspace_id: None,
             workspace_path: Some("/tmp/repo".into()),
-            provider: "claude".into(),
-            model: "claude-sonnet-5-5".into(),
+            provider: "opencode".into(),
+            model: "openai/gpt-5.3-codex".into(),
             reasoning_effort: Some("high".into()),
             allowed_workflows: vec!["roundtrip-wf".into()],
             max_concurrent_runs: 1,
@@ -4585,7 +4593,8 @@ command = "   "
 }
 
 #[tokio::test]
-async fn lock_provider_overrides_multi_provider_steps_with_configured_tiers_and_per_event_routing() {
+async fn lock_provider_overrides_multi_provider_steps_with_configured_tiers_and_per_event_routing()
+{
     let root = std::env::temp_dir().join(format!("cockpit-lock-prov-{}", new_id()));
     let repo_dir = root.join("repo");
     let wf_dir = root.join("workflows");
@@ -4610,7 +4619,7 @@ async fn lock_provider_overrides_multi_provider_steps_with_configured_tiers_and_
         Some("gpt-6.2-sol")
     );
 
-    // Multi-provider workflow whose defaults use claude + gemini, tagged with heavy/medium/light tiers.
+    // Multi-provider workflow whose defaults use opencode + gemini, tagged with heavy/medium/light tiers.
     std::fs::write(
         wf_dir.join("tiered-build.toml"),
         r#"
@@ -4622,8 +4631,8 @@ id = "implement"
 kind = "skill"
 title = "Implement"
 sandbox = "workspace_write"
-provider = "claude"
-model = "claude-opus-5-5"
+provider = "opencode"
+model = "openai/gpt-5.3-codex"
 tier = "heavy"
 prompt = "Implement"
 
@@ -4643,8 +4652,8 @@ id = "summary"
 kind = "skill"
 title = "Summary"
 sandbox = "read_only"
-provider = "claude"
-model = "claude-sonnet-5-5"
+provider = "opencode"
+model = "openai/gpt-5.3-codex"
 tier = "light"
 fresh_context = true
 prompt = "Summarize"
@@ -4690,7 +4699,7 @@ enabled = true
     )
     .unwrap();
 
-    // Register ONLY codex (claude & gemini disabled/unregistered) to prove lock_provider bypasses them!
+    // Register ONLY codex (opencode & gemini disabled/unregistered) to prove lock_provider bypasses them!
     let seen_models: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_clone = seen_models.clone();
     let (codex_backend, _) = ScriptedBackend::new("codex", move |_idx, req| {
@@ -4703,11 +4712,7 @@ enabled = true
         Box::pin(async move {
             let (handle, tx, _cancel) = TurnHandle::channel(8);
             tokio::spawn(async move {
-                let _ = tx
-                    .send(TurnEvent::TextDelta {
-                        text: "ok".into(),
-                    })
-                    .await;
+                let _ = tx.send(TurnEvent::TextDelta { text: "ok".into() }).await;
                 let _ = tx
                     .send(TurnEvent::TurnComplete {
                         stop_reason: Some("end_turn".into()),
@@ -4724,7 +4729,7 @@ enabled = true
     cfg.workspace_defaults
         .env
         .insert("COCKPIT_CODEX_SPEED_VERSION".into(), "0".into());
-    cfg.providers.get_mut("claude").unwrap().enabled = false;
+    cfg.providers.get_mut("opencode").unwrap().enabled = false;
     cfg.providers.get_mut("gemini").unwrap().enabled = false;
 
     let db = Arc::new(CockpitDb::open(&data_dir.join("cockpit.db")).unwrap());
@@ -4760,7 +4765,11 @@ enabled = true
     .unwrap();
 
     let tick = runner.tick_trigger("locked-pull").await.unwrap();
-    assert_eq!(tick.fired_run_ids.len(), 1, "expected fired run, got {tick:?}");
+    assert_eq!(
+        tick.fired_run_ids.len(),
+        1,
+        "expected fired run, got {tick:?}"
+    );
     let run_id = &tick.fired_run_ids[0];
     let done = wait_for_run_status(&db, &sink, run_id, "completed").await;
     assert_eq!(done.status, "completed");

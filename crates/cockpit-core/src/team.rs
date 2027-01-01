@@ -153,6 +153,7 @@ pub struct Team {
     worker_briefs: HashMap<String, String>,
     worker_test_results: HashMap<String, String>,
     roster: String,
+    invalid_selection: Option<String>,
     names: Vec<String>,
     workers: Vec<String>,
     verifiers: Vec<String>,
@@ -250,10 +251,25 @@ impl Team {
             worker_test_results: Default::default(),
             workers: vec![],
             verifiers: vec![],
+            invalid_selection: roles.iter().find_map(|role| {
+                crate::model_policy::validate_explicit_selection(&role.provider, &role.model).err()
+            }),
             names: roles.iter().map(|r| r.name.clone()).collect(),
             used: Default::default(),
             adviser,
         }
+    }
+
+    pub(crate) fn validate_selections(&self) -> Result<(), String> {
+        if let Some(error) = &self.invalid_selection {
+            return Err(error.clone());
+        }
+        for role in self.names.iter().map(String::as_str).chain(["@driver"]) {
+            if let Some((provider, model)) = self.adviser.target(role) {
+                crate::model_policy::validate_explicit_selection(provider, model)?;
+            }
+        }
+        Ok(())
     }
 
     fn validate_role_name(&self, name: &str) -> Result<(), String> {
@@ -267,6 +283,7 @@ impl Team {
 
     /// Parse user choices before spending a planner call. Never infer flags from the task body.
     pub fn configure_swarm(&mut self) -> Result<bool, String> {
+        self.validate_selections()?;
         let mut rest = self.swarm.as_deref().unwrap_or_default().trim();
         let mut readonly = self.readonly;
         while rest.starts_with("--") {
@@ -438,6 +455,9 @@ impl Team {
     }
 
     pub async fn run(&self, job: Job) -> ToolOutput {
+        if let Err(message) = self.validate_selections() {
+            return ToolOutput::error(message);
+        }
         {
             let mut used = self.used.lock().unwrap();
             if !job.name.is_empty()
@@ -460,6 +480,9 @@ impl Team {
     }
 
     pub async fn dispatch_swarm(&self, args: DispatchSwarmArgs) -> ToolOutput {
+        if let Err(message) = self.validate_selections() {
+            return ToolOutput::error(message);
+        }
         if self.delegation_depth >= self.max_delegation_depth {
             return ToolOutput::error(
                 json!({
@@ -566,12 +589,8 @@ impl Team {
                 Err(err) => return ToolOutput::error(err),
             };
 
-        let synth_prompt = build_synthesis_prompt(
-            task,
-            &isolated,
-            &mut replies,
-            &coverage_warnings,
-        );
+        let synth_prompt =
+            build_synthesis_prompt(task, &isolated, &mut replies, &coverage_warnings);
         let synth_job = Job {
             role: planner_role,
             name: "coordinator_synthesis".into(),
@@ -712,6 +731,10 @@ impl Team {
 }
 
 pub async fn start(backend: Arc<dyn Backend>, mut req: TurnRequest) -> BackendResult<TurnHandle> {
+    backend.validate_model(&req.model_id)?;
+    if let Some(team) = &req.team {
+        team.validate_selections()?;
+    }
     if !req.team.as_ref().is_some_and(|t| t.swarm.is_some()) {
         return backend.send_turn(req).await;
     }
@@ -788,6 +811,8 @@ async fn plan_via_backend(
     team: &Team,
     tx: &Sender<TurnEvent>,
 ) -> Result<Vec<Job>, String> {
+    backend.validate_model(&req.model_id)?;
+    team.validate_selections()?;
     // A disposable, read-only driver call. Do not bind the plan to the live conversation.
     let work = req.mode == Mode::Work && req.workspace_root.is_some();
     let readonly = req.sandbox_policy == Some(SandboxPolicy::ReadOnly) || team.readonly;
@@ -883,7 +908,11 @@ async fn plan_via_coordinator(
         depends_on: vec![],
         worker: Some(Worker {
             run: run_id.to_owned(),
-            root: if work { team.workspace_root.clone() } else { None },
+            root: if work {
+                team.workspace_root.clone()
+            } else {
+                None
+            },
             readonly: true,
             board: team.roster.clone(),
             worktree_targets: Vec::new(),
@@ -995,16 +1024,13 @@ async fn dispatch(
                             .and_then(|t| t.test_results.clone())
                     })
                 };
-                let checkout = team
-                    .checkouts
-                    .get(n)
-                    .map(|t| {
-                        (
-                            t.path.clone(),
-                            t.branch.clone().unwrap_or_default(),
-                            t.resolved_commit.clone(),
-                        )
-                    });
+                let checkout = team.checkouts.get(n).map(|t| {
+                    (
+                        t.path.clone(),
+                        t.branch.clone().unwrap_or_default(),
+                        t.resolved_commit.clone(),
+                    )
+                });
                 (n.clone(), criteria, test_results, checkout)
             })
             .collect();
@@ -1158,12 +1184,12 @@ async fn dispatch(
         (WorkerStatus::Completed, None)
     };
     let failed = status != WorkerStatus::Completed;
-    let tool_output = if status == WorkerStatus::Unreported && !reply.contains("[status: unreported]")
-    {
-        format!("{reply}\n\n[status: unreported]")
-    } else {
-        reply.clone()
-    };
+    let tool_output =
+        if status == WorkerStatus::Unreported && !reply.contains("[status: unreported]") {
+            format!("{reply}\n\n[status: unreported]")
+        } else {
+            reply.clone()
+        };
     let _ = tx
         .send(TurnEvent::ToolCallResult {
             call_id: id,
@@ -1269,7 +1295,9 @@ fn extract_status_from_lines(raw: &str) -> Option<(WorkerStatus, Option<String>)
         let token = &orig_rest[..token_end];
         if let Some(st) = map_status_str(token) {
             let detail = orig_rest[token_end..]
-                .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '—' | ':' | ',' | '.'))
+                .trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, '-' | '—' | ':' | ',' | '.')
+                })
                 .trim()
                 .to_string();
             return Some((st, (!detail.is_empty()).then_some(detail)));
@@ -1448,7 +1476,9 @@ async fn execute_swarm_stages(
     let (workers, verifiers): (Vec<_>, Vec<_>) =
         jobs.into_iter().partition(|j| j.checks.is_empty());
     for w in &workers {
-        isolated.worker_briefs.insert(w.name.clone(), w.task.clone());
+        isolated
+            .worker_briefs
+            .insert(w.name.clone(), w.task.clone());
     }
     isolated.isolate(context, &workers).await?;
 
@@ -1554,9 +1584,8 @@ async fn execute_swarm_stages(
             }
         }
         if kept_checks.is_empty() {
-            skipped_reviews.push(
-                emit_skipped_job(&v, &omitted_checks, &status_by_worker, tx).await,
-            );
+            skipped_reviews
+                .push(emit_skipped_job(&v, &omitted_checks, &status_by_worker, tx).await);
             continue;
         }
         v.checks = kept_checks;
@@ -1840,8 +1869,12 @@ async fn swarm(
     if let Some(coord) = coordinator_role {
         let mut synth_team = isolated.clone();
         synth_team.delegation_depth = team.delegation_depth + 1;
-        let synth_prompt =
-            build_synthesis_prompt(&req.user_text, &synth_team, &mut replies, &coverage_warnings);
+        let synth_prompt = build_synthesis_prompt(
+            &req.user_text,
+            &synth_team,
+            &mut replies,
+            &coverage_warnings,
+        );
         let synth_job = Job {
             role: coord.to_owned(),
             name: "coordinator_synthesis".into(),
@@ -1884,6 +1917,7 @@ async fn swarm(
         req.provider_session_id = None;
         req.env.retain(|k, _| k == "COCKPIT_CONSULT");
     }
+    backend.validate_model(&req.model_id)?;
     let mut final_turn = backend.send_turn(req).await.map_err(|e| e.to_string())?;
     while let Some(ev) = final_turn.events.recv().await {
         let done = matches!(
@@ -1936,7 +1970,9 @@ mod recheck_tests {
         assert_eq!(confirmed(&report, &assigned), vec!["a"]);
         report["reply"] = json!(r#"{"verified":["a","b"],"summary":"both checked"}"#);
         assert_eq!(confirmed(&report, &assigned), vec!["a"]);
-        report["reply"] = json!(r#"{"verified":["a"],"summary":"checked","coverage":{"complete":false,"inspected_files":["src/a.rs"],"omitted_files":["src/b.rs"],"reason":"timed out"}}"#);
+        report["reply"] = json!(
+            r#"{"verified":["a"],"summary":"checked","coverage":{"complete":false,"inspected_files":["src/a.rs"],"omitted_files":["src/b.rs"],"reason":"timed out"}}"#
+        );
         let (verified, cov) = parse_verdict(&report, &assigned);
         assert_eq!(verified, vec!["a"]);
         let cov = cov.unwrap();
@@ -2017,7 +2053,10 @@ mod isolation_tests {
             "--max-depth 0 task",
             "--max-depth nope task",
         ] {
-            assert!(setup(bad).configure_swarm().is_err(), "expected error for {bad}");
+            assert!(
+                setup(bad).configure_swarm().is_err(),
+                "expected error for {bad}"
+            );
         }
         let mut team = setup(
             r#"--worker "Code Writer" --read-only --worker Research --verifier Reviewer Inspect --worker text"#,
@@ -2232,9 +2271,7 @@ mod isolation_tests {
                     reasoning: None,
                     raw_json: None,
                 },
-                TurnEvent::TextDelta {
-                    text: "[]".into(),
-                },
+                TurnEvent::TextDelta { text: "[]".into() },
             ])),
             delay_per_event: Duration::from_millis(40),
         });
@@ -2343,6 +2380,26 @@ mod isolation_tests {
             workspace_access: crate::store::knowledge::RoleWorkspaceAccess::None,
             permission_profile: None,
         }
+    }
+
+    #[tokio::test]
+    async fn retired_role_blocked_before_planner_or_adviser() {
+        let mut role = make_role("Reviewer");
+        role.model = "claude-sonnet-5-5".into();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let adviser = Arc::new(RecordingAdviser {
+            calls: calls.clone(),
+            independent_check: false,
+        });
+        let mut team = Team::new(&[role], Some("--worker Reviewer task".into()), adviser);
+        assert!(team
+            .configure_swarm()
+            .unwrap_err()
+            .starts_with("model_policy:"));
+        let args: DispatchSwarmArgs =
+            serde_json::from_value(json!({"task":"test","workers":["Reviewer"]})).unwrap();
+        assert!(team.dispatch_swarm(args).await.is_error);
+        assert!(calls.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -2516,7 +2573,10 @@ mod isolation_tests {
     fn swarm_plan_rejects_cycles_self_deps_and_unknown_deps_and_parses_flags() {
         let mut team = Team::new(
             &[],
-            Some("--max-tool-rounds 12 --on-tool-limit fail --no-require-status Build feature".into()),
+            Some(
+                "--max-tool-rounds 12 --on-tool-limit fail --no-require-status Build feature"
+                    .into(),
+            ),
             Arc::new(Writer),
         );
         assert!(!team.configure_swarm().unwrap());
@@ -2617,12 +2677,18 @@ mod isolation_tests {
         assert!(!invoked.contains(&"v_only_failed".to_string()));
         assert!(invoked.contains(&"v_mixed".to_string()));
 
-        let downstream = replies.iter().find(|r| r["name"] == "w_downstream").unwrap();
+        let downstream = replies
+            .iter()
+            .find(|r| r["name"] == "w_downstream")
+            .unwrap();
         assert_eq!(downstream["failed"], json!(true));
         assert_eq!(downstream["status"], json!("skipped_missing_prereqs"));
         assert_eq!(downstream["missing_prerequisites"], json!(["w_fail"]));
 
-        let v_only_failed = replies.iter().find(|r| r["name"] == "v_only_failed").unwrap();
+        let v_only_failed = replies
+            .iter()
+            .find(|r| r["name"] == "v_only_failed")
+            .unwrap();
         assert_eq!(v_only_failed["failed"], json!(true));
         assert_eq!(v_only_failed["status"], json!("skipped_missing_prereqs"));
 

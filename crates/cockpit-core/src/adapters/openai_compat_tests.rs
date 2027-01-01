@@ -755,13 +755,22 @@ async fn lists_remote_models_and_uses_catalog_on_http_error() {
             socket,
             "200 OK",
             "application/json",
-            r#"{"data":[{"id":"model-a"},{"id":"model-b"}]}"#,
+            r#"{"data":[{"id":"model-a"},{"id":"model-b"},{"id":"alias","display_name":"Claude Opus"},{"id":"opencode-go/claude-haiku-5-5"},{"id":"auto"}]}"#,
         )
     })
     .await;
     let mut cfg = config(base_url);
-    cfg.model_catalog = vec!["fallback".into()];
-    let models = adapter(&cfg).list_models().await.unwrap();
+    cfg.model_catalog = vec!["fallback".into(), "anthropic/sonnet".into()];
+    let live = adapter(&cfg);
+    let models = live.list_models().await.unwrap();
+    let mut hidden = request();
+    hidden.model_id = "ALIAS".into();
+    let err = live
+        .send_turn(hidden)
+        .await
+        .err()
+        .expect("hidden alias must be rejected");
+    assert!(err.to_string().starts_with("model_policy:"));
     assert_eq!(models.len(), 2);
     for (model, id) in models.iter().zip(["model-a", "model-b"]) {
         assert_eq!(model.provider_id.0, "test-provider");

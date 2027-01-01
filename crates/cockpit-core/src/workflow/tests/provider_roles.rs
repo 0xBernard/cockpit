@@ -217,6 +217,35 @@ enabled = true
         "fire":true, "user_goal":"Prepare a digest", "dedupe_key":"digest-1",
         "workflow_id":"digest", "provider_roles":{"copy-editor":"codex"}
     });
+    // A valid poll configuration cannot authorize a retired override. The
+    // rejected event must not consume the dedupe key or create a session.
+    let sessions_before = db.list_sessions().unwrap().len();
+    for (field, value) in [
+        ("provider_id", serde_json::json!("claude-work")),
+        (
+            "model_id",
+            serde_json::json!("opencode-go/claude-haiku-5-5"),
+        ),
+        ("model_id", serde_json::json!("retired-catalog-alias")),
+        (
+            "provider_roles",
+            serde_json::json!({"copy-editor":"claude"}),
+        ),
+    ] {
+        let mut denied = event.clone();
+        denied[field] = value;
+        std::fs::write(ws.join("event"), denied.to_string()).unwrap();
+        let tick = runner.tick_trigger("pull").await.unwrap();
+        assert!(tick.fired_run_ids.is_empty(), "{tick:?}");
+        assert!(
+            tick.skipped_reasons
+                .iter()
+                .any(|why| why.starts_with("model_policy:")),
+            "{tick:?}"
+        );
+        assert_eq!(db.list_sessions().unwrap().len(), sessions_before);
+        assert!(calls.lock().unwrap().is_empty());
+    }
     std::fs::write(ws.join("event"), event.to_string()).unwrap();
     let tick = runner.tick_trigger("pull").await.unwrap();
     assert_eq!(tick.fired_run_ids.len(), 1, "{tick:?}");

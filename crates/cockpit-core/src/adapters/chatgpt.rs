@@ -16,7 +16,10 @@ use std::{
 };
 use tokio::sync::{mpsc::Sender, watch};
 
-pub struct ChatGpt;
+#[derive(Default)]
+pub struct ChatGpt {
+    aliases: crate::model_policy::RetiredAliases,
+}
 const ROOT: &str = "https://api.openai.com/v1";
 
 async fn request(method: reqwest::Method, path: &str) -> BackendResult<reqwest::RequestBuilder> {
@@ -46,6 +49,10 @@ impl Backend for ChatGpt {
     fn id(&self) -> ProviderId {
         ProviderId("chatgpt".into())
     }
+    fn validate_model(&self, id: &str) -> Result<(), String> {
+        self.aliases.validate(&self.id().0, id)
+    }
+
     fn capabilities(&self) -> BackendCapabilities {
         BackendCapabilities {
             supports_resume: false,
@@ -100,7 +107,7 @@ impl Backend for ChatGpt {
             )?
             .json()
             .await?;
-            Ok(body["models"]
+            let models = body["models"]
                 .as_array()
                 .ok_or("Missing ChatGPT model catalog")?
                 .iter()
@@ -115,11 +122,13 @@ impl Backend for ChatGpt {
                         supports_reasoning: None,
                     })
                 })
-                .collect())
+                .collect();
+            Ok(self.aliases.filter(models))
         })
     }
     fn send_turn(&self, req: TurnRequest) -> BackendFuture<'_, TurnHandle> {
         Box::pin(async move {
+            self.validate_model(&req.model_id)?;
             let caps = self.capabilities().sandbox;
             check_profile_enforcement(
                 req.permission_profile.as_ref(),
@@ -484,7 +493,7 @@ mod tests {
 
     #[test]
     fn capabilities_and_builtin_tool_policy_pass_strict_enforcement() {
-        let caps = ChatGpt.capabilities().sandbox;
+        let caps = ChatGpt::default().capabilities().sandbox;
         assert!(crate::permissions::check_enforcement(
             &crate::permissions::PermissionProfile::read_only(),
             &caps

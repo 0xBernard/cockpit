@@ -217,8 +217,8 @@ fn role_workspace_access_and_permission_profile_roundtrip() {
     };
     let writer = Role {
         name: "Implementer".into(),
-        provider: "claude".into(),
-        model: "sonnet".into(),
+        provider: "gemini".into(),
+        model: "gemini-4-neon".into(),
         instructions: "Edit code".into(),
         workspace_access: RoleWorkspaceAccess::WorkspaceWrite,
         permission_profile: Some("workspace_edit_supervised".into()),

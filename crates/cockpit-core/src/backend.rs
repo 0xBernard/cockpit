@@ -317,6 +317,12 @@ pub trait Backend: Send + Sync {
     fn guarded_transport(&self) -> Option<&'static str> {
         None
     }
+    /// Check a concrete selection before reserving a turn and again at
+    /// dispatch. Adapters may also know retired aliases from past discovery.
+    /// This check must not launch a provider or perform a network request.
+    fn validate_model(&self, id: &str) -> Result<(), String> {
+        crate::model_policy::validate_explicit_selection(&self.id().0, id)
+    }
     fn health_check(&self) -> BackendFuture<'_, BackendHealth>;
     fn list_models(&self) -> BackendFuture<'_, Vec<ModelSpec>>;
     fn send_turn(&self, req: TurnRequest) -> BackendFuture<'_, TurnHandle>;

@@ -32,9 +32,8 @@ use crate::{
     budget::BudgetReservationOutcome,
     config::{resolve_workspace_env, Config, ProviderConfig},
     delegation::{DelegationCompletion, DelegationKind, DelegationStatus, NewDelegation},
-    permissions::{
-        check_enforcement, PermissionOverride, PermissionProfile, SandboxCapabilities,
-    },
+    model_policy::{validate_explicit_selection, validate_provider, validate_selection},
+    permissions::{check_enforcement, PermissionOverride, PermissionProfile, SandboxCapabilities},
     store::{
         new_id, now_iso, sha256_hex, SessionMeta, WorkflowRunRecord, WorkflowStepRunRecord,
         WorkspaceRecord,
@@ -57,8 +56,8 @@ use tokio::sync::{watch, Notify};
 
 mod admission;
 mod authority;
-pub(super) mod managed;
 mod local;
+pub(super) mod managed;
 mod review_fallback;
 mod review_guard;
 pub(crate) use local::LocalWorkflow;
@@ -73,8 +72,13 @@ fn workflow_backend(
     workspace: &WorkspaceRecord,
     workflow: &str,
 ) -> Result<(Arc<dyn crate::Backend>, bool), WorkflowError> {
+    let id = backend.id();
+    validate_selection(&id.0, "").map_err(WorkflowError::InvalidDefinition)?;
+    if let Some(provider) = provider {
+        validate_provider(&id.0, provider).map_err(WorkflowError::InvalidDefinition)?;
+    }
     let Some(provider) = provider.filter(|p| {
-        matches!(p.transport.as_str(), "claude_cli" | "codex_cli")
+        p.transport == "codex_cli"
             && config
                 .workspaces
                 .get(&workspace.id)
@@ -220,12 +224,15 @@ impl PipelineRunner {
     fn plan_approval(&self, def: &WorkflowDefinition) -> Option<super::PlanApproval> {
         let proof = def.plan_approval()?;
         let WorkflowStepDef::Skill {
-            provider: Some(id), ..
+            provider: Some(id),
+            model: Some(model),
+            ..
         } = def.steps.first()?
         else {
             return None;
         };
         let (backend, _, _) = self.resolve_provider(id).ok()?;
+        backend.validate_model(model).ok()?;
         backend
             .capabilities()
             .supports_readonly_sandbox
@@ -248,7 +255,12 @@ impl PipelineRunner {
             if let Some(ws) = workspace {
                 let cfg = self.config.read().unwrap();
                 if let Some(settings) = cfg.workspaces.get(&ws.id) {
-                    summary.native_workflow_providers = settings.native_workflow_providers.clone();
+                    summary.native_workflow_providers = settings
+                        .native_workflow_providers
+                        .iter()
+                        .filter(|id| !crate::model_policy::retired_provider(id))
+                        .cloned()
+                        .collect();
                 }
             }
         }
@@ -559,6 +571,55 @@ impl PipelineRunner {
         self.start_with_definition(&mut def, req, RunOrchContext::default(), None)
     }
 
+    /// A catalog can mark an otherwise opaque ID as retired. Consult only
+    /// already observed aliases, without launching a discovery request.
+    pub(crate) fn check_registered_model(&self, provider: &str, model: &str) -> Result<(), String> {
+        validate_explicit_selection(provider, model)?;
+        if let Some(backend) = self.registry.read().unwrap().get(provider) {
+            backend.validate_model(model)?;
+        }
+        Ok(())
+    }
+
+    fn check_authored_models(
+        &self,
+        def: &WorkflowDefinition,
+        base: &str,
+    ) -> Result<(), WorkflowError> {
+        let invalid = WorkflowError::InvalidDefinition;
+        def.validate_model_selections().map_err(invalid)?;
+        let cfg = self.config.read().unwrap();
+        let check_pin = |provider: &str, model: Option<&str>| -> Result<(), WorkflowError> {
+            if let Some(settings) = cfg.providers.get(provider) {
+                validate_provider(provider, settings).map_err(invalid)?;
+            }
+            if let Some(model) = model.map(str::trim).filter(|v| !v.is_empty()) {
+                self.check_registered_model(provider, model)
+                    .map_err(invalid)?;
+            }
+            Ok(())
+        };
+        for step in &def.steps {
+            if let WorkflowStepDef::Skill {
+                provider, model, ..
+            } = step
+            {
+                let provider = provider
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or(base);
+                if !provider.is_empty() {
+                    check_pin(provider, model.as_deref())?;
+                }
+            }
+        }
+        if let Some(next) = &def.review_fallback {
+            check_pin(&next.provider, next.model.as_deref())?;
+        }
+        Ok(())
+    }
+
     fn start_with_definition(
         &self,
         def: &mut WorkflowDefinition,
@@ -568,6 +629,12 @@ impl PipelineRunner {
     ) -> Result<StartRunResult, WorkflowError> {
         // Check the exact parsed definition we will execute before any session,
         // worktree, run or provider turn can be created. Never reload it by ID.
+        self.check_authored_models(def, &req.provider_id)?;
+        validate_selection(&req.provider_id, &req.model_id)
+            .map_err(WorkflowError::InvalidDefinition)?;
+        for provider in req.provider_roles.values() {
+            validate_selection(provider, "").map_err(WorkflowError::InvalidDefinition)?;
+        }
         let proof = self.plan_approval(def);
         if let Some(pin) = &req.expected_definition_sha256 {
             if proof.as_ref().is_none_or(|p| p.definition_sha256 != *pin) {
@@ -666,88 +733,91 @@ impl PipelineRunner {
             .map_err(WorkflowError::InvalidDefinition)?;
 
         // Resolve workspace & session (auto-create Work session when session_id is empty).
-        let (session_id, workspace_id, workspace, existing_session_meta, new_session) =
-            if !req.session_id.trim().is_empty() {
-                let sid = req.session_id.trim().to_string();
-                let session = self
-                    .db
-                    .get_session_meta(&sid)
-                    .map_err(|e| WorkflowError::Storage(e.to_string()))?
-                    .ok_or_else(|| {
-                        WorkflowError::SessionNotFound(format!("Session '{sid}' not found"))
-                    })?;
+        let (session_id, workspace_id, workspace, existing_session_meta, new_session) = if !req
+            .session_id
+            .trim()
+            .is_empty()
+        {
+            let sid = req.session_id.trim().to_string();
+            let session = self
+                .db
+                .get_session_meta(&sid)
+                .map_err(|e| WorkflowError::Storage(e.to_string()))?
+                .ok_or_else(|| {
+                    WorkflowError::SessionNotFound(format!("Session '{sid}' not found"))
+                })?;
 
-                if session.mode != "work" {
-                    return Err(WorkflowError::WorkModeRequired(
-                        "Workflows require Work mode attached to a workspace.".into(),
-                    ));
-                }
-                let Some(ws_id) = session.workspace_id.clone() else {
-                    return Err(WorkflowError::WorkModeRequired(
-                        "Attach a workspace before starting a workflow.".into(),
-                    ));
-                };
-                if req
-                    .workspace_id
-                    .as_ref()
-                    .is_some_and(|expected| expected != &ws_id)
+            if session.mode != "work" {
+                return Err(WorkflowError::WorkModeRequired(
+                    "Workflows require Work mode attached to a workspace.".into(),
+                ));
+            }
+            let Some(ws_id) = session.workspace_id.clone() else {
+                return Err(WorkflowError::WorkModeRequired(
+                    "Attach a workspace before starting a workflow.".into(),
+                ));
+            };
+            if req
+                .workspace_id
+                .as_ref()
+                .is_some_and(|expected| expected != &ws_id)
+            {
+                return Err(WorkflowError::InvalidState(
+                    "The session project changed. Select the project again.".into(),
+                ));
+            }
+            let ws = self
+                .db
+                .get_workspace(&ws_id)
+                .map_err(|e| WorkflowError::Storage(e.to_string()))?
+                .ok_or_else(|| {
+                    WorkflowError::WorkModeRequired(format!("Workspace '{ws_id}' not found"))
+                })?;
+            (sid, ws_id, ws, Some(session), None)
+        } else {
+            let ws_id = req
+                .workspace_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    WorkflowError::WorkModeRequired(
+                        "Provide either session_id or workspace_id to start a workflow.".into(),
+                    )
+                })?
+                .to_string();
+            let ws = self
+                .db
+                .get_workspace(&ws_id)
+                .map_err(|e| WorkflowError::Storage(e.to_string()))?
+                .ok_or_else(|| {
+                    WorkflowError::WorkModeRequired(format!("Workspace '{ws_id}' not found"))
+                })?;
+
+            // Check idempotency BEFORE creating a new session so retries don't leave empty sessions.
+            if let Some(ref key) = clean_idempotency {
+                if let Some(existing) = self
+                    .db
+                    .get_workflow_run_by_idempotency_key(key)
+                    .map_err(|e| WorkflowError::Storage(e.to_string()))?
                 {
-                    return Err(WorkflowError::InvalidState(
-                        "The session project changed. Select the project again.".into(),
-                    ));
-                }
-                let ws = self
-                    .db
-                    .get_workspace(&ws_id)
-                    .map_err(|e| WorkflowError::Storage(e.to_string()))?
-                    .ok_or_else(|| {
-                        WorkflowError::WorkModeRequired(format!("Workspace '{ws_id}' not found"))
-                    })?;
-                (sid, ws_id, ws, Some(session), None)
-            } else {
-                let ws_id = req
-                    .workspace_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        WorkflowError::WorkModeRequired(
-                            "Provide either session_id or workspace_id to start a workflow.".into(),
-                        )
-                    })?
-                    .to_string();
-                let ws = self
-                    .db
-                    .get_workspace(&ws_id)
-                    .map_err(|e| WorkflowError::Storage(e.to_string()))?
-                    .ok_or_else(|| {
-                        WorkflowError::WorkModeRequired(format!("Workspace '{ws_id}' not found"))
-                    })?;
-
-                // Check idempotency BEFORE creating a new session so retries don't leave empty sessions.
-                if let Some(ref key) = clean_idempotency {
-                    if let Some(existing) = self
-                        .db
-                        .get_workflow_run_by_idempotency_key(key)
-                        .map_err(|e| WorkflowError::Storage(e.to_string()))?
+                    if existing.workspace_id == ws_id
+                        && existing.workflow_id == def.id
+                        && existing.user_goal == goal
+                        && existing.approved_plan_md == clean_plan
+                        && existing.trigger_payload_json == clean_trigger_payload
+                        && approval::matches_pin(&existing, &req)
                     {
-                        if existing.workspace_id == ws_id
-                            && existing.workflow_id == def.id
-                            && existing.user_goal == goal
-                            && existing.approved_plan_md == clean_plan
-                            && existing.trigger_payload_json == clean_trigger_payload
-                            && approval::matches_pin(&existing, &req)
-                        {
-                            return Ok(StartRunResult {
-                                run: existing,
-                                replayed: true,
-                            });
-                        }
-                        return Err(WorkflowError::IdempotencyConflict(format!(
+                        return Ok(StartRunResult {
+                            run: existing,
+                            replayed: true,
+                        });
+                    }
+                    return Err(WorkflowError::IdempotencyConflict(format!(
                         "Idempotency key '{key}' already exists for a different workflow request."
                     )));
-                    }
                 }
+            }
 
             let short_goal = truncate_utf8_prefix(&goal, 48).replace('\n', " ");
             // Check the routed workspace, not just the trigger's default
@@ -1181,6 +1251,65 @@ impl PipelineRunner {
         })
     }
 
+    /// Frozen definitions bypass catalog loading and role/tier resolution. Validate
+    /// the actual saved pairs in place, without rewriting the approved definition.
+    fn check_frozen_selections(
+        &self,
+        def: &WorkflowDefinition,
+        session: &SessionMeta,
+        run: &WorkflowRunRecord,
+    ) -> Result<(), WorkflowError> {
+        let invalid = WorkflowError::InvalidDefinition;
+        def.validate_model_selections().map_err(invalid)?;
+        if !def.uses_skills() {
+            return Ok(());
+        }
+        let base = session.active_provider.as_deref().unwrap_or_default();
+        let base_model = session.active_model.as_deref().unwrap_or_default();
+        validate_selection(base, base_model).map_err(invalid)?;
+        let cfg = self.config.read().unwrap();
+        let check_pair = |provider: &str, model: &str| -> Result<(), WorkflowError> {
+            self.check_registered_model(provider, model)
+                .map_err(invalid)?;
+            if let Some(settings) = cfg.providers.get(provider) {
+                validate_provider(provider, settings).map_err(invalid)?;
+            }
+            Ok(())
+        };
+        for step in &def.steps {
+            if let WorkflowStepDef::Skill {
+                provider, model, ..
+            } = step
+            {
+                check_pair(
+                    provider
+                        .as_deref()
+                        .filter(|v| !v.trim().is_empty())
+                        .unwrap_or(base),
+                    model
+                        .as_deref()
+                        .filter(|v| !v.trim().is_empty())
+                        .unwrap_or(base_model),
+                )?;
+            }
+        }
+        if let Some(next) = &def.review_fallback {
+            check_pair(&next.provider, next.model.as_deref().unwrap_or_default())?;
+        }
+        drop(cfg);
+        for step in &run.steps {
+            if let Some(id) = &step.provider_session_id {
+                validate_selection(
+                    step.assistant_provider_id.as_deref().unwrap_or_default(),
+                    step.assistant_model_id.as_deref().unwrap_or_default(),
+                )
+                .map_err(invalid)?;
+                self.db.validate_provider_session(id).map_err(invalid)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn decide_gate(
         &self,
         run_id: &str,
@@ -1366,6 +1495,9 @@ impl PipelineRunner {
             .map_err(|e| WorkflowError::Storage(e.to_string()))?
             .ok_or_else(|| WorkflowError::SessionNotFound(run.session_id.clone()))?;
 
+        if !answer.action.trim().eq_ignore_ascii_case("abort") {
+            self.check_frozen_selections(&def, &session_meta, &run)?;
+        }
         let workspace = self
             .db
             .get_workspace(&run.workspace_id)
@@ -1373,10 +1505,7 @@ impl PipelineRunner {
             .ok_or_else(|| WorkflowError::WorkModeRequired(run.workspace_id.clone()))?;
         let workspace_root = resolve_effective_run_workspace(&run, &session_meta, &workspace)?;
 
-        let base_provider = session_meta
-            .active_provider
-            .clone()
-            .unwrap_or_default();
+        let base_provider = session_meta.active_provider.clone().unwrap_or_default();
         let base_model = session_meta
             .active_model
             .clone()
@@ -1578,7 +1707,13 @@ impl PipelineRunner {
                     run: updated.clone(),
                 });
                 let orch = load_orch_context(&run_dir);
-                update_workflow_delegation(&self.db, orch.delegation_id.as_deref(), DelegationStatus::Running, None, None);
+                update_workflow_delegation(
+                    &self.db,
+                    orch.delegation_id.as_deref(),
+                    DelegationStatus::Running,
+                    None,
+                    None,
+                );
 
                 self.spawn_driver(
                     writer,
@@ -1788,6 +1923,7 @@ impl PipelineRunner {
             .map_err(|e| WorkflowError::Storage(e.to_string()))?
             .ok_or_else(|| WorkflowError::SessionNotFound(run.session_id.clone()))?;
 
+        self.check_frozen_selections(&def, &session_meta, &run)?;
         let workspace = self
             .db
             .get_workspace(&run.workspace_id)
@@ -1848,10 +1984,7 @@ impl PipelineRunner {
             run: updated.clone(),
         });
 
-        let base_provider = session_meta
-            .active_provider
-            .clone()
-            .unwrap_or_default();
+        let base_provider = session_meta.active_provider.clone().unwrap_or_default();
         let base_model = session_meta
             .active_model
             .clone()
@@ -2050,10 +2183,12 @@ impl PipelineRunner {
         &self,
         provider_id: &str,
     ) -> Result<(Arc<dyn crate::Backend>, String, Option<ProviderConfig>), WorkflowError> {
+        validate_selection(provider_id, "").map_err(WorkflowError::InvalidDefinition)?;
         let pcfg = {
             let cfg = self.config.read().unwrap();
             let found = cfg.providers.get(provider_id).cloned();
             if let Some(ref p) = found {
+                validate_provider(provider_id, p).map_err(WorkflowError::InvalidDefinition)?;
                 if !p.enabled {
                     return Err(WorkflowError::ProviderUnavailable(format!(
                         "Provider '{provider_id}' is currently disabled."
@@ -2070,6 +2205,7 @@ impl PipelineRunner {
                 ))
             })?
         };
+        validate_selection(&backend.id().0, "").map_err(WorkflowError::InvalidDefinition)?;
         let transport_kind = pcfg
             .as_ref()
             .map(|p| p.transport.clone())
@@ -2146,6 +2282,8 @@ impl PipelineRunner {
                         "Step '{id}' needs a tier configured for provider '{selected}' to assign role '{role}'."
                     ))
                 })?;
+            self.check_registered_model(selected, resolved)
+                .map_err(WorkflowError::InvalidDefinition)?;
             *provider = Some(selected.clone());
             *model = Some(resolved.to_owned());
             assigned.insert(role.as_str());
@@ -2170,6 +2308,9 @@ impl PipelineRunner {
         run_model: &str,
         lock_provider: bool,
     ) -> Result<(), WorkflowError> {
+        self.check_authored_models(def, run_provider)?;
+        self.check_registered_model(run_provider, run_model)
+            .map_err(WorkflowError::InvalidDefinition)?;
         if lock_provider {
             def.review_fallback = None;
         }
@@ -2212,6 +2353,11 @@ impl PipelineRunner {
                     "Step '{id}' needs a model for provider '{selected}'. Select a model or configure its tiers."
                 ))
             })?;
+            self.check_registered_model(selected, resolved)
+                .map_err(WorkflowError::InvalidDefinition)?;
+            if let Some(p) = cfg.providers.get(selected) {
+                validate_provider(selected, p).map_err(WorkflowError::InvalidDefinition)?;
+            }
             *model = Some(resolved.to_owned());
             *provider = Some(selected.to_owned());
         }
@@ -2228,6 +2374,7 @@ impl PipelineRunner {
         def: &super::schema::ResolvedTriggerDef,
         available_workflows: &[&str],
     ) -> Result<(Vec<String>, Vec<String>), String> {
+        validate_selection(&def.trigger.provider, &def.trigger.model)?;
         let trigger_ws_root = def
             .trigger
             .workspace_path
@@ -2248,8 +2395,11 @@ impl PipelineRunner {
         let mut ready_workflows = Vec::new();
         let mut missing_workflows = Vec::new();
         for wf_id in available_workflows {
-            let Some(mut wf_def) =
-                self.find_definition_for_workspace(wf_id, trigger_ws_root.as_deref())
+            let Some((mut wf_def, _)) = self
+                .scoped_definition(wf_id, trigger_ws_root.as_deref())
+                .map_err(|error| {
+                format!("Trigger '{}' preflight failed: {error}", def.trigger_id)
+            })?
             else {
                 missing_workflows.push((*wf_id).to_string());
                 continue;
@@ -2483,13 +2633,21 @@ impl PipelineRunner {
                 .is_some_and(|key| key.starts_with("local-stack:read_only:"));
             // Gate continuations have no live receipt. Keep enforcing the pinned
             // policy even then, without trusting saved text as proof of failure.
-            let stack_policy = initial_run.idempotency_key.as_deref()
+            let stack_policy = initial_run
+                .idempotency_key
+                .as_deref()
                 .and_then(|key| key.strip_prefix("local-stack:write:"))
                 .and_then(|suffix| suffix.split_once(':'))
                 .map(|(id, _)| db.local(id));
-            let isolate = failure_receipt.is_some() || stack_policy.as_ref()
-                .is_some_and(|saved| saved.as_ref().map_or(true, |job| job.snapshot.request.isolate_guarded_failure));
-            let pinned_steps = stack_policy.as_ref().and_then(|saved| saved.as_ref().ok())
+            let isolate = failure_receipt.is_some()
+                || stack_policy.as_ref().is_some_and(|saved| {
+                    saved
+                        .as_ref()
+                        .map_or(true, |job| job.snapshot.request.isolate_guarded_failure)
+                });
+            let pinned_steps = stack_policy
+                .as_ref()
+                .and_then(|saved| saved.as_ref().ok())
                 .and_then(|job| job.snapshot.isolation_steps.as_ref());
             let base_repo_root = PathBuf::from(&workspace.root_path);
             let (mut base_env, review_env) = {
@@ -2756,21 +2914,36 @@ impl PipelineRunner {
 
                         let review_policy = def.review_fallback.as_ref().filter(|_| id == "review");
                         let retrying_review = pending_reviewer.is_some();
-                        let (eff_provider, eff_model) = pending_reviewer.take().unwrap_or_else(|| (
-                            provider.as_deref().filter(|s| !s.trim().is_empty())
-                                .unwrap_or(&base_provider).to_string(),
-                            model.as_deref().filter(|s| !s.trim().is_empty())
-                                .unwrap_or(&base_model).to_string(),
-                        ));
+                        let (eff_provider, eff_model) =
+                            pending_reviewer.take().unwrap_or_else(|| {
+                                (
+                                    provider
+                                        .as_deref()
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or(&base_provider)
+                                        .to_string(),
+                                    model
+                                        .as_deref()
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or(&base_model)
+                                        .to_string(),
+                                )
+                            });
 
-                        let require_guarded = isolate && pinned_steps.is_none_or(|steps| steps.contains(id));
+                        let require_guarded =
+                            isolate && pinned_steps.is_none_or(|steps| steps.contains(id));
                         let backend_and_transport = {
                             let pcfg = config.read().unwrap().providers.get(&eff_provider).cloned();
-                            if pcfg.as_ref().is_some_and(|p| !p.enabled) {
+                            if validate_explicit_selection(&eff_provider, &eff_model).is_err()
+                                || pcfg.as_ref().is_some_and(|p| {
+                                    !p.enabled || validate_provider(&eff_provider, p).is_err()
+                                })
+                            {
                                 None
                             } else {
                                 let b = registry.read().unwrap().get(&eff_provider);
                                 b.and_then(|backend| {
+                                    backend.validate_model(&eff_model).ok()?;
                                     let (backend, guarded_cli) = workflow_backend(
                                         backend,
                                         pcfg.as_ref(),
@@ -2787,21 +2960,26 @@ impl PipelineRunner {
                                     // CLI, otherwise use its isolated subscription transport
                                     // for this one fallback turn only.
                                     #[cfg(unix)]
-                                    let (backend, pcfg) = if retrying_review && !guarded_cli
+                                    let (backend, pcfg) = if retrying_review
+                                        && !guarded_cli
                                         && backend.supports_native_workflow()
                                         && pcfg.as_ref().is_some_and(|p| p.transport == "codex_cli")
                                     {
                                         let mut guarded_cfg = pcfg?;
                                         guarded_cfg.transport = "codex_guarded".into();
-                                        let guarded_backend = crate::adapters::build_backend_for_config(
-                                            &eff_provider, &guarded_cfg,
-                                        )?;
+                                        let guarded_backend =
+                                            crate::adapters::build_backend_for_config(
+                                                &eff_provider,
+                                                &guarded_cfg,
+                                            )?;
                                         (guarded_backend, Some(guarded_cfg))
                                     } else {
                                         (backend, pcfg)
                                     };
+                                    backend.validate_model(&eff_model).ok()?;
                                     let guarded = crate::supports_guarded_failure_isolation(
-                                        backend.as_ref(), pcfg.as_ref(),
+                                        backend.as_ref(),
+                                        pcfg.as_ref(),
                                     );
                                     if isolate && guarded != require_guarded {
                                         return None;
@@ -2843,7 +3021,8 @@ impl PipelineRunner {
                         let fallback = review_policy.filter(|_| {
                             !retrying_review
                                 && !isolate
-                                && count_failed_steps_since_last_gate(&current_run, "skill", id) == 0
+                                && count_failed_steps_since_last_gate(&current_run, "skill", id)
+                                    == 0
                         });
 
                         let Ok(mut step_rec) = db.create_workflow_step_run_full(
@@ -2921,7 +3100,9 @@ impl PipelineRunner {
                             *fresh_context || guarded_cli,
                             *captures_plan,
                             *include_diff,
-                            orch.stack_paths.as_deref().filter(|_| !local_read_only)
+                            orch.stack_paths
+                                .as_deref()
+                                .filter(|_| !local_read_only)
                                 .map(|paths| (base_repo_root.as_path(), paths)),
                             inputs,
                             output.as_ref(),
@@ -3026,7 +3207,9 @@ impl PipelineRunner {
                                         Some(err_msg),
                                     );
                                     if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
-                                        sink.on_workflow_event(WorkflowEvent::RunUpdated { run: r });
+                                        sink.on_workflow_event(WorkflowEvent::RunUpdated {
+                                            run: r,
+                                        });
                                     }
                                     return;
                                 }
@@ -3100,7 +3283,9 @@ impl PipelineRunner {
                                         Some(reason),
                                     );
                                     if let Ok(Some(r)) = db.get_workflow_run(&run_id) {
-                                        sink.on_workflow_event(WorkflowEvent::RunUpdated { run: r });
+                                        sink.on_workflow_event(WorkflowEvent::RunUpdated {
+                                            run: r,
+                                        });
                                     }
                                     return;
                                 }
@@ -3129,7 +3314,10 @@ impl PipelineRunner {
                                 p_timeouts,
                             );
                             if orch.timeouts.is_some() {
-                                base.merge_with_fallback(&DeadlineConfig::new(None, Some(*timeout_secs)))
+                                base.merge_with_fallback(&DeadlineConfig::new(
+                                    None,
+                                    Some(*timeout_secs),
+                                ))
                             } else if *timeout_secs != 600 || base.total_secs.is_none() {
                                 DeadlineConfig::new(base.inactivity_secs, Some(*timeout_secs))
                             } else {
@@ -3354,9 +3542,10 @@ impl PipelineRunner {
                                     }
                                     _ => {}
                                 }
-                                if let TurnEvent::TurnError { code, .. } = &env.event {
+                                if let TurnEvent::TurnError { code, message, .. } = &env.event {
                                     isolated = diagnostics::isolation_code(code);
-                                    provider_failure = review_fallback::terminal_failure(code);
+                                    provider_failure = !message.starts_with("model_policy:")
+                                        && review_fallback::terminal_failure(code);
                                 }
                                 if let Some(detail) = diagnostics::sanitize(&mut env.event) {
                                     diagnostic = Some(detail);
@@ -3484,7 +3673,10 @@ impl PipelineRunner {
                         }
                         if let SkillWait::TimedOut(kind) = wait {
                             let timeout_msg = diagnostics::timeout(
-                                step_deadline.total_secs.or(step_deadline.inactivity_secs).unwrap_or(*timeout_secs),
+                                step_deadline
+                                    .total_secs
+                                    .or(step_deadline.inactivity_secs)
+                                    .unwrap_or(*timeout_secs),
                             );
                             if let Some(ref mid) = orch.milestone_id {
                                 let cfg_ro = config.read().unwrap().clone();
@@ -3557,7 +3749,9 @@ impl PipelineRunner {
                                         DelegationCompletion {
                                             status: DelegationStatus::TimedOut,
                                             timeout_kind: Some(kind.as_str().into()),
-                                            timeout_source: Some(TimeoutSource::WorkflowStep.as_tag()),
+                                            timeout_source: Some(
+                                                TimeoutSource::WorkflowStep.as_tag(),
+                                            ),
                                             partial_output: db
                                                 .get_message_content(&started.assistant_message.id)
                                                 .ok()
@@ -3821,7 +4015,9 @@ impl PipelineRunner {
                                                             continue;
                                                         }
                                                     }
-                                                } else if review_policy.is_none() && reserve_repair(&step_rec.id) {
+                                                } else if review_policy.is_none()
+                                                    && reserve_repair(&step_rec.id)
+                                                {
                                                     pending_feedback =
                                                         StepFeedback::SchemaValidationFailed {
                                                             file: spec.file.clone(),
@@ -5348,8 +5544,7 @@ fn record_step_milestone_usage(
             if let (Some(u), Some(p)) = (usage, pcfg) {
                 match (p.input_price_per_mtok, p.output_price_per_mtok) {
                     (Some(in_p), Some(out_p)) => Some(
-                        (u.input.unwrap_or(0) as f64 * in_p
-                            + u.output.unwrap_or(0) as f64 * out_p)
+                        (u.input.unwrap_or(0) as f64 * in_p + u.output.unwrap_or(0) as f64 * out_p)
                             / 1_000_000.0,
                     ),
                     _ => None,

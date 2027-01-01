@@ -3,7 +3,6 @@ pub mod agy;
 pub mod agy_acp;
 #[cfg(windows)]
 pub mod chatgpt;
-pub mod claude;
 #[cfg(any(windows, test))]
 pub mod cloud;
 #[cfg(windows)]
@@ -122,7 +121,10 @@ impl BackendRegistry {
     }
 
     pub fn register(&mut self, backend: Arc<dyn Backend>) {
-        self.backends.insert(backend.id(), backend);
+        let id = backend.id();
+        if !crate::model_policy::retired_provider(&id.0) {
+            self.backends.insert(id, backend);
+        }
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<dyn Backend>> {
@@ -144,9 +146,10 @@ pub fn build_backend_for_config(
     provider_id: &str,
     cfg: &ProviderConfig,
 ) -> Option<Arc<dyn Backend>> {
+    crate::model_policy::validate_provider(provider_id, cfg).ok()?;
     match cfg.transport.as_str() {
         #[cfg(windows)]
-        "chatgpt_plan" if provider_id == "chatgpt" => Some(Arc::new(chatgpt::ChatGpt)),
+        "chatgpt_plan" if provider_id == "chatgpt" => Some(Arc::new(chatgpt::ChatGpt::default())),
         "agy_acp" => Some(Arc::new(agy_acp::AgyAcpAdapter::new(
             provider_id.to_string(),
             cfg.binary.clone().unwrap_or_else(|| PathBuf::from("agy")),
@@ -178,16 +181,6 @@ pub fn build_backend_for_config(
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("opencode")),
         ))),
-        "claude_cli" => Some(Arc::new(claude::ClaudeCliAdapter::new(
-            provider_id.to_string(),
-            cfg.binary
-                .clone()
-                .unwrap_or_else(|| PathBuf::from("claude")),
-            cfg.default_effort.clone(),
-            cfg.permission_mode.clone(),
-            cfg.allowed_tools.clone(),
-            cfg.model_catalog.clone(),
-        ))),
         "openai_compat" => Some(Arc::new(openai_compat::OpenAiCompatAdapter::new(
             provider_id.to_string(),
             cfg,
@@ -199,6 +192,9 @@ pub fn build_backend_for_config(
 /// Resolves a CLI binary across explicit paths, PATH (honoring Windows PATHEXT),
 /// and common local user bin directories.
 pub fn resolve_binary(configured: &Path) -> Option<PathBuf> {
+    if crate::model_policy::retired_binary(configured) {
+        return None;
+    }
     if configured.is_absolute() || configured.components().count() > 1 {
         if configured.is_file() {
             return Some(configured.to_path_buf());
@@ -208,7 +204,7 @@ pub fn resolve_binary(configured: &Path) -> Option<PathBuf> {
             for ext in ["exe", "cmd", "bat"] {
                 let with_ext = configured.with_extension(ext);
                 if with_ext.is_file() {
-                    return Some(with_ext);
+                    return (!crate::model_policy::retired_binary(&with_ext)).then_some(with_ext);
                 }
             }
         }
@@ -226,7 +222,6 @@ pub fn resolve_binary(configured: &Path) -> Option<PathBuf> {
         if let Ok(profile) = std::env::var("USERPROFILE") {
             let p = PathBuf::from(profile);
             dirs.push(p.join(".local").join("bin"));
-            dirs.push(p.join(".claude").join("local"));
             dirs.push(p.join(".opencode").join("bin"));
         }
         if let Ok(appdata) = std::env::var("APPDATA") {
@@ -254,7 +249,6 @@ pub fn resolve_binary(configured: &Path) -> Option<PathBuf> {
         if let Ok(home) = std::env::var("HOME") {
             let h = PathBuf::from(home);
             dirs.push(h.join(".local").join("bin"));
-            dirs.push(h.join(".claude").join("local"));
             dirs.push(h.join(".opencode").join("bin"));
         }
         dirs.push(PathBuf::from("/opt/node-v22/bin"));
@@ -281,7 +275,7 @@ pub fn resolve_binary(configured: &Path) -> Option<PathBuf> {
         for cand in &candidates {
             let full = dir.join(cand);
             if full.is_file() {
-                return Some(full);
+                return (!crate::model_policy::retired_binary(&full)).then_some(full);
             }
         }
     }
@@ -935,6 +929,59 @@ pub(crate) fn spawn_streaming_cli_with_parser_and_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn forbidden_turns_reject_before_spawn_or_authentication() {
+        for transport in [
+            "agy_acp",
+            "agy_cli",
+            "opencode_cli",
+            "openai_compat",
+            "codex_cli",
+            #[cfg(unix)]
+            "codex_guarded",
+        ] {
+            let cfg = ProviderConfig {
+                transport: transport.into(),
+                binary: Some("/nonexistent/model".into()),
+                ..Default::default()
+            };
+            let backend = build_backend_for_config("renamed", &cfg).unwrap();
+            for model in [
+                "",
+                "default",
+                "auto",
+                "opencode-go/claude-haiku-5-5",
+                "anthropic/fable",
+            ] {
+                let mut req = codex::tests::sample_request(Mode::Chat, None, Some("stale"));
+                req.model_id = model.into();
+                let error = backend
+                    .send_turn(req)
+                    .await
+                    .err()
+                    .expect("rejected before launch");
+                assert!(
+                    error.to_string().starts_with("model_policy:"),
+                    "{transport}: {error}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn binary_resolution_checks_symlinks_and_aliases() {
+        let dir = std::env::temp_dir().join(format!("backend-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir(&dir).unwrap();
+        let alias = dir.join("model");
+        let binary = dir.join("claude");
+        std::fs::write(&binary, "").unwrap();
+        std::os::unix::fs::symlink(&binary, &alias).unwrap();
+        assert!(resolve_binary(&binary).is_none());
+        assert!(resolve_binary(&alias).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]

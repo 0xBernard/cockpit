@@ -1,5 +1,6 @@
 //! Local Windows credentials. Neither credential names nor network origins come
 //! from editable config. The UI may write or forget keys, never retrieve them.
+#[cfg(windows)]
 use std::time::Duration;
 #[cfg(windows)]
 use windows_sys::Win32::Security::Credentials::*;
@@ -110,7 +111,7 @@ impl Cloud {
     #[cfg(windows)]
     pub async fn connect(self, key: &str) -> Result<(), &'static str> {
         let key = key.trim();
-        self.catalog(key).await?;
+        self.catalog(key, &Default::default()).await?;
         self.store(key)?;
         if self.read()? != key {
             return Err("Could not verify the saved key. Retry setup.");
@@ -118,7 +119,12 @@ impl Cloud {
         Ok(())
     }
 
-    pub(crate) async fn catalog(self, key: &str) -> Result<Vec<String>, &'static str> {
+    #[cfg(windows)]
+    pub(crate) async fn catalog(
+        self,
+        key: &str,
+        aliases: &crate::model_policy::RetiredAliases,
+    ) -> Result<Vec<String>, &'static str> {
         validate(key)?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -163,20 +169,32 @@ impl Cloud {
             .json()
             .await
             .map_err(|_| "Invalid model catalog.")?;
-        let models = self.parse(&body)?;
+        let models = self.parse(&body, aliases)?;
         if models.iter().any(|id| id.contains(key)) {
             return Err("Invalid model catalog.");
         }
         Ok(models)
     }
 
-    fn parse(self, body: &serde_json::Value) -> Result<Vec<String>, &'static str> {
+    fn parse(
+        self,
+        body: &serde_json::Value,
+        aliases: &crate::model_policy::RetiredAliases,
+    ) -> Result<Vec<String>, &'static str> {
+        let eligible = |id: &str, model: &serde_json::Value| {
+            for key in ["name", "display_name", "displayName"] {
+                if let Some(label) = model[key].as_str() {
+                    aliases.observe(id, label);
+                }
+            }
+            aliases.validate(self.id(), id).is_ok()
+        };
         let ids: Vec<String> = match self {
             Self::Go => body["opencode-go"]["models"].as_object()
                 .ok_or("No OpenCode Go access found. Check your subscription and Models Read permission.")?
-                .keys().filter(|id| !id.is_empty()).cloned().collect(),
+                .iter().filter(|(id, model)| eligible(id, model)).map(|(id, _)| id.clone()).collect(),
             Self::Ollama => body["data"].as_array().ok_or("Invalid Ollama Cloud catalog.")?
-                .iter().filter_map(|m| m["id"].as_str()).filter(|id| !id.is_empty()).map(str::to_owned).collect(),
+                .iter().filter_map(|m| m["id"].as_str().filter(|id| eligible(id, m))).map(str::to_owned).collect(),
         };
         if ids.is_empty() {
             return Err("This account has no available models.");
@@ -215,16 +233,19 @@ mod tests {
 
     #[test]
     fn reject_public_or_empty_catalogs_and_malformed_keys() {
+        let aliases = Default::default();
         let list = json!({"data":[{"id":"model"}]});
-        assert!(Cloud::Go.parse(&list).is_err());
+        assert!(Cloud::Go.parse(&list, &aliases).is_err());
         assert!(Cloud::Go
-            .parse(&json!({"opencode":{"models":{"free":{}}}}))
+            .parse(&json!({"opencode":{"models":{"free":{}}}}), &aliases)
             .is_err());
-        assert!(Cloud::Ollama.parse(&json!({"data":[]})).is_err());
-        assert_eq!(Cloud::Ollama.parse(&list).unwrap(), ["model"]);
+        assert!(Cloud::Ollama.parse(&json!({"data":[]}), &aliases).is_err());
+        assert_eq!(Cloud::Ollama.parse(&list, &aliases).unwrap(), ["model"]);
         assert_eq!(
             Cloud::Go
-                .parse(&json!({"opencode-go":{"models":{"text":{}}}}))
+                .parse(&json!({"opencode-go":{"models":{
+                    "text":{}, "opencode-go/claude-haiku-5-5":{}, "alias":{"name":"Anthropic Sonnet"}
+                }}}), &aliases)
                 .unwrap(),
             ["text"]
         );

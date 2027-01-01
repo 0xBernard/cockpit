@@ -223,6 +223,7 @@ impl TriggerDef {
                 "Trigger '{trigger_id}' timeout_secs must be at least 1."
             ));
         }
+        crate::model_policy::validate_selection(&self.provider, &self.model)?;
         if self.provider.trim().is_empty() || self.model.trim().is_empty() {
             return Err(format!(
                 "Trigger '{trigger_id}' requires non-empty provider and model."
@@ -698,7 +699,34 @@ impl WorkflowDefinition {
     /// Parses workflow TOML without expanding inline `verify` shorthands so editors can
     /// inspect and preserve authored step definitions cleanly.
     pub fn parse_toml_unexpanded(raw: &str) -> Result<Self, String> {
-        toml::from_str::<Self>(raw).map_err(|e| format!("Invalid workflow TOML: {e}"))
+        let parsed =
+            toml::from_str::<Self>(raw).map_err(|e| format!("Invalid workflow TOML: {e}"))?;
+        parsed.validate_model_selections()?;
+        Ok(parsed)
+    }
+
+    /// Check authored selections before a role, lock, or managed claim can erase a pin.
+    /// Keep deserialization itself available for inspecting and aborting older runs.
+    pub(crate) fn validate_model_selections(&self) -> Result<(), String> {
+        use crate::model_policy::validate_selection;
+        if let Some(trigger) = &self.trigger {
+            validate_selection(&trigger.provider, &trigger.model)?;
+        }
+        if let Some(next) = &self.review_fallback {
+            validate_selection(&next.provider, next.model.as_deref().unwrap_or_default())?;
+        }
+        for step in &self.steps {
+            if let WorkflowStepDef::Skill {
+                provider, model, ..
+            } = step
+            {
+                validate_selection(
+                    provider.as_deref().unwrap_or_default(),
+                    model.as_deref().unwrap_or_default(),
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Runs full structural validation plus editor-friendly warnings without stopping at the first fault.
@@ -727,6 +755,16 @@ impl WorkflowDefinition {
         editor: bool,
     ) -> Vec<WorkflowValidationIssue> {
         let mut issues = Vec::new();
+        if let Err(error) = self.validate_model_selections().and_then(|_| {
+            crate::model_policy::validate_selection(base_provider.unwrap_or_default(), "")
+        }) {
+            issues.push(WorkflowValidationIssue::error(
+                None,
+                Some("provider"),
+                error,
+                None,
+            ));
+        }
 
         if editor {
             if let Err(err) = validate_workflow_id(&self.id) {
@@ -1148,6 +1186,7 @@ impl WorkflowDefinition {
 
     /// Formats this workflow definition into clean, human-readable TOML suitable for saving on disk.
     pub fn to_pretty_toml(&self) -> Result<String, String> {
+        self.validate_model_selections()?;
         let mut out = String::new();
         let _ = writeln!(out, "id = {}", toml_str(&self.id));
         let _ = writeln!(out, "title = {}", toml_str(&self.title));
@@ -1850,11 +1889,15 @@ pub fn load_workspace_workflows(workspace_root: &Path) -> Vec<(WorkflowDefinitio
 impl StandaloneTriggerDef {
     /// Parses a standalone trigger TOML document.
     pub fn parse_toml(raw: &str) -> Result<Self, String> {
-        toml::from_str::<Self>(raw).map_err(|e| format!("Invalid trigger TOML: {e}"))
+        let parsed =
+            toml::from_str::<Self>(raw).map_err(|e| format!("Invalid trigger TOML: {e}"))?;
+        crate::model_policy::validate_selection(&parsed.trigger.provider, &parsed.trigger.model)?;
+        Ok(parsed)
     }
 
     /// Formats this standalone trigger definition into clean TOML.
     pub fn to_pretty_toml(&self) -> Result<String, String> {
+        crate::model_policy::validate_selection(&self.trigger.provider, &self.trigger.model)?;
         let mut out = String::new();
         let _ = writeln!(out, "id = {}", toml_str(&self.id));
         if let Some(ref title) = self.title {

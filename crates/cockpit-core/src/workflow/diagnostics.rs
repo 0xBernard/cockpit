@@ -29,9 +29,11 @@ pub(super) fn isolation_code(code: &str) -> Option<&'static str> {
     .find(|v| *v == value)
 }
 
-pub(crate) const REVIEW_STOP: &str = "Review stopped by host policy. Check the originating work item.";
+pub(crate) const REVIEW_STOP: &str =
+    "Review stopped by host policy. Check the originating work item.";
 
 const ERRORS: &[(&str, &str)] = &[
+    ("model_policy", "Choose a supported provider and explicit model before restarting."),
     ("turn_failed", "The guarded provider confirmed a failed turn."),
     ("codex_guarded_policy", "Codex requested an unsupported capability or did not confirm the restricted environment."),
     ("codex_guarded_protocol", "Codex returned an unexpected response. Check app-server compatibility."),
@@ -77,6 +79,7 @@ pub(super) fn start_error(error: &TurnStartError) -> String {
     describe(match error {
         TurnStartError::SessionBusy(_) => "session_busy",
         TurnStartError::SessionNotFound(_) => "session_missing",
+        TurnStartError::ModelPolicy(_) => "model_policy",
         TurnStartError::Storage(_) => "storage",
     })
 }

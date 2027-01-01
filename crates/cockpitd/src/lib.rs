@@ -167,6 +167,8 @@ impl RunningDaemon {
             CockpitDb::open(&db_path)
                 .map_err(|e| format!("Failed to open '{}': {e}", db_path.display()))?,
         );
+        db.retire_legacy_routes(&config)
+            .map_err(|e| format!("Provider selection migration failed: {e}"))?;
         db.recover_interrupted_sessions()
             .map_err(|e| format!("Session recovery failed: {e}"))?;
         db.recover_plan_tasks()?;

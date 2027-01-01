@@ -55,10 +55,10 @@ api_key_file = "/private/secret.txt"
 model_catalog = ["vendor/model:v1", "default", "not an id", "vendor/model:v1"]
 tiers = { medium = 'old', light = 'small' } # local defaults
 
-[providers.claude]
-transport = 'claude_cli'
+[providers.codex]
+transport = 'codex_cli'
 enabled = false
-[providers.claude.tiers]
+[providers.codex.tiers]
 heavy = "old-heavy" # preferred for planning
 other_key = 'keep'
 
@@ -76,23 +76,21 @@ key = 'old'
             "models":["vendor/model:v1"], "defaults":{}, "tiers":{"medium":"old", "light":"small"}
         })
     );
-    let defaults = Config::default_providers().providers["claude"]
-        .tiers
-        .clone();
-    let claude = provider(&view, "claude");
-    assert_eq!(claude["defaults"], json!(defaults));
-    let suggestions = claude["models"].as_array().unwrap();
+    let defaults = Config::default_providers().providers["codex"].tiers.clone();
+    let codex = provider(&view, "codex");
+    assert_eq!(codex["defaults"], json!(defaults));
+    let suggestions = codex["models"].as_array().unwrap();
     assert!(suggestions.contains(&json!(defaults.heavy)));
     assert!(suggestions.contains(&json!("old-heavy")));
-    assert_eq!(claude["tiers"]["heavy"], "old-heavy");
-    assert_eq!(claude["tiers"]["light"], json!(defaults.light));
+    assert_eq!(codex["tiers"]["heavy"], "old-heavy");
+    assert_eq!(codex["tiers"]["light"], json!(defaults.light));
     // A separate edit to an unrelated setting must survive a tier change.
     let changed = source.replace("key = 'old'", "key = 'edited'");
     fs::write(&path, &changed).unwrap();
     let saved = api(
         &daemon,
         Some(json!({
-            "provider":"claude", "expected":claude["tiers"], "tiers":{"heavy":"new-heavy"}
+            "provider":"codex", "expected":codex["tiers"], "tiers":{"heavy":"new-heavy"}
         })),
         StatusCode::OK,
     )
@@ -101,9 +99,9 @@ key = 'old'
         fs::read_to_string(&path).unwrap(),
         changed.replace("old-heavy", "new-heavy")
     );
-    assert_eq!(provider(&saved, "claude")["tiers"]["heavy"], "new-heavy");
+    assert_eq!(provider(&saved, "codex")["tiers"]["heavy"], "new-heavy");
     assert_eq!(
-        daemon.state.config.read().unwrap().providers["claude"]
+        daemon.state.config.read().unwrap().providers["codex"]
             .tiers
             .resolve("heavy"),
         Some("new-heavy")
@@ -127,7 +125,7 @@ key = 'old'
     let saved = api(
         &daemon,
         Some(json!({
-            "provider":"claude", "expected":provider(&saved,"claude")["tiers"], "tiers":{}
+            "provider":"codex", "expected":provider(&saved,"codex")["tiers"], "tiers":{}
         })),
         StatusCode::OK,
     )
@@ -149,25 +147,30 @@ async fn first_save_preserves_builtin_provider_and_reset_inherits_defaults() {
     let daemon = launch(tmp.path()).await;
     let path = &daemon.state.config_path;
     let view = api(&daemon, None, StatusCode::OK).await;
-    let claude = provider(&view, "claude");
+    let codex = provider(&view, "codex");
     assert!(!path.exists());
     api(
         &daemon,
-        Some(json!({"provider":"claude","expected":claude["tiers"],"tiers":{}})),
+        Some(json!({"provider":"codex","expected":codex["tiers"],"tiers":{}})),
         StatusCode::OK,
     )
     .await;
     assert!(!path.exists());
-    let saved = api(&daemon, Some(json!({
-        "provider":"claude", "expected":claude["tiers"],
-        "tiers":{"heavy":"opus-custom", "medium":claude["tiers"]["medium"], "light":"custom-fast"}
-    })), StatusCode::OK).await;
+    let saved = api(
+        &daemon,
+        Some(json!({
+            "provider":"codex", "expected":codex["tiers"],
+            "tiers":{"heavy":"gpt-custom", "medium":codex["tiers"]["medium"], "light":"custom-fast"}
+        })),
+        StatusCode::OK,
+    )
+    .await;
     let persisted = Config::load(path).unwrap();
     assert_eq!(persisted.providers.len(), 1);
-    let stored = &persisted.providers["claude"];
-    assert!(!stored.enabled);
-    assert_eq!(stored.transport, "claude_cli");
-    assert_eq!(stored.binary.as_deref(), Some(Path::new("claude")));
+    let stored = &persisted.providers["codex"];
+    assert!(stored.enabled);
+    assert_eq!(stored.transport, "codex_cli");
+    assert_eq!(stored.binary.as_deref(), Some(Path::new("codex")));
     assert_eq!(stored.tiers.medium, None);
     #[cfg(unix)]
     {
@@ -175,16 +178,16 @@ async fn first_save_preserves_builtin_provider_and_reset_inherits_defaults() {
         assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
     }
     let reset = api(&daemon, Some(json!({
-        "provider":"claude", "expected":provider(&saved, "claude")["tiers"], "tiers":{"heavy":null}
+        "provider":"codex", "expected":provider(&saved, "codex")["tiers"], "tiers":{"heavy":null}
     })), StatusCode::OK).await;
     assert_eq!(reset, view);
     assert_eq!(
-        Config::load(path).unwrap().providers["claude"].tiers,
+        Config::load(path).unwrap().providers["codex"].tiers,
         Default::default()
     );
     assert_eq!(
-        Config::load_or_default(path).providers["claude"].tiers,
-        Config::default_providers().providers["claude"].tiers
+        Config::load_or_default(path).providers["codex"].tiers,
+        Config::default_providers().providers["codex"].tiers
     );
     daemon.shutdown().await.unwrap();
 }

@@ -15,6 +15,11 @@ impl PipelineRunner {
         let Some(next) = &mut def.review_fallback else {
             return Ok(());
         };
+        crate::model_policy::validate_selection(
+            &next.provider,
+            next.model.as_deref().unwrap_or_default(),
+        )
+        .map_err(WorkflowError::InvalidDefinition)?;
         if def.steps.iter().any(|step| {
             matches!(step, WorkflowStepDef::Skill { id, provider: Some(p), .. }
                 if id == "review" && *p == next.provider)
@@ -43,13 +48,18 @@ impl PipelineRunner {
                 })?;
             next.model = Some(model.to_owned());
         }
-        Ok(())
+        let model = next.model.as_deref().unwrap_or_default();
+        crate::model_policy::validate_explicit_selection(&next.provider, model)
+            .and_then(|_| backend.validate_model(model))
+            .map_err(WorkflowError::InvalidDefinition)
     }
 }
 
 impl ReviewFallback {
     pub(super) fn frozen_pair(&self) -> Option<(String, String)> {
-        Some((self.provider.clone(), self.model.clone()?))
+        let model = self.model.as_ref()?;
+        crate::model_policy::validate_explicit_selection(&self.provider, model).ok()?;
+        Some((self.provider.clone(), model.clone()))
     }
 }
 
