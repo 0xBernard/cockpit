@@ -53,6 +53,9 @@ impl DeadlineConfig {
     }
 }
 
+pub(crate) const GROK_ACP_PROMPT_DEADLINE: DeadlineConfig =
+    DeadlineConfig::new(Some(600), Some(1800));
+
 /// Global and per-stage timeout configuration (`[timeouts]` in `config.toml`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -139,6 +142,7 @@ impl TimeoutsConfig {
     pub fn default_for_source(&self, source: &TimeoutSource) -> DeadlineConfig {
         match source {
             TimeoutSource::Provider(id) if id == "gemini" || id == "agy" => self.acp_prompt,
+            TimeoutSource::Provider(id) if id == "grok" => GROK_ACP_PROMPT_DEADLINE,
             TimeoutSource::Provider(_) => self.provider_default,
             TimeoutSource::BoardConsultation => self.board_consultation,
             TimeoutSource::SwarmPlanning => self.swarm_planning,
@@ -479,6 +483,11 @@ mod tests {
 
         let acp_default = cfg.resolve_provider_deadline("gemini", None, None);
         assert_eq!(acp_default, cfg.acp_prompt);
+
+        let grok_default = cfg.resolve_provider_deadline("grok", None, None);
+        assert_eq!(grok_default, DeadlineConfig::new(Some(600), Some(1800)));
+        let grok_override = cfg.resolve_provider_deadline("grok", None, Some(&req_override));
+        assert_eq!(grok_override, DeadlineConfig::new(Some(60), Some(1800)));
 
         let worker_default = cfg.resolve_deadline(&TimeoutSource::SwarmWorker, None, None);
         assert_eq!(worker_default, cfg.swarm_worker);

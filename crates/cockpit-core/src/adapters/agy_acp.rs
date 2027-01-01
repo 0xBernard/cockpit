@@ -316,7 +316,7 @@ impl AcpClient {
     }
 }
 
-fn is_meaningful_acp_update(params: &Value) -> bool {
+pub(crate) fn is_meaningful_acp_update(params: &Value) -> bool {
     let Some(update) = params.get("update") else {
         return false;
     };
@@ -397,7 +397,7 @@ fn board_consult(tc: &Value) -> bool {
 }
 
 #[derive(Debug, PartialEq)]
-enum Permission {
+pub(crate) enum Permission {
     Allow,
     Ask,
     Reject(Option<String>),
@@ -836,7 +836,7 @@ fn evaluate_acp_permission(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn evaluate_acp_permission_with_policy(
+pub(crate) fn evaluate_acp_permission_with_policy(
     mode: Mode,
     approval_policy: ApprovalPolicy,
     sandbox_policy: Option<SandboxPolicy>,
@@ -929,7 +929,7 @@ fn evaluate_acp_permission_with_policy(
     }
 }
 
-fn option_id<'a>(params: &'a Value, kind: &str) -> Option<&'a str> {
+pub(crate) fn option_id<'a>(params: &'a Value, kind: &str) -> Option<&'a str> {
     params["options"].as_array()?.iter().find_map(|o| {
         if o["kind"] == kind {
             o["optionId"].as_str().filter(|id| !id.is_empty())
@@ -941,7 +941,7 @@ fn option_id<'a>(params: &'a Value, kind: &str) -> Option<&'a str> {
 
 // Never turn a one-time grant into a provider-wide permission, even when
 // allow_always comes first. Cockpit owns the narrower saved grants.
-fn permission_response(params: &Value, allow: bool) -> Value {
+pub(crate) fn permission_response(params: &Value, allow: bool) -> Value {
     let kind = if allow { "allow_once" } else { "reject_once" };
     match option_id(params, kind) {
         Some(id) => json!({"outcome":{"outcome":"selected","optionId":id}}),
@@ -1330,7 +1330,7 @@ async fn reject_acp_selection(tx: &mpsc::Sender<TurnEvent>) {
 
 const MAX_ACP_CLIENT_POOL: usize = 4;
 
-fn env_fingerprint(env: &BTreeMap<String, String>) -> String {
+pub(crate) fn env_fingerprint(env: &BTreeMap<String, String>) -> String {
     if env.is_empty() {
         return String::new();
     }
@@ -1860,7 +1860,7 @@ impl Backend for AgyAcpAdapter {
     }
 }
 
-async fn wait_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
+pub(crate) async fn wait_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
     if *cancel_rx.borrow() {
         return;
     }
@@ -1872,7 +1872,7 @@ async fn wait_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
     std::future::pending::<()>().await;
 }
 
-fn resolve_git_common_dir(start: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_git_common_dir(start: &Path) -> Option<PathBuf> {
     let mut dir = Some(start);
     while let Some(cur) = dir {
         let dot_git = cur.join(".git");

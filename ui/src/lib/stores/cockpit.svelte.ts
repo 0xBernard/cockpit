@@ -32,7 +32,6 @@ import type {
   DeadlineConfig,
   DelegationNode,
   GateDecisionPayload,
-  GrokOAuthFlowStatus,
   InstructionDoc,
   Message,
   MilestoneBudgetInput,
@@ -409,14 +408,9 @@ class CockpitStore {
   checkingProviderId = $state<string | null>(null);
   installingProviderId = $state<string | null>(null);
   checkingQuotas = $state(false);
-  grokOAuth = $state<GrokOAuthFlowStatus | null>(null);
-  grokOAuthProviderId = $state<string | null>(null);
-  grokOAuthBusy = $state(false);
   apiKeySaving = $state(false);
   toasts = $state<ToastNotice[]>([]);
 
-  private grokOAuthGeneration = 0;
-  private grokOAuthPoll: ReturnType<typeof setTimeout> | undefined;
   private activeControllers = new Map<string, StreamController>();
   private turnStartTimes = new Map<string, number>();
   private isolatedTurnMessageIds = new Set<string>();
@@ -702,7 +696,8 @@ class CockpitStore {
       }));
       const isHttp = bp.transport === 'openai_compat';
       const directChatGpt = bp.transport === 'chatgpt_plan';
-      const directGrok = bp.transport === 'grok_oauth' || bp.transport === 'grok_api';
+      const grokAcp = bp.transport === 'grok_acp';
+      const grokApi = bp.transport === 'grok_api';
       const fallbackModels: ModelSpec[] =
         hydratedModels.length > 0 || !isHttp
           ? hydratedModels
@@ -726,12 +721,12 @@ class CockpitStore {
         name: displayName || bp.id,
         enabled: bp.enabled,
         is_builtin: bp.is_builtin,
-        accent: directGrok ? 'grok' : accents.find(a => a === bp.id || bp.id === a + '-cloud' || bp.id === a + '-go') ?? accents[index % accents.length],
+        accent: grokAcp || grokApi ? 'grok' : accents.find(a => a === bp.id || bp.id === a + '-cloud' || bp.id === a + '-go') ?? accents[index % accents.length],
         available_transports: bp.id === 'gemini' ? [
           { id: 'agy_acp', label: 'agy ACP', note: '' }
         ] : undefined,
         transport: bp.transport,
-        billing_mode: bp.billing_mode ?? (isHttp || bp.transport === 'grok_api' ? 'payg' : 'subscription'),
+        billing_mode: bp.billing_mode ?? (isHttp || grokApi ? 'payg' : 'subscription'),
         binary: bp.binary ?? undefined,
         base_url: bp.base_url ?? undefined,
         api_key_env: bp.api_key_env ?? undefined,
@@ -744,10 +739,10 @@ class CockpitStore {
         timeouts: bp.timeouts ?? null,
         tool_limits: bp.tool_limits ?? null,
         capabilities: bp.capabilities ?? {
-          supports_resume: !isHttp && !directChatGpt && !directGrok,
+          supports_resume: !isHttp && !directChatGpt && !grokApi,
           supports_streaming: true,
           supports_native_tools: !isHttp,
-          supports_mcp_injection: !isHttp && !directChatGpt && !directGrok,
+          supports_mcp_injection: !isHttp && !directChatGpt && !grokAcp && !grokApi,
           supports_attachments: !directChatGpt,
           supports_tool_disable: true,
           supports_readonly_sandbox: !isHttp,
@@ -1064,8 +1059,6 @@ class CockpitStore {
     );
 
     return () => {
-      this.dismissGrokOAuth();
-      this.grokOAuthBusy = false;
       this.usageWatcher?.stop();
       this.usageWatcher = undefined;
       this.disposed = true;
@@ -2464,87 +2457,6 @@ class CockpitStore {
       await this.checkProviderHealth(p.id);
     } finally {
       this.installingProviderId = null;
-    }
-  }
-
-  async startGrokOAuth(providerId: string) {
-    if (this.grokOAuthBusy) return;
-    this.dismissGrokOAuth();
-    const generation = this.grokOAuthGeneration;
-    this.grokOAuthBusy = true;
-    this.grokOAuthProviderId = providerId;
-    try {
-      const status = await transport.startGrokOAuth(providerId);
-      await this.updateGrokOAuth(providerId, generation, status);
-    } catch (error) {
-      if (generation === this.grokOAuthGeneration) this.failGrokOAuth(error);
-    } finally {
-      if (generation === this.grokOAuthGeneration) this.grokOAuthBusy = false;
-    }
-  }
-
-  private async updateGrokOAuth(providerId: string, generation: number, status: GrokOAuthFlowStatus) {
-    if (generation !== this.grokOAuthGeneration) return;
-    if (status.state === 'idle') {
-      this.failGrokOAuth(new Error('The Grok sign-in session ended. Start again.'));
-      return;
-    }
-    this.grokOAuth = status;
-    if (status.state === 'pending') {
-      if (status.expires_at_ms !== null && Date.now() > status.expires_at_ms + 5000) {
-        this.failGrokOAuth(new Error('The Grok sign-in code expired. Start again.'));
-        return;
-      }
-      this.grokOAuthPoll = setTimeout(async () => {
-        try {
-          const next = await transport.getGrokOAuthStatus(providerId);
-          await this.updateGrokOAuth(providerId, generation, next);
-        } catch (error) {
-          if (generation === this.grokOAuthGeneration) this.failGrokOAuth(error);
-        }
-      }, 2000);
-    } else if (status.state === 'succeeded') {
-      this.grokOAuthBusy = true;
-      try {
-        await this.refreshGrokHealth(providerId);
-        void this.refreshQuotas();
-      } finally {
-        if (generation === this.grokOAuthGeneration) this.grokOAuthBusy = false;
-      }
-    }
-  }
-
-  private failGrokOAuth(error: unknown) {
-    this.grokOAuth = {
-      state: 'failed',
-      verification_uri: null,
-      verification_uri_complete: null,
-      user_code: null,
-      expires_at_ms: null,
-      error: error instanceof Error ? error.message : 'Could not reach Grok sign-in.'
-    };
-  }
-
-  dismissGrokOAuth() {
-    this.grokOAuthGeneration++;
-    clearTimeout(this.grokOAuthPoll);
-    this.grokOAuthPoll = undefined;
-    this.grokOAuth = null;
-    this.grokOAuthProviderId = null;
-  }
-
-  async logoutGrokOAuth(providerId: string) {
-    if (this.grokOAuthBusy) return;
-    this.dismissGrokOAuth();
-    this.grokOAuthBusy = true;
-    try {
-      await transport.logoutGrokOAuth(providerId);
-      await this.refreshGrokHealth(providerId);
-      void this.refreshQuotas();
-    } catch (error) {
-      this.pushToast(error instanceof Error ? error.message : 'Could not sign out of Grok.', 'error');
-    } finally {
-      this.grokOAuthBusy = false;
     }
   }
 

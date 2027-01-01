@@ -8,7 +8,8 @@ pub mod cloud;
 #[cfg(windows)]
 mod cloud_legacy;
 pub mod codex;
-pub mod grok_oauth;
+pub mod grok_acp;
+pub mod grok_api;
 #[cfg(target_os = "macos")]
 pub(crate) mod guarded_cli;
 pub mod openai_compat;
@@ -222,8 +223,20 @@ fn build_with_aliases(
             adapter.aliases = aliases;
             Some(Arc::new(adapter))
         }
-        "grok_oauth" | "grok_api" => {
-            let mut adapter = grok_oauth::GrokOAuthAdapter::new(provider_id.to_owned(), cfg);
+        "grok_acp" => {
+            let mut adapter = grok_acp::GrokAcpAdapter::new(
+                provider_id.to_owned(),
+                binary("grok"),
+                cfg.default_effort.clone(),
+                cfg.api_key_env.clone(),
+                cfg.model_catalog.clone(),
+                cfg.timeouts,
+            );
+            adapter.aliases = aliases;
+            Some(Arc::new(adapter))
+        }
+        "grok_api" => {
+            let mut adapter = grok_api::GrokApiAdapter::new(provider_id.to_owned(), cfg);
             adapter.aliases = aliases;
             Some(Arc::new(adapter))
         }
@@ -258,6 +271,13 @@ pub fn resolve_binary(configured: &Path) -> Option<PathBuf> {
     if let Ok(path_var) = std::env::var("PATH") {
         dirs.extend(std::env::split_paths(&path_var));
     }
+    let is_grok = name.eq_ignore_ascii_case("grok")
+        || (cfg!(windows) && name.eq_ignore_ascii_case("grok.exe"));
+    if is_grok {
+        if let Some(home) = std::env::var_os("GROK_HOME").filter(|home| !home.is_empty()) {
+            dirs.push(PathBuf::from(home).join("bin"));
+        }
+    }
 
     #[cfg(windows)]
     {
@@ -265,6 +285,9 @@ pub fn resolve_binary(configured: &Path) -> Option<PathBuf> {
             let p = PathBuf::from(profile);
             dirs.push(p.join(".local").join("bin"));
             dirs.push(p.join(".opencode").join("bin"));
+            if is_grok {
+                dirs.push(p.join(".grok").join("bin"));
+            }
         }
         if let Ok(appdata) = std::env::var("APPDATA") {
             dirs.push(PathBuf::from(appdata).join("npm"));
@@ -292,6 +315,9 @@ pub fn resolve_binary(configured: &Path) -> Option<PathBuf> {
             let h = PathBuf::from(home);
             dirs.push(h.join(".local").join("bin"));
             dirs.push(h.join(".opencode").join("bin"));
+            if is_grok {
+                dirs.push(h.join(".grok").join("bin"));
+            }
         }
         dirs.push(PathBuf::from("/opt/node-v22/bin"));
     }

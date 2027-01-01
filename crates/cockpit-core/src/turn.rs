@@ -285,7 +285,7 @@ impl TurnExecutor {
             team.validate_selections()
                 .map_err(TurnStartError::ModelPolicy)?;
         }
-        if matches!(input.transport_kind.as_str(), "grok_oauth" | "grok_api") {
+        if input.transport_kind == "grok_api" {
             input.resume_binding = false;
             input.explicit_provider_session_id = None;
         }
@@ -510,7 +510,7 @@ impl TurnExecutor {
 
         let replay = matches!(
             input.transport_kind.as_str(),
-            "openai_compat" | "chatgpt_plan" | "grok_oauth" | "grok_api"
+            "openai_compat" | "chatgpt_plan" | "grok_api"
         );
         let mut history = Vec::new();
         if replay || input.catch_up {
@@ -1409,8 +1409,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grok_oauth_replays_bounded_history_without_a_session_binding() {
-        assert_stateless_history_replay("grok", "grok_oauth").await;
+    async fn grok_acp_uses_session_binding_without_full_history_replay() {
+        let (db, session_id) = setup_db_and_session();
+        let executor = TurnExecutor::new(db);
+        let (backend, recorded) = MockBackend::new("grok", |req| {
+            Box::pin(async move {
+                let (handle, tx, _cancel_rx) = TurnHandle::channel(4);
+                if req.provider_session_id.is_none() {
+                    tx.send(TurnEvent::SessionBound {
+                        provider_session_id: "grok-session".into(),
+                    })
+                    .await
+                    .unwrap();
+                }
+                tx.send(TurnEvent::TurnComplete { stop_reason: None })
+                    .await
+                    .unwrap();
+                Ok(handle)
+            })
+        });
+        for prompt in ["first prompt", "next prompt"] {
+            let outcome = executor
+                .start_turn(
+                    backend.clone(),
+                    TurnInput::new(
+                        &session_id,
+                        "grok",
+                        "grok_acp",
+                        "grok-5-beta",
+                        Mode::Chat,
+                        prompt,
+                    ),
+                )
+                .unwrap()
+                .completion
+                .await
+                .unwrap();
+            assert_eq!(outcome.status, TurnFinalStatus::Completed);
+            assert_eq!(outcome.provider_session_id.as_deref(), Some("grok-session"));
+        }
+        let requests = recorded.lock().unwrap();
+        assert!(requests.iter().all(|req| req.history.is_empty()));
+        assert_eq!(requests[0].provider_session_id, None);
+        assert_eq!(requests[1].provider_session_id.as_deref(), Some("grok-session"));
     }
 
     #[tokio::test]

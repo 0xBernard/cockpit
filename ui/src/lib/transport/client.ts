@@ -17,7 +17,6 @@ import type {
   DeadlineConfig,
   DelegationNode,
   GateDecisionPayload,
-  GrokOAuthFlowStatus,
   InstructionDoc,
   MilestoneBudgetInput,
   MilestoneBudgetSummary,
@@ -1123,27 +1122,6 @@ export class CockpitTransport {
   async checkProviderQuotas(mode: RefreshMode = 'visible'): Promise<ProviderQuota[]> {
     if (!this.isDesktop) return [];
     return this.policyRequest<ProviderQuota[]>('GET', `/api/providers/quotas?mode=${mode}`);
-  }
-
-  startGrokOAuth(providerId: string): Promise<GrokOAuthFlowStatus> {
-    return this.requestJson(
-      'POST', `/api/providers/${encodeURIComponent(providerId)}/oauth/start`,
-      undefined, AbortSignal.timeout(15000)
-    );
-  }
-
-  getGrokOAuthStatus(providerId: string): Promise<GrokOAuthFlowStatus> {
-    return this.requestJson(
-      'GET', `/api/providers/${encodeURIComponent(providerId)}/oauth/status`,
-      undefined, AbortSignal.timeout(8000)
-    );
-  }
-
-  logoutGrokOAuth(providerId: string): Promise<void> {
-    return this.requestJson(
-      'POST', `/api/providers/${encodeURIComponent(providerId)}/oauth/logout`,
-      undefined, AbortSignal.timeout(15000)
-    );
   }
 
   async saveGrokApiKey(providerId: string, apiKey: string): Promise<BackendHealth> {

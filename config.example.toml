@@ -36,11 +36,16 @@ medium = "gpt-6.3-astra"
 light = "gpt-6.2-sol"
 
 [providers.grok]
-# Sign in from Providers to use the shared Grok subscription weekly pool.
+# Install Grok Build CLI on the Cockpit daemon host.
+# macOS/Linux: curl -fsSL https://x.ai/cli/unified/install.sh | bash
+# Windows: irm https://x.ai/cli/unified/install.ps1 | iex
+# Run grok login to use your subscription weekly pool.
+# Set api_key_env explicitly to use an API key through the CLI instead.
+# api_key_env = "XAI_API_KEY"
 enabled = true
-transport = "grok_oauth"
+transport = "grok_acp"
 display_name = "Grok"
-base_url = "https://cli-chat-proxy.grok.com/v1"
+binary = "grok"
 billing_mode = "subscription"
 default_effort = "high"
 

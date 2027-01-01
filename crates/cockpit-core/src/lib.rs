@@ -21,7 +21,6 @@ pub mod tools;
 pub mod turn;
 pub mod workflow;
 pub mod worktree;
-pub mod xai_oauth;
 
 pub use adapters::BackendRegistry;
 pub use backend::*;

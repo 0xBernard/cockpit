@@ -7,11 +7,7 @@ use tokio::{
 };
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
-const ACCESS_TOKEN: &str = "test-access-token";
-const REFRESH_TOKEN: &str = "test-refresh-token";
-const NEW_ACCESS_TOKEN: &str = "rotated-test-access-token";
 const API_KEY: &str = "api-key-SECRET-xyz";
-const UNUSED_OAUTH_TOKEN: &str = "OAUTH_TOKEN_SHOULD_NOT_BE_USED";
 
 struct HttpRequest {
     request_line: String,
@@ -153,39 +149,19 @@ impl Drop for TestDir {
     }
 }
 
-fn adapter(listener: &TcpListener, token_path: PathBuf) -> GrokOAuthAdapter {
-    configured_adapter(listener, token_path, &oauth_config())
-}
-
-fn oauth_config() -> ProviderConfig {
+fn api_config() -> ProviderConfig {
     ProviderConfig {
         enabled: true,
-        transport: "grok_oauth".into(),
+        transport: "grok_api".into(),
         default_effort: Some("high".into()),
         ..ProviderConfig::default()
     }
 }
 
-fn configured_adapter(
-    listener: &TcpListener,
-    token_path: PathBuf,
-    cfg: &ProviderConfig,
-) -> GrokOAuthAdapter {
-    let issuer = format!("http://{}", listener.local_addr().unwrap());
-    let base_url = format!("{issuer}/v1///");
-    let provider_id = match cfg.transport.as_str() {
-        "grok_api" => "grok_api",
-        _ => "grok",
-    };
-    GrokOAuthAdapter::with_config(provider_id.into(), cfg, &base_url, issuer, token_path, true)
-}
-
-fn api_config(temp: &TestDir) -> ProviderConfig {
-    ProviderConfig {
-        transport: "grok_api".into(),
-        auth_source: Some(temp.0.join("grok_oauth.json").display().to_string()),
-        ..oauth_config()
-    }
+fn configured_adapter(listener: &TcpListener, cfg: &ProviderConfig) -> GrokApiAdapter {
+    let mut cfg = cfg.clone();
+    cfg.base_url = Some(format!("http://{}/v1///", listener.local_addr().unwrap()));
+    GrokApiAdapter::new("grok_api".into(), &cfg)
 }
 
 fn write_api_key(temp: &TestDir) -> String {
@@ -194,34 +170,10 @@ fn write_api_key(temp: &TestDir) -> String {
     path.display().to_string()
 }
 
-fn api_adapter(listener: &TcpListener, temp: &TestDir, with_key: bool) -> GrokOAuthAdapter {
-    let mut cfg = api_config(temp);
-    cfg.api_key_file = with_key.then(|| write_api_key(temp));
-    configured_adapter(listener, temp.0.join("grok_oauth.json"), &cfg)
-}
-
-fn save_unused_oauth_token(temp: &TestDir, expires_at_ms: i64) {
-    xai_oauth::save_token(
-        &temp.0.join("grok_oauth.json"),
-        &TokenPair {
-            access_token: UNUSED_OAUTH_TOKEN.into(),
-            refresh_token: REFRESH_TOKEN.into(),
-            expires_at_ms,
-        },
-    )
-    .unwrap();
-}
-
-fn save_credentials(path: &std::path::Path) {
-    xai_oauth::save_token(
-        path,
-        &TokenPair {
-            access_token: ACCESS_TOKEN.into(),
-            refresh_token: REFRESH_TOKEN.into(),
-            expires_at_ms: i64::MAX,
-        },
-    )
-    .unwrap();
+fn api_adapter(listener: &TcpListener, temp: &TestDir) -> GrokApiAdapter {
+    let mut cfg = api_config();
+    cfg.api_key_file = Some(write_api_key(temp));
+    configured_adapter(listener, &cfg)
 }
 
 fn turn() -> TurnRequest {
@@ -272,23 +224,6 @@ async fn events(mut handle: TurnHandle) -> Vec<TurnEvent> {
     .expect("turn events timed out")
 }
 
-fn assert_proxy_headers(request: &HttpRequest, access_token: &str) {
-    assert_eq!(request.request_line, "POST /v1/responses HTTP/1.1");
-    assert!(request.headers.get("authorization") == Some(&format!("Bearer {access_token}")));
-    assert_eq!(request.headers["x-xai-token-auth"], "xai-grok-cli");
-    assert_eq!(
-        request.headers["x-authenticateresponse"],
-        "authenticate-response"
-    );
-    assert_eq!(request.headers["x-grok-client-mode"], "headless");
-    assert_eq!(request.headers["x-grok-client-identifier"], "grok-shell");
-    assert_eq!(
-        request.headers["x-grok-client-version"],
-        std::env::var("COCKPIT_GROK_CLIENT_VERSION")
-            .unwrap_or_else(|_| xai_oauth::DEFAULT_GROK_CLIENT_VERSION.into())
-    );
-}
-
 fn assert_api_headers(request: &HttpRequest, request_line: &str) {
     assert_eq!(request.request_line, request_line);
     assert!(request.headers.get("authorization") == Some(&format!("Bearer {API_KEY}")));
@@ -328,9 +263,7 @@ fn maps_reasoning_effort_and_context_window() {
 async fn replays_history_and_encrypted_reasoning_across_tool_rounds() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let temp = TestDir::new();
-    let token_path = temp.0.join("tokens.json");
-    save_credentials(&token_path);
-    let adapter = adapter(&listener, token_path);
+    let adapter = api_adapter(&listener, &temp);
     let server = tokio::spawn(async move {
         let first = stub_request(&listener, |socket| respond_sse(socket, write_round())).await;
         let second = stub_request(&listener, |socket| {
@@ -396,8 +329,8 @@ async fn replays_history_and_encrypted_reasoning_across_tool_rounds() {
     );
 
     let (first, second) = server.await.unwrap();
-    assert_proxy_headers(&first, ACCESS_TOKEN);
-    assert_proxy_headers(&second, ACCESS_TOKEN);
+    assert_api_headers(&first, "POST /v1/responses HTTP/1.1");
+    assert_api_headers(&second, "POST /v1/responses HTTP/1.1");
     let first = first.json();
     assert_eq!(first["model"], "grok-4.7");
     assert_eq!(first["reasoning"], json!({"effort": "xhigh"}));
@@ -449,9 +382,7 @@ async fn replays_history_and_encrypted_reasoning_across_tool_rounds() {
 async fn rejects_write_in_readonly_sandbox() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let temp = TestDir::new();
-    let token_path = temp.0.join("tokens.json");
-    save_credentials(&token_path);
-    let adapter = adapter(&listener, token_path);
+    let adapter = api_adapter(&listener, &temp);
     let server = tokio::spawn(async move {
         stub_request(&listener, |socket| respond_sse(socket, write_round())).await;
         stub_request(&listener, |socket| {
@@ -480,115 +411,10 @@ async fn rejects_write_in_readonly_sandbox() {
 }
 
 #[tokio::test]
-async fn preserves_authenticated_health_when_subscription_is_restricted() {
+async fn api_key_streams_chat_and_executes_work_tools() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let temp = TestDir::new();
-    let token_path = temp.0.join("tokens.json");
-    save_credentials(&token_path);
-    let adapter = adapter(&listener, token_path.clone());
-    let server = tokio::spawn(async move {
-        stub_request(&listener, |socket| async move {
-            let body = json!({"error": {"message": format!(
-                "The caller does not have permission to execute the specified operation: {ACCESS_TOKEN}"
-            )}});
-            respond(socket, "403 Forbidden", "application/json", &body.to_string()).await;
-        }).await
-    });
-
-    assert!(matches!(
-        events(adapter.send_turn(turn()).await.unwrap()).await.as_slice(),
-        [TurnEvent::TurnError { code, message, retryable: false }]
-        if code == "grok_tier_restricted"
-            && message.contains("does not have permission")
-            && message.contains("[redacted]")
-            && !message.contains(ACCESS_TOKEN)
-    ));
-    assert_eq!(
-        adapter.health_check().await.unwrap().authenticated,
-        Some(true)
-    );
-    assert!(token_path.exists());
-    server.await.unwrap();
-}
-
-#[tokio::test]
-async fn refreshes_and_retries_once_after_401() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let temp = TestDir::new();
-    let token_path = temp.0.join("tokens.json");
-    save_credentials(&token_path);
-    let adapter = adapter(&listener, token_path.clone());
-    let server = tokio::spawn(async move {
-        let first = stub_request(&listener, |socket| async move {
-            respond(
-                socket,
-                "401 Unauthorized",
-                "application/json",
-                r#"{"error":"invalid_token"}"#,
-            )
-            .await;
-        })
-        .await;
-        assert_proxy_headers(&first, ACCESS_TOKEN);
-        let refresh = stub_request(&listener, |socket| async move {
-            let body = json!({"access_token": NEW_ACCESS_TOKEN, "refresh_token": "new-refresh-token", "expires_in": 3600});
-            respond(socket, "200 OK", "application/json", &body.to_string()).await;
-        }).await;
-        assert_eq!(refresh.request_line, "POST /oauth2/token HTTP/1.1");
-        let form = String::from_utf8(refresh.body).unwrap();
-        assert!(form.contains("grant_type=refresh_token"));
-        assert!(form.contains(&format!("refresh_token={REFRESH_TOKEN}")));
-        let retry = stub_request(&listener, |socket| {
-            respond_sse(socket, completed("Recovered."))
-        })
-        .await;
-        assert_proxy_headers(&retry, NEW_ACCESS_TOKEN);
-        assert_eq!(first.json(), retry.json());
-    });
-
-    let recorded = events(adapter.send_turn(turn()).await.unwrap()).await;
-    assert!(recorded.contains(&TurnEvent::TextDelta {
-        text: "Recovered.".into()
-    }));
-    assert!(matches!(
-        recorded.last(),
-        Some(TurnEvent::TurnComplete { .. })
-    ));
-    assert_eq!(
-        xai_oauth::load_token(&token_path)
-            .unwrap()
-            .unwrap()
-            .access_token,
-        NEW_ACCESS_TOKEN
-    );
-    server.await.unwrap();
-}
-
-#[tokio::test]
-async fn requests_authentication_without_opening_an_inference_connection() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let temp = TestDir::new();
-    let key_path = temp.0.join("unused_api.key");
-    std::fs::write(&key_path, "SHOULD_NOT_USE_API_KEY").unwrap();
-    let cfg = ProviderConfig {
-        api_key_file: Some(key_path.display().to_string()),
-        api_key_env: Some("COCKPIT_TEST_GROK_OAUTH_UNUSED_KEY_ENV".into()),
-        ..oauth_config()
-    };
-    let adapter = configured_adapter(&listener, temp.0.join("missing-token-file.json"), &cfg);
-    assert!(matches!(
-        events(adapter.send_turn(turn()).await.unwrap()).await.as_slice(),
-        [TurnEvent::TurnError { code, retryable: false, .. }] if code == "grok_auth_required"
-    ));
-    assert_no_request(&listener).await;
-}
-
-#[tokio::test]
-async fn api_key_streams_chat_and_executes_work_tools_without_oauth() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let temp = TestDir::new();
-    save_unused_oauth_token(&temp, 0);
-    let adapter = api_adapter(&listener, &temp, true);
+    let adapter = api_adapter(&listener, &temp);
     let serve = async {
         let chat = stub_request(&listener, |socket| {
             respond_sse(socket, completed("Chat response."))
@@ -650,7 +476,7 @@ async fn api_key_streams_chat_and_executes_work_tools_without_oauth() {
         ));
         for event in chat.iter().chain(&work) {
             let encoded = serde_json::to_string(event).unwrap();
-            assert!(!encoded.contains(API_KEY) && !encoded.contains(UNUSED_OAUTH_TOKEN));
+            assert!(!encoded.contains(API_KEY));
             assert!(!encoded.contains(&API_KEY[..8]) && !encoded.contains(&API_KEY[8..]));
         }
         assert_eq!(
@@ -660,28 +486,12 @@ async fn api_key_streams_chat_and_executes_work_tools_without_oauth() {
     };
     tokio::join!(serve, send);
     assert_no_request(&listener).await;
-    assert_eq!(
-        xai_oauth::load_token(&temp.0.join("grok_oauth.json"))
-            .unwrap()
-            .unwrap()
-            .expires_at_ms,
-        0
-    );
 }
 
 #[test]
-fn api_key_never_uses_proxy_headers_even_on_the_oauth_proxy() {
-    let temp = TestDir::new();
-    let cfg = api_config(&temp);
-    let adapter = GrokOAuthAdapter::new("grok_api".into(), &cfg);
+fn api_key_uses_an_approved_endpoint_and_only_a_sensitive_bearer_header() {
+    let mut adapter = GrokApiAdapter::new("grok_api".into(), &api_config());
     assert_eq!(adapter.base_url, DEFAULT_XAI_API_BASE_URL);
-    let mut adapter = GrokOAuthAdapter::new(
-        "grok_api".into(),
-        &ProviderConfig {
-            base_url: Some(DEFAULT_XAI_OAUTH_BASE_URL.into()),
-            ..cfg
-        },
-    );
     let request = adapter
         .request(Method::POST, "responses", API_KEY)
         .unwrap()
@@ -690,16 +500,71 @@ fn api_key_never_uses_proxy_headers_even_on_the_oauth_proxy() {
     let headers = request.headers();
     assert_eq!(headers.len(), 1);
     assert!(headers[AUTHORIZATION].is_sensitive());
-    adapter.base_url = "https://evil.example/v1".into();
-    assert!(adapter.request(Method::POST, "responses", API_KEY).is_err());
+    for invalid_url in [
+        "https://evil.example/v1",
+        "http://api.grok.com/v1",
+        "https://api.grok.com.evil.example/v1",
+        "https://user:pass@api.grok.com/v1",
+        "https://api.grok.com/v1?extra=1",
+        "https://api.grok.com/v1#fragment",
+    ] {
+        adapter.base_url = invalid_url.into();
+        assert!(adapter.request(Method::POST, "responses", API_KEY).is_err());
+    }
 }
 
 #[tokio::test]
-async fn api_key_missing_does_not_fall_back_to_oauth() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+async fn file_key_works_without_cli_credentials() {
+    const CHILD: &str = "COCKPIT_TEST_FILE_KEY_CHILD";
     let temp = TestDir::new();
-    save_unused_oauth_token(&temp, i64::MAX);
-    let adapter = api_adapter(&listener, &temp, false);
+    if std::env::var_os(CHILD).is_none() {
+        // Environment changes in a subprocess cannot affect the parallel unit tests.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "adapters::grok_api::tests::file_key_works_without_cli_credentials",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("HOME", temp.0.join("missing-home"))
+            .env("COCKPIT_GROK_TOKEN_FILE", temp.0.join("missing-token-file"))
+            .env_remove("XAI_API_KEY")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{stderr}"
+        );
+        return;
+    }
+
+    assert!(std::env::var_os("XAI_API_KEY").is_none());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = api_config();
+    cfg.api_key_file = Some(write_api_key(&temp));
+    cfg.api_key_env = Some("XAI_API_KEY".into());
+    let adapter = configured_adapter(&listener, &cfg);
+    let serve = stub_request(&listener, |socket| {
+        respond_sse(socket, completed("Used the stored key."))
+    });
+    let send = async { events(adapter.send_turn(turn()).await.unwrap()).await };
+    let (request, recorded) = tokio::join!(serve, send);
+    assert_api_headers(&request, "POST /v1/responses HTTP/1.1");
+    assert!(recorded.contains(&TurnEvent::TextDelta {
+        text: "Used the stored key.".into()
+    }));
+    assert!(matches!(
+        recorded.last(),
+        Some(TurnEvent::TurnComplete { .. })
+    ));
+}
+
+#[tokio::test]
+async fn missing_api_key_is_reported_without_a_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let adapter = configured_adapter(&listener, &api_config());
 
     assert!(matches!(
         events(adapter.send_turn(turn()).await.unwrap()).await.as_slice(),
@@ -719,11 +584,10 @@ async fn api_key_missing_does_not_fall_back_to_oauth() {
 }
 
 #[tokio::test]
-async fn api_key_errors_explain_permissions_and_never_refresh_oauth() {
+async fn api_key_errors_explain_permissions_without_retrying() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let temp = TestDir::new();
-    save_unused_oauth_token(&temp, i64::MAX);
-    let adapter = api_adapter(&listener, &temp, true);
+    let adapter = api_adapter(&listener, &temp);
     for (status, error_code, message_fragment, can_retry) in [
         (
             "401 Unauthorized",
@@ -767,14 +631,14 @@ async fn api_key_errors_explain_permissions_and_never_refresh_oauth() {
 async fn api_key_health_checks_xai_and_lists_filtered_models() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let temp = TestDir::new();
-    let mut cfg = api_config(&temp);
+    let mut cfg = api_config();
     cfg.api_key_file = Some(write_api_key(&temp));
     cfg.model_catalog = vec![
         "custom-model".into(),
         "grok-4.7".into(),
         "custom-model".into(),
     ];
-    let adapter = configured_adapter(&listener, temp.0.join("grok_oauth.json"), &cfg);
+    let adapter = configured_adapter(&listener, &cfg);
     for (status, reachable, authenticated) in [
         ("200 OK", true, Some(true)),
         ("401 Unauthorized", true, Some(false)),
@@ -833,9 +697,9 @@ async fn api_key_health_checks_xai_and_lists_filtered_models() {
 async fn unreadable_api_key_file_is_reported_without_a_request() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let temp = TestDir::new();
-    let mut cfg = api_config(&temp);
+    let mut cfg = api_config();
     cfg.api_key_file = Some(temp.0.join("missing.key").display().to_string());
-    let adapter = configured_adapter(&listener, temp.0.join("grok_oauth.json"), &cfg);
+    let adapter = configured_adapter(&listener, &cfg);
     let health = adapter.health_check().await.unwrap();
     assert!(health.reachable);
     assert_eq!(health.authenticated, Some(false));
@@ -854,9 +718,7 @@ async fn unreadable_api_key_file_is_reported_without_a_request() {
 async fn sends_images_and_reports_incomplete_output() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let temp = TestDir::new();
-    let token_path = temp.0.join("tokens.json");
-    save_credentials(&token_path);
-    let adapter = adapter(&listener, token_path);
+    let adapter = api_adapter(&listener, &temp);
     let image = temp.0.join("image.png");
     std::fs::write(&image, [1, 2, 3, 4]).unwrap();
     let server = tokio::spawn(async move {
@@ -905,9 +767,7 @@ async fn sends_images_and_reports_incomplete_output() {
 async fn falls_back_to_done_items_and_fails_with_only_one_terminal_event() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let temp = TestDir::new();
-    let token_path = temp.0.join("tokens.json");
-    save_credentials(&token_path);
-    let adapter = adapter(&listener, token_path);
+    let adapter = api_adapter(&listener, &temp);
     let server = tokio::spawn(async move {
         stub_request(&listener, |socket| async move {
             let item_done = json!({
@@ -926,7 +786,7 @@ async fn falls_back_to_done_items_and_fails_with_only_one_terminal_event() {
         stub_request(&listener, |socket| async move {
             let failed = json!({
                 "type": "response.failed",
-                "response": {"error": {"message": format!("upstream echoed {ACCESS_TOKEN}")}},
+                "response": {"error": {"message": format!("upstream echoed {API_KEY}")}},
             });
             respond_sse(socket, format!("data: {failed}\n\ndata: [DONE]\n\n")).await;
         })
@@ -953,9 +813,7 @@ async fn falls_back_to_done_items_and_fails_with_only_one_terminal_event() {
 async fn cancellation_interrupts_a_pending_response() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let temp = TestDir::new();
-    let token_path = temp.0.join("tokens.json");
-    save_credentials(&token_path);
-    let adapter = adapter(&listener, token_path);
+    let adapter = api_adapter(&listener, &temp);
     let (started, response_pending) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         stub_request(&listener, |mut socket| async move {

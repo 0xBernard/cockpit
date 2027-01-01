@@ -244,7 +244,7 @@ impl CockpitDb {
             .map(|b| b.provider_session_id.clone());
         let replay = matches!(
             thread.transport.as_str(),
-            "openai_compat" | "chatgpt_plan" | "grok_oauth" | "grok_api"
+            "openai_compat" | "chatgpt_plan" | "grok_api"
         );
         let usable = replay || binding.is_some();
         if policy != Policy::Compact && !usable {

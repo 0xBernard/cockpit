@@ -587,8 +587,10 @@
         {#each cockpit.providers as provider (provider.id)}
           {@const checking = cockpit.checkingProviderId === provider.id}
           {@const billing = cockpit.getProviderUsageSummary(provider.id)}
-          {@const status = cockpit.providerStatus(provider)}
-          {@const flow = cockpit.grokOAuthProviderId === provider.id ? cockpit.grokOAuth : null}
+          {@const status = provider.transport === 'grok_acp' && provider.enabled &&
+            provider.health.reachable && provider.health.authenticated === false
+            ? 'SIGN IN'
+            : cockpit.providerStatus(provider)}
           <section
             class="col-span-12 flex min-w-0 flex-col justify-between rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-surface)] lg:col-span-6"
           >
@@ -664,68 +666,19 @@
 
               <!-- Configuration fields -->
               <div class="space-y-3 p-4 text-xs">
-                {#if provider.transport === 'grok_oauth'}
+                {#if provider.transport === 'grok_acp'}
                   <div class="space-y-2 rounded-[var(--radius-ctrl)] border border-[var(--line)] bg-[var(--bg-input)] p-2.5">
-                    <p class="text-[var(--text-secondary)]">Sign in with xAI to use your Grok subscription’s weekly pool.</p>
-                    <div class="flex flex-wrap items-center gap-2">
-                      {#if flow?.state !== 'pending' && flow?.state !== 'failed'}
-                        <button
-                          type="button"
-                          class={cardActionClass}
-                          disabled={cockpit.grokOAuthBusy || !provider.enabled}
-                          onclick={() => cockpit.startGrokOAuth(provider.id)}
-                        >
-                          {provider.health.authenticated ? 'Reconnect' : 'Sign in with Grok'}
-                        </button>
-                      {/if}
-                      {#if provider.health.authenticated}
-                        <button
-                          type="button"
-                          class={cardActionClass}
-                          disabled={cockpit.grokOAuthBusy || !provider.enabled}
-                          onclick={() => cockpit.logoutGrokOAuth(provider.id)}
-                        >
-                          Sign out
-                        </button>
-                      {/if}
-                    </div>
-                    {#if flow?.state === 'pending'}
-                      {@const verificationUri = flow.verification_uri_complete ?? flow.verification_uri}
-                      <div class="space-y-2 rounded-[var(--radius-ctrl)] border border-[var(--accent-amber-border)] bg-[var(--accent-amber-soft)] p-2.5">
-                        {#if verificationUri}
-                          <a
-                            href={verificationUri}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            class="font-medium text-[var(--accent-blue)] hover:underline"
-                          >Open xAI sign-in</a>
-                        {/if}
-                        {#if flow.user_code}
-                          <p class="text-[var(--text-secondary)]">
-                            Enter code <code class="mc-mono select-all font-semibold text-[var(--text-primary)]">{flow.user_code}</code>
-                          </p>
-                        {/if}
-                        <div class="flex flex-wrap items-center justify-between gap-2">
-                          <p role="status" class="text-[var(--text-secondary)]">Waiting for approval…</p>
-                          <button type="button" class={cardActionClass} onclick={() => cockpit.dismissGrokOAuth()}>
-                            Dismiss
-                          </button>
-                        </div>
-                      </div>
-                    {:else if flow?.state === 'failed'}
-                      <div class="flex flex-wrap items-center gap-2">
-                        <p role="status" class="text-[var(--accent-red)]">{flow.error ?? 'Grok sign-in failed.'}</p>
-                        <button
-                          type="button"
-                          class={cardActionClass}
-                          disabled={cockpit.grokOAuthBusy || !provider.enabled}
-                          onclick={() => cockpit.startGrokOAuth(provider.id)}
-                        >
-                          Try again
-                        </button>
+                    <p class="text-[var(--text-secondary)]">Runs Grok Build CLI (grok agent stdio) over ACP on your subscription weekly pool. Sign-in uses Grok's own CLI login, not Cockpit's OAuth client.</p>
+                    {#if !provider.health.reachable}
+                      <div class="space-y-1 text-[var(--text-secondary)]">
+                        <p>Windows <code class="mc-mono select-all text-[var(--text-primary)]">irm https://x.ai/cli/unified/install.ps1 | iex</code></p>
+                        <p>macOS/Linux <code class="mc-mono select-all text-[var(--text-primary)]">curl -fsSL https://x.ai/cli/unified/install.sh | bash</code></p>
                       </div>
                     {/if}
-                    {#if provider.enabled && provider.health.authenticated}
+                    {#if !provider.health.reachable || provider.health.authenticated === false}
+                      <p class="text-[var(--text-secondary)]">Run <code class="mc-mono select-all text-[var(--text-primary)]">grok login</code> in a terminal, then click Check. On a remote host, use <code class="mc-mono select-all text-[var(--text-primary)]">grok login --device-auth</code>.</p>
+                    {/if}
+                    {#if provider.enabled && provider.health.authenticated && billing.quota}
                       <AccountUsage quota={billing.quota} />
                     {/if}
                   </div>
@@ -883,25 +836,23 @@
                         <option value="subscription">Subscription (Limits)</option>
                       </select>
                     </div>
-                    {#if provider.transport !== 'grok_oauth'}
-                      <div class="min-w-0">
-                        <label
-                          for="env-{provider.id}"
-                          class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]"
-                        >
-                          API KEY ENV
-                        </label>
-                        <input
-                          id="env-{provider.id}"
-                          type="text"
-                          value={provider.api_key_env ?? ''}
-                          onchange={(e) =>
-                            cockpit.updateProviderConfig(provider.id, { api_key_env: e.currentTarget.value })}
-                          class="mc-mono min-w-0 w-full truncate rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
-                        />
-                      </div>
-                    {/if}
-                    {#if provider.transport !== 'grok_oauth' && provider.transport !== 'grok_api'}
+                    <div class="min-w-0">
+                      <label
+                        for="env-{provider.id}"
+                        class="mc-label mb-1 block text-[10px] text-[var(--text-muted)]"
+                      >
+                        API KEY ENV
+                      </label>
+                      <input
+                        id="env-{provider.id}"
+                        type="text"
+                        value={provider.api_key_env ?? ''}
+                        onchange={(e) =>
+                          cockpit.updateProviderConfig(provider.id, { api_key_env: e.currentTarget.value })}
+                        class="mc-mono min-w-0 w-full truncate rounded-[var(--radius-ctrl)] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                      />
+                    </div>
+                    {#if provider.transport !== 'grok_api'}
                       <div class="min-w-0">
                         <label
                           for="file-{provider.id}"

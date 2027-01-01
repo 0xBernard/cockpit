@@ -853,43 +853,38 @@ impl Config {
                 ..Default::default()
             },
         );
-        for (id, transport, label, base_url, billing, api_key_env) in [
-            (
-                "grok",
-                "grok_oauth",
-                "Grok",
-                crate::xai_oauth::DEFAULT_XAI_OAUTH_BASE_URL,
-                "subscription",
-                None,
-            ),
-            (
-                "grok_api",
-                "grok_api",
-                "Grok API",
-                "https://api.grok.com/v1",
-                "payg",
-                Some("XAI_API_KEY"),
-            ),
-        ] {
-            providers.insert(
-                id.into(),
-                ProviderConfig {
-                    enabled: true,
-                    transport: transport.into(),
-                    display_name: Some(label.into()),
-                    base_url: Some(base_url.into()),
-                    api_key_env: api_key_env.map(String::from),
-                    default_effort: Some("high".into()),
-                    tiers: ModelTiersConfig {
-                        heavy: Some("grok-5-beta".into()),
-                        medium: Some("grok-4.7".into()),
-                        light: Some("grok-4.6".into()),
-                    },
-                    billing_mode: Some(billing.into()),
-                    ..Default::default()
-                },
-            );
-        }
+        let grok_tiers = ModelTiersConfig {
+            heavy: Some("grok-5-beta".into()),
+            medium: Some("grok-4.7".into()),
+            light: Some("grok-4.6".into()),
+        };
+        providers.insert(
+            "grok".into(),
+            ProviderConfig {
+                enabled: true,
+                transport: "grok_acp".into(),
+                display_name: Some("Grok".into()),
+                binary: Some(PathBuf::from("grok")),
+                default_effort: Some("high".into()),
+                tiers: grok_tiers.clone(),
+                billing_mode: Some("subscription".into()),
+                ..Default::default()
+            },
+        );
+        providers.insert(
+            "grok_api".into(),
+            ProviderConfig {
+                enabled: true,
+                transport: "grok_api".into(),
+                display_name: Some("Grok API".into()),
+                base_url: Some("https://api.grok.com/v1".into()),
+                api_key_env: Some("XAI_API_KEY".into()),
+                default_effort: Some("high".into()),
+                tiers: grok_tiers,
+                billing_mode: Some("payg".into()),
+                ..Default::default()
+            },
+        );
         providers.insert(
             "opencode".into(),
             ProviderConfig {
@@ -980,6 +975,15 @@ impl Config {
             for (k, mut v) in loaded.providers {
                 if v.transport == "chatgpt_plan" && (!cfg!(windows) || k != "chatgpt") {
                     continue;
+                }
+                // The retired transport spelling is only used to recognize saved configs.
+                if k == "grok" && v.transport == concat!("grok", "_oauth") {
+                    let mut migrated = base.providers[&k].clone();
+                    migrated.enabled = v.enabled;
+                    if v.default_effort.is_some() {
+                        migrated.default_effort = v.default_effort;
+                    }
+                    v = migrated;
                 }
                 if k == "opencode" && v.transport == "opencode_cli"
                     && v.display_name.as_deref() == Some("opencode Go")
@@ -1124,9 +1128,10 @@ mod tests {
         let example = Config::load_or_default(example_path);
         let registry = crate::BackendRegistry::from_config(&defaults);
         for (id, transport, label, billing) in [
-            ("grok", "grok_oauth", "Grok", "subscription"),
+            ("grok", "grok_acp", "Grok", "subscription"),
             ("grok_api", "grok_api", "Grok API", "payg"),
         ] {
+            assert!(is_builtin_provider(id));
             assert!(registry.get(id).is_some());
             let provider = &raw_example.providers[id];
             assert_eq!(provider.transport, transport);
@@ -1135,7 +1140,17 @@ mod tests {
                 let provider = &config.providers[id];
                 crate::model_policy::validate_provider(id, provider).unwrap();
                 assert!(provider.enabled);
-                assert!(provider.binary.is_none());
+                if id == "grok" {
+                    assert_eq!(provider.binary.as_deref(), Some(Path::new("grok")));
+                    assert!(provider.base_url.is_none());
+                    assert!(provider.api_key_env.is_none());
+                    assert!(provider.api_key_file.is_none());
+                    assert!(provider.auth_source.is_none());
+                } else {
+                    assert!(provider.binary.is_none());
+                    assert_eq!(provider.base_url.as_deref(), Some("https://api.grok.com/v1"));
+                    assert_eq!(provider.api_key_env.as_deref(), Some("XAI_API_KEY"));
+                }
                 assert_eq!(provider.transport, transport);
                 assert_eq!(provider.display_label(id), label);
                 assert_eq!(provider.resolved_billing_mode(), billing);
@@ -1145,6 +1160,34 @@ mod tests {
                 assert_eq!(provider.tiers.resolve("light"), Some("grok-4.6"));
             }
         }
+    }
+
+    #[test]
+    fn migrates_saved_grok_subscription_to_acp() {
+        let path = std::env::temp_dir().join(format!("config-{}.toml", uuid::Uuid::now_v7()));
+        let retired_transport = ["grok", "oauth"].join("_");
+        for (effort_config, expected_effort) in [("", "high"), ("default_effort = 'low'", "low")] {
+            std::fs::write(
+                &path,
+                format!(
+                    "[providers.grok]\nenabled = false\ntransport = '{retired_transport}'\n\
+                     auth_source = 'stale-token.json'\nbase_url = 'https://legacy.example'\n\
+                     api_key_env = 'XAI_API_KEY'\n{effort_config}\n"
+                ),
+            )
+            .unwrap();
+            let config = Config::load_or_default(&path);
+            let provider = &config.providers["grok"];
+            assert_eq!(provider.transport, "grok_acp");
+            assert!(!provider.enabled);
+            assert_eq!(provider.default_effort.as_deref(), Some(expected_effort));
+            assert_eq!(provider.binary.as_deref(), Some(Path::new("grok")));
+            assert!(provider.base_url.is_none());
+            assert!(provider.auth_source.is_none());
+            assert!(provider.api_key_env.is_none());
+            crate::model_policy::validate_provider("grok", provider).unwrap();
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

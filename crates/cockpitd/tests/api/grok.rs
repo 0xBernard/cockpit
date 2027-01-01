@@ -1,33 +1,6 @@
 use super::*;
-use axum::{http::header, routing::get, Form};
+use axum::{http::header, routing::get};
 use reqwest::Method;
-use std::{
-    collections::HashMap,
-    ffi::{OsStr, OsString},
-    sync::atomic::AtomicBool,
-};
-
-struct EnvOverride {
-    key: &'static str,
-    saved: Option<OsString>,
-}
-
-impl EnvOverride {
-    fn new(key: &'static str, value: impl AsRef<OsStr>) -> Self {
-        let saved = std::env::var_os(key);
-        std::env::set_var(key, value);
-        Self { key, saved }
-    }
-}
-
-impl Drop for EnvOverride {
-    fn drop(&mut self) {
-        match &self.saved {
-            Some(value) => std::env::set_var(self.key, value),
-            None => std::env::remove_var(self.key),
-        }
-    }
-}
 
 async fn launch(root: &Path, api_base_url: Option<String>) -> RunningDaemon {
     let mut config = Config::default_providers();
@@ -51,180 +24,33 @@ async fn launch(root: &Path, api_base_url: Option<String>) -> RunningDaemon {
 
 #[tokio::test]
 async fn grok_credentials_routes() {
-    // The OAuth scenario owns the Grok environment overrides for this binary.
-    grok_oauth_routes_require_auth_and_complete_device_login_and_logout().await;
+    removed_oauth_routes_return_not_found().await;
     provider_api_key_requires_auth_and_stores_only_a_managed_file().await;
     deleting_provider_api_key_preserves_external_files_and_failed_saves().await;
 }
 
-async fn grok_oauth_routes_require_auth_and_complete_device_login_and_logout() {
-    const DEVICE_CODE: &str = "TEST_SECRET_DEVICE_CODE";
-    const ACCESS_TOKEN: &str = "test-oauth-access-token";
-    const REFRESH_TOKEN: &str = "test-oauth-refresh-token";
-
-    let approval = Arc::new(AtomicBool::new(false));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let issuer = format!("http://{}", listener.local_addr().unwrap());
-    let oauth_router = Router::new()
-        .route(
-            "/oauth2/device/code",
-            post(|Form(form): Form<HashMap<String, String>>| async move {
-                assert_eq!(form["client_id"], cockpit_core::xai_oauth::XAI_OAUTH_CLIENT_ID);
-                assert_eq!(form["scope"], cockpit_core::xai_oauth::XAI_OAUTH_SCOPE);
-                assert_eq!(form.len(), 2);
-                Json(json!({
-                    "device_code": DEVICE_CODE,
-                    "user_code": "TEST-CODE",
-                    "verification_uri": "https://accounts.x.ai/oauth2/device",
-                    "verification_uri_complete": "https://accounts.x.ai/oauth2/device?user_code=TEST-CODE",
-                    "expires_in": 60,
-                    "interval": 1
-                }))
-            }),
-        )
-        .route(
-            "/oauth2/token",
-            post(
-                |State(approval): State<Arc<AtomicBool>>,
-                 Form(form): Form<HashMap<String, String>>| async move {
-                    assert_eq!(form["device_code"], DEVICE_CODE);
-                    assert_eq!(
-                        form["grant_type"],
-                        "urn:ietf:params:oauth:grant-type:device_code"
-                    );
-                    if approval.load(Ordering::SeqCst) {
-                        (StatusCode::OK, Json(json!({
-                            "access_token": ACCESS_TOKEN,
-                            "refresh_token": REFRESH_TOKEN
-                        })))
-                    } else {
-                        (StatusCode::BAD_REQUEST, Json(json!({"error": "authorization_pending"})))
-                    }
-                },
-            ),
-        )
-        .route(
-            "/oauth2/revoke",
-            post(|Form(form): Form<HashMap<String, String>>| async move {
-                assert_eq!(form["token"], REFRESH_TOKEN);
-                StatusCode::OK
-            }),
-        )
-        .with_state(approval.clone());
-    let issuer_task = tokio::spawn(async move { axum::serve(listener, oauth_router).await });
-
-    let dir = TempDir::new("grok-oauth");
-    let token_path = dir.path().join("grok_oauth.json");
-    let _issuer = EnvOverride::new("COCKPIT_XAI_OAUTH_ISSUER", issuer);
-    let _token = EnvOverride::new("COCKPIT_GROK_TOKEN_FILE", &token_path);
+async fn removed_oauth_routes_return_not_found() {
+    let dir = TempDir::new("removed-grok-oauth-routes");
     let daemon = launch(dir.path(), None).await;
-    let oauth_url = format!("{}/api/providers/grok/oauth", daemon.base_url);
     let client = reqwest::Client::new();
-    for (method, endpoint) in [
+    for (method, path) in [
         (Method::POST, "start"),
         (Method::GET, "status"),
+        (Method::POST, "status"),
         (Method::POST, "logout"),
     ] {
         let response = client
-            .request(method, format!("{oauth_url}/{endpoint}"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    }
-
-    async fn status_payload(response: reqwest::Response) -> Value {
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = response.text().await.unwrap();
-        for secret in [DEVICE_CODE, ACCESS_TOKEN, REFRESH_TOKEN] {
-            assert!(!body.contains(secret));
-        }
-        let payload: Value = serde_json::from_str(&body).unwrap();
-        for private_field in ["device_code", "access_token", "refresh_token"] {
-            assert!(payload.get(private_field).is_none());
-        }
-        payload
-    }
-    let start = || async {
-        status_payload(
-            client
-                .post(format!("{oauth_url}/start"))
-                .bearer_auth(&daemon.token)
-                .send()
-                .await
-                .unwrap(),
-        )
-        .await
-    };
-    let status = || async {
-        status_payload(
-            client
-                .get(format!("{oauth_url}/status"))
-                .bearer_auth(&daemon.token)
-                .send()
-                .await
-                .unwrap(),
-        )
-        .await
-    };
-    assert_eq!(status().await["state"], "idle");
-    let pending = start().await;
-    assert_eq!(pending["state"], "pending");
-    assert_eq!(pending["user_code"], "TEST-CODE");
-    assert_eq!(
-        pending["verification_uri_complete"],
-        "https://accounts.x.ai/oauth2/device?user_code=TEST-CODE"
-    );
-    assert_eq!(status().await, pending);
-    approval.store(true, Ordering::SeqCst);
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if status().await["state"] == "succeeded" {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-    })
-    .await
-    .expect("device approval should finish within the timeout");
-
-    assert!(token_path.is_file());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            fs::metadata(&token_path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-    }
-    let logout = client
-        .post(format!("{oauth_url}/logout"))
-        .bearer_auth(&daemon.token)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(logout.status(), StatusCode::NO_CONTENT);
-    assert!(!token_path.exists());
-    assert_eq!(status().await["state"], "idle");
-    for id in ["codex", "grok_api"] {
-        let unsupported = client
-            .post(format!(
-                "{}/api/providers/{id}/oauth/start",
-                daemon.base_url
-            ))
+            .request(
+                method,
+                format!("{}/api/providers/grok/oauth/{path}", daemon.base_url),
+            )
             .bearer_auth(&daemon.token)
             .send()
             .await
             .unwrap();
-        assert_eq!(unsupported.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            unsupported.json::<Value>().await.unwrap()["error"]["code"],
-            "oauth_unsupported"
-        );
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
-
     daemon.shutdown().await.unwrap();
-    issuer_task.abort();
 }
 
 async fn provider_api_key_requires_auth_and_stores_only_a_managed_file() {

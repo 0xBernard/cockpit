@@ -387,15 +387,6 @@ export interface BackendHealth {
   checked_at: string;
 }
 
-export interface GrokOAuthFlowStatus {
-  state: 'idle' | 'pending' | 'succeeded' | 'failed';
-  verification_uri: string | null;
-  verification_uri_complete: string | null;
-  user_code: string | null;
-  expires_at_ms: number | null;
-  error: string | null;
-}
-
 export interface ModelSpec {
   provider_id: string;
   model_id: string;

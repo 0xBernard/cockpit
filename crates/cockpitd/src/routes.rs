@@ -3218,7 +3218,7 @@ async fn consult(State(state): State<Arc<DaemonState>>, Json(body): Json<Consult
 fn replays_http_history(transport: &str) -> bool {
     matches!(
         transport,
-        "openai_compat" | "chatgpt_plan" | "grok_oauth" | "grok_api"
+        "openai_compat" | "chatgpt_plan" | "grok_api"
     )
 }
 
@@ -4344,7 +4344,7 @@ async fn send_turn_with_parent_delegation(
         .map(|p| p.transport.clone())
         .unwrap_or_else(|| body.provider_id.clone());
 
-    let has_active_binding = !matches!(transport_kind.as_str(), "grok_oauth" | "grok_api")
+    let has_active_binding = transport_kind != "grok_api"
         && state
             .db
             .get_active_binding(

@@ -3,10 +3,10 @@ use axum::{
     extract::{rejection::JsonRejection, Path, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{get, post, put},
+    routing::put,
     Json, Router,
 };
-use cockpit_core::{config::ProviderConfig, store::new_id, xai_oauth, BackendHealth};
+use cockpit_core::{config::ProviderConfig, store::new_id, BackendHealth};
 use serde::Deserialize;
 use std::{
     fs,
@@ -16,72 +16,10 @@ use std::{
 };
 
 pub(super) fn router() -> Router<Arc<DaemonState>> {
-    Router::new()
-        .route("/api/providers/{id}/oauth/start", post(start_oauth))
-        .route("/api/providers/{id}/oauth/status", get(oauth_status))
-        .route("/api/providers/{id}/oauth/logout", post(logout_oauth))
-        .route(
-            "/api/providers/{id}/api-key",
-            put(put_api_key).delete(delete_api_key),
-        )
-}
-
-fn oauth_path(state: &DaemonState, id: &str) -> Option<PathBuf> {
-    state
-        .config
-        .read()
-        .unwrap()
-        .providers
-        .get(id)
-        .filter(|provider| provider.transport == "grok_oauth")
-        .map(xai_oauth::token_path_for)
-}
-
-fn unsupported_oauth() -> Response {
-    error_response(
-        StatusCode::BAD_REQUEST,
-        "oauth_unsupported",
-        "This provider does not support Grok OAuth.",
+    Router::new().route(
+        "/api/providers/{id}/api-key",
+        put(put_api_key).delete(delete_api_key),
     )
-}
-
-async fn start_oauth(State(state): State<Arc<DaemonState>>, Path(id): Path<String>) -> Response {
-    let Some(path) = oauth_path(&state, &id) else {
-        return unsupported_oauth();
-    };
-    let client = xai_oauth::http_client();
-    let issuer = xai_oauth::issuer_from_env();
-    match xai_oauth::start_device_login(&client, &issuer, &path).await {
-        Ok(status) => Json(status).into_response(),
-        Err(message) => error_response(StatusCode::BAD_GATEWAY, "oauth_start_failed", message),
-    }
-}
-
-async fn oauth_status(State(state): State<Arc<DaemonState>>, Path(id): Path<String>) -> Response {
-    let Some(path) = oauth_path(&state, &id) else {
-        return unsupported_oauth();
-    };
-    Json(xai_oauth::device_flow_status(&path).await).into_response()
-}
-
-async fn logout_oauth(State(state): State<Arc<DaemonState>>, Path(id): Path<String>) -> Response {
-    let Some(path) = oauth_path(&state, &id) else {
-        return unsupported_oauth();
-    };
-    let client = xai_oauth::http_client();
-    let issuer = xai_oauth::issuer_from_env();
-    match xai_oauth::logout(&client, &issuer, &path).await {
-        Ok(()) => {
-            state.quotas.invalidate(&id).await;
-            state.provider_probes.invalidate(&id);
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Err(_) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "oauth_logout_failed",
-            "Could not remove the Grok OAuth token.",
-        ),
-    }
 }
 
 #[derive(Deserialize)]
