@@ -67,10 +67,6 @@ impl ProviderProbes {
             .any(|e| e.result.borrow().is_some())
     }
 
-    pub fn clear(&self) {
-        self.0.lock().unwrap().clear();
-    }
-
     // Each new backend gets a distinct channel. A late answer from a replaced
     // adapter can only reach readers of the old channel, never the new cache.
     fn subscribe(

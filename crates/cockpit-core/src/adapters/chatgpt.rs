@@ -18,7 +18,7 @@ use tokio::sync::{mpsc::Sender, watch};
 
 #[derive(Default)]
 pub struct ChatGpt {
-    aliases: crate::model_policy::RetiredAliases,
+    pub(super) aliases: crate::model_policy::RetiredAliases,
 }
 const ROOT: &str = "https://api.openai.com/v1";
 

@@ -25,7 +25,7 @@ use tokio::sync::{mpsc, watch};
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct OpenAiCompatAdapter {
-    aliases: crate::model_policy::RetiredAliases,
+    pub(super) aliases: crate::model_policy::RetiredAliases,
     provider_id: ProviderId,
     base_url: Option<String>,
     key_source: Option<KeySource>,

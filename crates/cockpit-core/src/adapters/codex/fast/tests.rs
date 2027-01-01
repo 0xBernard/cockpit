@@ -34,6 +34,7 @@ fn deadline_changes_only_the_current_turn() {
         assert_eq!(setup["threadId"], json!(remote));
         assert_eq!(setup["sandbox"], "read-only");
         assert_eq!(setup["model"], req.model_id);
+        assert_eq!(setup["allowProviderModelFallback"], false);
         assert!(setup.get("serviceTier").is_none());
         let active = turn_params(&req, "thread", Some("low"));
         assert_eq!(active["serviceTierForTurn"], "priority");
@@ -107,7 +108,7 @@ read_rpc
 echo '{"id":1,"result":{}}'
 read_rpc
 read_rpc
-printf '{"id":2,"result":{"thread":{"id":"thread"},"cwd":"%s","sandbox":{"type":"readOnly","networkAccess":false},"approvalPolicy":"never"}}\n' "$PWD"
+printf '{"id":2,"result":{"thread":{"id":"thread"},"model":"gpt-5.3-codex","modelProvider":"openai","cwd":"%s","sandbox":{"type":"readOnly","networkAccess":false},"approvalPolicy":"never"}}\n' "$PWD"
 read_rpc
 echo '{"id":3,"result":{"turn":{"id":"t"}}}'
 echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"other","status":"failed"}}}'
@@ -159,5 +160,104 @@ echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t",
     let cmd = fs::read_to_string(dir.join("resumed")).unwrap();
     assert!(cmd.starts_with("exec resume thread ") && !cmd.contains("service_tier"));
     assert!(cmd.contains("--disable fast_mode") && cmd.contains("--disable ultrafast_mode"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn fast_model_aliases_do_not_authorize_a_different_model_or_snapshot() {
+    let model = "gpt-5.3-codex";
+    assert!(model_matches("openai", model, "OpenAI/gpt-5.3-codex"));
+    assert!(model_matches("openai", model, "gpt-5.3-codex-2026-04-12"));
+    assert!(!model_matches("openai", model, "gpt-5.3-codex-mini"));
+    assert!(!model_matches("openai", model, "gpt-5.3-codex-2026-02-31"));
+    assert!(!model_matches(
+        "openai",
+        "gpt-5.3-codex-2026-04-12",
+        "gpt-5.3-codex-2026-04-13"
+    ));
+    assert!(!model_matches("custom", model, "gpt-5.3-codex-2026-04-12"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fast_rejects_unconfirmed_threads_before_binding_or_turn_start() {
+    use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+    let dir = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(crate::store::new_id());
+    fs::create_dir(&dir).unwrap();
+    let cli = dir.join("codex");
+    fs::write(
+        &cli,
+        r#"#!/bin/sh
+set -eu
+test "$1" = app-server
+: > calls
+read_rpc() { IFS= read -r request; printf '%s\n' "$request" >> calls; }
+read_rpc
+echo '{"id":1,"result":{}}'
+read_rpc
+read_rpc
+printf '%s\n' "$TEST_THREAD_RESPONSE"
+read_rpc
+echo '{"id":3,"error":{"code":-1}}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    let adapter = CodexCliAdapter::new("codex".into(), cli, None, vec![]);
+    adapter
+        .aliases
+        .observe("gpt-5.3-codex-2026-01-12", "Anthropic Sonnet");
+    for remote in [None, Some("thread")] {
+        for (provider, model, original_provider) in [
+            ("openai", "claude-opus-5-5", "openai"),
+            ("anthropic", "gpt-5.3-codex", "openai"),
+            ("openai", "gpt-5.3-codex", "claude-work"),
+            ("openai", "gpt-5.3-codex-2026-01-12", "openai"),
+            ("openai", "different-model", "openai"),
+            ("openai", "", "openai"),
+            ("", "gpt-5.3-codex", "openai"),
+        ] {
+            let mut req = sample_request(Mode::Work, Some(SandboxPolicy::ReadOnly), remote);
+            req.workspace_root = Some(dir.clone());
+            req.codex_fast_until = serde_json::from_value(json!("2099-01-01T00:00:00Z")).unwrap();
+            let mut response = json!({"id":2,"result":{
+                "thread":{"id":"thread","modelProvider":original_provider},
+                "cwd":dir,"sandbox":{"type":"readOnly","networkAccess":false},
+                "approvalPolicy":"never"
+            }});
+            if !model.is_empty() {
+                response["result"]["model"] = json!(model);
+            }
+            if !provider.is_empty() {
+                response["result"]["modelProvider"] = json!(provider);
+            }
+            req.env
+                .insert("TEST_THREAD_RESPONSE".into(), response.to_string());
+            let mut handle = adapter.send_turn(req).await.unwrap();
+            let event = tokio::time::timeout(Duration::from_secs(5), handle.events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(&event, TurnEvent::TurnError {code, retryable:false, ..} if code == MODEL_POLICY),
+                "{response}: {event:?}"
+            );
+            assert!(handle.events.recv().await.is_none());
+            let methods = fs::read_to_string(dir.join("calls"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap()["method"].clone())
+                .collect::<Vec<_>>();
+            let setup = if remote.is_some() {
+                "thread/resume"
+            } else {
+                "thread/start"
+            };
+            assert_eq!(methods, ["initialize", "initialized", setup]);
+        }
+    }
     fs::remove_dir_all(dir).unwrap();
 }

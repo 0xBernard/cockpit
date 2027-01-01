@@ -168,9 +168,8 @@ fn matches_thread(t: &Value, wd: &Path, model: &str) -> bool {
     t["sandbox"]["type"] == "readOnly"
         && t["sandbox"]["networkAccess"] == false
         && t["approvalPolicy"] == "never"
-        && t["modelProvider"] == "openai"
+        && app_server::thread_selection(t) == Some(("openai", model))
         && t["cwd"].as_str().is_some_and(|d| Path::new(d) == wd)
-        && t["model"] == model
 }
 
 fn required<'a>(value: &'a Value, key: &str) -> Result<&'a str> {

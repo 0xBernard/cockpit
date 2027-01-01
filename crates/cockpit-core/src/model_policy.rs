@@ -72,10 +72,12 @@ pub fn allowed_model(spec: &ModelSpec) -> bool {
 }
 
 /// An opaque model ID may have a recognizable display label. Remember
-/// disallowed aliases for the lifetime of this provider instance, including
-/// across a catalog outage. Other providers can safely reuse the same ID.
-#[derive(Default)]
-pub(crate) struct RetiredAliases(std::sync::Mutex<std::collections::HashSet<String>>);
+/// disallowed aliases across catalog outages and provider edits. Only adapters
+/// registered under the same provider ID share these observations.
+#[derive(Clone, Default)]
+pub(crate) struct RetiredAliases(
+    std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+);
 
 impl RetiredAliases {
     pub(crate) fn observe(&self, id: &str, label: &str) {

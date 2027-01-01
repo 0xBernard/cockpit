@@ -158,7 +158,7 @@ fn read_codex_configured_model() -> Option<String> {
 }
 
 pub struct CodexCliAdapter {
-    aliases: crate::model_policy::RetiredAliases,
+    pub(super) aliases: crate::model_policy::RetiredAliases,
     provider_id: ProviderId,
     binary: PathBuf,
     default_effort: Option<String>,
@@ -319,6 +319,7 @@ impl Backend for CodexCliAdapter {
                     req,
                     self.default_effort.clone(),
                     self.provider_id.0.clone(),
+                    self.aliases.clone(),
                 ));
             }
             let prompt = req.cli_prompt();

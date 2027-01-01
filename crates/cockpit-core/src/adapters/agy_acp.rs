@@ -1345,7 +1345,7 @@ fn env_fingerprint(env: &BTreeMap<String, String>) -> String {
 }
 
 pub struct AgyAcpAdapter {
-    aliases: crate::model_policy::RetiredAliases,
+    pub(super) aliases: crate::model_policy::RetiredAliases,
     provider_id: ProviderId,
     binary: PathBuf,
     default_effort: Option<String>,

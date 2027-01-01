@@ -1,6 +1,6 @@
-pub(crate) mod antigravity;
 pub mod agy;
 pub mod agy_acp;
+pub(crate) mod antigravity;
 #[cfg(windows)]
 pub mod chatgpt;
 #[cfg(any(windows, test))]
@@ -15,6 +15,7 @@ pub mod opencode;
 
 use crate::{
     config::{Config, ProviderConfig},
+    model_policy::RetiredAliases,
     parsers::{Cli, StreamParser},
     permissions::{
         self, ActionRequest, PermissionOverride, PermissionProfile, PolicyAction,
@@ -98,26 +99,45 @@ fn replay_keeps_the_original_and_only_references_exact_successful_repeats() {
 
 pub struct BackendRegistry {
     backends: BTreeMap<ProviderId, Arc<dyn Backend>>,
+    aliases: BTreeMap<String, RetiredAliases>,
 }
 
 impl BackendRegistry {
     pub fn new() -> Self {
         Self {
             backends: BTreeMap::new(),
+            aliases: BTreeMap::new(),
         }
     }
 
     pub fn from_config(config: &Config) -> Self {
         let mut reg = Self::new();
         for (id, cfg) in &config.providers {
-            if !cfg.enabled {
-                continue;
-            }
-            if let Some(backend) = build_backend_for_config(id, cfg) {
-                reg.register(backend);
-            }
+            reg.configure(id, Some(cfg));
         }
         reg
+    }
+
+    /// Replace only the affected adapter. Preserve known blocked model IDs
+    /// through edits, disable/enable cycles and deletion followed by re-add.
+    pub fn configure(&mut self, id: &str, config: Option<&ProviderConfig>) {
+        self.backends.remove(&ProviderId(id.to_owned()));
+        if let Some(cfg) = config.filter(|c| c.enabled) {
+            let aliases = self.aliases.entry(id.to_owned()).or_default().clone();
+            if let Some(backend) = build_with_aliases(id, cfg, aliases) {
+                self.register(backend);
+            }
+        }
+    }
+
+    pub fn validate_model(&self, provider: &str, model: &str) -> Result<(), String> {
+        if let Some(aliases) = self.aliases.get(provider) {
+            aliases.validate(provider, model)?;
+        }
+        match self.get(provider) {
+            Some(backend) => backend.validate_model(model),
+            None => crate::model_policy::validate_explicit_selection(provider, model),
+        }
     }
 
     pub fn register(&mut self, backend: Arc<dyn Backend>) {
@@ -146,45 +166,61 @@ pub fn build_backend_for_config(
     provider_id: &str,
     cfg: &ProviderConfig,
 ) -> Option<Arc<dyn Backend>> {
+    build_with_aliases(provider_id, cfg, RetiredAliases::default())
+}
+
+fn build_with_aliases(
+    provider_id: &str,
+    cfg: &ProviderConfig,
+    aliases: RetiredAliases,
+) -> Option<Arc<dyn Backend>> {
     crate::model_policy::validate_provider(provider_id, cfg).ok()?;
-    match cfg.transport.as_str() {
-        #[cfg(windows)]
-        "chatgpt_plan" if provider_id == "chatgpt" => Some(Arc::new(chatgpt::ChatGpt::default())),
-        "agy_acp" => Some(Arc::new(agy_acp::AgyAcpAdapter::new(
-            provider_id.to_string(),
-            cfg.binary.clone().unwrap_or_else(|| PathBuf::from("agy")),
-            cfg.default_effort.clone(),
-        ))),
-        "agy_cli" => Some(Arc::new(agy::AgyCliAdapter::new(
-            provider_id.to_string(),
-            cfg.binary.clone().unwrap_or_else(|| PathBuf::from("agy")),
-            cfg.default_effort.clone(),
-        ))),
-        #[cfg(unix)]
-        "codex_guarded" => Some(Arc::new(codex::guarded::Guarded(
-            codex::CodexCliAdapter::new(
-                provider_id.to_string(),
-                cfg.binary.clone().unwrap_or_else(|| PathBuf::from("codex")),
-                cfg.default_effort.clone(),
-                cfg.model_catalog.clone(),
-            ),
-        ))),
-        "codex_cli" => Some(Arc::new(codex::CodexCliAdapter::new(
-            provider_id.to_string(),
-            cfg.binary.clone().unwrap_or_else(|| PathBuf::from("codex")),
+    let binary = |default: &str| cfg.binary.clone().unwrap_or_else(|| PathBuf::from(default));
+    let codex = || {
+        let mut adapter = codex::CodexCliAdapter::new(
+            provider_id.to_owned(),
+            binary("codex"),
             cfg.default_effort.clone(),
             cfg.model_catalog.clone(),
-        ))),
-        "opencode_cli" => Some(Arc::new(opencode::OpenCodeCliAdapter::new(
-            provider_id.to_string(),
-            cfg.binary
-                .clone()
-                .unwrap_or_else(|| PathBuf::from("opencode")),
-        ))),
-        "openai_compat" => Some(Arc::new(openai_compat::OpenAiCompatAdapter::new(
-            provider_id.to_string(),
-            cfg,
-        ))),
+        );
+        adapter.aliases = aliases.clone();
+        adapter
+    };
+    match cfg.transport.as_str() {
+        #[cfg(windows)]
+        "chatgpt_plan" if provider_id == "chatgpt" => Some(Arc::new(chatgpt::ChatGpt { aliases })),
+        "agy_acp" => {
+            let mut adapter = agy_acp::AgyAcpAdapter::new(
+                provider_id.to_owned(),
+                binary("agy"),
+                cfg.default_effort.clone(),
+            );
+            adapter.aliases = aliases;
+            Some(Arc::new(adapter))
+        }
+        "agy_cli" => {
+            let mut adapter = agy::AgyCliAdapter::new(
+                provider_id.to_owned(),
+                binary("agy"),
+                cfg.default_effort.clone(),
+            );
+            adapter.aliases = aliases;
+            Some(Arc::new(adapter))
+        }
+        #[cfg(unix)]
+        "codex_guarded" => Some(Arc::new(codex::guarded::Guarded(codex()))),
+        "codex_cli" => Some(Arc::new(codex())),
+        "opencode_cli" => {
+            let mut adapter =
+                opencode::OpenCodeCliAdapter::new(provider_id.to_owned(), binary("opencode"));
+            adapter.aliases = aliases;
+            Some(Arc::new(adapter))
+        }
+        "openai_compat" => {
+            let mut adapter = openai_compat::OpenAiCompatAdapter::new(provider_id.to_owned(), cfg);
+            adapter.aliases = aliases;
+            Some(Arc::new(adapter))
+        }
         _ => None,
     }
 }
@@ -619,11 +655,8 @@ pub(crate) fn spawn_streaming_cli_with_parser_and_timeout(
     provider_id: String,
 ) -> TurnHandle {
     let (handle, events_tx, mut cancel_rx) = TurnHandle::channel(128);
-    let resolved_deadline = TimeoutsConfig::default().resolve_provider_deadline(
-        &provider_id,
-        None,
-        timeouts.as_ref(),
-    );
+    let resolved_deadline =
+        TimeoutsConfig::default().resolve_provider_deadline(&provider_id, None, timeouts.as_ref());
     let watchdog = ActivityWatchdog::from_deadline(&resolved_deadline);
 
     tokio::spawn(async move {
@@ -643,7 +676,9 @@ pub(crate) fn spawn_streaming_cli_with_parser_and_timeout(
             });
 
         if parser.is_agy() && antigravity::LIMIT.check().is_err() {
-            let _ = events_tx.send(antigravity::error(antigravity::PAUSED)).await;
+            let _ = events_tx
+                .send(antigravity::error(antigravity::PAUSED))
+                .await;
             return;
         }
         let mut child = match cmd.spawn() {
@@ -855,10 +890,13 @@ pub(crate) fn spawn_streaming_cli_with_parser_and_timeout(
 
         if !saw_terminal {
             if parser.is_agy() {
-                if rate_diagnostic || antigravity::diagnostic(&stderr_text)
+                if rate_diagnostic
+                    || antigravity::diagnostic(&stderr_text)
                     || serde_json::from_str(&stderr_text).is_ok_and(|v| antigravity::is_429(&v))
                 {
-                    let _ = events_tx.send(antigravity::error(antigravity::LIMIT.hit())).await;
+                    let _ = events_tx
+                        .send(antigravity::error(antigravity::LIMIT.hit()))
+                        .await;
                     return;
                 }
                 if status.as_ref().is_ok_and(|s| s.success()) {

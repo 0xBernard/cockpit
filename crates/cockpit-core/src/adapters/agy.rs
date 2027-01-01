@@ -12,7 +12,7 @@ use crate::{
 use std::{path::PathBuf, process::Stdio, time::Duration};
 
 pub struct AgyCliAdapter {
-    aliases: crate::model_policy::RetiredAliases,
+    pub(super) aliases: crate::model_policy::RetiredAliases,
     provider_id: ProviderId,
     binary: PathBuf,
     default_effort: Option<String>,

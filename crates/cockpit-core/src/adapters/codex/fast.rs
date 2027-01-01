@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{
     adapters::{build_command, kill_process_tree},
+    model_policy::RetiredAliases,
     timeouts::{ActivityWatchdog, TimeoutKind, TimeoutsConfig},
     TurnEvent,
 };
@@ -15,6 +16,7 @@ use tokio::sync::mpsc::Sender;
 
 const PROTOCOL: &str = "codex_protocol";
 const POLICY: &str = "codex_policy";
+const MODEL_POLICY: &str = "model_policy";
 type Result<T> = std::result::Result<T, &'static str>;
 
 pub(super) fn launch(
@@ -23,6 +25,7 @@ pub(super) fn launch(
     req: TurnRequest,
     effort: Option<String>,
     provider: String,
+    aliases: RetiredAliases,
 ) -> TurnHandle {
     let (handle, tx, mut cancel) = TurnHandle::channel(128);
     let deadline =
@@ -63,7 +66,7 @@ pub(super) fn launch(
                     } else {
                         "provider_total_timeout"
                     }),
-                    result = run(&mut child, &cwd, &req, effort.as_deref(), &tx, &watchdog) => result,
+                    result = run(&mut child, &cwd, &req, effort.as_deref(), &tx, &watchdog, &aliases) => result,
                 };
                 // Closing stdin lets Codex flush its session before a later
                 // exec resume. Never wait for that on timeout or cancellation.
@@ -101,8 +104,10 @@ pub(super) fn launch(
 
 fn thread_params(req: &TurnRequest, cwd: &Path) -> (&'static str, Value) {
     let (sandbox, _) = sandbox_and_network(req);
-    let mut params = json!({"cwd":cwd, "sandbox":sandbox, "approvalPolicy":"never"});
-    params["model"] = json!(req.model_id);
+    let mut params = json!({
+        "cwd":cwd, "sandbox":sandbox, "approvalPolicy":"never",
+        "model":req.model_id, "allowProviderModelFallback":false
+    });
     if let Some(id) = &req.provider_session_id {
         params["threadId"] = json!(id);
         params["excludeTurns"] = json!(true);
@@ -110,6 +115,29 @@ fn thread_params(req: &TurnRequest, cwd: &Path) -> (&'static str, Value) {
     } else {
         ("thread/start", params)
     }
+}
+
+// Codex may qualify an OpenAI model or resolve a floating name to a
+// dated snapshot. A different family or a different pinned date is a
+// substitution and requires a new explicit choice.
+fn model_matches(provider: &str, requested: &str, actual: &str) -> bool {
+    if requested.eq_ignore_ascii_case(actual) {
+        return true;
+    }
+    if !provider.eq_ignore_ascii_case("openai") {
+        return false;
+    }
+    let requested = requested.to_ascii_lowercase();
+    let actual = actual.to_ascii_lowercase();
+    let requested = requested.strip_prefix("openai/").unwrap_or(&requested);
+    let actual = actual.strip_prefix("openai/").unwrap_or(&actual);
+    requested == actual
+        || actual
+            .strip_prefix(requested)
+            .and_then(|suffix| suffix.strip_prefix('-'))
+            .is_some_and(|date| {
+                date.len() == 10 && chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok()
+            })
 }
 
 fn rpc_error(_: &str, err: &Value) -> &'static str {
@@ -130,11 +158,17 @@ async fn run(
     effort: Option<&str>,
     tx: &Sender<TurnEvent>,
     watchdog: &ActivityWatchdog,
+    aliases: &RetiredAliases,
 ) -> Result<Vec<TurnEvent>> {
     let mut wire = Wire::new(child, PROTOCOL, POLICY, rpc_error)?;
     wire.initialize().await?;
     let (method, params) = thread_params(req, cwd);
     let thread = wire.call(2, method, params).await?;
+    let (provider, model) = app_server::thread_selection(&thread).ok_or(MODEL_POLICY)?;
+    if aliases.validate(provider, model).is_err() || !model_matches(provider, &req.model_id, model)
+    {
+        return Err(MODEL_POLICY);
+    }
     let tid = thread["thread"]["id"]
         .as_str()
         .filter(|s| !s.is_empty())

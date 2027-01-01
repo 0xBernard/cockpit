@@ -48,7 +48,7 @@ use cockpit_core::{
         default_workflows_dir, find_standalone_trigger_file, find_workflow_file, load_triggers,
         validate_workflow_id, workspace_workflows_dir, write_toml_atomic,
     },
-    ApprovalPolicy, Attachment, BackendCapabilities, BackendHealth, BackendRegistry, GateAnswer,
+    ApprovalPolicy, Attachment, BackendCapabilities, BackendHealth, GateAnswer,
     InstructionDoc, Mode, ModelSpec, ProviderQuota, SessionWorktreeRequest, SkillSummary,
     StandaloneTriggerDef, StartWorkflowRequest, TriggerDef, TurnEvent, TurnInput, UsageGranularity,
     WorkflowDefinition, WorkflowError, WorkflowSummary, WorkflowValidationIssue, WorkspaceSnapshot,
@@ -846,9 +846,11 @@ fn warm_workspace(state: &DaemonState, ws: &WorkspaceRecord, root: &StdPath) {
 fn check_choice(state: &DaemonState, provider: &str, model: &str) -> Result<(), String> {
     model_policy::validate_selection(provider, model)?;
     if !model.trim().is_empty() {
-        if let Some(backend) = state.registry.read().unwrap().get(provider) {
-            backend.validate_model(model)?;
-        }
+        state
+            .registry
+            .read()
+            .unwrap()
+            .validate_model(provider, model)?;
     }
     Ok(())
 }
@@ -1989,7 +1991,10 @@ async fn provider_snapshot(
                     (crate::provider_probes::unavailable(message), Vec::new())
                 }
             };
-            models.retain(model_policy::allowed_model);
+            let registry = state.registry.read().unwrap();
+            models.retain(|m| {
+                model_policy::allowed_model(m) && registry.validate_model(&id, &m.model_id).is_ok()
+            });
             let display_name = pcfg.display_label(&id);
             let billing_mode = pcfg.resolved_billing_mode().to_string();
             let is_builtin = is_builtin_provider(&id);
@@ -2008,10 +2013,7 @@ async fn provider_snapshot(
                 model_catalog: pcfg
                     .model_catalog
                     .into_iter()
-                    .filter(|m| {
-                        model_policy::validate_explicit_selection(&id, m).is_ok()
-                            && backend.as_ref().is_none_or(|b| b.validate_model(m).is_ok())
-                    })
+                    .filter(|m| registry.validate_model(&id, m).is_ok())
                     .collect(),
                 credits_balance_usd: pcfg.credits_balance_usd,
                 input_price_per_mtok: pcfg.input_price_per_mtok,
@@ -5499,6 +5501,7 @@ async fn update_provider_config(
                 Some(e.trim().to_string())
             };
         }
+        let editing_catalog = patch.model_catalog.is_some();
         if let Some(catalog) = patch.model_catalog {
             entry.model_catalog = catalog
                 .into_iter()
@@ -5539,9 +5542,11 @@ async fn update_provider_config(
         if let Err(message) = model_policy::validate_provider(&clean_id, entry) {
             return model_policy_error(message);
         }
-        for model in &entry.model_catalog {
-            if let Err(message) = check_choice(&state, &clean_id, model) {
-                return model_policy_error(message);
+        if editing_catalog {
+            for model in &entry.model_catalog {
+                if let Err(message) = check_choice(&state, &clean_id, model) {
+                    return model_policy_error(message);
+                }
             }
         }
         if let Err(e) = cfg.save(&state.config_path) {
@@ -5551,11 +5556,15 @@ async fn update_provider_config(
                 e.to_string(),
             );
         }
-        *state.registry.write().unwrap() = BackendRegistry::from_config(&cfg);
+        state
+            .registry
+            .write()
+            .unwrap()
+            .configure(&clean_id, cfg.providers.get(&clean_id));
         *live = cfg;
     }
     state.quotas.invalidate(&clean_id).await;
-    state.provider_probes.clear();
+    state.provider_probes.invalidate(&clean_id);
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -5570,21 +5579,22 @@ async fn remove_provider(
             "Built-in providers cannot be deleted; disable them instead.",
         );
     }
-    let updated_cfg = {
-        let mut cfg = state.config.write().unwrap();
+    {
+        let mut live = state.config.write().unwrap();
+        let mut cfg = live.clone();
         cfg.providers.remove(&provider_id);
-        cfg.clone()
-    };
-    if let Err(e) = updated_cfg.save(&state.config_path) {
-        return error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "config_save_failed",
-            e.to_string(),
-        );
+        if let Err(e) = cfg.save(&state.config_path) {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "config_save_failed",
+                e.to_string(),
+            );
+        }
+        state.registry.write().unwrap().configure(&provider_id, None);
+        *live = cfg;
     }
-    let new_reg = BackendRegistry::from_config(&updated_cfg);
-    *state.registry.write().unwrap() = new_reg;
-    state.provider_probes.clear();
+    state.quotas.invalidate(&provider_id).await;
+    state.provider_probes.invalidate(&provider_id);
     StatusCode::NO_CONTENT.into_response()
 }
 

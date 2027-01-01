@@ -184,3 +184,156 @@ async fn filtered_catalogs_stay_filtered_after_refresh_and_reconnect() {
     }
     daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn provider_edits_do_not_forget_retired_catalog_aliases() {
+    let tmp = TempDir::new("retired-alias");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let sends = Arc::new(AtomicUsize::new(0));
+    let count = sends.clone();
+    let app = Router::new()
+        .route(
+            "/models",
+            axum::routing::get(|| async {
+                Json(json!({"data":[
+                    {"id":"slot-1","name":"Claude Sonnet"},
+                    {"id":"slot-2","name":"Allowed"}
+                ]}))
+            }),
+        )
+        .route(
+            "/chat/completions",
+            post(move || async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                StatusCode::BAD_REQUEST
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut cfg = Config::default_providers();
+    cfg.providers.clear();
+    let mut provider = ProviderConfig {
+        enabled: true,
+        transport: "openai_compat".into(),
+        base_url: Some(endpoint.clone()),
+        model_catalog: vec!["slot-1".into(), "slot-2".into()],
+        ..Default::default()
+    };
+    provider.tiers.medium = Some("slot-1".into());
+    cfg.providers.insert("proxy".into(), provider);
+    let config_path = tmp.path().join("config.toml");
+    cfg.save(&config_path).unwrap();
+    let registry = BackendRegistry::from_config(&cfg);
+    let daemon = RunningDaemon::start_with_config_and_registry(
+        DaemonOptions {
+            bind_addr: Some("127.0.0.1:0".into()),
+            data_dir: tmp.path().join("data"),
+            home_dir: tmp.path().join("home"),
+            config_path,
+            workflows_dir: None,
+        },
+        cfg,
+        registry,
+    )
+    .await
+    .unwrap();
+    daemon
+        .state
+        .db
+        .create_session_with_id(
+            Some("test"),
+            None,
+            cockpit_core::Mode::Chat,
+            "Before",
+            None,
+            None,
+        )
+        .unwrap();
+    let client = reqwest::Client::new();
+    let request = |method, path: &str| {
+        client
+            .request(method, format!("{}/api/{path}", daemon.base_url))
+            .bearer_auth(&daemon.token)
+    };
+    let refresh = request(Method::POST, "providers/proxy/models/refresh")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(refresh.as_array().unwrap().len(), 1);
+    assert_eq!(refresh[0]["model_id"], "slot-2");
+    let tiers = request(Method::GET, "model-tiers")
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(!tiers.to_string().contains("slot-1"));
+    let visible = &tiers["providers"][0]["tiers"];
+    let fixed = request(Method::PUT, "model-tiers")
+        .json(&json!({"provider":"proxy","expected":visible,"tiers":{"medium":"slot-2"}}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(fixed["providers"][0]["tiers"]["medium"], "slot-2");
+    assert!(!fixed.to_string().contains("slot-1"));
+
+    for (method, path, body) in [
+        (Method::PATCH, "providers/other", json!({"enabled":false})),
+        (Method::DELETE, "providers/other", json!({})),
+        (
+            Method::PATCH,
+            "providers/proxy",
+            json!({"display_name":"Updated"}),
+        ),
+        (Method::PATCH, "providers/proxy", json!({"enabled":false})),
+        (Method::PATCH, "providers/proxy", json!({"enabled":true})),
+        (Method::DELETE, "providers/proxy", json!({})),
+        (
+            Method::PATCH,
+            "providers/proxy",
+            json!({"enabled":true,"transport":"openai_compat","base_url":endpoint}),
+        ),
+    ] {
+        let response = request(method, path).json(&body).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT, "{path} {body}");
+        let snapshot = request(Method::GET, "bootstrap?compact=true")
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert!(!snapshot["providers"].to_string().contains("slot-1"));
+        if daemon.state.registry.read().unwrap().get("proxy").is_some() {
+            let turn=request(Method::POST,"sessions/test/turns")
+                .json(&json!({"provider_id":"proxy","model_id":"slot-1","mode":"chat","user_text":"test"}))
+                .send().await.unwrap();
+            assert_eq!(
+                turn.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{path} {body}"
+            );
+            assert_eq!(
+                turn.json::<Value>().await.unwrap()["error"]["code"],
+                "model_policy"
+            );
+        }
+    }
+    assert_eq!(sends.load(Ordering::SeqCst), 0);
+    assert!(daemon.state.db.list_sessions().unwrap()[0]
+        .messages
+        .is_empty());
+    daemon.shutdown().await.unwrap();
+    server.abort();
+}

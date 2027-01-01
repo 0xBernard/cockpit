@@ -11,6 +11,7 @@ use crate::{
 use std::{path::PathBuf, process::Stdio, time::Duration};
 
 pub struct OpenCodeCliAdapter {
+    pub(super) aliases: crate::model_policy::RetiredAliases,
     provider_id: ProviderId,
     binary: PathBuf,
 }
@@ -18,6 +19,7 @@ pub struct OpenCodeCliAdapter {
 impl OpenCodeCliAdapter {
     pub fn new(provider_id: String, binary: PathBuf) -> Self {
         Self {
+            aliases: Default::default(),
             provider_id: ProviderId(provider_id),
             binary,
         }
@@ -25,6 +27,10 @@ impl OpenCodeCliAdapter {
 }
 
 impl Backend for OpenCodeCliAdapter {
+    fn validate_model(&self, id: &str) -> Result<(), String> {
+        self.aliases.validate(&self.provider_id.0, id)
+    }
+
     fn id(&self) -> ProviderId {
         self.provider_id.clone()
     }
@@ -73,10 +79,9 @@ impl Backend for OpenCodeCliAdapter {
                                 supports_reasoning: Some(true),
                             }
                         })
-                        .filter(crate::model_policy::allowed_model)
                         .collect();
                     if !parsed.is_empty() {
-                        return Ok(parsed);
+                        return Ok(self.aliases.filter(parsed));
                     }
                 }
             }
