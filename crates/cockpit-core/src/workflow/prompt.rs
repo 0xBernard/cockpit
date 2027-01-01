@@ -418,6 +418,11 @@ async fn collect_workspace_diff_summary(workspace_root: &Path) -> Option<String>
         sections.push(format!("## git diff HEAD (capped to 8KB)\n{capped}"));
     }
 
+    #[cfg(unix)]
+    if let Some(untracked) = untracked_summary(workspace_root).await {
+        sections.push(untracked);
+    }
+
     if sections.is_empty() {
         Some("Working tree has no uncommitted git diff against HEAD.".into())
     } else {
@@ -445,4 +450,213 @@ async fn run_git_capture(workspace_root: &Path, args: &[&str]) -> Option<String>
         return None;
     }
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+// An untracked file has no entry in the HEAD diff. Ask Git for literal paths
+// and never infer filenames from the human-readable, quoted status output.
+#[cfg(unix)]
+async fn untracked_summary(root: &Path) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+
+    let mut git = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            ".",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let mut names = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        const LIMIT: u64 = 64 * 1024;
+        git.stdout
+            .take()?
+            .take(LIMIT)
+            .read_to_end(&mut names)
+            .await
+            .ok()?;
+        if names.len() == LIMIT as usize {
+            // No more output needed. Discard the potentially partial last name.
+            let _ = git.kill().await;
+            names.truncate(names.iter().rposition(|&b| b == 0)? + 1);
+        } else if !git.wait().await.ok()?.success() {
+            return None;
+        }
+        Some(())
+    })
+    .await
+    .ok()??;
+
+    let root = root.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let dir = std::fs::File::open(root).ok()?;
+        let mut body = String::new();
+        for name in names.split(|b| *b == 0).take(256) {
+            let Ok(rel) = std::str::from_utf8(name) else {
+                continue;
+            };
+            if let Some(text) = untracked_text(&dir, rel) {
+                let section = format!("### {rel} (untracked)\n{text}\n\n");
+                if body.len() + section.len() > MAX_DIFF_PATCH_BYTES {
+                    break;
+                }
+                body.push_str(&section);
+            }
+        }
+        (!body.is_empty()).then(|| format!("## Untracked file contents (capped)\n{body}"))
+    })
+    .await
+    .ok()?
+}
+
+#[cfg(unix)]
+fn untracked_text(root: &std::fs::File, rel: &str) -> Option<String> {
+    use std::{
+        ffi::CString,
+        fs::File,
+        io::Read,
+        os::{
+            fd::{AsRawFd, FromRawFd},
+            unix::fs::MetadataExt,
+        },
+        sync::OnceLock,
+    };
+    const LIMIT: usize = 2000;
+    if rel.is_empty()
+        || rel.ends_with('/')
+        || rel.contains(['<', '>'])
+        || rel.split('/').any(|p| p.starts_with('.'))
+        || crate::plan_run::validate_scope(&[rel.to_owned()]).is_err()
+        || rel.to_ascii_lowercase().split('/').any(|p| {
+            [
+                "secret",
+                "credential",
+                "password",
+                "token",
+                "private_key",
+                "private-key",
+            ]
+            .iter()
+            .any(|word| p.contains(word))
+        })
+    {
+        return None;
+    }
+
+    // Resolve each component relative to a pinned directory handle. O_NOFOLLOW
+    // also protects against a directory being replaced after Git enumerated it.
+    let mut file = root.try_clone().ok()?;
+    let mut parts = rel.split('/').peekable();
+    while let Some(part) = parts.next() {
+        let name = CString::new(part).ok()?;
+        let mut flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        if parts.peek().is_some() {
+            flags |= libc::O_DIRECTORY;
+        }
+        // SAFETY: both the parent fd and terminated component outlive this call.
+        let fd = unsafe { libc::openat(file.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: openat returned a new descriptor owned by this function.
+        file = unsafe { File::from_raw_fd(fd) };
+    }
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.len() == 0 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take((LIMIT + 4) as u64).read_to_end(&mut bytes).ok()?;
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(s) => s,
+        Err(e) if e.error_len().is_none() && e.valid_up_to() >= LIMIT => {
+            std::str::from_utf8(&bytes[..e.valid_up_to()]).ok()?
+        }
+        _ => return None,
+    };
+    static SECRET: OnceLock<regex::Regex> = OnceLock::new();
+    let sensitive = SECRET.get_or_init(|| regex::Regex::new(
+        r#"(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:api[_-]?key|password|passwd|secret|token|authorization)["']?\s*[:=]|(?:sk-|gh[pousr]_|github_pat_|AKIA)[a-zA-Z0-9_-]{12,}"#
+    ).unwrap());
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        || sensitive.is_match(text)
+    {
+        return None;
+    }
+    Some(truncate_utf8_prefix(text, LIMIT))
+}
+
+#[cfg(all(test, unix))]
+mod untracked_review {
+    use super::*;
+    use std::{fs, os::unix::fs::symlink};
+
+    #[tokio::test]
+    async fn includes_new_source_without_ignored_files_secrets_links_or_binary() {
+        let root = std::env::temp_dir().join(crate::store::new_id());
+        fs::create_dir(&root).unwrap();
+        assert!(std::process::Command::new("git")
+            .arg("init")
+            .arg("-q")
+            .arg(&root)
+            .status()
+            .unwrap()
+            .success());
+        fs::write(root.join(".gitignore"), "ignored/\n").unwrap();
+        fs::create_dir(root.join("ignored")).unwrap();
+        fs::write(root.join("ignored/data"), "hidden-value").unwrap();
+        fs::write(root.join("new λ.rs"), "fn new_source() {}").unwrap();
+        for path in [
+            ".env.local",
+            "secrets.txt",
+            "auth.json",
+            "bad\nname.rs",
+            "key.pem",
+        ] {
+            fs::write(root.join(path), "hidden-value").unwrap();
+        }
+        fs::write(root.join("settings"), "api_key = hidden-value").unwrap();
+        fs::write(root.join("binary"), b"hidden-value\0").unwrap();
+        symlink("ignored/data", root.join("link")).unwrap();
+        symlink("ignored", root.join("dirlink")).unwrap();
+        let dir = fs::File::open(&root).unwrap();
+        assert!(untracked_text(&dir, "dirlink/data").is_none());
+        assert!(untracked_text(&dir, "../file").is_none());
+        let text = collect_workspace_diff_summary(&root).await.unwrap();
+        assert!(text.contains("### new λ.rs (untracked)\nfn new_source() {}"));
+        assert!(!text.contains("hidden-value"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bounds_file_reads_and_total_output_on_utf8_boundaries() {
+        let root = std::env::temp_dir().join(crate::store::new_id());
+        fs::create_dir(&root).unwrap();
+        assert!(std::process::Command::new("git")
+            .arg("init")
+            .arg("-q")
+            .arg(&root)
+            .status()
+            .unwrap()
+            .success());
+        for n in 0..10 {
+            fs::write(root.join(format!("src{n}")), "界".repeat(800)).unwrap();
+        }
+        let text = untracked_summary(&root).await.unwrap();
+        assert!(text.contains(&"界".repeat(666)));
+        assert!(!text.contains(&"界".repeat(667)));
+        assert!(text.contains("[truncated]"));
+        assert!(text.len() <= MAX_DIFF_PATCH_BYTES);
+        fs::remove_dir_all(root).unwrap();
+    }
 }
