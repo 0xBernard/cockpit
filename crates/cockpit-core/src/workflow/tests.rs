@@ -19,6 +19,7 @@ mod error_reporting;
 #[cfg(target_os = "macos")]
 mod guarded_cli;
 mod provider_roles;
+mod review_fallback;
 
 type TurnScript =
     Box<dyn Fn(usize, TurnRequest) -> BackendFuture<'static, TurnHandle> + Send + Sync>;
@@ -290,12 +291,13 @@ fn setup_harness(
     PathBuf,
     String,
 ) {
-    setup_harness_with_guard(backend, None)
+    setup_harness_with_guard(backend, None, None)
 }
 
 fn setup_harness_with_guard(
     backend: Arc<dyn Backend>,
     guard: Option<&Path>,
+    second_backend: Option<Arc<dyn Backend>>,
 ) -> (
     Arc<CockpitDb>,
     Arc<TurnExecutor>,
@@ -308,6 +310,9 @@ fn setup_harness_with_guard(
     let turns = Arc::new(TurnExecutor::new(db.clone()));
     let mut reg = BackendRegistry::new();
     reg.register(backend);
+    if let Some(second) = second_backend {
+        reg.register(second);
+    }
     let reg = Arc::new(RwLock::new(reg));
 
     let tmp_root = std::env::temp_dir().join(format!("cockpit-wf-test-{}", new_id()));
@@ -1500,6 +1505,7 @@ async fn script_step_exports_env_checks_required_artifacts_and_handles_timeouts(
     );
     let ok_def = WorkflowDefinition {
         max_auto_repairs: None,
+        review_fallback: None,
         id: "script-ok".into(),
         title: "Script OK".into(),
         description: String::new(),
@@ -1544,6 +1550,7 @@ async fn script_step_exports_env_checks_required_artifacts_and_handles_timeouts(
     // 2. Exit-0 script that forgets a required artifact must FAIL verification & park at escalation!
     let missing_art_def = WorkflowDefinition {
         max_auto_repairs: None,
+        review_fallback: None,
         id: "script-missing-art".into(),
         title: "Missing Artifact".into(),
         description: String::new(),
@@ -1596,6 +1603,7 @@ async fn script_step_exports_env_checks_required_artifacts_and_handles_timeouts(
     );
     let timeout_def = WorkflowDefinition {
         max_auto_repairs: None,
+        review_fallback: None,
         id: "script-timeout".into(),
         title: "Script Timeout".into(),
         description: String::new(),
@@ -2610,6 +2618,7 @@ async fn slice4_parallel_worktree_runs_isolate_edits_and_propagate_workspace_env
 
     let def = WorkflowDefinition {
         max_auto_repairs: None,
+        review_fallback: None,
         id: "wt-iso".into(),
         title: "Worktree Isolation".into(),
         description: String::new(),
@@ -2819,6 +2828,7 @@ async fn slice4_session_worktree_inheritance_and_missing_worktree_fail_fast() {
     // Workflow started inside a session that already owns a worktree reuses it and leaves it intact!
     let def = WorkflowDefinition {
         max_auto_repairs: None,
+        review_fallback: None,
         id: "inherit-wt".into(),
         title: "Inherit WT".into(),
         description: String::new(),
@@ -4057,6 +4067,7 @@ async fn manual_run_writes_run_json_and_exports_run_meta_and_user_goal() {
     );
     let def = WorkflowDefinition {
         max_auto_repairs: None,
+        review_fallback: None,
         id: "manual-meta".into(),
         title: "Manual Meta".into(),
         description: String::new(),
@@ -4154,6 +4165,7 @@ fn workflow_pretty_toml_roundtrip_and_validate_all() {
 
     let def = WorkflowDefinition {
         max_auto_repairs: None,
+        review_fallback: None,
         id: "roundtrip-wf".into(),
         title: "Roundtrip Workflow".into(),
         description: "Multi-line\ndescription with \"quotes\".".into(),
@@ -4257,6 +4269,7 @@ fn workflow_pretty_toml_roundtrip_and_validate_all() {
     // Schema mismatch warning + provider switch fix_hint check.
     let bad_def = WorkflowDefinition {
         max_auto_repairs: None,
+        review_fallback: None,
         id: "warn-wf".into(),
         title: "Warnings".into(),
         description: String::new(),
@@ -4853,7 +4866,7 @@ print(json.dumps(dict(action=action, attempt_id=key)))
             })
         });
         let (db, _turns, runner, sink, tmp_ws, session_id) =
-            setup_harness_with_guard(backend, Some(&policy));
+            setup_harness_with_guard(backend, Some(&policy), None);
         let workflow_id = format!("manual-{n}");
         let def = WorkflowDefinition::parse_toml(&format!(
             r#"

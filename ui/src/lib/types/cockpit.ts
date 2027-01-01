@@ -1070,6 +1070,7 @@ export interface WorkflowDefinition {
   worktree?: WorktreeSpec | null;
   on_failure?: FailureHookDef | null;
   max_auto_repairs?: number;
+  review_fallback?: { provider: string; model?: string; tier?: SkillStepDef['tier'] };
   steps: WorkflowStepDef[];
 }
 

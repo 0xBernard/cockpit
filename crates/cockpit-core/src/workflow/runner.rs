@@ -59,6 +59,7 @@ mod admission;
 mod authority;
 pub(super) mod managed;
 mod local;
+mod review_fallback;
 mod review_guard;
 pub(crate) use local::LocalWorkflow;
 
@@ -641,6 +642,14 @@ impl PipelineRunner {
             }
         }
 
+        // A role selected by the caller, a managed claim or a pinned stack must
+        // never silently opt into cross-provider retries. Freeze that decision.
+        if req.provider_roles.contains_key("reviewer")
+            || managed::deadline(clean_trigger_payload.as_deref()).is_some()
+            || stack.is_some()
+        {
+            def.review_fallback = None;
+        }
         self.apply_provider_roles(def, &req)?;
         def.normalize_finding_filters();
         let uses_skills = def.uses_skills();
@@ -2161,6 +2170,9 @@ impl PipelineRunner {
         run_model: &str,
         lock_provider: bool,
     ) -> Result<(), WorkflowError> {
+        if lock_provider {
+            def.review_fallback = None;
+        }
         let cfg = self.config.read().unwrap();
         for step in &mut def.steps {
             let WorkflowStepDef::Skill {
@@ -2203,7 +2215,8 @@ impl PipelineRunner {
             *model = Some(resolved.to_owned());
             *provider = Some(selected.to_owned());
         }
-        Ok(())
+        drop(cfg);
+        self.freeze_review_fallback(def)
     }
 
     /// Pre-validates that a trigger's base provider and every installed non-exhausted
@@ -2531,6 +2544,9 @@ impl PipelineRunner {
             );
             let mut step_idx = initial_run.current_step_idx;
             let mut pending_feedback = initial_feedback;
+            // Only the immediately following iteration can switch reviewers.
+            // A resume, revision or ordinary re-review starts with the primary.
+            let mut pending_reviewer = None;
             // Callers enforce per-step limits first. Only workflows with an
             // explicit shared limit need a durable reservation as well.
             let reserve_repair = |step: &str| {
@@ -2738,16 +2754,14 @@ impl PipelineRunner {
                         let _ = std::fs::create_dir_all(&attempt_dir);
                         let attempt_dir_str = attempt_dir.display().to_string();
 
-                        let eff_provider = provider
-                            .as_deref()
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or(&base_provider)
-                            .to_string();
-                        let eff_model = model
-                            .as_deref()
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or(&base_model)
-                            .to_string();
+                        let review_policy = def.review_fallback.as_ref().filter(|_| id == "review");
+                        let retrying_review = pending_reviewer.is_some();
+                        let (eff_provider, eff_model) = pending_reviewer.take().unwrap_or_else(|| (
+                            provider.as_deref().filter(|s| !s.trim().is_empty())
+                                .unwrap_or(&base_provider).to_string(),
+                            model.as_deref().filter(|s| !s.trim().is_empty())
+                                .unwrap_or(&base_model).to_string(),
+                        ));
 
                         let require_guarded = isolate && pinned_steps.is_none_or(|steps| steps.contains(id));
                         let backend_and_transport = {
@@ -2768,6 +2782,24 @@ impl PipelineRunner {
                                     if guarded_cli && *network {
                                         return None;
                                     }
+                                    // A native Codex CLI cannot enforce the triggered review's
+                                    // strict read-only policy. Preserve a host-selected guarded
+                                    // CLI, otherwise use its isolated subscription transport
+                                    // for this one fallback turn only.
+                                    #[cfg(unix)]
+                                    let (backend, pcfg) = if retrying_review && !guarded_cli
+                                        && backend.supports_native_workflow()
+                                        && pcfg.as_ref().is_some_and(|p| p.transport == "codex_cli")
+                                    {
+                                        let mut guarded_cfg = pcfg?;
+                                        guarded_cfg.transport = "codex_guarded".into();
+                                        let guarded_backend = crate::adapters::build_backend_for_config(
+                                            &eff_provider, &guarded_cfg,
+                                        )?;
+                                        (guarded_backend, Some(guarded_cfg))
+                                    } else {
+                                        (backend, pcfg)
+                                    };
                                     let guarded = crate::supports_guarded_failure_isolation(
                                         backend.as_ref(), pcfg.as_ref(),
                                     );
@@ -2795,7 +2827,7 @@ impl PipelineRunner {
                         // after a gate or restart, even if preview used a different one.
                         let backend_and_transport =
                             backend_and_transport.filter(|(backend, _, _, _, _)| {
-                                if local_read_only
+                                if (local_read_only || review_policy.is_some())
                                     && (*sandbox != SandboxPolicy::ReadOnly
                                         || !backend.capabilities().supports_readonly_sandbox)
                                 {
@@ -2808,6 +2840,11 @@ impl PipelineRunner {
                         let Ok(Some(current_run)) = db.get_workflow_run(&run_id) else {
                             return;
                         };
+                        let fallback = review_policy.filter(|_| {
+                            !retrying_review
+                                && !isolate
+                                && count_failed_steps_since_last_gate(&current_run, "skill", id) == 0
+                        });
 
                         let Ok(mut step_rec) = db.create_workflow_step_run_full(
                             &run_id,
@@ -3147,6 +3184,9 @@ impl PipelineRunner {
                         let warns_unsandboxed_readonly = *sandbox == SandboxPolicy::ReadOnly
                             && !backend_caps.supports_readonly_sandbox;
                         let usage_granularity = backend_caps.usage_granularity;
+                        if review_policy.is_some() {
+                            turn_input.user_text.push_str(review_fallback::NO_TOOLS);
+                        }
                         let stop_review = |reason: &str| {
                             if reason == diagnostics::REVIEW_STOP {
                                 if let Some(receipt) = &failure_receipt {
@@ -3285,6 +3325,7 @@ impl PipelineRunner {
                         let events_forwarder = tokio::spawn(async move {
                             let mut diagnostic = None;
                             let mut isolated = None;
+                            let mut provider_failure = false;
                             let mut latest_usage: Option<StepUsageSnapshot> = None;
                             while let Some(mut env) = started.events.recv().await {
                                 match &env.event {
@@ -3315,13 +3356,14 @@ impl PipelineRunner {
                                 }
                                 if let TurnEvent::TurnError { code, .. } = &env.event {
                                     isolated = diagnostics::isolation_code(code);
+                                    provider_failure = review_fallback::terminal_failure(code);
                                 }
                                 if let Some(detail) = diagnostics::sanitize(&mut env.event) {
                                     diagnostic = Some(detail);
                                 }
                                 sink_for_events.on_turn_event(env);
                             }
-                            (diagnostic, latest_usage, isolated)
+                            (diagnostic, latest_usage, isolated, provider_failure)
                         });
 
                         enum SkillWait {
@@ -3353,7 +3395,7 @@ impl PipelineRunner {
                                 SkillWait::Cancelled
                             }
                         };
-                        let (diagnostic, latest_usage, isolated) =
+                        let (diagnostic, latest_usage, isolated, provider_failure) =
                             events_forwarder.await.unwrap_or_default();
                         let step_duration_ms = step_began.elapsed().as_millis() as u64;
 
@@ -3769,14 +3811,25 @@ impl PipelineRunner {
                                                     )
                                                 })
                                                 .unwrap_or(2);
-                                            if failed_count <= 1 && reserve_repair(&step_rec.id) {
-                                                pending_feedback =
-                                                    StepFeedback::SchemaValidationFailed {
-                                                        file: spec.file.clone(),
-                                                        schema: spec.schema.as_str().into(),
-                                                        error: val_err,
-                                                    };
-                                                continue;
+                                            if failed_count == 1 {
+                                                if let Some(next) = fallback {
+                                                    if review_fallback::may_replace(&assistant_text)
+                                                        && reserve_repair(&step_rec.id)
+                                                    {
+                                                        pending_reviewer = next.frozen_pair();
+                                                        if pending_reviewer.is_some() {
+                                                            continue;
+                                                        }
+                                                    }
+                                                } else if review_policy.is_none() && reserve_repair(&step_rec.id) {
+                                                    pending_feedback =
+                                                        StepFeedback::SchemaValidationFailed {
+                                                            file: spec.file.clone(),
+                                                            schema: spec.schema.as_str().into(),
+                                                            error: val_err,
+                                                        };
+                                                    continue;
+                                                }
                                             }
                                             let excerpt =
                                                 truncate_utf8_prefix(assistant_text.trim(), 1200);
@@ -3894,13 +3947,26 @@ impl PipelineRunner {
                                         let _ = receipt.set((step_rec.id.clone(), code));
                                     }
                                 }
-                                let _ = db.fail_workflow_skill(
+                                let recorded = db.fail_workflow_skill(
                                     &step_rec.id,
                                     outcome.provider_session_id.as_deref(),
                                     &diagnostic.unwrap_or_else(|| {
                                         diagnostics::describe("outcome_missing")
                                     }),
                                 );
+                                if let Some(next) = fallback {
+                                    if recorded.is_ok()
+                                        && provider_failure
+                                        && outcome.timeout_kind.is_none()
+                                        && outcome.content_md.trim().is_empty()
+                                        && reserve_repair(&step_rec.id)
+                                    {
+                                        pending_reviewer = next.frozen_pair();
+                                        if pending_reviewer.is_some() {
+                                            continue;
+                                        }
+                                    }
+                                }
                                 let _ = db.set_workflow_run_state(
                                     &run_id,
                                     "interrupted",

@@ -302,6 +302,51 @@ pub struct FailureHookDef {
     pub timeout_secs: u64,
 }
 
+/// Alternate provider for the workflow's explicitly designated read-only review.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewFallback {
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<ModelTier>,
+}
+
+impl ReviewFallback {
+    fn validate(&self, steps: &[WorkflowStepDef]) -> Result<(), String> {
+        if self.provider.is_empty() || self.provider != self.provider.trim() {
+            return Err(
+                "review_fallback requires a nonempty provider without surrounding whitespace."
+                    .into(),
+            );
+        }
+        if let Some(model) = &self.model {
+            if model.is_empty() || model != model.trim() || model.eq_ignore_ascii_case("default") {
+                return Err(
+                    "review_fallback requires a concrete model without surrounding whitespace."
+                        .into(),
+                );
+            }
+        } else if self.tier.is_none() {
+            return Err("review_fallback requires a model or tier.".into());
+        }
+        match steps.iter().find(|step| step.id() == "review") {
+            Some(WorkflowStepDef::Skill {
+                provider_role: Some(role),
+                sandbox: SandboxPolicy::ReadOnly,
+                fresh_context: true,
+                captures_plan: false,
+                network: false,
+                side_effecting: false,
+                output: Some(OutputSpec { schema: OutputSchema::Findings, .. }),
+                ..
+            }) if role == "reviewer" => Ok(()),
+            _ => Err("review_fallback requires a fresh read_only skill named 'review' with provider_role 'reviewer', findings output, no plan capture, network access or side effects.".into()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowDefinition {
@@ -309,6 +354,8 @@ pub struct WorkflowDefinition {
     /// retries. Omit to use only per-step limits. Zero disables automatic repairs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_auto_repairs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_fallback: Option<ReviewFallback>,
     pub id: String,
     pub title: String,
     #[serde(default)]
@@ -709,6 +756,16 @@ impl WorkflowDefinition {
                 None,
             ));
         }
+        if let Some(fallback) = &self.review_fallback {
+            if let Err(err) = fallback.validate(&self.steps) {
+                issues.push(WorkflowValidationIssue::error(
+                    None,
+                    Some("review_fallback"),
+                    err,
+                    None,
+                ));
+            }
+        }
         if let Some(ref trig) = self.trigger {
             if let Err(err) = trig.validate(&self.id, Some(&self.id)) {
                 issues.push(WorkflowValidationIssue::error(
@@ -1103,6 +1160,17 @@ impl WorkflowDefinition {
                 "description = {}",
                 toml_multiline_str(&self.description)
             );
+        }
+
+        if let Some(fallback) = &self.review_fallback {
+            out.push_str("\n[review_fallback]\n");
+            let _ = writeln!(out, "provider = {}", toml_str(&fallback.provider));
+            if let Some(model) = &fallback.model {
+                let _ = writeln!(out, "model = {}", toml_str(model));
+            }
+            if let Some(tier) = fallback.tier {
+                let _ = writeln!(out, "tier = {}", toml_str(tier.as_str()));
+            }
         }
 
         if let Some(ref wt) = self.worktree {

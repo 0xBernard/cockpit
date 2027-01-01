@@ -797,6 +797,7 @@ async fn get_capabilities(State(state): State<Arc<DaemonState>>) -> impl IntoRes
             "compact_bootstrap_v1": true,
             "launch_requirements_v1": true,
             "provider_roles_v1": true,
+            "review_fallback_v1": true,
             "stack_revision_v1": true,
             "workflow_repair_budget_v1": true,
             "external_task_id_v1": true,

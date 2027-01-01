@@ -117,6 +117,30 @@ In a `POST /api/runs` body or script trigger event, set `"provider_roles": {"rev
 - Assignments cannot override a pinned read-only planner, run under `lock_provider = true`, or change providers on managed claims.
 - Trigger preflight still checks the workflow defaults before polling. A poll script can check for `COCKPIT_PROVIDER_ROLES_VERSION=1` before claiming work that needs role assignments.
 
+**Optional review fallback**
+
+On workers advertising `review_fallback_v1`, add this line at the top of the
+workflow, before any tables, to spend the ordinary output retry on Codex.
+
+```toml
+review_fallback = { provider = "codex", tier = "medium" }
+```
+
+Use a different primary provider on a fresh, read-only `review` skill with
+`provider_role = "reviewer"` and `findings` output. Supply the entire change
+as inputs. The runner asks both reviewers to use only that evidence and avoid
+tools. It freezes both models at launch. On Unix a Codex CLI fallback uses
+the host's guarded CLI where configured, otherwise the guarded subscription
+adapter. Both need a working ChatGPT login.
+
+An empty or invalid reply, or a confirmed provider failure without a reply,
+can trigger one fresh turn. The fallback requires an available repair slot
+and a new review authorization when the host uses a review guard. A valid
+review stands, including all blocking findings. The runner also holds malformed
+replies that mention a major or critical issue. Cancellation, a timeout or
+an uncertain result stops the attempt. Provider locks, explicit reviewer
+assignments, managed deadlines and pinned local stacks disable fallback.
+
 **Model resolution**
 
 The runner saves each resolved provider and model at launch. Retries, approvals and restarts use that snapshot. For a step without an assigned role, the usual rules apply.

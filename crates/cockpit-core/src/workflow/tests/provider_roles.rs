@@ -1,5 +1,79 @@
 use super::*;
 
+const REVIEW: &str = r#"
+id = "audit"
+title = "Audit"
+[review_fallback]
+provider = "codex"
+tier = "medium"
+[[steps]]
+id = "review"
+kind = "skill"
+title = "Review"
+prompt = "Review the changes"
+provider_role = "reviewer"
+sandbox = "read_only"
+fresh_context = true
+output = { file = "findings.json", schema = "findings" }
+"#;
+
+#[test]
+fn review_fallback_round_trips_authored_and_resolved_models() {
+    for selection in [
+        "tier = 'medium'",
+        "model = 'fixed'",
+        "tier = 'medium'\nmodel = 'fixed'",
+    ] {
+        let raw = REVIEW.replace("tier = \"medium\"", selection);
+        let def = WorkflowDefinition::parse_toml(&raw).unwrap();
+        def.validate(None).unwrap();
+        let saved = def.to_pretty_toml().unwrap();
+        assert_eq!(WorkflowDefinition::parse_toml(&saved).unwrap(), def);
+    }
+    let legacy = WorkflowDefinition::parse_toml(WORKFLOW).unwrap();
+    assert!(!serde_json::to_string(&legacy)
+        .unwrap()
+        .contains("review_fallback"));
+    assert!(!legacy.to_pretty_toml().unwrap().contains("review_fallback"));
+}
+
+#[test]
+fn review_fallback_requires_explicit_routing_and_an_isolated_review() {
+    for (from, to) in [
+        ("provider = \"codex\"", "provider = ' '"),
+        ("tier = \"medium\"", ""),
+        ("tier = \"medium\"", "model = 'default'"),
+        ("tier = \"medium\"", "model = ' '"),
+        ("id = \"review\"", "id = 'draft_plan'"),
+        ("provider_role = \"reviewer\"", ""),
+        ("reviewer", "builder"),
+        ("read_only", "workspace_write"),
+        ("fresh_context = true", ""),
+        (
+            "fresh_context = true",
+            "fresh_context = true\nnetwork = true",
+        ),
+        (
+            "fresh_context = true",
+            "fresh_context = true\nside_effecting = true",
+        ),
+        (
+            "fresh_context = true",
+            "fresh_context = true\ncaptures_plan = true",
+        ),
+        ("schema = \"findings\"", "schema = 'json_object'"),
+    ] {
+        let bad = WorkflowDefinition::parse_toml(&REVIEW.replace(from, to)).unwrap();
+        assert!(bad.validate(None).unwrap_err().contains("review_fallback"));
+        assert!(bad
+            .validate_all(None)
+            .iter()
+            .any(|issue| issue.field.as_deref() == Some("review_fallback")
+                && issue.severity == "error"));
+    }
+    assert!(WorkflowDefinition::parse_toml(&REVIEW.replace("tier =", "unknown =")).is_err());
+}
+
 const WORKFLOW: &str = r#"
 id = "digest"
 title = "Digest"
