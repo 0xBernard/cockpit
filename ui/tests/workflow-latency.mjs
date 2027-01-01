@@ -73,6 +73,7 @@ function installFixture() {
         opts.signal.addEventListener('abort', () => controller.close(), { once: true });
       }}), { headers: { 'Content-Type': 'text/event-stream' } });
     }
+    if (pathname === '/api/capabilities') return Response.json({ capabilities: { model_policy_v1: true } });
     if (pathname === '/api/bootstrap') {
       if (!searchParams.has('compact')) throw new Error('Full history requested');
       return Response.json({

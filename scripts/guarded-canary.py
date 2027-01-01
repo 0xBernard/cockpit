@@ -141,6 +141,8 @@ def run(root, daemon, cli, model, verify=False):
     proc = start()
     try:
         caps = api("capabilities")
+        if caps["capabilities"].get("model_policy_v1") is not True:
+            raise RuntimeError("Update the worker before running this canary")
         assert caps["capabilities"]["guarded_failure_isolation_v1"] is True
         assert (
             caps["providers"]["fixture_writer"]["supports_guarded_failure_isolation"]

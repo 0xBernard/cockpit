@@ -20,10 +20,6 @@ fn installer(mode: &str, transport: &str) -> Result<(&'static str, &'static str)
             "ollama",
             "Invoke-RestMethod https://ollama.com/install.ps1 | Invoke-Expression",
         )),
-        "claude_cli" => Ok((
-            "claude",
-            "Invoke-RestMethod https://claude.ai/install.ps1 | Invoke-Expression",
-        )),
         "opencode_cli" => Ok((
             "opencode",
             "npm.cmd install -g @opencode/cli; if ($LASTEXITCODE) { exit 1 }",
@@ -83,7 +79,7 @@ pub async fn install_cli(state: State<'_, DaemonRuntime>, transport: String) -> 
 fn login_args(transport: &str) -> Result<&'static [&'static str], String> {
     match transport {
         "agy_acp" | "agy_cli" | "codex_cli" => Ok(&["login"]),
-        "claude_cli" | "opencode_cli" => Ok(&["auth", "login"]),
+        "opencode_cli" => Ok(&["auth", "login"]),
         _ => Err("No interactive login for this provider.".into()),
     }
 }
@@ -129,12 +125,17 @@ mod tests {
             ("agy_cli", "agy"),
             ("codex_cli", "codex"),
             ("opencode_cli", "opencode"),
-            ("claude_cli", "claude"),
             ("ollama", "ollama"),
         ] {
             assert_eq!(installer("local_spawned", transport).unwrap().0, binary);
             assert!(installer("remote", transport).is_err());
         }
+        for retired in ["claude_cli", "claude", "claude_guarded"] {
+            assert!(installer("local_spawned", retired).is_err());
+            assert!(installer("local_attached", retired).is_err());
+            assert!(login_args(retired).is_err());
+        }
+        assert_eq!(login_args("opencode_cli").unwrap(), &["auth", "login"]);
         assert_eq!(login_args("agy_acp").unwrap(), &["login"]);
         assert!(login_args("chatgpt_plan").is_err());
         assert!(login_args("ollama").is_err());

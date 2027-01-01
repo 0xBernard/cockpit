@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Standalone Node 22+ CLI and stdio MCP bridge. No provider credentials required.
+// Node 22+ CLI and stdio MCP bridge. No provider credentials required.
+import { policyError, requireSelection } from './model-policy.mjs';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -14,6 +15,8 @@ const dir = env.COCKPIT_DATA_DIR || join(base, 'com.cockpit.desktop');
 const aliases = new Map(process.argv.slice(3).map(arg => {
   const match = /^([\w-]+)=([^:]+):(.+)$/.exec(arg);
   if (!match) throw new Error('Expected name=provider:model');
+  // Check the entire alias list before advertising tools or starting any request.
+  requireSelection(match[2], match[3]);
   return [match[1], { provider_id: match[2], model_id: match[3] }];
 }));
 if (!aliases.size) throw new Error('Supply at least one name=provider:model');
@@ -37,6 +40,13 @@ async function consult(targets, prompt, signal, options = {}) {
     throw new Error('Expected a local Cockpit daemon');
   }
   const token = (env.COCKPIT_DAEMON_TOKEN || await readFile(join(dir, 'daemon.token'), 'utf8')).trim();
+  const capabilities = await fetch(new URL('/api/capabilities', url), {
+    redirect: 'error', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(8000)]) : AbortSignal.timeout(8000),
+    headers: { Authorization: 'Bearer ' + token }
+  });
+  if (!capabilities.ok || (await capabilities.json())?.capabilities?.model_policy_v1 !== true) {
+    throw new Error(policyError);
+  }
   return Promise.all(targets.map(async target => {
     try {
       const res = await fetch(url, {

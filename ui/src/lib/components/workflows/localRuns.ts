@@ -1,3 +1,4 @@
+import { requirePins } from '$lib/modelPolicy';
 import type { ReasoningEffort, WorkflowSummary } from '$lib/types/cockpit';
 import type { LocalRunRequest, RunItem, RunMode } from '$lib/types/localRuns';
 
@@ -130,7 +131,8 @@ function minimumBytes(input = '') {
 }
 
 // Only named, reusable options are retained. Never persist prompts, commands, project IDs or schedules.
-export function preset(name: string, settings: Settings): Preset {
+// Keep old options editable without ever applying a blocked route to a stack.
+export function readPreset(name: string, settings: Settings): Preset {
   const { mode, mapping, timeout_minutes, minFreeMiB = '', branch_prefix, paths } = settings;
   minimumBytes(minFreeMiB);
   // The former fixed writer/reviewer cannot override the selected workflow.
@@ -153,12 +155,18 @@ export function preset(name: string, settings: Settings): Preset {
   } };
 }
 
+export function preset(name: string, settings: Settings): Preset {
+  requirePins(settings.provider_id, settings.model_id);
+  return readPreset(name, settings);
+}
+
 export function workflowKey(workflow: WorkflowSummary) {
   return (workflow.scope ?? 'global') + '/' + workflow.id;
 }
 
 export function stackRequest(workspace: string, workflow: WorkflowSummary, sources: Source[], settings: Settings,
   scheduleWindow?: ReturnType<typeof schedule>, externalTaskId = ''): LocalRunRequest {
+  requirePins(settings.provider_id, settings.model_id);
   if (externalTaskId.length > 128 || /[^!-~]/.test(externalTaskId))
     throw Error('Use up to 128 visible ASCII characters without spaces for the external task ID.');
   if (!workspace || (workflow.scope === 'workspace' && workflow.workspace_id !== workspace))

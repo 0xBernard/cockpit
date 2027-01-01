@@ -1,11 +1,13 @@
 <script lang="ts">
   import SwarmRoles from './SwarmRoles.svelte';
   import { setSwarmFlag, swarmOptions } from '$lib/utils/swarmRoles';
+  import { concreteId, providerId } from '$lib/modelPolicy';
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import { transport, type Board } from '$lib/transport/client';
   import type { ContinuationPolicyInput } from '$lib/types/cockpit';
   let { session, board, close, reload }: {session:string; board:Board; close:()=>void; reload:()=>Promise<boolean>} = $props();
   type Task = {provider:string; total:number; run:string; name:string; model:string; task:string; status:string; used:number; limit:number; updated:string};
+  const canWake = (task: Task) => !cockpit.policyProblem && providerId(task.provider) && concreteId(task.model);
   type Progress = {
     branches:{id:string; title:string; status:string}[];
     presets:string[];
@@ -131,7 +133,7 @@
       <p class="w-full text-[var(--text-secondary)]">New assignments stop when reported usage reaches this threshold. Running calls can exceed it and leave reviews unfinished.</p>
       <label><input type="checkbox" bind:checked={readonly} disabled={active.mode==='chat'}/> Read only</label>
       {#if !readonly && active.mode==='work'}<p>Pending diffs shared with review providers</p>{/if}
-      <button disabled={busy || missing || !prompt.trim() || !active.active_model || !active.active_provider || active.status==='streaming'} onclick={()=>branch(true)}>Start in background</button>
+      <button disabled={!!cockpit.policyProblem || busy || missing || !prompt.trim() || !active.active_model || !active.active_provider || active.status==='streaming'} onclick={()=>branch(true)}>Start in background</button>
     </div>
   </details>
   <details>
@@ -192,12 +194,12 @@
         <span class="min-w-24 flex-1 truncate" title={t.task}>{t.task}</span>
         {#if t.status==='running'}
           <button disabled={busy} onclick={()=>act(async()=>{await api({action:'stop',run:t.run,name:t.name});})}>Stop @{t.name}</button>
-        {:else if !['stopping','budget'].includes(t.status)}
+        {:else if canWake(t) && !['stopping','budget'].includes(t.status)}
           <button onclick={()=>{target=t;instruction='';}}>Wake @{t.name}</button>
         {/if}
       </div>
     {/each}
-    {#if target}
+    {#if target && canWake(target)}
       {@const worker = target}
       <label>New instruction for @{worker.name} · {worker.model}<textarea class="w-full" bind:value={instruction}></textarea></label>
       <div><button disabled={busy || !instruction.trim()} onclick={()=>act(async()=>{await api({action:'wake',run:worker.run,name:worker.name,instruction});target=undefined;})}>Send follow-up</button>
@@ -226,7 +228,7 @@
         <article><strong>{c.created_at} · {c.agent || 'Note'} · {c.status}</strong>
           <p>{c.prompt}</p>
           {#each progress?.tasks ?? [] as t}
-            {#if c.prompt.split(/\s+/).includes('@'+t.name)}
+            {#if canWake(t) && c.prompt.split(/\s+/).includes('@'+t.name)}
               <button onclick={()=>{target=t;instruction=c.prompt;}}>Prepare follow-up for @{t.name} · {t.model}</button>
             {/if}
           {/each}

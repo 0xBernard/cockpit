@@ -403,7 +403,7 @@ export interface ProviderProfile {
   name: string;
   enabled: boolean;
   is_builtin?: boolean;
-  accent: 'gemini' | 'codex' | 'opencode' | 'ollama' | 'claude';
+  accent: 'gemini' | 'codex' | 'opencode' | 'ollama';
   transport: string;
   billing_mode: BillingMode;
   available_transports?: Array<{

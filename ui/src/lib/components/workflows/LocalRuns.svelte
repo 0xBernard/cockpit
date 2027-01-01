@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
+  import { retiredId } from '$lib/modelPolicy';
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import { transport, type Board } from '$lib/transport/client';
   import type { LocalRun, LocalRunPreview } from '$lib/types/localRuns';
@@ -7,7 +8,7 @@
   import Icon from '../Icon.svelte';
   import LocalHistory from './LocalHistory.svelte';
   import {
-    dateTime, defaults, editScope, efforts, makeItems, modeLabels, preset, presetKey, schedule,
+    dateTime, defaults, editScope, efforts, makeItems, modeLabels, preset, presetKey, readPreset, schedule,
     stackRequest, workflowKey, type Preset, type Source
   } from './localRuns';
 
@@ -70,7 +71,7 @@
     zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     try {
       const stored = JSON.parse(localStorage.getItem(presetKey) ?? '[]') as Preset[];
-      presets = stored.map(p => preset(p.name, p.settings));
+      presets = stored.map(p => readPreset(p.name, p.settings));
     } catch { error = 'Could not load personal presets on this device.'; }
   });
 
@@ -100,9 +101,10 @@
 
   function applyPreset(name: string) {
     const selected = presets.find(p => p.name === name);
-    settings = selected ? preset(name, selected.settings).settings : defaults();
+    settings = selected ? readPreset(name, selected.settings).settings : defaults();
     presetName = name;
-    error = '';
+    error = retiredId(settings.provider_id) || retiredId(settings.model_id)
+      ? 'This preset needs a replacement. Select a supported provider and model, then update the preset.' : '';
   }
 
   function append(items: Source[]) {
@@ -439,7 +441,7 @@
               <label class="grow">Base provider
                 <select bind:value={settings.provider_id} onchange={() => settings.model_id = ''}>
                   <option value="">Use default</option>
-                  {#if settings.provider_id && !provider}<option disabled value={settings.provider_id}>{settings.provider_id} (unavailable)</option>{/if}
+                  {#if settings.provider_id && !provider}<option disabled value={settings.provider_id}>Unavailable provider</option>{/if}
                   {#each providers as p}<option value={p.id}>{p.name}</option>{/each}
                 </select>
               </label>
@@ -491,7 +493,7 @@
         </button>
       {:else}
         <button class="run-control ml-auto" disabled={busy} onclick={() => dialog.close()}>Cancel</button>
-        <button class="run-control primary" disabled={busy || !project || !workflow} onclick={inspect}>{busy ? 'Working…' : 'Preview stack'}</button>
+        <button class="run-control primary" disabled={!!cockpit.policyProblem || busy || !project || !workflow} onclick={inspect}>{busy ? 'Working…' : 'Preview stack'}</button>
       {/if}
     </footer>
   {/if}

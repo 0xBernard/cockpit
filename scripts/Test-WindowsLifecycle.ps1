@@ -25,6 +25,10 @@ foreach ($package in @($previous, $candidate)) {
         $item = Get-Item -LiteralPath (Join-Path $target $file)
         if ($item.Length -eq 0) { throw "Empty file $file" }
     }
+    if ($package -eq $candidate) {
+        $helper = Get-Item -LiteralPath (Join-Path $target 'model-policy.mjs')
+        if ($helper.Length -eq 0) { throw 'Empty model policy helper' }
+    }
     Get-FileHash -LiteralPath (Join-Path $target 'cockpitd.exe'),(Join-Path $target 'cockpit-desktop.exe')
     Write-Output "Installed $package"
 }
@@ -33,7 +37,7 @@ $deadline = (Get-Date).AddSeconds(60)
 while ((Test-Path -LiteralPath (Join-Path $target 'cockpit-desktop.exe')) -and (Get-Date) -lt $deadline) {
     Start-Sleep -Milliseconds 500
 }
-foreach ($file in @('cockpit-desktop.exe','cockpitd.exe','consult.mjs','uninstall.exe')) {
+foreach ($file in @('cockpit-desktop.exe','cockpitd.exe','consult.mjs','model-policy.mjs','uninstall.exe')) {
     if (Test-Path -LiteralPath (Join-Path $target $file)) { throw "Uninstall left $file" }
 }
 Write-Output 'Clean install, upgrade and uninstall file checks passed.'

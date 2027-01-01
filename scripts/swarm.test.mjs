@@ -22,6 +22,7 @@ test('driver fans out to eight concurrent workers and two independent verifiers'
   let pinned = false, routed = 0;
   let corrections = 0, rechecks = 0;
   let running = 0, peak = 0, synthesized = false, consulted = false;
+  const evidence = 'Worker evidence\nSTATUS: completed';
   const fixture = createServer(async (req, res) => {
     if (req.method === 'GET') return res.end(JSON.stringify({data:[{id:'model'}]}));
     let data = '';
@@ -30,7 +31,7 @@ test('driver fans out to eight concurrent workers and two independent verifiers'
     if (benchmark) requests.push(body.messages);
     const last = body.messages.at(-1);
     const prompt = last.content;
-    let content = 'Worker evidence';
+    let content = evidence;
     let tool;
     if (prompt.startsWith('COCKPIT SWARM PLAN')) {
       if (pinned) {
@@ -53,7 +54,7 @@ test('driver fans out to eight concurrent workers and two independent verifiers'
     } else if (prompt.includes('Correct confirmed issues')) {
       corrections++;
       assert.equal(body.model, pinned ? 'writer-model' : 'model');
-      content = 'Corrected evidence';
+      content = 'Corrected evidence\nSTATUS: completed';
     } else if (prompt.includes('Independently verify the following')) {
       assert.equal(body.model, 'review-model');
       assert.ok(prompt.includes('Worker evidence'));
@@ -62,7 +63,7 @@ test('driver fans out to eight concurrent workers and two independent verifiers'
         ? {'worker-0':'Check edge case','worker-1':'Check output'} : {};
       content = JSON.stringify({summary:'Independent check', fixes});
     } else if (last.role === 'tool') {
-      consulted = prompt === 'Worker evidence';
+      consulted = prompt === evidence;
       content = 'Consultation complete';
     } else if (prompt.endsWith('native consultation')) {
       assert.ok(body.tools.some(t=>t.function.name === 'consult_role'));

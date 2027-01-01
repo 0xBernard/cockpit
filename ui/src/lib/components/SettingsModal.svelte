@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { allowedConfig } from '$lib/modelPolicy';
   import { cockpit } from '$lib/stores/cockpit.svelte';
   import type {
     ApprovalPolicy,
@@ -159,7 +160,7 @@
       bLines.push(`unavailable_telemetry_policy = "${cockpit.budgetDefaults.unavailable_telemetry_policy}"`);
       blocks.push(bLines.join('\n'));
     }
-    for (const p of cockpit.providers) {
+    for (const p of cockpit.providers.filter(allowedConfig)) {
       const lines = [`[providers.${p.id}]`, `transport = "${p.transport}"`];
       if (!p.enabled) lines.push(`enabled = false`);
       if (p.name) lines.push(`display_name = "${p.name}"`);

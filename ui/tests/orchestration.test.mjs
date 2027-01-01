@@ -612,7 +612,8 @@ test('resyncFromDaemon maps server approval_policy, permission_profile, timeouts
   }
 });
 
-test('consult preserves 504 timeout_kind, timeout_source, partial_output, actual, decision, and session', async () => {
+test('consult preserves 504 timeout_kind, timeout_source, partial_output, actual, decision, and session', async t => {
+  t.mock.method(transport, 'getCapabilities', async () => ({ capabilities: { model_policy_v1: true } }));
   const { ConsultTimeoutError } = await server.ssrLoadModule('/src/lib/transport/client.ts');
   const origFetch = globalThis.fetch;
   const origGetConn = transport.getConnection;

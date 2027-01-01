@@ -29,7 +29,7 @@ for await (const line of createInterface({input:process.stdin})) {
         return JSON.parse((await lines.next()).value).result;
       };
       await rpc('initialize',{protocolVersion:'2025-06-18'});
-      assert.deepEqual((await rpc('tools/list')).tools.map(t=>t.name),['consult_role']);
+      assert.deepEqual((await rpc('tools/list')).tools.map(t=>t.name),['consult_role', 'dispatch_swarm']);
       const call = role => rpc('tools/call',{name:'consult_role',arguments:{role,task:'Check design'}});
       assert.equal((await call('unknown')).isError,true);
       const reply=await call('reviewer');
