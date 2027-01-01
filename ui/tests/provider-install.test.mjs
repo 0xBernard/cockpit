@@ -32,6 +32,14 @@ test('CLI setup installs missing local tools once and refreshes health', async t
   cockpit.daemonMode = 'remote';
   await cockpit.installCli(p);
   cockpit.daemonMode = 'local_spawned';
+  cockpit.liveProviderIds.push('legacy');
+  const retired = { ...p, id: 'legacy', transport: 'claude_cli', binary: 'claude',
+    health: { reachable: false, message: 'Binary not found: claude' } };
+  for (const mode of ['local_attached', 'local_spawned']) {
+    cockpit.daemonMode = mode;
+    await cockpit.installCli(retired);
+    await cockpit.loginCli({ ...retired, health: { reachable: true, authenticated: false } });
+  }
   await cockpit.installCli({ ...p, binary: 'custom.exe' });
   await cockpit.installCli({ ...p, health: { reachable: false, message: 'ACP timeout' } });
   await cockpit.installCli({ ...p, health: { reachable: true, authenticated: false } });

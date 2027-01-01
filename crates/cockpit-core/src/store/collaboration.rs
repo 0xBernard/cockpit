@@ -91,6 +91,12 @@ impl CockpitDb {
             [name],
             |r| r.get(0),
         )?;
+        let parsed: Vec<super::knowledge::Role> =
+            serde_json::from_str(&roles).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        for role in parsed {
+            crate::model_policy::validate_explicit_selection(&role.provider, &role.model)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        }
         tx.execute("DELETE FROM board_roles WHERE driver_id=?1", [id])?;
         tx.execute("INSERT INTO board_roles(driver_id,name,provider,model,instructions) SELECT ?1,value->>'name',value->>'provider',value->>'model',value->>'instructions' FROM json_each(?2)",params![id,roles])?;
         tx.commit()
@@ -384,7 +390,10 @@ mod tests {
             .unwrap();
         assert!(!second.allowed);
         assert!(second.blocked_reason.is_some());
-        assert_eq!(db.assignment(&sess.id, "run-1", "worker-b").unwrap().0, "budget");
+        assert_eq!(
+            db.assignment(&sess.id, "run-1", "worker-b").unwrap().0,
+            "budget"
+        );
 
         // Settle first assignment and verify reservation is no longer active.
         assert_eq!(

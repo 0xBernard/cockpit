@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { requirePins } from '$lib/modelPolicy';
   import { triggerInterval } from '$lib/utils/workflows';
   import TriggerRunSettings from './TriggerRunSettings.svelte';
   import CornerTicks from '$lib/components/CornerTicks.svelte';
@@ -159,6 +160,7 @@
     ticking = true;
     lastTick = null;
     try {
+      requirePins(detail.trigger.provider, detail.trigger.model);
       lastTick = await transport.tickTrigger(detail.trigger_id);
       await cockpit.refreshTriggers();
       if (lastTick.error) {
@@ -461,7 +463,7 @@
                 >
                   <option value="" disabled>Choose a provider</option>
                   {#if draftTrigger.provider && !cockpit.providers.some(p => p.id === draftTrigger?.provider)}
-                    <option value={draftTrigger.provider}>{draftTrigger.provider} · unavailable</option>
+                    <option disabled value={draftTrigger.provider}>Unavailable provider</option>
                   {/if}
                   {#each cockpit.providers as p (p.id)}
                     <option value={p.id} disabled={!p.enabled}>{p.id}</option>

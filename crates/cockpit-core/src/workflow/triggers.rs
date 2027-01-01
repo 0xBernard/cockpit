@@ -119,7 +119,25 @@ pub fn parse_trigger_stdout(raw: &str) -> Result<Vec<TriggerEventItem>, String> 
     }
     let val: Value = serde_json::from_str(trimmed)
         .map_err(|e| format!("Trigger stdout is not valid JSON: {e}"))?;
-    parse_trigger_events(val)
+    let events = parse_trigger_events(val)?;
+    for event in &events {
+        event.validate_model_selections()?;
+    }
+    Ok(events)
+}
+
+impl TriggerEventItem {
+    fn validate_model_selections(&self) -> Result<(), String> {
+        use crate::model_policy::validate_selection;
+        validate_selection(
+            self.provider_id.as_deref().unwrap_or_default(),
+            self.model_id.as_deref().unwrap_or_default(),
+        )?;
+        for provider in self.provider_roles.values() {
+            validate_selection(provider, "")?;
+        }
+        Ok(())
+    }
 }
 
 fn parse_trigger_events(val: Value) -> Result<Vec<TriggerEventItem>, String> {
@@ -490,6 +508,12 @@ async fn evaluate_inner(
         return outcome;
     }
 
+    if let Err(error) =
+        crate::model_policy::validate_selection(&def.trigger.provider, &def.trigger.model)
+    {
+        outcome.error = Some(error);
+        return outcome;
+    }
     let (workspace, workspace_root) = match resolve_trigger_workspace(db, def) {
         Ok(pair) => pair,
         Err(err) => {
@@ -975,6 +999,34 @@ async fn evaluate_inner(
             }
         };
 
+        let event_provider_id = event
+            .provider_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&def.trigger.provider)
+            .to_string();
+        let event_model_id = event
+            .model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&def.trigger.model)
+            .to_string();
+        let event_lock_provider = event.lock_provider.unwrap_or(def.trigger.lock_provider);
+
+        // Check the claimed event separately from the configured defaults. Keep
+        // the handback path available without creating a workspace or a run.
+        if let Err(error) = event
+            .validate_model_selections()
+            .and_then(|_| runner.check_registered_model(&event_provider_id, &event_model_id))
+        {
+            if let Err(why) = handback("model_policy".into()).await {
+                outcome.error = Some(why);
+            }
+            outcome.skipped_reasons.push(error);
+            continue;
+        }
         let window = super::runner::managed::deadline(payload_json.as_deref());
         if (def.trigger.managed_poll_seconds.is_some() || window.is_some())
             && (!event.claim_v1
@@ -1091,22 +1143,6 @@ async fn evaluate_inner(
                 continue;
             }
         };
-
-        let event_provider_id = event
-            .provider_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&def.trigger.provider)
-            .to_string();
-        let event_model_id = event
-            .model_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&def.trigger.model)
-            .to_string();
-        let event_lock_provider = event.lock_provider.unwrap_or(def.trigger.lock_provider);
 
         let req = StartWorkflowRequest {
             workspace_id: Some(event_workspace_id.clone()),

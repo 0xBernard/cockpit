@@ -2,7 +2,7 @@
 //! return a ProviderConfig (which may include private connection settings).
 use super::*;
 use axum::extract::rejection::JsonRejection;
-use cockpit_core::config::ModelTiersConfig;
+use cockpit_core::{config::ModelTiersConfig, BackendRegistry};
 use serde_json::Value;
 use std::{fs, io::Write};
 use toml_edit::{DocumentMut, Item, Table};
@@ -19,15 +19,20 @@ fn valid_model(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._/+:@-".contains(&b))
-        && !id.eq_ignore_ascii_case("default")
+        && model_policy::validate_explicit_selection("tier", id).is_ok()
         && id.split('/').all(|part| !part.is_empty() && part != "..")
 }
 
-fn effective(tiers: &ModelTiersConfig, defaults: &ModelTiersConfig) -> ModelTiersConfig {
+fn effective(
+    tiers: &ModelTiersConfig,
+    defaults: &ModelTiersConfig,
+    allowed: impl Fn(&str) -> bool,
+) -> ModelTiersConfig {
     let resolve = |key| {
         tiers
             .resolve(key)
             .or_else(|| defaults.resolve(key))
+            .filter(|id| allowed(id))
             .map(str::to_owned)
     };
     ModelTiersConfig {
@@ -37,31 +42,33 @@ fn effective(tiers: &ModelTiersConfig, defaults: &ModelTiersConfig) -> ModelTier
     }
 }
 
-fn snapshot(config: &Config, builtins: &Config) -> Json<Value> {
+fn visible_model(registry: &BackendRegistry, provider: &str, model: &str) -> bool {
+    valid_model(model) && registry.validate_model(provider, model).is_ok()
+}
+
+fn snapshot(config: &Config, builtins: &Config, registry: &BackendRegistry) -> Json<Value> {
     let providers: Vec<_> = config
         .providers
         .iter()
+        .filter(|(id, _)| !model_policy::retired_provider(id))
         .map(|(id, provider)| {
+            let allowed = |model: &str| visible_model(registry, id, model);
+            let empty = ModelTiersConfig::default();
             let defaults = builtins
                 .providers
                 .get(id)
-                .map(|p| p.tiers.clone())
+                .map(|p| effective(&p.tiers, &empty, allowed))
                 .unwrap_or_default();
-            let tiers = effective(&provider.tiers, &defaults);
+            let tiers = effective(&provider.tiers, &defaults, allowed);
             let mut models: Vec<_> = provider
                 .model_catalog
                 .iter()
                 .map(|s| s.trim())
-                .filter(|id| valid_model(id))
+                .filter(|id| allowed(id))
                 .collect();
             if models.is_empty() {
                 for source in [&tiers, &defaults] {
-                    models.extend(
-                        TIERS
-                            .iter()
-                            .filter_map(|key| source.resolve(key))
-                            .filter(|id| valid_model(id)),
-                    );
+                    models.extend(TIERS.iter().filter_map(|key| source.resolve(key)));
                 }
             }
             models.sort_unstable();
@@ -80,7 +87,9 @@ fn snapshot(config: &Config, builtins: &Config) -> Json<Value> {
 }
 
 async fn list(State(state): State<Arc<DaemonState>>) -> Json<Value> {
-    snapshot(&state.config.read().unwrap(), &Config::default_providers())
+    let config = state.config.read().unwrap();
+    let registry = state.registry.read().unwrap();
+    snapshot(&config, &Config::default_providers(), &registry)
 }
 
 #[derive(Deserialize)]
@@ -104,7 +113,8 @@ impl Update {
                 }
             }
         }
-        serde_json::from_value(body).ok()
+        let update: Self = serde_json::from_value(body).ok()?;
+        (!model_policy::retired_provider(&update.provider)).then_some(update)
     }
 }
 
@@ -119,6 +129,11 @@ async fn update(
             "Provide a provider, expected tiers and replacement tiers. Use heavy, medium or light with a model ID or null.",
         );
     };
+    for model in TIERS.iter().filter_map(|tier| request.tiers.resolve(tier)) {
+        if let Err(message) = check_choice(&state, &request.provider, model) {
+            return model_policy_error(message);
+        }
+    }
     match tokio::task::spawn_blocking(move || save(&state, request)).await {
         Ok(Ok(view)) => view.into_response(),
         Ok(Err(SaveError::UnknownProvider)) => error_response(
@@ -164,7 +179,15 @@ fn save(state: &DaemonState, request: Update) -> Result<Json<Value>, SaveError> 
         .providers
         .get_mut(id)
         .ok_or(SaveError::UnknownProvider)?;
-    if effective(&provider.tiers, &defaults) != request.expected {
+    // Compare what the editor saw, including hidden catalog aliases. Follow
+    // provider edits' config -> registry lock order and release before disk I/O.
+    let visible = |tiers: &ModelTiersConfig| {
+        let registry = state.registry.read().unwrap();
+        effective(tiers, &defaults, |model| {
+            visible_model(&registry, id, model)
+        })
+    };
+    if visible(&provider.tiers) != request.expected {
         return Err(SaveError::Conflict);
     }
 
@@ -181,26 +204,34 @@ fn save(state: &DaemonState, request: Update) -> Result<Json<Value>, SaveError> 
         .get(id)
         .or(builtin)
         .ok_or(SaveError::Conflict)?;
-    if effective(&previous.tiers, &defaults) != request.expected {
+    if visible(&previous.tiers) != request.expected {
         return Err(SaveError::Conflict);
     }
 
-    let next = effective(&request.tiers, &defaults);
+    let next = effective(&request.tiers, &defaults, valid_model);
     if !disk.providers.contains_key(id) && next == defaults {
-        return Ok(snapshot(&config, &builtins));
+        return Ok(snapshot(
+            &config,
+            &builtins,
+            &state.registry.read().unwrap(),
+        ));
     }
     edit_tiers(&mut doc, id, previous, &request.tiers, &defaults)?;
     let edited = doc.to_string();
     let checked: Config = toml_edit::de::from_str(&edited).map_err(|_| SaveError::Config)?;
     let saved = checked.providers.get(id).ok_or(SaveError::Config)?;
-    if effective(&saved.tiers, &defaults) != next {
+    if effective(&saved.tiers, &defaults, valid_model) != next {
         return Err(SaveError::Config);
     }
     if Some(&edited) != source.as_ref() {
         replace_config(path, source.as_deref(), &edited)?;
     }
     provider.tiers = next;
-    Ok(snapshot(&config, &builtins))
+    Ok(snapshot(
+        &config,
+        &builtins,
+        &state.registry.read().unwrap(),
+    ))
 }
 
 fn edit_tiers(

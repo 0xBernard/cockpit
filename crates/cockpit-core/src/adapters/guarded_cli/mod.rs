@@ -1,7 +1,6 @@
 //! Optional text-only CLI transport for selected host-managed workflows on macOS.
 //! The CLI never runs in the checkout or receives the workflow environment.
 //! Each file operation is requested as data, checked and applied by Cockpit.
-mod claude;
 mod codex;
 
 use super::{check_profile_enforcement, effective_permission_profile, evaluate_builtin_tool_call};
@@ -28,33 +27,25 @@ use tokio::{
     sync::mpsc,
 };
 
-#[derive(Clone, Copy)]
-enum Client {
-    Claude,
-    Codex,
-}
-
 struct Guarded {
     base: Arc<dyn Backend>,
     binary: PathBuf,
-    client: Client,
 }
 
 pub(crate) fn for_workflow(
     backend: Arc<dyn Backend>,
     cfg: &ProviderConfig,
 ) -> Result<Arc<dyn Backend>, &'static str> {
-    let client = match cfg.transport.as_str() {
-        "claude_cli" => Client::Claude,
-        "codex_cli" => Client::Codex,
-        _ => return Err("Unsupported guarded CLI transport."),
-    };
+    if cfg.transport != "codex_cli" {
+        return Err("Unsupported guarded CLI transport.");
+    }
+    crate::model_policy::validate_provider(&backend.id().0, cfg)
+        .map_err(|_| "model_policy: unsupported guarded CLI provider.")?;
     let Some(binary) = cfg.binary.as_ref().filter(|b| b.is_absolute()) else {
         return Err("A guarded CLI workflow requires an absolute provider binary path.");
     };
     Ok(Arc::new(Guarded {
         base: backend,
-        client,
         binary: binary.clone(),
     }))
 }
@@ -72,6 +63,10 @@ impl Backend for Guarded {
     fn close_session<'a>(&'a self, _: &'a str) -> BackendFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
+    fn validate_model(&self, id: &str) -> Result<(), String> {
+        self.base.validate_model(id)
+    }
+
     fn capabilities(&self) -> BackendCapabilities {
         BackendCapabilities {
             supports_resume: false,
@@ -96,6 +91,7 @@ impl Backend for Guarded {
     }
     fn send_turn(&self, mut req: TurnRequest) -> BackendFuture<'_, TurnHandle> {
         Box::pin(async move {
+            self.validate_model(&req.model_id)?;
             check_profile_enforcement(
                 req.permission_profile.as_ref(),
                 req.permission_overrides.as_ref(),
@@ -127,7 +123,6 @@ impl Backend for Guarded {
                 _ => false,
             });
             let cli = Invocation {
-                client: self.client,
                 binary: self.binary.clone(),
             };
             let (handle, tx, mut cancel) = TurnHandle::channel(128);
@@ -189,7 +184,6 @@ impl Drop for ProcessGroup {
 }
 
 struct Invocation {
-    client: Client,
     binary: PathBuf,
 }
 impl Invocation {
@@ -198,6 +192,9 @@ impl Invocation {
         req: &TurnRequest,
         body: &str,
     ) -> Result<(String, Option<Value>), String> {
+        if crate::model_policy::retired_binary(&self.binary) {
+            return Err("model_policy: unsupported guarded CLI binary".into());
+        }
         let dir = std::env::temp_dir().join(format!("cockpit-model-{}", uuid::Uuid::now_v7()));
         fs::DirBuilder::new()
             .mode(0o700)
@@ -227,13 +224,8 @@ impl Invocation {
             }
         }
         let effort = req.reasoning_effort.as_deref();
-        match self.client {
-            Client::Claude => claude::configure(&mut cmd, &req.model_id, effort),
-            // A tool follow-up may cross the deadline. Resolve the tier for each process.
-            Client::Codex => {
-                codex::configure(&mut cmd, &req.model_id, effort, req.codex_service_tier())
-            }
-        }
+        // A tool follow-up may cross the deadline. Resolve the tier for each process.
+        codex::configure(&mut cmd, &req.model_id, effort, req.codex_service_tier());
         let mut child = cmd.spawn().map_err(|_| "Cannot start text-only model")?;
         let mut group = ProcessGroup(child.id());
         let mut stdin = child.stdin.take().ok_or("Missing model input")?;
@@ -260,10 +252,7 @@ impl Invocation {
         if !status.success() {
             return Err(format!("Text-only model failed ({status})"));
         }
-        match self.client {
-            Client::Claude => claude::parse(&answer),
-            Client::Codex => codex::parse(&answer),
-        }
+        codex::parse(&answer)
     }
 }
 
@@ -298,16 +287,13 @@ fn requested(answer: &str) -> Result<Option<Requests>, String> {
 
 // The workflow stores one usage snapshot per skill, including all file rounds.
 #[derive(Default)]
-struct Usage([Option<u64>; 5]);
+struct Usage([Option<u64>; 4]);
 impl Usage {
     fn add(&mut self, raw: &Value) {
         let values = [
             raw["input_tokens"].as_u64(),
             raw["output_tokens"].as_u64(),
-            raw["cache_read_input_tokens"]
-                .as_u64()
-                .or_else(|| raw["cached_input_tokens"].as_u64()),
-            raw["cache_creation_input_tokens"].as_u64(),
+            raw["cached_input_tokens"].as_u64(),
             raw["reasoning_output_tokens"].as_u64(),
         ];
         for (total, value) in self.0.iter_mut().zip(values) {
@@ -317,7 +303,7 @@ impl Usage {
         }
     }
     fn report(&self) -> Option<TurnEvent> {
-        let [input, output, cache_read, cache_write, reasoning] = self.0;
+        let [input, output, cache_read, reasoning] = self.0;
         self.0
             .iter()
             .any(Option::is_some)
@@ -325,7 +311,7 @@ impl Usage {
                 input,
                 output,
                 cache_read,
-                cache_write,
+                cache_write: None,
                 reasoning,
                 raw_json: None,
             })

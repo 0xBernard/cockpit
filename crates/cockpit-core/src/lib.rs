@@ -8,6 +8,7 @@ pub mod config;
 pub mod delegation;
 pub mod memory;
 pub mod migrations;
+pub mod model_policy;
 pub mod parsers;
 pub mod permissions;
 pub mod plan_run;

@@ -82,7 +82,7 @@ fn context(session: &SessionRecord, transport: &str) -> u64 {
     let Some(input) = u.input_tokens else {
         return rough;
     };
-    let total = if matches!(transport, "claude_cli" | "opencode_cli") {
+    let total = if transport == "opencode_cli" {
         input
             .saturating_add(u.cache_read_tokens.unwrap_or(0))
             .saturating_add(u.cache_write_tokens.unwrap_or(0))

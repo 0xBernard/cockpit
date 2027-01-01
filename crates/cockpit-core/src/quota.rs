@@ -404,21 +404,21 @@ pub async fn check_all_provider_quotas_for_config(config: &Config) -> Vec<Provid
 fn ordered_ids(config: &Config) -> Vec<&String> {
     // Keep well-known built-in providers in a stable order first, then any custom providers alphabetically.
     let mut ordered_ids: Vec<&String> = Vec::with_capacity(config.providers.len());
-    for builtin in ["gemini", "codex", "opencode", "ollama", "claude"] {
+    for builtin in ["gemini", "codex", "opencode", "ollama"] {
         if let Some((k, _)) = config.providers.get_key_value(builtin) {
             ordered_ids.push(k);
         }
     }
     for k in config.providers.keys() {
-        if !matches!(
-            k.as_str(),
-            "gemini" | "codex" | "opencode" | "ollama" | "claude"
-        ) {
+        if !matches!(k.as_str(), "gemini" | "codex" | "opencode" | "ollama") {
             ordered_ids.push(k);
         }
     }
 
-    ordered_ids.retain(|id| config.providers[*id].enabled);
+    ordered_ids.retain(|id| {
+        let cfg = &config.providers[*id];
+        cfg.enabled && crate::model_policy::validate_provider(id, cfg).is_ok()
+    });
     ordered_ids
 }
 async fn probe(id: &str, pcfg: &ProviderConfig, retry: &AtomicU64) -> ProviderQuota {

@@ -283,6 +283,26 @@ fn guarded_preview_checks_each_configured_backend_and_forbids_implicit_models() 
 }
 
 #[test]
+fn preview_refuses_retired_request_and_tier_before_dispatch() {
+    let mut f = Fixture::new();
+    f.save(READ);
+    f.request.provider_id = Some("first".into());
+    f.request.model_id = Some("claude-opus-5-5".into());
+    assert!(f.resolve().unwrap_err().contains("model_policy:"));
+    f.request.model_id = None;
+    f.runner
+        .config
+        .write()
+        .unwrap()
+        .providers
+        .get_mut("first")
+        .unwrap()
+        .tiers
+        .medium = Some("opencode-go/claude-haiku-5-5".into());
+    assert!(f.resolve().unwrap_err().contains("model_policy:"));
+}
+
+#[test]
 fn guarded_preview_rejects_default_model_from_request_step_or_tier() {
     let mut f = Fixture::new();
     f.request.isolate_guarded_failure = true;
@@ -308,45 +328,43 @@ fn guarded_preview_rejects_default_model_from_request_step_or_tier() {
 
 #[test]
 fn native_cli_access_requires_host_trust_and_respects_explicit_profiles() {
-    for transport in ["codex_cli", "claude_cli"] {
-        let f = Fixture::new();
-        let id = f.request.workspace_id.clone();
-        f.runner
-            .config
-            .write()
-            .unwrap()
-            .providers
-            .get_mut("first")
-            .unwrap()
-            .transport = transport.into();
-        *f.runner.registry.write().unwrap() =
-            BackendRegistry::from_config(&f.runner.config.read().unwrap());
-        for sandbox in ["read_only", "workspace_write"] {
-            f.save(&format!(
-                "{}provider = 'first'",
-                READ.replace("read_only", sandbox)
-            ));
-            let settings = |trust: bool, explicit: bool| {
-                let mut cfg = f.runner.config.write().unwrap();
-                let ws = cfg.workspaces.entry(id.clone()).or_default();
-                ws.native_workflow_providers = if trust {
-                    vec!["first".into()]
-                } else {
-                    Vec::new()
-                };
-                ws.permission_profile = explicit.then(|| "workspace_edit_supervised".into());
+    let f = Fixture::new();
+    let id = f.request.workspace_id.clone();
+    f.runner
+        .config
+        .write()
+        .unwrap()
+        .providers
+        .get_mut("first")
+        .unwrap()
+        .transport = "codex_cli".into();
+    *f.runner.registry.write().unwrap() =
+        BackendRegistry::from_config(&f.runner.config.read().unwrap());
+    for sandbox in ["read_only", "workspace_write"] {
+        f.save(&format!(
+            "{}provider = 'first'",
+            READ.replace("read_only", sandbox)
+        ));
+        let settings = |trust: bool, explicit: bool| {
+            let mut cfg = f.runner.config.write().unwrap();
+            let ws = cfg.workspaces.entry(id.clone()).or_default();
+            ws.native_workflow_providers = if trust {
+                vec!["first".into()]
+            } else {
+                Vec::new()
             };
-            settings(false, false);
-            let strict = f.resolve().unwrap();
-            assert!(strict.permission_blocker.is_some());
-            settings(true, false);
-            let trusted = f.resolve().unwrap();
-            assert!(trusted.permission_blocker.is_none(), "{trusted:?}");
-            assert_ne!(strict.identity, trusted.identity);
-            assert_eq!(trusted.permission_notes.len(), 1);
-            settings(true, true);
-            assert!(f.resolve().unwrap().permission_blocker.is_some());
-        }
+            ws.permission_profile = explicit.then(|| "workspace_edit_supervised".into());
+        };
+        settings(false, false);
+        let strict = f.resolve().unwrap();
+        assert!(strict.permission_blocker.is_some());
+        settings(true, false);
+        let trusted = f.resolve().unwrap();
+        assert!(trusted.permission_blocker.is_none(), "{trusted:?}");
+        assert_ne!(strict.identity, trusted.identity);
+        assert_eq!(trusted.permission_notes.len(), 1);
+        settings(true, true);
+        assert!(f.resolve().unwrap().permission_blocker.is_some());
     }
 }
 

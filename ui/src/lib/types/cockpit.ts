@@ -403,7 +403,7 @@ export interface ProviderProfile {
   name: string;
   enabled: boolean;
   is_builtin?: boolean;
-  accent: 'gemini' | 'codex' | 'opencode' | 'ollama' | 'claude';
+  accent: 'gemini' | 'codex' | 'opencode' | 'ollama';
   transport: string;
   billing_mode: BillingMode;
   available_transports?: Array<{
@@ -1070,6 +1070,7 @@ export interface WorkflowDefinition {
   worktree?: WorktreeSpec | null;
   on_failure?: FailureHookDef | null;
   max_auto_repairs?: number;
+  review_fallback?: { provider: string; model?: string; tier?: SkillStepDef['tier'] };
   steps: WorkflowStepDef[];
 }
 

@@ -358,6 +358,15 @@ fn guarded_turn_requires_a_concrete_model_and_matching_thread() {
     });
     assert!(matches_thread(&thread, wd, "pinned"));
     assert!(!matches_thread(&thread, wd, "different"));
+    let mut retired = thread.clone();
+    retired["modelProvider"] = json!("anthropic");
+    assert!(!matches_thread(&retired, wd, "pinned"));
+    retired = thread.clone();
+    retired["thread"] = json!({"modelProvider":"claude"});
+    assert!(!matches_thread(&retired, wd, "pinned"));
+    retired = thread;
+    retired["model"] = json!("claude-sonnet-5-5");
+    assert!(!matches_thread(&retired, wd, "claude-sonnet-5-5"));
 }
 
 #[tokio::test]

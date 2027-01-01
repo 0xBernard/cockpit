@@ -69,7 +69,7 @@ All routes below require `Authorization: Bearer <token>` except `GET /api/health
 | `DELETE` | `/api/providers/{id}` | Removes a custom provider (`400` on built-in providers; `204` on success). |
 | `PUT` | `/api/config/skill-dirs` | Body `{ skill_dirs, workspace_id? }`; saves `skill_dirs` and returns updated `SkillSummary[]`. |
 | `GET` | `/api/skills` | Query `?workspace_id=`; lists discovered skills. |
-| `PUT` | `/api/instructions/{filename}` | Body `{ content, workspace_id? }`; updates `~/.config/cockpit/AGENTS.md` or `CLAUDE.md`. |
+| `PUT` | `/api/instructions/{filename}` | Body `{ content, workspace_id? }`; updates `~/.config/cockpit/AGENTS.md`. |
 
 ### Workspaces & On-Disk Project Wiki
 
@@ -267,3 +267,7 @@ timeout_secs = 5                            # Default: 5 (min 1)
   "completed_at": "2026-12-15T21:05:00Z"
 }
 ```
+
+## Model selection compatibility
+
+Check `GET /api/capabilities` for `capabilities.model_policy_v1` before starting work on a remote worker. A rejected selection requires a new provider or model. Clients must leave the original run and its approvals intact. The independent `review_fallback_v1` capability allows a workflow to declare a separately authorized review retry.

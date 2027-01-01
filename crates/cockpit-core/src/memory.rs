@@ -1,5 +1,5 @@
 //! Per-project LLM-wiki memory (`.cockpit/wiki/*.md`), global + project instruction discovery
-//! (`AGENTS.md`, `CLAUDE.md`), and live workspace inspection (`git status`, branch, file listing).
+//! (`AGENTS.md`), and live workspace inspection (`git status`, branch, file listing).
 
 use crate::store::sha256_hex;
 use serde::{Deserialize, Serialize};
@@ -198,8 +198,7 @@ pub fn delete_wiki_page(workspace_root: &Path, raw_slug: &str) -> Result<(), Str
     Ok(())
 }
 
-/// Discovers global (`~/.config/cockpit/AGENTS.md`, `~/.agents/AGENTS.md`, `~/.codex/AGENTS.md`,
-/// `~/.claude/CLAUDE.md`) and project (`<repo>/AGENTS.md`, `<repo>/CLAUDE.md`) instruction files.
+/// Discovers the global and project AGENTS.md instruction files.
 pub fn discover_instructions(
     home_dir: &Path,
     workspace_root: Option<&Path>,
@@ -209,8 +208,11 @@ pub fn discover_instructions(
 
     let config_dir = global_config_dir(home_dir);
     let global_candidates: Vec<(String, PathBuf, bool)> = vec![
-        ("Global AGENTS.md".into(), config_dir.join("AGENTS.md"), true),
-        ("Global CLAUDE.md".into(), config_dir.join("CLAUDE.md"), true),
+        (
+            "Global AGENTS.md".into(),
+            config_dir.join("AGENTS.md"),
+            true,
+        ),
         (
             "~/.agents/AGENTS.md".into(),
             home_dir.join(".agents").join("AGENTS.md"),
@@ -219,11 +221,6 @@ pub fn discover_instructions(
         (
             "~/.codex/AGENTS.md".into(),
             home_dir.join(".codex").join("AGENTS.md"),
-            false,
-        ),
-        (
-            "~/.claude/CLAUDE.md".into(),
-            home_dir.join(".claude").join("CLAUDE.md"),
             false,
         ),
     ];
@@ -248,10 +245,7 @@ pub fn discover_instructions(
     }
 
     if let Some(root) = workspace_root {
-        let project_candidates = [
-            ("Project AGENTS.md", root.join("AGENTS.md")),
-            ("Project CLAUDE.md", root.join("CLAUDE.md")),
-        ];
+        let project_candidates = [("Project AGENTS.md", root.join("AGENTS.md"))];
         for (label, path) in project_candidates {
             if let Ok(content) = fs::read_to_string(&path) {
                 if !content.trim().is_empty() {
@@ -282,8 +276,7 @@ pub fn save_global_instruction(
 ) -> Result<PathBuf, String> {
     let clean = match filename.trim() {
         "AGENTS.md" => "AGENTS.md",
-        "CLAUDE.md" => "CLAUDE.md",
-        _ => return Err("Global instruction filename must be AGENTS.md or CLAUDE.md".into()),
+        _ => return Err("Global instruction filename must be AGENTS.md".into()),
     };
     let dir = global_config_dir(home_dir);
     fs::create_dir_all(&dir).map_err(|e| format!("Failed to create config dir: {e}"))?;
@@ -325,10 +318,7 @@ pub fn assemble_workspace_context(
 
     for doc in &instructions {
         let snippet = truncate_utf8_bytes(doc.content.trim(), MAX_SINGLE_FILE_BYTES);
-        let section = format!(
-            "## {} ({})\n{}\n\n",
-            doc.label, doc.scope, snippet
-        );
+        let section = format!("## {} ({})\n{}\n\n", doc.label, doc.scope, snippet);
         if out.len() + section.len() > MAX_CONTEXT_BYTES {
             break;
         }
@@ -357,10 +347,8 @@ pub fn assemble_workspace_context(
             if budget < 200 {
                 break;
             }
-            let snippet = truncate_utf8_bytes(
-                page.content.trim(),
-                budget.min(MAX_SINGLE_FILE_BYTES),
-            );
+            let snippet =
+                truncate_utf8_bytes(page.content.trim(), budget.min(MAX_SINGLE_FILE_BYTES));
             out.push_str(&format!("### {}\n{}\n\n", page.rel_path, snippet));
         }
     }
@@ -514,7 +502,10 @@ mod tests {
 
     #[test]
     fn sanitizes_wiki_slugs_and_blocks_traversal() {
-        assert_eq!(sanitize_wiki_slug("Architecture.md").unwrap(), "architecture");
+        assert_eq!(
+            sanitize_wiki_slug("Architecture.md").unwrap(),
+            "architecture"
+        );
         assert_eq!(sanitize_wiki_slug("Auth Flow").unwrap(), "auth-flow");
         assert!(sanitize_wiki_slug("../secret").is_err());
         assert!(sanitize_wiki_slug("a/b").is_err());
@@ -527,22 +518,38 @@ mod tests {
         let repo = temp_dir("repo");
 
         save_global_instruction(&home, "AGENTS.md", "Always write concise Rust.").unwrap();
-        fs::write(repo.join("CLAUDE.md"), "Project uses Tauri v2 + Svelte 5.").unwrap();
+        fs::write(repo.join("AGENTS.md"), "Project uses Tauri v2 + Svelte 5.").unwrap();
+        for dir in [repo.clone(), global_config_dir(&home), home.join(".claude")] {
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("CLAUDE.md"), "obsolete instructions").unwrap();
+        }
+        assert!(save_global_instruction(&home, "CLAUDE.md", "overwrite").is_err());
+        assert_eq!(
+            fs::read_to_string(global_config_dir(&home).join("CLAUDE.md")).unwrap(),
+            "obsolete instructions"
+        );
         save_wiki_page(&repo, "index", "# Cockpit Wiki\nSee [[architecture]].").unwrap();
         save_wiki_page(&repo, "architecture", "SQLite holds sessions and bindings.").unwrap();
 
         let snap = inspect_workspace(&home, &repo);
-        assert!(snap.wiki_pages.iter().any(|p| p.slug == "index" && p.exists_on_disk));
+        assert!(snap
+            .wiki_pages
+            .iter()
+            .any(|p| p.slug == "index" && p.exists_on_disk));
         assert!(snap
             .wiki_pages
             .iter()
             .any(|p| p.slug == "architecture" && p.exists_on_disk));
-        assert!(snap.instructions.iter().any(|d| d.scope == "global" && d.editable));
+        assert!(snap
+            .instructions
+            .iter()
+            .any(|d| d.scope == "global" && d.editable));
         assert!(snap.instructions.iter().any(|d| d.scope == "project"));
 
         let ctx = assemble_workspace_context(&home, Some(&repo)).unwrap();
         assert!(ctx.contains("Always write concise Rust."));
         assert!(ctx.contains("Project uses Tauri v2 + Svelte 5."));
+        assert!(!ctx.contains("obsolete instructions"));
         assert!(ctx.contains(".cockpit/wiki/index.md"));
         assert!(ctx.contains(".cockpit/wiki/architecture.md"));
 

@@ -10,6 +10,38 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 
+test('bridge preflights all targets and rejects workers without model policy before sending', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'cockpit-policy-'));
+  const requests = [];
+  const worker = createServer((req, res) => {
+    requests.push([req.method, req.url]);
+    res.end(JSON.stringify({ capabilities: {} }));
+  });
+  worker.listen(0, '127.0.0.1');
+  await once(worker, 'listening');
+  t.after(async () => {
+    worker.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  await writeFile(join(dir, 'daemon.json'), JSON.stringify({ base_url: 'http://127.0.0.1:' + worker.address().port }));
+  async function ask(second, expected) {
+    const child = spawn(process.execPath, ['scripts/consult.mjs', '--ask', 'a=mock:first', 'b=' + second], {
+      env: { ...process.env, COCKPIT_DATA_DIR: dir, COCKPIT_DAEMON_TOKEN: 'fixture', COCKPIT_CONSULT: '' }
+    });
+    let error = '';
+    child.stderr.on('data', chunk => { error += chunk; });
+    child.stdin.end('Check');
+    assert.notEqual((await once(child, 'close'))[0], 0);
+    assert.match(error, expected);
+  }
+  for (const target of ['opencode:vendor/haiku', 'gemini:claude-opus-5-5', 'workClaude:fake', 'mock:vendor/auto']) {
+    await ask(target, /supported provider/);
+  }
+  assert.deepEqual(requests, []);
+  await ask('mock:second', /Update the worker/);
+  assert.deepEqual(requests, [['GET', '/api/capabilities']]);
+});
+
 test('MCP to cockpitd to parallel OpenAI-compatible models', { timeout: 60000 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'cockpit-bridge-'));
   const requests = [];

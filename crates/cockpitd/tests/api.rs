@@ -53,7 +53,7 @@ struct BlockedHealthProbe {
 struct StubBackend {
     id: String,
     slow_health: bool,
-    turn_counter: AtomicUsize,
+    turn_counter: Arc<AtomicUsize>,
     health_probe: Option<Arc<BlockedHealthProbe>>,
 }
 
@@ -62,7 +62,7 @@ impl StubBackend {
         Self {
             id: id.into(),
             slow_health: false,
-            turn_counter: AtomicUsize::new(0),
+            turn_counter: Arc::new(AtomicUsize::new(0)),
             health_probe: None,
         }
     }
@@ -109,13 +109,25 @@ impl Backend for StubBackend {
     fn list_models(&self) -> BackendFuture<'_, Vec<ModelSpec>> {
         let id = self.id.clone();
         Box::pin(async move {
-            Ok(vec![ModelSpec {
+            let allowed = ModelSpec {
                 provider_id: ProviderId(id),
                 model_id: "stub-model".into(),
                 display_name: "Stub Model".into(),
                 context_window: Some(128_000),
                 supports_reasoning: Some(true),
-            }])
+            };
+            Ok(vec![
+                ModelSpec {
+                    model_id: "opencode-go/claude-haiku-5-5".into(),
+                    ..allowed.clone()
+                },
+                ModelSpec {
+                    model_id: "legacy".into(),
+                    display_name: "Claude Opus".into(),
+                    ..allowed.clone()
+                },
+                allowed,
+            ])
         })
     }
 
@@ -2143,7 +2155,7 @@ form = "approve"
         .json(&json!({
             "workspace_id": ws_id,
             "mode": "work",
-            "title": "Claude-style WT Session",
+            "title": "Worktree Session",
             "worktree": { "enabled": true }
         }))
         .send()
@@ -3402,6 +3414,9 @@ mod approval;
 mod local_runs;
 #[path = "api/manual.rs"]
 mod manual;
+#[path = "api/model_policy.rs"]
+mod model_policy;
+
 #[path = "api/model_tiers.rs"]
 mod model_tiers;
 #[path = "api/orchestration.rs"]

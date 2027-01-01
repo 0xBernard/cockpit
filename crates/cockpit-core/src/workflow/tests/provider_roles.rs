@@ -1,5 +1,79 @@
 use super::*;
 
+const REVIEW: &str = r#"
+id = "audit"
+title = "Audit"
+[review_fallback]
+provider = "codex"
+tier = "medium"
+[[steps]]
+id = "review"
+kind = "skill"
+title = "Review"
+prompt = "Review the changes"
+provider_role = "reviewer"
+sandbox = "read_only"
+fresh_context = true
+output = { file = "findings.json", schema = "findings" }
+"#;
+
+#[test]
+fn review_fallback_round_trips_authored_and_resolved_models() {
+    for selection in [
+        "tier = 'medium'",
+        "model = 'fixed'",
+        "tier = 'medium'\nmodel = 'fixed'",
+    ] {
+        let raw = REVIEW.replace("tier = \"medium\"", selection);
+        let def = WorkflowDefinition::parse_toml(&raw).unwrap();
+        def.validate(None).unwrap();
+        let saved = def.to_pretty_toml().unwrap();
+        assert_eq!(WorkflowDefinition::parse_toml(&saved).unwrap(), def);
+    }
+    let legacy = WorkflowDefinition::parse_toml(WORKFLOW).unwrap();
+    assert!(!serde_json::to_string(&legacy)
+        .unwrap()
+        .contains("review_fallback"));
+    assert!(!legacy.to_pretty_toml().unwrap().contains("review_fallback"));
+}
+
+#[test]
+fn review_fallback_requires_explicit_routing_and_an_isolated_review() {
+    for (from, to) in [
+        ("provider = \"codex\"", "provider = ' '"),
+        ("tier = \"medium\"", ""),
+        ("tier = \"medium\"", "model = 'default'"),
+        ("tier = \"medium\"", "model = ' '"),
+        ("id = \"review\"", "id = 'draft_plan'"),
+        ("provider_role = \"reviewer\"", ""),
+        ("reviewer", "builder"),
+        ("read_only", "workspace_write"),
+        ("fresh_context = true", ""),
+        (
+            "fresh_context = true",
+            "fresh_context = true\nnetwork = true",
+        ),
+        (
+            "fresh_context = true",
+            "fresh_context = true\nside_effecting = true",
+        ),
+        (
+            "fresh_context = true",
+            "fresh_context = true\ncaptures_plan = true",
+        ),
+        ("schema = \"findings\"", "schema = 'json_object'"),
+    ] {
+        let bad = WorkflowDefinition::parse_toml(&REVIEW.replace(from, to)).unwrap();
+        assert!(bad.validate(None).unwrap_err().contains("review_fallback"));
+        assert!(bad
+            .validate_all(None)
+            .iter()
+            .any(|issue| issue.field.as_deref() == Some("review_fallback")
+                && issue.severity == "error"));
+    }
+    assert!(WorkflowDefinition::parse_toml(&REVIEW.replace("tier =", "unknown =")).is_err());
+}
+
 const WORKFLOW: &str = r#"
 id = "digest"
 title = "Digest"
@@ -143,6 +217,35 @@ enabled = true
         "fire":true, "user_goal":"Prepare a digest", "dedupe_key":"digest-1",
         "workflow_id":"digest", "provider_roles":{"copy-editor":"codex"}
     });
+    // A valid poll configuration cannot authorize a retired override. The
+    // rejected event must not consume the dedupe key or create a session.
+    let sessions_before = db.list_sessions().unwrap().len();
+    for (field, value) in [
+        ("provider_id", serde_json::json!("claude-work")),
+        (
+            "model_id",
+            serde_json::json!("opencode-go/claude-haiku-5-5"),
+        ),
+        ("model_id", serde_json::json!("retired-catalog-alias")),
+        (
+            "provider_roles",
+            serde_json::json!({"copy-editor":"claude"}),
+        ),
+    ] {
+        let mut denied = event.clone();
+        denied[field] = value;
+        std::fs::write(ws.join("event"), denied.to_string()).unwrap();
+        let tick = runner.tick_trigger("pull").await.unwrap();
+        assert!(tick.fired_run_ids.is_empty(), "{tick:?}");
+        assert!(
+            tick.skipped_reasons
+                .iter()
+                .any(|why| why.starts_with("model_policy:")),
+            "{tick:?}"
+        );
+        assert_eq!(db.list_sessions().unwrap().len(), sessions_before);
+        assert!(calls.lock().unwrap().is_empty());
+    }
     std::fs::write(ws.join("event"), event.to_string()).unwrap();
     let tick = runner.tick_trigger("pull").await.unwrap();
     assert_eq!(tick.fired_run_ids.len(), 1, "{tick:?}");

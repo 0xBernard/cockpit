@@ -231,8 +231,6 @@
           Guarded Codex is enabled in the daemon configuration on Unix.
         {:else if selected.transport === 'codex_cli'}
           Run <code>codex login</code> on {host}. Sign in with ChatGPT to see Codex limits and reset times in Usage.
-        {:else if selected.transport === 'claude_cli'}
-          Run <code>claude auth login</code> on {host} and finish in your browser.
         {:else if selected.transport === 'opencode_cli'}
           Run <code>opencode auth login</code> on {host}. Choose your provider and a matching model.
         {:else if selected.id === 'ollama'}

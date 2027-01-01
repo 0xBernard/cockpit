@@ -72,6 +72,7 @@ test('one-shot schedule converts the local window to Unix seconds and rejects in
 });
 
 test('authenticated local preview, submission retries and controls use isolated routes', async t => {
+  t.mock.method(transport, 'getCapabilities', async () => ({ capabilities: { model_policy_v1: true } }));
   t.mock.method(transport,'getConnection',async () => ({base_url:'http://fixture.invalid',token:'fixture'}));
   const calls = [];
   t.mock.method(globalThis,'fetch',async (url, init) => {

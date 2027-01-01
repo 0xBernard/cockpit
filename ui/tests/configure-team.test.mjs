@@ -30,6 +30,7 @@ test('confirmed driver updates only its chat without another provider write', ()
 });
 
 test('team API submits only the selected planner and request, then applies to the original chat', async t => {
+  t.mock.method(transport, 'getCapabilities', async () => ({ capabilities: { model_policy_v1: true } }));
   const calls = [];
   const preview = {session:'s/1',previous:[null,null],expected:[],changes:{driver:null,roles:[],remove:[]}};
   t.mock.method(transport, 'requestJson', async (...args) => { calls.push(args); return preview; });

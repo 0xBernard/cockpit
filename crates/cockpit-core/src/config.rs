@@ -119,7 +119,7 @@ pub struct WorkspaceOverrideConfig {
     /// Optional additional writer exclusion across independent clones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_id: Option<String>,
-    /// Use host-mediated file operations for these Claude and Codex CLI workflows on macOS.
+    /// Use host-mediated file operations for these Codex CLI workflows on macOS.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guarded_cli_workflows: Vec<String>,
     #[serde(default)]
@@ -757,7 +757,6 @@ impl ProviderConfig {
             "chatgpt" => "ChatGPT".into(),
             "opencode" => "OpenCode CLI".into(),
             "ollama" => "Ollama".into(),
-            "claude" => "Claude".into(),
             other => other
                 .split(['-', '_'])
                 .filter(|part| !part.is_empty())
@@ -779,10 +778,7 @@ pub fn is_builtin_provider(id: &str) -> bool {
     if id == "chatgpt" || crate::adapters::cloud::Cloud::from_id(id).is_some() {
         return true;
     }
-    matches!(
-        id,
-        "gemini" | "codex" | "opencode" | "ollama" | "claude"
-    )
+    matches!(id, "gemini" | "codex" | "opencode" | "ollama")
 }
 
 impl Config {
@@ -877,23 +873,6 @@ impl Config {
                 ..Default::default()
             },
         );
-        providers.insert(
-            "claude".into(),
-            ProviderConfig {
-                enabled: false,
-                transport: "claude_cli".into(),
-                display_name: Some("Claude".into()),
-                binary: Some(PathBuf::from("claude")),
-                default_effort: Some("high".into()),
-                tiers: ModelTiersConfig {
-                    heavy: Some("claude-opus-5-5".into()),
-                    medium: Some("claude-sonnet-5-5".into()),
-                    light: Some("claude-sonnet-5-5".into()),
-                },
-                billing_mode: Some("subscription".into()),
-                ..Default::default()
-            },
-        );
         Self {
             providers,
             code_index: CodeIndexConfig::default(),
@@ -973,6 +952,25 @@ impl Config {
                 if let Some(default_prov) = base.providers.get(&k) {
                     v.tiers.merge_defaults(&default_prov.tiers);
                 }
+                // Prune mixed catalogs without affecting permitted models. A
+                // forbidden routing pin must not silently select another model.
+                v.model_catalog.retain(|model| {
+                    crate::model_policy::validate_explicit_selection(&k, model).is_ok()
+                });
+                for tier in [&mut v.tiers.heavy, &mut v.tiers.medium, &mut v.tiers.light] {
+                    if tier.as_deref().is_some_and(|model| {
+                        !model.trim().is_empty()
+                            && crate::model_policy::validate_explicit_selection(&k, model).is_err()
+                    }) {
+                        *tier = None;
+                        v.enabled = false;
+                    }
+                }
+                if crate::model_policy::validate_provider(&k, &v).is_err() {
+                    // An invalid override must not turn the default back on.
+                    base.providers.remove(&k);
+                    continue;
+                }
                 base.providers.insert(k, v);
             }
             base.skill_dirs = loaded.skill_dirs;
@@ -996,6 +994,16 @@ impl Config {
             base.budgets = loaded.budgets;
             base.tool_limits = loaded.tool_limits;
             base.code_index = loaded.code_index;
+            base.consultation
+                .retain(|id, _| !crate::model_policy::retired_provider(id));
+            base.tool_limits
+                .providers
+                .retain(|id, _| !crate::model_policy::retired_provider(id));
+            for workspace in base.workspaces.values_mut() {
+                workspace
+                    .native_workflow_providers
+                    .retain(|id| !crate::model_policy::retired_provider(id));
+            }
         }
         base
     }
@@ -1004,6 +1012,9 @@ impl Config {
         &self,
         path: impl AsRef<Path>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        for (id, cfg) in &self.providers {
+            crate::model_policy::validate_provider(id, cfg)?;
+        }
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -1046,8 +1057,8 @@ mod tests {
             assert_eq!(defaults.providers["ollama-cloud"].transport, "openai_compat");
         }
         assert!(defaults.providers["ollama"].enabled);
-        assert!(!defaults.providers["claude"].enabled);
-        assert_eq!(defaults.providers["claude"].transport, "claude_cli");
+        assert!(!defaults.providers.contains_key("claude"));
+        assert!(!is_builtin_provider("claude"));
         let reg = crate::BackendRegistry::from_config(&defaults);
         assert_eq!(reg.get("chatgpt").is_some(), cfg!(windows));
         assert!(reg.get("gemini").is_some());
@@ -1056,10 +1067,42 @@ mod tests {
         assert!(reg.get("ollama").is_some());
         assert!(reg.get("claude").is_none());
 
-        let mut with_claude = defaults.clone();
-        with_claude.providers.get_mut("claude").unwrap().enabled = true;
-        let reg2 = crate::BackendRegistry::from_config(&with_claude);
-        assert!(reg2.get("claude").is_some());
+        let mut legacy = defaults;
+        legacy
+            .providers
+            .insert("claude".into(), legacy.providers["codex"].clone());
+        assert!(crate::BackendRegistry::from_config(&legacy)
+            .get("claude")
+            .is_none());
+    }
+
+    #[test]
+    fn retired_entries_cannot_reactivate_a_builtin_or_leak_into_catalogs() {
+        let path = std::env::temp_dir().join(format!("config-{}.toml", uuid::Uuid::now_v7()));
+        std::fs::write(
+            &path,
+            r#"
+[providers.claude]
+transport = "claude_cli"
+[providers.codex]
+transport = "codex_cli"
+binary = "/opt/bin/claude"
+[providers.gemini]
+transport = "agy_acp"
+model_catalog = ["claude-sonnet-5-5", "gemini-4-neon"]
+[providers.opencode]
+transport = "opencode_cli"
+tiers.medium = "opencode-go/claude-haiku-5-5"
+"#,
+        )
+        .unwrap();
+        let cfg = Config::load_or_default(&path);
+        std::fs::remove_file(path).unwrap();
+        assert!(!cfg.providers.contains_key("claude"));
+        assert!(!cfg.providers.contains_key("codex"));
+        assert_eq!(cfg.providers["gemini"].model_catalog, ["gemini-4-neon"]);
+        assert!(!cfg.providers["opencode"].enabled);
+        assert_eq!(cfg.providers["opencode"].tiers.medium, None);
     }
 
     #[test]

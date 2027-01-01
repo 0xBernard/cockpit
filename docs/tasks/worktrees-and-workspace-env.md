@@ -9,9 +9,9 @@
 
 ## Goal
 
-Enable **opt-in `git worktree` isolation** — both for regular interactive Work sessions (Claude Code style: check a `[ ] Worktree` toggle when you want isolation, leave unchecked to work directly in the repo) and for automated workflow runs — while keeping small SSDs (e.g., 256 GB Mac mini / work laptops) clean:
+Enable **opt-in `git worktree` isolation** — both for regular interactive Work sessions (check a `[ ] Worktree` toggle when you want isolation, leave unchecked to work directly in the repo) and for automated workflow runs — while keeping small SSDs (e.g., 256 GB Mac mini / work laptops) clean:
 
-1. **Optional interactive session worktrees:** Starting a Work-mode session can opt into an isolated `git worktree` (`POST /api/sessions` with `worktree: { enabled: true }`, or attaching one before the first turn). Every turn in that session runs inside the worktree across every provider (`claude`, `codex`, `gemini`/`agy_acp`, `opencode`, `ollama`).
+1. **Optional interactive session worktrees:** Starting a Work-mode session can opt into an isolated `git worktree` (`POST /api/sessions` with `worktree: { enabled: true }`, or attaching one before the first turn). Every turn in that session runs inside the worktree across every provider (`codex`, `gemini`/`agy_acp`, `opencode`, `ollama`).
 2. **Optional per-run workflow worktrees:** Workflows (via `[worktree]` in TOML) or individual `POST /api/runs` / `[trigger]` dispatches can opt into an isolated `git worktree` created from a chosen base ref, with deterministic cleanup (`on_finish`, `ttl`, or `keep`) and background orphan/TTL reaping in `cockpitd`. Runs started inside a session that already owns a worktree reuse it by default.
 3. **Per-workspace `env` maps:** Machine-local defaults and per-workspace environment overrides (e.g., shared `CARGO_TARGET_DIR`, `SCCACHE_DIR`, `RUSTC_WRAPPER`, `TMPDIR`) are propagated consistently to `TurnExecutor` turns, CLI adapters, `check` / `script` steps, and `[trigger]` commands.
 4. **Zero UI conflict now, one-checkbox hook later:** Pure `cockpit-core` + `cockpitd` implementation so nothing collides with `ui/mission-control-rework`; once the UI rework lands, adding a `[ ] Worktree` checkbox next to the workspace picker is a single field on `POST /api/sessions`.
@@ -157,7 +157,7 @@ Add `resolve_workspace_env(...) -> BTreeMap<String, String>` and `validate_env_m
      - Because `tools.rs` confines `Read`/`Write`/`Edit`/`Grep`/`Glob` against `TurnRequest.workspace_root`, the `openai_compat` in-process tool loop automatically operates inside the session or run worktree with zero tool-layer changes.
 3. **CLI Adapters (`crates/cockpit-core/src/adapters/`):**
    - Update `spawn_streaming_cli` in `adapters/mod.rs` to accept `envs: BTreeMap<String, String>` and apply `cmd.envs(&envs)`.
-   - Forward `req.env` in `codex.rs`, `claude.rs`, `opencode.rs`, and `agy.rs`.
+   - Forward `req.env` in `codex.rs`, `opencode.rs`, and `agy.rs`.
    - **`agy_acp.rs` long-lived daemon pooling:** Because `AgyAcpAdapter` reuses a persistent `agy acp --stdio` child process, key its cached `AcpClient` by the canonical SHA-256 fingerprint of `req.env` (using the default client when `req.env.is_empty()`, capped at a small max size e.g. 4 clients so memory stays bounded). This guarantees `agy_acp` Work turns also inherit `CARGO_TARGET_DIR` / `SCCACHE_DIR` without respawning on every turn.
 4. **Interactive Work Turns (`crates/cockpitd/src/routes.rs`):**
    - When `POST /api/sessions/{id}/turns` runs in a session attached to a workspace, resolve `workspace_env` via `resolve_workspace_env(...)` (using the session's effective working dir — `session.worktree_path` or `workspace.root_path`) and populate `TurnInput.env`, plus `COCKPIT_WORKSPACE_ROOT` / `COCKPIT_BASE_REPO_ROOT` / `COCKPIT_WORKTREE_*` when active. Manual interactive Work sessions then inherit shared `CARGO_TARGET_DIR` / `SCCACHE_DIR` identically to workflows.

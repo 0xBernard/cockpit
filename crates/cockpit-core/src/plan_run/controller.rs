@@ -252,6 +252,7 @@ impl Controller {
         let mut job = self.db.local(id)?;
         match (action, job.run.status.as_str()) {
             ("resume", "paused") => {
+                job.snapshot.validate_model_selections(&self.workflows)?;
                 if self.now() >= job.run.stop_at {
                     return Err("Time limit reached. Preview a new run.".into());
                 }
@@ -410,6 +411,11 @@ impl Controller {
             if guard.len() >= limit && self.db.local_compute_in_use()? >= limit {
                 continue;
             }
+            if let Err(why) = job.snapshot.validate_model_selections(&self.workflows) {
+                job.finish("blocked", &why);
+                self.db.save_local(&job)?;
+                continue;
+            }
             let id = job.run.id.clone();
             let hold = if job.run.mode == Mode::ReadOnly {
                 None
@@ -481,6 +487,7 @@ impl Controller {
     /// replaced while the runner is creating the worktree.
     pub(super) fn verify(&self, job: &Journal) -> Outcome<(PathBuf, LocalWorkflow)> {
         let snap = &job.snapshot;
+        snap.validate_model_selections(&self.workflows)?;
         let (root, repo, base) = self.workspace(&snap.request)?;
         let workflow = self
             .workflows

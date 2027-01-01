@@ -12,7 +12,6 @@ Cockpit wraps official AI CLIs and OpenAI-compatible HTTP endpoints behind a uni
 | `codex` | `codex_cli` | Yes | Local `codex login` (ChatGPT OAuth) | Stateful (`codex exec resume <id> -`) | Yes (`-s read-only` / `workspace-write`) | No | Prompt piped over stdin (no argv cap). Cannot disable native tools (`supports_tool_disable = false`). |
 | `codex` (Unix) | `codex_guarded` | No | Codex ChatGPT login | Fresh turn | Yes | No | [Guarded workflow setup](../guarded-workflows.md) with Cockpit file tools and host-side verification. |
 | `opencode` | `opencode_cli` | No | Local `opencode` CLI auth | Stateful (`opencode run --format json -s <id>`) | **No** | No | Subject to Windows 7,500-byte argv prompt cap. Does not forward `reasoning_effort`. |
-| `claude` | `claude_cli` | **No** (opt-in) | Local `claude` CLI auth | Stateful (`--resume <id>`) | Yes (`--tools Read,Glob,Grep`) | **No** (skips with warning) | Prompt piped over stdin. No MCP injection. Opt in by setting `enabled = true`. |
 | `ollama-cloud`, `opencode-go` *(Win)* | `openai_compat` | No (built-in on Windows) | Windows Credential Manager (`com.cockpit.desktop/api/<id>`), or `api_key_file`/`api_key_env` | Stateless (bounded history replay) | Yes (in-process Cockpit tools) | `image/*` only | Bound strictly to official origins (`https://ollama.com/v1`, `https://opencode.ai/inference/go/v1`); live account verification & quota probes. |
 | `ollama` / custom | `openai_compat` | Yes (`ollama`) | Optional Bearer key (`api_key_file` > `api_key_env`); none for local Ollama | Stateless (bounded history replay) | Yes (in-process Cockpit tools) | `image/*` only (base64 data URLs) | Streams `/chat/completions` with up to 16 parallel tool rounds; redacts keys from errors, deltas, and usage JSON. |
 
@@ -39,18 +38,11 @@ Cockpit wraps official AI CLIs and OpenAI-compatible HTTP endpoints behind a uni
 - Inherits local `opencode` CLI configuration and discovers models via `opencode models` (filtering `provider/model` entries).
 - Does **not** enforce a read-only sandbox (read-only swarm verifiers fall back to Chat mode without project tools).
 
-### Claude Code CLI (`claude_cli`)
-- Disabled by default. Enable it in **Providers** or `config.toml`:
-  ```toml
-  [providers.claude]
-  enabled = true
-  transport = "claude_cli"
-  binary = "claude"
-  default_effort = "high"
-  permission_mode = "acceptEdits"   # or "dontAsk" / "bypassPermissions"
-  allowed_tools = ["Read", "Edit", "Write", "Glob", "Grep"]
-  ```
-- In Chat mode, tools are disabled (`--tools ""`). In `read_only` workflow/swarm steps, only `Read,Glob,Grep` are allowed. In `workspace_write` steps without `network = true`, `WebFetch` and `WebSearch` are disallowed unless `permission_mode = "bypassPermissions"`.
+### Model selection
+
+Choose an explicit model for a turn. The daemon filters provider catalogs and rejects retired providers and model families, including entries exposed by another service. If the selected model cannot be confirmed, the turn stops before any prompt is sent.
+
+On upgrade, Cockpit invalidates retired session bindings. Editable defaults move to the configured Codex medium model when available. Otherwise choose an enabled provider and model before continuing. You can still inspect past messages, usage and frozen runs. Start a new run with an approved definition to replace a blocked run.
 
 ### Built-In Cloud Providers on Windows (`ollama-cloud` & `opencode-go`)
 On Windows, Cockpit ships two built-in `openai_compat` cloud profiles (disabled until connected; cannot be deleted):
@@ -141,9 +133,9 @@ api_key_file = "/absolute/path/to/openrouter.key"
 - **`Could not read API key file`**: Confirm the path exists on the **daemon host** (on remote dev boxes, key files live on the Linux server, not your Windows laptop) and is readable by the daemon user.
 
 ### Binary Resolution (CLI Providers)
-When `binary` is a bare command name (e.g., `agy`, `codex`, `claude`, `opencode`), Cockpit searches `PATH` plus common user install directories:
-- **Windows**: `%USERPROFILE%\.local\bin`, `.claude\local`, `.opencode\bin`, `%APPDATA%\npm`, `%LOCALAPPDATA%\agy\bin`, `Programs\OpenAI\Codex\bin`, `Programs\Antigravity\bin`, `Programs\Antigravity\resources\app\bin`, `C:\nvm4w\nodejs`.
-- **Unix**: `~/.local/bin`, `~/.claude/local`, `~/.opencode/bin`, `/opt/node-v22/bin`.
+When `binary` is a bare command name (e.g., `agy`, `codex`, `opencode`), Cockpit searches `PATH` plus common user install directories:
+- **Windows**: `%USERPROFILE%\.local\bin`, `.opencode\bin`, `%APPDATA%\npm`, `%LOCALAPPDATA%\agy\bin`, `Programs\OpenAI\Codex\bin`, `Programs\Antigravity\bin`, `Programs\Antigravity\resources\app\bin`, `C:\nvm4w\nodejs`.
+- **Unix**: `~/.local/bin`, `~/.opencode/bin`, `/opt/node-v22/bin`.
 
 ## Built-In Tools (In-Process Execution)
 
@@ -194,7 +186,6 @@ Workflow steps can specify a `tier` (`heavy`, `medium`, or `light`) instead of h
 | --- | --- | --- | --- |
 | `gemini` | `gemini-4-neon` | `gemini-4-neon` | `gemini-4-neon` |
 | `codex` | `gpt-6.2-astra` | `gpt-6.2-astra` | `gpt-6.2-sol` |
-| `claude` | `claude-opus-5-5` | `claude-sonnet-5-5` | `claude-sonnet-5-5` |
 
 ## Usage Tracking, Billing Modes & Live Quotas
 

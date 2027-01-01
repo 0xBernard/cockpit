@@ -1059,6 +1059,17 @@ mod tests {
         let parsed: MilestoneUsageReport = serde_json::from_str(&json_str).unwrap();
         assert_eq!(parsed.totals.calls, 6);
         assert_eq!(parsed.by_role_model.len(), 5);
+        // Retired routes keep their original provider and model in exports.
+        assert_eq!(
+            parsed
+                .entries
+                .iter()
+                .filter(|entry| {
+                    entry.provider_id == "anthropic" && entry.model_id == "claude-sonnet"
+                })
+                .count(),
+            2
+        );
 
         let updated = db
             .update_milestone_status(&ms.id, MilestoneStatus::Completed)

@@ -223,6 +223,7 @@ impl TriggerDef {
                 "Trigger '{trigger_id}' timeout_secs must be at least 1."
             ));
         }
+        crate::model_policy::validate_selection(&self.provider, &self.model)?;
         if self.provider.trim().is_empty() || self.model.trim().is_empty() {
             return Err(format!(
                 "Trigger '{trigger_id}' requires non-empty provider and model."
@@ -302,6 +303,51 @@ pub struct FailureHookDef {
     pub timeout_secs: u64,
 }
 
+/// Alternate provider for the workflow's explicitly designated read-only review.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewFallback {
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<ModelTier>,
+}
+
+impl ReviewFallback {
+    fn validate(&self, steps: &[WorkflowStepDef]) -> Result<(), String> {
+        if self.provider.is_empty() || self.provider != self.provider.trim() {
+            return Err(
+                "review_fallback requires a nonempty provider without surrounding whitespace."
+                    .into(),
+            );
+        }
+        if let Some(model) = &self.model {
+            if model.is_empty() || model != model.trim() || model.eq_ignore_ascii_case("default") {
+                return Err(
+                    "review_fallback requires a concrete model without surrounding whitespace."
+                        .into(),
+                );
+            }
+        } else if self.tier.is_none() {
+            return Err("review_fallback requires a model or tier.".into());
+        }
+        match steps.iter().find(|step| step.id() == "review") {
+            Some(WorkflowStepDef::Skill {
+                provider_role: Some(role),
+                sandbox: SandboxPolicy::ReadOnly,
+                fresh_context: true,
+                captures_plan: false,
+                network: false,
+                side_effecting: false,
+                output: Some(OutputSpec { schema: OutputSchema::Findings, .. }),
+                ..
+            }) if role == "reviewer" => Ok(()),
+            _ => Err("review_fallback requires a fresh read_only skill named 'review' with provider_role 'reviewer', findings output, no plan capture, network access or side effects.".into()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowDefinition {
@@ -309,6 +355,8 @@ pub struct WorkflowDefinition {
     /// retries. Omit to use only per-step limits. Zero disables automatic repairs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_auto_repairs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_fallback: Option<ReviewFallback>,
     pub id: String,
     pub title: String,
     #[serde(default)]
@@ -651,7 +699,34 @@ impl WorkflowDefinition {
     /// Parses workflow TOML without expanding inline `verify` shorthands so editors can
     /// inspect and preserve authored step definitions cleanly.
     pub fn parse_toml_unexpanded(raw: &str) -> Result<Self, String> {
-        toml::from_str::<Self>(raw).map_err(|e| format!("Invalid workflow TOML: {e}"))
+        let parsed =
+            toml::from_str::<Self>(raw).map_err(|e| format!("Invalid workflow TOML: {e}"))?;
+        parsed.validate_model_selections()?;
+        Ok(parsed)
+    }
+
+    /// Check authored selections before a role, lock, or managed claim can erase a pin.
+    /// Keep deserialization itself available for inspecting and aborting older runs.
+    pub(crate) fn validate_model_selections(&self) -> Result<(), String> {
+        use crate::model_policy::validate_selection;
+        if let Some(trigger) = &self.trigger {
+            validate_selection(&trigger.provider, &trigger.model)?;
+        }
+        if let Some(next) = &self.review_fallback {
+            validate_selection(&next.provider, next.model.as_deref().unwrap_or_default())?;
+        }
+        for step in &self.steps {
+            if let WorkflowStepDef::Skill {
+                provider, model, ..
+            } = step
+            {
+                validate_selection(
+                    provider.as_deref().unwrap_or_default(),
+                    model.as_deref().unwrap_or_default(),
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Runs full structural validation plus editor-friendly warnings without stopping at the first fault.
@@ -680,6 +755,16 @@ impl WorkflowDefinition {
         editor: bool,
     ) -> Vec<WorkflowValidationIssue> {
         let mut issues = Vec::new();
+        if let Err(error) = self.validate_model_selections().and_then(|_| {
+            crate::model_policy::validate_selection(base_provider.unwrap_or_default(), "")
+        }) {
+            issues.push(WorkflowValidationIssue::error(
+                None,
+                Some("provider"),
+                error,
+                None,
+            ));
+        }
 
         if editor {
             if let Err(err) = validate_workflow_id(&self.id) {
@@ -708,6 +793,16 @@ impl WorkflowDefinition {
                 format!("Workflow '{}' must contain at least one step.", self.id),
                 None,
             ));
+        }
+        if let Some(fallback) = &self.review_fallback {
+            if let Err(err) = fallback.validate(&self.steps) {
+                issues.push(WorkflowValidationIssue::error(
+                    None,
+                    Some("review_fallback"),
+                    err,
+                    None,
+                ));
+            }
         }
         if let Some(ref trig) = self.trigger {
             if let Err(err) = trig.validate(&self.id, Some(&self.id)) {
@@ -1091,6 +1186,7 @@ impl WorkflowDefinition {
 
     /// Formats this workflow definition into clean, human-readable TOML suitable for saving on disk.
     pub fn to_pretty_toml(&self) -> Result<String, String> {
+        self.validate_model_selections()?;
         let mut out = String::new();
         let _ = writeln!(out, "id = {}", toml_str(&self.id));
         let _ = writeln!(out, "title = {}", toml_str(&self.title));
@@ -1103,6 +1199,17 @@ impl WorkflowDefinition {
                 "description = {}",
                 toml_multiline_str(&self.description)
             );
+        }
+
+        if let Some(fallback) = &self.review_fallback {
+            out.push_str("\n[review_fallback]\n");
+            let _ = writeln!(out, "provider = {}", toml_str(&fallback.provider));
+            if let Some(model) = &fallback.model {
+                let _ = writeln!(out, "model = {}", toml_str(model));
+            }
+            if let Some(tier) = fallback.tier {
+                let _ = writeln!(out, "tier = {}", toml_str(tier.as_str()));
+            }
         }
 
         if let Some(ref wt) = self.worktree {
@@ -1782,11 +1889,15 @@ pub fn load_workspace_workflows(workspace_root: &Path) -> Vec<(WorkflowDefinitio
 impl StandaloneTriggerDef {
     /// Parses a standalone trigger TOML document.
     pub fn parse_toml(raw: &str) -> Result<Self, String> {
-        toml::from_str::<Self>(raw).map_err(|e| format!("Invalid trigger TOML: {e}"))
+        let parsed =
+            toml::from_str::<Self>(raw).map_err(|e| format!("Invalid trigger TOML: {e}"))?;
+        crate::model_policy::validate_selection(&parsed.trigger.provider, &parsed.trigger.model)?;
+        Ok(parsed)
     }
 
     /// Formats this standalone trigger definition into clean TOML.
     pub fn to_pretty_toml(&self) -> Result<String, String> {
+        crate::model_policy::validate_selection(&self.trigger.provider, &self.trigger.model)?;
         let mut out = String::new();
         let _ = writeln!(out, "id = {}", toml_str(&self.id));
         if let Some(ref title) = self.title {

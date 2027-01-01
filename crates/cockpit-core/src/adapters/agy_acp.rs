@@ -1209,6 +1209,11 @@ fn split_model_and_effort(
 
 /// Parses clean base models from `session/new`'s `configOptions` (or falls back to `models.availableModels`).
 pub fn parse_acp_models(provider_id: &ProviderId, session_new_result: &Value) -> Vec<ModelSpec> {
+    crate::model_policy::RetiredAliases::default()
+        .filter(acp_catalog(provider_id, session_new_result))
+}
+
+fn acp_catalog(provider_id: &ProviderId, session_new_result: &Value) -> Vec<ModelSpec> {
     if let Some(opts) = session_new_result
         .get("configOptions")
         .and_then(Value::as_array)
@@ -1263,6 +1268,66 @@ pub fn parse_acp_models(provider_id: &ProviderId, session_new_result: &Value) ->
     Vec::new()
 }
 
+// ACP catalogs can use opaque IDs. Check the matching display label as
+// well, including catalog data returned by a resumed or loaded session.
+fn permitted_acp_model(result: &Value, requested: &str, base: &str, after_set: bool) -> bool {
+    let matches = |id: &Value| id == requested || id == base;
+    let forbidden_label = |entry: &Value| {
+        entry["name"]
+            .as_str()
+            .is_some_and(crate::model_policy::retired_model)
+    };
+    let models = &result["models"];
+    if after_set {
+        // A successful JSON-RPC setter is an acknowledgement. Some versions
+        // also report the effective value. Reject any contradiction.
+        if !result.is_object() || result["success"] == false || !result["error"].is_null() {
+            return false;
+        }
+        for id in [result.get("modelId"), models.get("currentModelId")]
+            .into_iter()
+            .flatten()
+        {
+            if !matches(id) {
+                return false;
+            }
+        }
+    }
+    for option in result["configOptions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|o| o["id"] == "model")
+    {
+        if after_set && option.get("currentValue").is_some_and(|id| !matches(id)) {
+            return false;
+        }
+        if option["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|entry| matches(&entry["value"]) && forbidden_label(entry))
+        {
+            return false;
+        }
+    }
+    !models["availableModels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|entry| matches(&entry["modelId"]) && forbidden_label(entry))
+}
+
+async fn reject_acp_selection(tx: &mpsc::Sender<TurnEvent>) {
+    let _ = tx
+        .send(TurnEvent::TurnError {
+            code: "model_policy".into(),
+            message: "ACP could not confirm the requested model. No prompt was sent.".into(),
+            retryable: false,
+        })
+        .await;
+}
+
 const MAX_ACP_CLIENT_POOL: usize = 4;
 
 fn env_fingerprint(env: &BTreeMap<String, String>) -> String {
@@ -1280,6 +1345,7 @@ fn env_fingerprint(env: &BTreeMap<String, String>) -> String {
 }
 
 pub struct AgyAcpAdapter {
+    pub(super) aliases: crate::model_policy::RetiredAliases,
     provider_id: ProviderId,
     binary: PathBuf,
     default_effort: Option<String>,
@@ -1290,6 +1356,7 @@ pub struct AgyAcpAdapter {
 impl AgyAcpAdapter {
     pub fn new(provider_id: String, binary: PathBuf, default_effort: Option<String>) -> Self {
         Self {
+            aliases: Default::default(),
             provider_id: ProviderId(provider_id),
             binary,
             default_effort,
@@ -1334,6 +1401,12 @@ async fn stop_on_limit(result: &Result<Value, String>, tx: &mpsc::Sender<TurnEve
 impl Backend for AgyAcpAdapter {
     fn id(&self) -> ProviderId {
         self.provider_id.clone()
+    }
+
+    fn validate_model(&self, id: &str) -> Result<(), String> {
+        self.aliases.validate(&self.provider_id.0, id)?;
+        let (base, _) = split_model_and_effort(id, None);
+        self.aliases.validate(&self.provider_id.0, &base)
     }
 
     fn capabilities(&self) -> BackendCapabilities {
@@ -1404,7 +1477,7 @@ impl Backend for AgyAcpAdapter {
                     )
                     .await
                 {
-                    let models = parse_acp_models(&self.provider_id, &res);
+                    let models = self.aliases.filter(acp_catalog(&self.provider_id, &res));
                     if let Some(sid) = res.get("sessionId").and_then(Value::as_str) {
                         let _ = client
                             .request(
@@ -1427,6 +1500,13 @@ impl Backend for AgyAcpAdapter {
 
     fn send_turn(&self, req: TurnRequest) -> BackendFuture<'_, TurnHandle> {
         Box::pin(async move {
+            self.validate_model(&req.model_id)?;
+            let (base_model, effort) = split_model_and_effort(
+                &req.model_id,
+                req.reasoning_effort
+                    .as_deref()
+                    .or(self.default_effort.as_deref()),
+            );
             let caps = self.capabilities().sandbox;
             check_profile_enforcement(
                 req.permission_profile.as_ref(),
@@ -1439,7 +1519,6 @@ impl Backend for AgyAcpAdapter {
                 .get_client(&req.env)
                 .await
                 .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
-            let default_effort = self.default_effort.clone();
             let provider = self.provider_id.clone();
             let (handle, events_tx, mut cancel_rx) = TurnHandle::channel(128);
 
@@ -1476,7 +1555,7 @@ impl Backend for AgyAcpAdapter {
                 let servers: Vec<_> = bridge.iter().map(|b| &b.server).collect();
 
                 // 1. Resume existing ACP session or create a new one
-                let mut active_sid: Option<String> = None;
+                let mut active_session = None;
                 if let Some(existing_sid) = req.provider_session_id.as_deref() {
                     let resumed = client
                         .request(
@@ -1488,8 +1567,8 @@ impl Backend for AgyAcpAdapter {
                     if stop_on_limit(&resumed, &events_tx).await {
                         return;
                     }
-                    if resumed.is_ok() {
-                        active_sid = Some(existing_sid.to_string());
+                    if let Ok(details) = resumed {
+                        active_session = Some((existing_sid.to_string(), details));
                     } else {
                         let loaded = client
                             .request(
@@ -1501,8 +1580,8 @@ impl Backend for AgyAcpAdapter {
                         if stop_on_limit(&loaded, &events_tx).await {
                             return;
                         }
-                        if loaded.is_ok() {
-                            active_sid = Some(existing_sid.to_string());
+                        if let Ok(details) = loaded {
+                            active_session = Some((existing_sid.to_string(), details));
                         } else {
                             let _ = events_tx
                                 .send(TurnEvent::Warning {
@@ -1517,8 +1596,8 @@ impl Backend for AgyAcpAdapter {
                 }
 
                 // A stale binding also takes the session/new path and needs fresh rules.
-                let fresh = active_sid.is_none();
-                let sid = match active_sid {
+                let fresh = active_session.is_none();
+                let (sid, session) = match active_session {
                     Some(s) => s,
                     None => match client
                         .request(
@@ -1529,14 +1608,7 @@ impl Backend for AgyAcpAdapter {
                         .await
                     {
                         Ok(res) => match res.get("sessionId").and_then(Value::as_str) {
-                            Some(s) if !s.is_empty() => {
-                                let _ = events_tx
-                                    .send(TurnEvent::SessionBound {
-                                        provider_session_id: s.to_string(),
-                                    })
-                                    .await;
-                                s.to_string()
-                            }
+                            Some(s) if !s.is_empty() => (s.to_string(), res),
                             _ => {
                                 let _ = events_tx
                                     .send(TurnEvent::TurnError {
@@ -1561,48 +1633,63 @@ impl Backend for AgyAcpAdapter {
                     },
                 };
 
-                // 2. Apply selected model & thinking level without touching Antigravity's system prompt/tools
-                if !req.model_id.is_empty() {
-                    let (base_model, effort) = split_model_and_effort(
-                        &req.model_id,
-                        req.reasoning_effort
-                            .as_deref()
-                            .or(default_effort.as_deref()),
-                    );
-                    let set_model = client
+                // 2. Require a successful model selection on every turn, even
+                // for resumed sessions. Never prompt an inherited default.
+                let permitted = |details: &Value, after_set| {
+                    permitted_acp_model(details, &req.model_id, &base_model, after_set)
+                };
+                if !permitted(&session, false) {
+                    reject_acp_selection(&events_tx).await;
+                    return;
+                }
+                let mut selected = client
+                    .request(
+                        "session/set_config_option",
+                        json!({ "sessionId": sid, "configId": "model", "value": base_model }),
+                        Duration::from_secs(8),
+                    )
+                    .await;
+                if stop_on_limit(&selected, &events_tx).await {
+                    return;
+                }
+                if selected.is_err() {
+                    selected = client
                         .request(
-                            "session/set_config_option",
-                            json!({ "sessionId": sid, "configId": "model", "value": base_model }),
+                            "session/set_model",
+                            json!({ "sessionId": sid, "modelId": req.model_id }),
                             Duration::from_secs(8),
                         )
                         .await;
-                    if stop_on_limit(&set_model, &events_tx).await {
+                    if stop_on_limit(&selected, &events_tx).await {
                         return;
                     }
-                    if set_model.is_err() {
-                        let fallback = client
-                            .request(
-                                "session/set_model",
-                                json!({ "sessionId": sid, "modelId": req.model_id }),
-                                Duration::from_secs(8),
-                            )
-                            .await;
-                        if stop_on_limit(&fallback, &events_tx).await {
-                            return;
-                        }
+                }
+                if !selected.as_ref().is_ok_and(|res| permitted(res, true)) {
+                    reject_acp_selection(&events_tx).await;
+                    return;
+                }
+                if let Some(lvl) = effort {
+                    let set_effort = client
+                        .request(
+                            "session/set_config_option",
+                            json!({ "sessionId": sid, "configId": "thought_level", "value": lvl }),
+                            Duration::from_secs(8),
+                        )
+                        .await;
+                    if stop_on_limit(&set_effort, &events_tx).await {
+                        return;
                     }
-                    if let Some(lvl) = effort {
-                        let set_effort = client
-                            .request(
-                                "session/set_config_option",
-                                json!({ "sessionId": sid, "configId": "thought_level", "value": lvl }),
-                                Duration::from_secs(8),
-                            )
-                            .await;
-                        if stop_on_limit(&set_effort, &events_tx).await {
-                            return;
-                        }
+                    if set_effort.as_ref().is_ok_and(|res| !permitted(res, true)) {
+                        reject_acp_selection(&events_tx).await;
+                        return;
                     }
+                }
+                if fresh {
+                    let _ = events_tx
+                        .send(TurnEvent::SessionBound {
+                            provider_session_id: sid.clone(),
+                        })
+                        .await;
                 }
 
                 // 3. Register streaming sink for session/update notifications
@@ -1919,15 +2006,86 @@ mod tests {
                     "id": "model",
                     "options": [
                         { "value": "gemini-4-neon", "name": "Gemini 4 Neon" },
-                        { "value": "claude-opus-5-5", "name": "Claude Opus 5.5" }
+                        { "value": "claude-opus-5-5", "name": "Alias" },
+                        { "value": "opaque", "name": "Claude Sonnet 5.5" }
                     ]
                 }
             ]
         });
         let models = parse_acp_models(&ProviderId("gemini".into()), &res);
-        assert_eq!(models.len(), 2);
+        assert_eq!(models.len(), 1);
         assert_eq!(models[0].model_id, "gemini-4-neon");
-        assert_eq!(models[1].display_name, "Claude Opus 5.5");
+        assert!(!permitted_acp_model(&res, "opaque", "opaque", false));
+        assert!(permitted_acp_model(
+            &res,
+            "gemini-4-neon-high",
+            "gemini-4-neon",
+            true
+        ));
+        let legacy = json!({"models": {"availableModels": [
+            {"modelId":"hidden","name":"Anthropic Fable"},
+            {"modelId":"gemini-4-neon","name":"Gemini"}
+        ], "currentModelId":"hidden"}});
+        assert_eq!(
+            parse_acp_models(&ProviderId("gemini".into()), &legacy).len(),
+            1
+        );
+        assert!(!permitted_acp_model(&legacy, "hidden", "hidden", false));
+        assert!(!permitted_acp_model(
+            &legacy,
+            "gemini-4-neon",
+            "gemini-4-neon",
+            true
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_acp_selection_never_prompts_or_binds_even_after_resume() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("acp-policy-{}", uuid::Uuid::now_v7()));
+        fs::create_dir(&dir).unwrap();
+        let binary = dir.join("acp");
+        // A minimal ACP peer with working sessions but two failed setters.
+        fs::write(
+            &binary,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  case "$line" in
+    *session/prompt*) echo prompt >> "$0.log" ;;
+    *session/set_config_option*|*session/set_model*)
+      echo setter >> "$0.log"
+      echo "{\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"unsupported\"}}"
+      continue ;;
+    *session/resume*) echo resume >> "$0.log" ;;
+    *session/new*) echo new >> "$0.log" ;;
+  esac
+  echo "{\"id\":$id,\"result\":{\"sessionId\":\"abc\"}}"
+done
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        let adapter = AgyAcpAdapter::new("gemini".into(), binary, None);
+        for session in [None, Some("abc")] {
+            let mut req = crate::adapters::codex::tests::sample_request(Mode::Chat, None, session);
+            req.model_id = "gemini-4-neon".into();
+            let mut handle = adapter.send_turn(req).await.unwrap();
+            let event = tokio::time::timeout(Duration::from_secs(4), handle.events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(event, TurnEvent::TurnError {ref code, retryable:false, ..} if code == "model_policy"),
+                "{event:?}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(dir.join("acp.log")).unwrap(),
+            "new\nsetter\nsetter\nresume\nsetter\nsetter\n"
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

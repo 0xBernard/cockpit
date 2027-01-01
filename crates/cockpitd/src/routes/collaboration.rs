@@ -55,6 +55,10 @@ impl Call {
         driver: String,
         wake: bool,
     ) -> Outcome<impl std::future::Future<Output = Outcome<String>>> {
+        model_policy::validate_explicit_selection(&self.provider, &self.model)?;
+        if let Some(backend) = state.registry.read().unwrap().get(&self.provider) {
+            backend.validate_model(&self.model)?;
+        }
         let guard = if let Some(w) = &self.worker {
             let payload = serde_json::to_string(&self).map_err(err)?;
             let outcome = state
@@ -367,6 +371,8 @@ async fn execute(state: Arc<DaemonState>, id: String, action: Action) -> Outcome
             workers,
             tokens,
         } => {
+            model_policy::validate_explicit_selection(&turn.provider_id, &turn.model_id)?;
+            check_choice(&state, &turn.provider_id, &turn.model_id)?;
             if !(2..=16).contains(&workers)
                 || tokens == 0
                 || cockpit_core::team::command(&turn.user_text).is_none()

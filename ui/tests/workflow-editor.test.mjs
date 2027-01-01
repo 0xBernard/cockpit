@@ -93,6 +93,7 @@ test('Run from chat uses the selected local workflow and project through Start',
 });
 
 test('the launcher sends the advertised plan hash without overriding the planner', async (t) => {
+  t.mock.method(transport, 'getCapabilities', async () => ({ capabilities: { model_policy_v1: true } }));
   const plan_approval = {
     definition_sha256: 'ab'.repeat(32), before_first_write: true, enforces_definition_pin: true
   };

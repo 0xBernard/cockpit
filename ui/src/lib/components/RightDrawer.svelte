@@ -21,7 +21,7 @@
   let addingPage = $state(false);
   let newPageName = $state('');
 
-  let editingGlobal = $state<'AGENTS.md' | 'CLAUDE.md' | null>(null);
+  let editingGlobal = $state<'AGENTS.md' | null>(null);
   let draftGlobalContent = $state('');
   let expandedInstructionPath = $state<string | null>(null);
   let workspace = $derived(cockpit.activeWorkspace);
@@ -118,7 +118,7 @@
     await cockpit.deleteWikiPage(workspace.id, slugToDelete);
   }
 
-  function openGlobalEditor(filename: 'AGENTS.md' | 'CLAUDE.md') {
+  function openGlobalEditor(filename: 'AGENTS.md') {
     if (editingGlobal === filename) {
       editingGlobal = null;
       return;
@@ -487,7 +487,7 @@
             </div>
           </div>
 
-          <!-- Global & Project Instructions (AGENTS.md / CLAUDE.md) -->
+          <!-- Global & Project Instructions (AGENTS.md) -->
           <div>
             <FigurePlate
               title="Instructions"
@@ -508,26 +508,7 @@
             {#if editingGlobal}
               <div class="surface-printout mb-2 border border-[#111111]">
                 <div class="flex items-center justify-between border-b border-[#111111] bg-[#FFFFFF] px-2.5 py-1.5">
-                  <div class="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      class="mc-mono px-1.5 py-0.5 text-[10px] font-semibold {editingGlobal === 'AGENTS.md'
-                        ? 'bg-[#111111] text-white'
-                        : 'text-[#524E48] hover:bg-[#F3F2EE]'}"
-                      onclick={() => openGlobalEditor('AGENTS.md')}
-                    >
-                      AGENTS.md
-                    </button>
-                    <button
-                      type="button"
-                      class="mc-mono px-1.5 py-0.5 text-[10px] font-semibold {editingGlobal === 'CLAUDE.md'
-                        ? 'bg-[#111111] text-white'
-                        : 'text-[#524E48] hover:bg-[#F3F2EE]'}"
-                      onclick={() => openGlobalEditor('CLAUDE.md')}
-                    >
-                      CLAUDE.md
-                    </button>
-                  </div>
+                  <span class="mc-mono px-1.5 text-[10px] font-semibold">AGENTS.md</span>
                   <button
                     type="button"
                     class="mc-label bg-[#111111] px-2.5 py-0.5 text-[10px] text-white hover:opacity-85"
@@ -547,7 +528,7 @@
 
             {#if instructions.length === 0}
               <div class="rounded-[var(--radius-panel)] border border-[var(--line)] bg-[var(--bg-surface)] px-3 py-2 text-[11.5px] text-[var(--text-muted)]">
-                No AGENTS.md or CLAUDE.md
+                No AGENTS.md
               </div>
             {:else}
               <div class="divide-y divide-[var(--line-muted)] rounded-[var(--radius-panel)] border border-[var(--border-strong)] bg-[var(--bg-surface)]">

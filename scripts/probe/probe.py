@@ -104,11 +104,11 @@ def main():
         scratch = Path(directory)
         probes = [
             ('agy', 'help', [agy, '--help']),
-            ('agy', 'json', [agy, '-p', 'Reply with exactly OK', '--output-format', 'json']),
-            ('agy', 'stream-json', [agy, '-p', 'Reply with exactly OK', '--output-format', 'stream-json']),
-            ('agy', 'subagent', [agy, '-p', "Invoke the 'research' subagent once with Role 'Echo' and Prompt 'Reply with exactly SUBAGENT_OK'. Then reply DONE.", '--output-format', 'stream-json']),
+            ('agy', 'json', [agy, '--model', 'gemini-4-neon-medium', '-p', 'Reply with exactly OK', '--output-format', 'json']),
+            ('agy', 'stream-json', [agy, '--model', 'gemini-4-neon-medium', '-p', 'Reply with exactly OK', '--output-format', 'stream-json']),
+            ('agy', 'subagent', [agy, '--model', 'gemini-4-neon-medium', '-p', "Invoke the 'research' subagent once with Role 'Echo' and Prompt 'Reply with exactly SUBAGENT_OK'. Then reply DONE.", '--output-format', 'stream-json']),
             ('agy', 'models', [agy, 'models']),
-            ('agy', 'config', [agy, '-p', '/config', '--output-format', 'json']),
+            ('agy', 'config', [agy, '--model', 'gemini-4-neon-medium', '-p', '/config', '--output-format', 'json']),
             ('codex', 'version', [codex, '--version']),
             ('codex', 'help', [codex, 'exec', '--help']),
             ('codex', 'resume-help', [codex, 'exec', 'resume', '--help']),
@@ -117,8 +117,8 @@ def main():
             ('opencode', 'version', [opencode, '--version']),
             ('opencode', 'models', [opencode, 'models']),
             ('opencode', 'help', [opencode, 'run', '--format', 'json', '--help']),
-            ('opencode', 'turn', [opencode, 'run', '--format', 'json', 'Reply with exactly OK']),
-            ('opencode', 'standalone-turn', [opencode, 'run', '--standalone', '--format', 'json', 'Reply with exactly OK']),
+            ('opencode', 'turn', [opencode, 'run', '--model', 'opencode/deepseek-v4.1-flash-free', '--format', 'json', 'Reply with exactly OK']),
+            ('opencode', 'standalone-turn', [opencode, 'run', '--model', 'opencode/deepseek-v4.1-flash-free', '--standalone', '--format', 'json', 'Reply with exactly OK']),
             ('opencode', 'stats-help', [opencode, 'stats', '--help']),
             ('ollama', 'tags', ['curl', '-sS', '--max-time', '5', 'http://localhost:11434/api/tags']),
         ]

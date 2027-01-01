@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { retiredId, selectionError } from '$lib/modelPolicy';
   import { triggerInterval } from '$lib/utils/workflows';
   import { untrack } from 'svelte';
   import TriggerRunSettings from './TriggerRunSettings.svelte';
@@ -757,7 +758,7 @@
                     >
                       <option value="" disabled>Choose a provider</option>
                       {#if definition.trigger.provider && !cockpit.providers.some(p => p.id === definition.trigger?.provider)}
-                        <option value={definition.trigger.provider}>{definition.trigger.provider} · unavailable</option>
+                        <option disabled value={definition.trigger.provider}>Unavailable provider</option>
                       {/if}
                       {#each cockpit.providers as p (p.id)}
                         <option value={p.id} disabled={!p.enabled}>{p.id}</option>
@@ -1110,6 +1111,9 @@
         </div>
 
         <div>
+          {#if retiredId(skillStep.provider) || retiredId(skillStep.model)}
+            <p role="alert" class="text-xs text-[var(--accent-red)]">{selectionError}</p>
+          {/if}
           <label for="skill-tier" class={fieldLabel}>
             MODEL TIER
           </label>

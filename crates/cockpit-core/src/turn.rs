@@ -188,6 +188,7 @@ pub struct StartedTurn {
 pub enum TurnStartError {
     SessionNotFound(String),
     SessionBusy(String),
+    ModelPolicy(String),
     Storage(String),
 }
 
@@ -196,7 +197,7 @@ impl fmt::Display for TurnStartError {
         match self {
             Self::SessionNotFound(id) => write!(f, "Session '{id}' not found"),
             Self::SessionBusy(id) => write!(f, "Session '{id}' already has an active turn"),
-            Self::Storage(msg) => write!(f, "{msg}"),
+            Self::ModelPolicy(msg) | Self::Storage(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -275,6 +276,20 @@ impl TurnExecutor {
         backend: Arc<dyn Backend>,
         input: TurnInput,
     ) -> Result<StartedTurn, TurnStartError> {
+        use crate::model_policy::{validate_explicit_selection, validate_selection};
+        validate_explicit_selection(&input.provider_id, &input.model_id)
+            .and_then(|_| validate_selection(&input.transport_kind, ""))
+            .and_then(|_| backend.validate_model(&input.model_id))
+            .map_err(TurnStartError::ModelPolicy)?;
+        if let Some(team) = &input.team {
+            team.validate_selections()
+                .map_err(TurnStartError::ModelPolicy)?;
+        }
+        if let Some(id) = &input.explicit_provider_session_id {
+            self.db
+                .validate_provider_session(id)
+                .map_err(TurnStartError::ModelPolicy)?;
+        }
         let reservation_id = new_id();
         let (session_profile_name, session_overrides) = if !input.is_subagent {
             self.db
@@ -296,7 +311,8 @@ impl TurnExecutor {
             && !input.is_subagent
             && input.mode == Mode::Work
             && input.team.as_ref().is_none_or(|t| t.swarm.is_none())
-            && ((input.approval_policy == ApprovalPolicy::Manual && input.sandbox_policy.is_none())
+            && ((input.approval_policy == ApprovalPolicy::Manual
+                && input.sandbox_policy.is_none())
                 || resolved_profile
                     .as_ref()
                     .is_some_and(|p| p.name != "yolo" && p.name != "read_only")))
@@ -306,10 +322,32 @@ impl TurnExecutor {
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let backend_cancel: Arc<Mutex<Option<CancelToken>>> = Arc::new(Mutex::new(None));
 
-        {
+        let existing_binding = {
             let mut active = self.active_turns.lock().unwrap();
             if active.contains_key(&input.session_id) {
                 return Err(TurnStartError::SessionBusy(input.session_id));
+            }
+            let existing_binding = if input.resume_binding {
+                self.db
+                    .get_active_binding(
+                        &input.session_id,
+                        &input.provider_id,
+                        &input.transport_kind,
+                        &input.model_id,
+                    )
+                    .map_err(|e| TurnStartError::Storage(e.to_string()))?
+            } else {
+                None
+            };
+
+            if let Some(binding) = &existing_binding {
+                validate_selection(&binding.provider_id, &binding.model_id)
+                    .and_then(|_| validate_selection(&binding.transport_kind, ""))
+                    .and_then(|_| {
+                        self.db
+                            .validate_provider_session(&binding.provider_session_id)
+                    })
+                    .map_err(TurnStartError::ModelPolicy)?;
             }
             active.insert(
                 input.session_id.clone(),
@@ -320,7 +358,8 @@ impl TurnExecutor {
                     backend_cancel: backend_cancel.clone(),
                 },
             );
-        }
+            existing_binding
+        };
 
         // Automatically releases the reservation if any prep step below fails.
         let mut guard = ActiveTurnGuard {
@@ -374,10 +413,11 @@ impl TurnExecutor {
             wiki.recall(&input.user_text, false)
         };
         if !input.is_subagent {
-            let roles = self
+            let mut roles = self
                 .db
                 .roles(&session.id)
                 .map_err(TurnStartError::Storage)?;
+            roles.retain(|role| validate_explicit_selection(&role.provider, &role.model).is_ok());
             if !roles.is_empty() && (input.transport_kind != "agy_acp" || input.team.is_some()) {
                 references.push_str(if input.team.is_some() {
                     "Available adviser roles. When useful, use consult_role with an exact role name and a task. Only share the context needed.\n"
@@ -454,19 +494,6 @@ impl TurnExecutor {
             }
         }
         guard.set_turn_id(assistant_message.id.clone());
-
-        let existing_binding = if input.resume_binding {
-            self.db
-                .get_active_binding(
-                    &input.session_id,
-                    &input.provider_id,
-                    &input.transport_kind,
-                    &input.model_id,
-                )
-                .map_err(|e| TurnStartError::Storage(e.to_string()))?
-        } else {
-            None
-        };
 
         let prev_synced_seq = existing_binding
             .as_ref()
@@ -634,7 +661,12 @@ impl TurnExecutor {
                     stop_reason = Some("error".into());
                     error_message = Some(msg.clone());
                     terminal_event = Some(TurnEvent::TurnError {
-                        code: "adapter_error".into(),
+                        code: if msg.starts_with("model_policy:") {
+                            "model_policy"
+                        } else {
+                            "adapter_error"
+                        }
+                        .into(),
                         message: msg,
                         retryable: false,
                     });
@@ -1305,6 +1337,39 @@ mod tests {
             )
             .unwrap();
         (db, sess.id)
+    }
+
+    #[test]
+    fn policy_rejects_before_reservation_messages_or_dispatch() {
+        let (db, sid) = setup_db_and_session();
+        let executor = TurnExecutor::new(db.clone());
+        let initial = db.get_session_meta(&sid).unwrap().unwrap();
+        for (backend, provider, transport, model) in [
+            ("codex", "claude-work", "codex_cli", "ok"),
+            ("codex", "codex", "claude_cli", "ok"),
+            ("claude", "codex", "codex_cli", "ok"),
+            ("gemini", "gemini", "agy_acp", "claude-opus-5-5"),
+            (
+                "opencode",
+                "opencode",
+                "opencode_cli",
+                "opencode-go/claude-haiku-5-5",
+            ),
+            ("gemini", "gemini", "agy_acp", "default"),
+        ] {
+            let (backend, requests) = MockBackend::new(backend, |_| panic!("unexpected dispatch"));
+            let input = TurnInput::new(&sid, provider, transport, model, Mode::Chat, "Do not save");
+            assert!(matches!(
+                executor.start_turn(backend, input),
+                Err(TurnStartError::ModelPolicy(_))
+            ));
+            assert!(requests.lock().unwrap().is_empty());
+            assert!(executor.active_turn_id(&sid).is_none());
+            assert_eq!(
+                json!(db.get_session_meta(&sid).unwrap().unwrap()),
+                json!(initial)
+            );
+        }
     }
 
     #[test]
@@ -2304,11 +2369,19 @@ mod tests {
         input.delegation_id = Some("del_1".into());
         input.delegation_depth = 2;
 
-        let outcome = executor.start_turn(backend, input).unwrap().completion.await.unwrap();
+        let outcome = executor
+            .start_turn(backend, input)
+            .unwrap()
+            .completion
+            .await
+            .unwrap();
         assert_eq!(outcome.status, TurnFinalStatus::Completed);
 
         let reqs = recorded.lock().unwrap();
-        assert_eq!(reqs[0].timeouts, Some(DeadlineConfig::new(Some(42), Some(120))));
+        assert_eq!(
+            reqs[0].timeouts,
+            Some(DeadlineConfig::new(Some(42), Some(120)))
+        );
         assert_eq!(
             reqs[0].permission_profile.as_ref().map(|p| p.name.as_str()),
             Some("workspace_edit_supervised")

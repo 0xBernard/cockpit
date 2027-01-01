@@ -12,6 +12,7 @@ use crate::{
 use std::{path::PathBuf, process::Stdio, time::Duration};
 
 pub struct AgyCliAdapter {
+    pub(super) aliases: crate::model_policy::RetiredAliases,
     provider_id: ProviderId,
     binary: PathBuf,
     default_effort: Option<String>,
@@ -20,6 +21,7 @@ pub struct AgyCliAdapter {
 impl AgyCliAdapter {
     pub fn new(provider_id: String, binary: PathBuf, default_effort: Option<String>) -> Self {
         Self {
+            aliases: Default::default(),
             provider_id: ProviderId(provider_id),
             binary,
             default_effort,
@@ -30,6 +32,10 @@ impl AgyCliAdapter {
 impl Backend for AgyCliAdapter {
     fn id(&self) -> ProviderId {
         self.provider_id.clone()
+    }
+
+    fn validate_model(&self, id: &str) -> Result<(), String> {
+        self.aliases.validate(&self.provider_id.0, id)
     }
 
     fn capabilities(&self) -> BackendCapabilities {
@@ -98,7 +104,7 @@ impl Backend for AgyCliAdapter {
                         })
                         .collect();
                     if !parsed.is_empty() {
-                        return Ok(parsed);
+                        return Ok(self.aliases.filter(parsed));
                     }
                 }
             }
@@ -108,6 +114,7 @@ impl Backend for AgyCliAdapter {
 
     fn send_turn(&self, req: TurnRequest) -> BackendFuture<'_, TurnHandle> {
         Box::pin(async move {
+            self.validate_model(&req.model_id)?;
             let caps = self.capabilities().sandbox;
             check_profile_enforcement(
                 req.permission_profile.as_ref(),
@@ -139,10 +146,8 @@ impl Backend for AgyCliAdapter {
                 "--disable-slash-commands".into(),
             ];
 
-            if !req.model_id.is_empty() {
-                args.push("--model".into());
-                args.push(req.model_id);
-            }
+            args.push("--model".into());
+            args.push(req.model_id);
 
             if let Some(effort) = req.reasoning_effort.or_else(|| self.default_effort.clone()) {
                 args.push("--effort".into());
@@ -184,7 +189,7 @@ mod tests {
         let req = TurnRequest {
             session_id: SessionId("s1".into()),
             provider_session_id: None,
-            model_id: "default".into(),
+            model_id: "test-model".into(),
             mode: Mode::Work,
             approval_policy: ApprovalPolicy::Manual,
             sandbox_policy: None,

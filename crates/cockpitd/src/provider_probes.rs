@@ -67,10 +67,6 @@ impl ProviderProbes {
             .any(|e| e.result.borrow().is_some())
     }
 
-    pub fn clear(&self) {
-        self.0.lock().unwrap().clear();
-    }
-
     // Each new backend gets a distinct channel. A late answer from a replaced
     // adapter can only reach readers of the old channel, never the new cache.
     fn subscribe(
@@ -157,7 +153,10 @@ async fn check(
             .unwrap_or_else(|| unavailable("Health check unavailable")),
         models: models
             .or_else(|| cached.as_ref().map(|s| s.models.clone()))
-            .unwrap_or_default(),
+            .unwrap_or_default()
+            .into_iter()
+            .filter(cockpit_core::model_policy::allowed_model)
+            .collect(),
         completed: Instant::now(),
     }
 }

@@ -69,8 +69,6 @@ pub fn build_codex_args_with_effort(
     let (sandbox_str, effective_network) = sandbox_and_network(req);
     let mut args: Vec<String> = vec!["exec".into()];
 
-    let explicit_model =
-        (!req.model_id.is_empty() && req.model_id != "default").then_some(req.model_id.as_str());
     let explicit_effort = req
         .reasoning_effort
         .as_deref()
@@ -96,16 +94,12 @@ pub fn build_codex_args_with_effort(
             args.push("-c".into());
             args.push("sandbox_workspace_write.network_access=true".into());
         }
-        if let Some(m) = explicit_model {
-            args.push("-m".into());
-            args.push(m.to_string());
-        }
+        args.push("-m".into());
+        args.push(req.model_id.clone());
     } else {
         args.push("--json".into());
-        if let Some(m) = explicit_model {
-            args.push("-m".into());
-            args.push(m.to_string());
-        }
+        args.push("-m".into());
+        args.push(req.model_id.clone());
         args.push("-C".into());
         args.push(cwd.display().to_string());
         args.push("--skip-git-repo-check".into());
@@ -164,6 +158,7 @@ fn read_codex_configured_model() -> Option<String> {
 }
 
 pub struct CodexCliAdapter {
+    pub(super) aliases: crate::model_policy::RetiredAliases,
     provider_id: ProviderId,
     binary: PathBuf,
     default_effort: Option<String>,
@@ -178,6 +173,7 @@ impl CodexCliAdapter {
         model_catalog: Vec<String>,
     ) -> Self {
         Self {
+            aliases: Default::default(),
             provider_id: ProviderId(provider_id),
             binary,
             default_effort,
@@ -193,6 +189,10 @@ impl Backend for CodexCliAdapter {
 
     fn id(&self) -> ProviderId {
         self.provider_id.clone()
+    }
+
+    fn validate_model(&self, id: &str) -> Result<(), String> {
+        self.aliases.validate(&self.provider_id.0, id)
     }
 
     fn capabilities(&self) -> BackendCapabilities {
@@ -241,21 +241,22 @@ impl Backend for CodexCliAdapter {
                         context_window: None,
                         supports_reasoning: Some(true),
                     })
+                    .filter(crate::model_policy::allowed_model)
                     .collect());
             }
             if resolve_binary(&self.binary).is_none() {
                 return Ok(Vec::new());
             }
-            let configured = read_codex_configured_model();
-            let mut specs = vec![ModelSpec {
-                provider_id: self.provider_id.clone(),
-                model_id: configured.clone().unwrap_or_else(|| "default".into()),
-                display_name: configured
-                    .map(|id| format!("{id} (CLI default)"))
-                    .unwrap_or_else(|| "CLI default".into()),
-                context_window: None,
-                supports_reasoning: Some(true),
-            }];
+            let mut specs = Vec::new();
+            if let Some(configured) = read_codex_configured_model() {
+                specs.push(ModelSpec {
+                    provider_id: self.provider_id.clone(),
+                    display_name: format!("{configured} (CLI default)"),
+                    model_id: configured,
+                    context_window: None,
+                    supports_reasoning: Some(true),
+                });
+            }
             let cache = codex_home()
                 .and_then(|home| std::fs::read(home.join("models_cache.json")).ok())
                 .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok());
@@ -264,6 +265,9 @@ impl Backend for CodexCliAdapter {
                     let Some(id) = model["slug"].as_str() else {
                         continue;
                     };
+                    if let Some(name) = model["display_name"].as_str() {
+                        self.aliases.observe(id, name);
+                    }
                     if model["visibility"] != "list"
                         || id.is_empty()
                         || specs.iter().any(|m| m.model_id == id)
@@ -283,12 +287,13 @@ impl Backend for CodexCliAdapter {
                     });
                 }
             }
-            Ok(specs)
+            Ok(self.aliases.filter(specs))
         })
     }
 
     fn send_turn(&self, req: TurnRequest) -> BackendFuture<'_, TurnHandle> {
         Box::pin(async move {
+            self.validate_model(&req.model_id)?;
             let caps = self.capabilities().sandbox;
             check_profile_enforcement(
                 req.permission_profile.as_ref(),
@@ -314,6 +319,7 @@ impl Backend for CodexCliAdapter {
                     req,
                     self.default_effort.clone(),
                     self.provider_id.0.clone(),
+                    self.aliases.clone(),
                 ));
             }
             let prompt = req.cli_prompt();
@@ -338,11 +344,11 @@ impl Backend for CodexCliAdapter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::SessionId;
 
-    pub(super) fn sample_request(
+    pub(in crate::adapters) fn sample_request(
         mode: Mode,
         sandbox_policy: Option<SandboxPolicy>,
         remote: Option<&str>,

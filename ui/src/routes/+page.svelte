@@ -131,6 +131,12 @@
           <button class="mc-label underline" onclick={() => cockpit.resyncFromDaemon()}>Refresh</button>
         </div>
       {/if}
+      {#if cockpit.policyProblem}
+        <div role="alert" class="flex items-center justify-between gap-3 border-b border-[var(--accent-amber-border)] bg-[var(--accent-amber-soft)] px-4 py-2 text-xs">
+          <span>{cockpit.policyProblem} History and Stop remain available.</span>
+          <button class="mc-label underline" onclick={() => cockpit.resyncFromDaemon()}>Refresh</button>
+        </div>
+      {/if}
       {#if cockpit.daemonMode === 'remote'}
         <div class="mc-mono flex items-center justify-between gap-3 border-b border-[var(--line)] px-4 py-1.5 text-xs text-[var(--text-secondary)]">
           <span>Remote · {cockpit.daemonHost}</span>

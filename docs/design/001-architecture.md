@@ -129,7 +129,7 @@ Default location per workspace: `<workspace_root>/.cockpit/` (plain Markdown, re
 - `.cockpit/project.md` — stable project summary, architecture invariants, build/test commands (rarely edited).
 - `.cockpit/memory.md` — append-oriented shared working log (decisions, current goals, gotchas, open tasks) shared across all models.
 - `.cockpit/notes/*.md` — optional long-form notes loaded on demand, not auto-inlined.
-- Fallback discovery: if `.cockpit/project.md` does not exist, Cockpit reads repo instruction files (`AGENTS.md`, `CLAUDE.md`, `README.md` truncated) read-only.
+- Fallback discovery: if `.cockpit/project.md` does not exist, Cockpit reads repo instruction files (`AGENTS.md`, `README.md` truncated) read-only.
 
 ### Append-Mostly Assembly Pipeline (Work Mode)
 - **Invariant:** Never put volatile data (timestamps, live `git status`, changing diffs) into the initial system seed; prefix mutation breaks prompt caching.

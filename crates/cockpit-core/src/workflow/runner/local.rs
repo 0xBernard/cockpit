@@ -94,6 +94,11 @@ impl PipelineRunner {
         workspace: &WorkspaceRecord,
         def: &WorkflowDefinition,
     ) -> Result<(String, String), String> {
+        def.validate_model_selections()?;
+        crate::model_policy::validate_selection(
+            provider.as_deref().unwrap_or_default(),
+            model.as_deref().unwrap_or_default(),
+        )?;
         if !def.uses_skills() {
             return Ok((String::new(), String::new()));
         }
@@ -151,6 +156,8 @@ impl PipelineRunner {
                     .find(|v| !v.is_empty())
             })
             .ok_or_else(|| format!("Choose a model or configure tiers for '{provider}'"))?;
+        crate::model_policy::validate_selection(provider, model)?;
+        crate::model_policy::validate_selection(&settings.transport, model)?;
         Ok((provider.to_owned(), model.to_owned()))
     }
 

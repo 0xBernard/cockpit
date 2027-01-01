@@ -270,7 +270,7 @@ Usage: agy plugin <command> [arguments]
 
 Commands:
   list [--json]          List installed plugins
-  import [source]        Import plugins from gemini or claude
+  import [source]        Import plugins from gemini
   install <target>       Install a plugin (supports plugin[@marketplace])
   uninstall <name>       Uninstall a plugin
   enable <name>          Enable a plugin

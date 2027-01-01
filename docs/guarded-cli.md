@@ -1,6 +1,6 @@
-# File access for Claude and Codex workflows on macOS
+# File access for Codex workflows on macOS
 
-Use this setting when a workflow needs to read or edit project files under Cockpit’s permission profile and the host has a signed-in Claude or Codex CLI. Cockpit checks the requested file operations and executes them on the host. Each CLI receives text on standard input in a fresh, empty directory with native tools disabled.
+Use this setting when a workflow needs to read or edit project files under Cockpit’s permission profile and the host has a signed-in Codex CLI. Cockpit checks the requested file operations and executes them on the host. Codex receives text on standard input in a fresh, empty directory with native tools disabled.
 
 ## Configure the host
 
@@ -10,20 +10,15 @@ In the host’s Cockpit configuration, list exact workflow IDs under the workspa
 [workspaces."WORKSPACE-ID"]
 guarded_cli_workflows = ["document-change", "check-release"]
 
-[providers.claude]
-enabled = true
-transport = "claude_cli"
-binary = "/opt/homebrew/bin/claude"
-
 [providers.codex]
 enabled = true
 transport = "codex_cli"
 binary = "/opt/homebrew/bin/codex"
 ```
 
-Use the executable directly. Wrappers that depend on the checkout, `COCKPIT_BASE_REPO_ROOT` or other workspace environment variables will not work. Sign in as the daemon user and check that the installed CLIs support the restriction flags used by the adapters. Restart the daemon between runs. Remove the list and restart to restore ordinary CLI behavior.
+Use the executable directly. Wrappers that depend on the checkout, `COCKPIT_BASE_REPO_ROOT` or other workspace environment variables will not work. Sign in as the daemon user and check that the installed CLI supports the restriction flags used by the adapter. Restart the daemon between runs. Remove the list and restart to restore ordinary CLI behavior.
 
-The list defaults to empty. It applies to matching workflows’ `claude_cli` and `codex_cli` steps, including triggered runs. Other workflows, transports and ordinary chats retain their configured behavior. An opted-in CLI step requires macOS, an absolute binary path and a workflow that does not request network access for that step.
+The list defaults to empty. It applies to matching workflows’ `codex_cli` steps, including triggered runs. Other workflows, transports and ordinary chats retain their configured behavior. An opted-in CLI step requires macOS, an absolute binary path and a workflow that does not request network access for that step.
 
 ## What is enforced
 

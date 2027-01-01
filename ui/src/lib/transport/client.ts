@@ -1,3 +1,6 @@
+import {
+  allowedConfig, checkWorkflow, concreteId, policyError, providerId, requirePins, requireSelection, selectionError
+} from '$lib/modelPolicy';
 import type { LocalRun, LocalRunRequest, LocalRunPreview, RunAction } from '$lib/types/localRuns';
 import type { RefreshMode } from '$lib/stores/usageRefresh';
 import { invoke, isTauri } from '@tauri-apps/api/core';
@@ -259,6 +262,8 @@ export interface RustProviderBootstrap {
 }
 
 export interface BootstrapPayload {
+  // Supplied by this client from a separate capability probe on every resync.
+  modelPolicy?: boolean;
   workspaces: RustWorkspaceRecord[];
   sessions: RustSessionRecord[];
   usage_events: RustUsageEventRecord[];
@@ -295,6 +300,20 @@ export type ConsultPolicy = 'continue' | 'resume' | 'fresh' | 'compact';
 export type WikiPage = { id: string; project: boolean; title: string; body: string; pinned: boolean; updated_at: string; revision: number };
 export type Wiki = { enabled: boolean; advisers: boolean; workspace_id: string | null; pages: WikiPage[] };
 type TeamModel = { provider: string; model: string };
+
+function checkedTeam(preview: TeamPreview) {
+  const { driver, roles } = preview.changes;
+  if (driver) requireSelection(driver.provider, driver.model);
+  for (const role of roles) requireSelection(role.provider, role.model);
+  return preview;
+}
+
+// Cards and past outputs retain their attribution. Only the live roster
+// supplies assignments to Ask, revisions, Board tasks and swarm controls.
+function liveBoard(board: Board) {
+  return { ...board, roles: board.roles.filter(r => providerId(r.provider) && concreteId(r.model)) };
+}
+
 export type TeamPreview = {
   session: string;
   previous: [string | null, string | null];
@@ -501,6 +520,7 @@ export class CockpitTransport {
 
     const resp = await fetch(`${conn.base_url}${path}`, {
       signal,
+      cache: 'no-store',
       redirect: 'error',
       method,
       headers,
@@ -763,9 +783,25 @@ export class CockpitTransport {
     }
   }
 
+  // A worker can be upgraded or replaced without changing its URL or version.
+  // Recheck before each start. Reads, cancellation and denials remain available.
+  private async supportsModelPolicy() {
+    const response = await this.getCapabilities().catch(() => null);
+    return response?.capabilities?.model_policy_v1 === true;
+  }
+
+  private async policyRequest<T>(method: string, path: string, body?: unknown, signal?: AbortSignal) {
+    if (!await this.supportsModelPolicy()) throw Error(policyError);
+    return this.requestJson<T>(method, path, body, signal);
+  }
+
   async bootstrap(): Promise<BootstrapPayload | null> {
     if (!this.isDesktop) return null;
-    return await this.requestJson<BootstrapPayload>('GET', '/api/bootstrap?compact=true', undefined, AbortSignal.timeout(30000));
+    const [data, modelPolicy] = await Promise.all([
+      this.requestJson<BootstrapPayload>('GET', '/api/bootstrap?compact=true', undefined, AbortSignal.timeout(30000)),
+      this.supportsModelPolicy()
+    ]);
+    return { ...data, modelPolicy };
   }
 
   providerSnapshot() {
@@ -845,6 +881,7 @@ export class CockpitTransport {
     reasoning_effort?: ReasoningEffort | null;
   }): Promise<RustSessionRecord | null> {
     if (!this.isDesktop) return null;
+    requirePins(args.active_provider, args.active_model);
     const body: Record<string, unknown> = {
       workspace_id: args.workspace_id,
       mode: args.mode,
@@ -879,6 +916,7 @@ export class CockpitTransport {
 
   async updateSessionModel(sessionId: string, providerId: string, modelId: string): Promise<void> {
     if (!this.isDesktop) return;
+    requireSelection(providerId, modelId);
     await this.requestJson<void>('PATCH', `/api/sessions/${encodeURIComponent(sessionId)}`, {
       provider_id: providerId,
       model_id: modelId
@@ -904,6 +942,7 @@ export class CockpitTransport {
     default_model?: string | null;
   }): Promise<RustWorkspaceRecord | null> {
     if (!this.isDesktop) return null;
+    requirePins(args.default_provider, args.default_model);
     return await this.requestJson<RustWorkspaceRecord>('POST', '/api/workspaces', {
       name: args.name,
       root_path: args.root_path,
@@ -942,11 +981,12 @@ export class CockpitTransport {
   }
 
   async saveGlobalInstruction(
-    filename: 'AGENTS.md' | 'CLAUDE.md',
+    filename: 'AGENTS.md',
     content: string,
     workspaceId?: string | null
   ): Promise<InstructionDoc[] | null> {
     if (!this.isDesktop) return null;
+    if (filename !== 'AGENTS.md') throw Error('Unsupported instruction file.');
     return await this.requestJson<InstructionDoc[]>(
       'PUT',
       `/api/instructions/${encodeURIComponent(filename)}`,
@@ -963,7 +1003,7 @@ export class CockpitTransport {
   }
 
   previewContext(id: string, body: object) {
-    return this.requestJson<{history:{role:string; content:string}[]; history_truncated?:boolean; synced:number; memory:string; roles:BoardRole[]; share:boolean}>(
+    return this.policyRequest<{history:{role:string; content:string}[]; history_truncated?:boolean; synced:number; memory:string; roles:BoardRole[]; share:boolean}>(
       'POST', '/api/sessions/' + encodeURIComponent(id) + '/context', body);
   }
 
@@ -971,12 +1011,22 @@ export class CockpitTransport {
     return this.requestJson<Wiki>(edit ? 'POST' : 'GET', '/api/sessions/' + encodeURIComponent(id) + '/wiki', edit);
   }
 
-  collaborate<T>(id: string, body: object) {
-    return this.requestJson<T>('POST', '/api/sessions/' + encodeURIComponent(id) + '/collaboration', body);
+  async collaborate<T>(id: string, body: object) {
+    const path = '/api/sessions/' + encodeURIComponent(id) + '/collaboration';
+    const { action, turn } = body as { action?: string; turn?: Partial<ConsultRequest> };
+    if (action === 'stop' || action === 'progress') return this.requestJson<T>('POST', path, body);
+    if (action === 'background') requireSelection(turn?.provider_id, turn?.model_id);
+    return this.policyRequest<T>('POST', path, body);
   }
 
-  changePlan(id: string, edit: object) {
-    return this.requestJson<Board>('POST', '/api/sessions/' + encodeURIComponent(id) + '/board/plan', edit);
+  async changePlan(id: string, edit: object) {
+    const { op, expected } = edit as { op?: string; expected?: TeamModel };
+    const path = '/api/sessions/' + encodeURIComponent(id) + '/board/plan';
+    if (op === 'send') {
+      requireSelection(expected?.provider, expected?.model);
+      return liveBoard(await this.policyRequest<Board>('POST', path, edit));
+    }
+    return liveBoard(await this.requestJson<Board>('POST', path, edit));
   }
 
   boardVersion(id: string, pin: BoardPin) {
@@ -987,31 +1037,42 @@ export class CockpitTransport {
     return this.requestJson<string>('GET', '/api/sessions/' + encodeURIComponent(id) + '/board/artifacts/' + encodeURIComponent(card));
   }
 
-  previewTeam(id: string, planner: TeamModel, goal: string, signal: AbortSignal) {
-    return this.requestJson<TeamPreview>('POST', '/api/sessions/' + encodeURIComponent(id) + '/board/configure',
-      { action: 'preview', planner, goal }, signal);
+  async previewTeam(id: string, planner: TeamModel, goal: string, signal: AbortSignal) {
+    requireSelection(planner.provider, planner.model);
+    return this.policyRequest<TeamPreview>('POST', '/api/sessions/' + encodeURIComponent(id) + '/board/configure',
+      { action: 'preview', planner, goal }, signal).then(checkedTeam);
   }
 
-  applyTeam(preview: TeamPreview) {
-    return this.requestJson<void>('POST', '/api/sessions/' + encodeURIComponent(preview.session) + '/board/configure',
+  async applyTeam(preview: TeamPreview) {
+    checkedTeam(preview);
+    return this.policyRequest<void>('POST', '/api/sessions/' + encodeURIComponent(preview.session) + '/board/configure',
       { action: 'apply', preview });
   }
 
-  board(id: string, edit?: object) {
-    return this.requestJson<Board>(edit ? 'POST' : 'GET', '/api/sessions/' + encodeURIComponent(id) + '/board', edit);
+  async board(id: string, edit?: object) {
+    const path = '/api/sessions/' + encodeURIComponent(id) + '/board';
+    const { action, role } = (edit ?? {}) as { action?: string; role?: TeamModel };
+    if (action === 'role') {
+      requireSelection(role?.provider, role?.model);
+      return liveBoard(await this.policyRequest<Board>('POST', path, edit));
+    }
+    return liveBoard(await this.requestJson<Board>(edit ? 'POST' : 'GET', path, edit));
   }
 
   async previewConsult(request: ConsultRequest, signal: AbortSignal) {
-    return this.requestJson<{ decision: ConsultDecision }>(
+    requireSelection(request.provider_id, request.model_id);
+    return this.policyRequest<{ decision: ConsultDecision }>(
       'POST', '/api/consult', { ...request, preview: true }, signal
     );
   }
 
   async consult(request: ConsultRequest, signal: AbortSignal): Promise<ConsultResponse> {
-    return this.requestJson<ConsultResponse>('POST', '/api/consult', request, signal);
+    requireSelection(request.provider_id, request.model_id);
+    return this.policyRequest<ConsultResponse>('POST', '/api/consult', request, signal);
   }
 
   async sendDesktopTurn(params: SendTurnParams): Promise<SendTurnAck> {
+    requireSelection(params.providerId, params.modelId);
     const body: Record<string, unknown> = {
       provider_id: params.providerId,
       model_id: params.modelId,
@@ -1031,7 +1092,7 @@ export class CockpitTransport {
     if (params.permissionOverrides !== undefined) body.permission_overrides = params.permissionOverrides;
     if (params.milestoneId !== undefined) body.milestone_id = params.milestoneId;
 
-    return await this.requestJson<SendTurnAck>(
+    return await this.policyRequest<SendTurnAck>(
       'POST',
       `/api/sessions/${encodeURIComponent(params.sessionId)}/turns`,
       body,
@@ -1045,7 +1106,8 @@ export class CockpitTransport {
 
   answerApproval(request: ToolApproval, decision: ToolDecision) {
     const path = '/api/sessions/' + encodeURIComponent(request.session_id) + '/tool-approvals/';
-    return this.requestJson<void>('POST', path + encodeURIComponent(request.id), decision);
+    if (decision === 'deny') return this.requestJson<void>('POST', path + encodeURIComponent(request.id), decision);
+    return this.policyRequest<void>('POST', path + encodeURIComponent(request.id), decision);
   }
 
   clearApprovals(session: string) {
@@ -1059,13 +1121,13 @@ export class CockpitTransport {
 
   async checkProviderQuotas(mode: RefreshMode = 'visible'): Promise<ProviderQuota[]> {
     if (!this.isDesktop) return [];
-    return this.requestJson<ProviderQuota[]>('GET', `/api/providers/quotas?mode=${mode}`);
+    return this.policyRequest<ProviderQuota[]>('GET', `/api/providers/quotas?mode=${mode}`);
   }
 
   async checkProviderHealth(provider: ProviderProfile): Promise<BackendHealth> {
     const checked_at = new Date().toISOString();
     if (this.isDesktop) {
-      const h = await this.requestJson<{
+      const h = await this.policyRequest<{
         reachable: boolean;
         authenticated: boolean | null;
         version: string | null;
@@ -1083,7 +1145,7 @@ export class CockpitTransport {
 
   async refreshProviderModels(providerId: string): Promise<ModelSpec[] | null> {
     if (!this.isDesktop) return null;
-    const rows = await this.requestJson<
+    const rows = await this.policyRequest<
       Array<{
         provider_id: string;
         model_id: string;
@@ -1125,12 +1187,13 @@ export class CockpitTransport {
     }
   ): Promise<void> {
     if (!this.isDesktop) return;
+    if (!allowedConfig({ id: providerId, ...patch })) throw Error(selectionError);
     const wirePatch: Record<string, unknown> = { ...patch };
     // Negative sentinel clears optional numeric fields on the Rust side.
     if (patch.credits_balance_usd === null) wirePatch.credits_balance_usd = -1;
     if (patch.input_price_per_mtok === null) wirePatch.input_price_per_mtok = -1;
     if (patch.output_price_per_mtok === null) wirePatch.output_price_per_mtok = -1;
-    await this.requestJson<void>(
+    await this.policyRequest<void>(
       'PATCH',
       `/api/providers/${encodeURIComponent(providerId)}`,
       wirePatch
@@ -1173,7 +1236,8 @@ export class CockpitTransport {
       raw_toml?: string;
     }
   ): Promise<WorkflowDetail> {
-    return await this.requestJson<WorkflowDetail>(
+    checkWorkflow(payload.definition);
+    return await this.policyRequest<WorkflowDetail>(
       'PUT',
       `/api/workflows/${encodeURIComponent(workflowId)}`,
       payload
@@ -1200,7 +1264,9 @@ export class CockpitTransport {
     raw_toml?: string;
     base_provider?: string | null;
   }): Promise<WorkflowValidateResult> {
-    return await this.requestJson<WorkflowValidateResult>(
+    checkWorkflow(payload.definition);
+    requirePins(payload.base_provider);
+    return await this.policyRequest<WorkflowValidateResult>(
       'POST',
       '/api/workflows/validate',
       payload
@@ -1230,7 +1296,8 @@ export class CockpitTransport {
       raw_toml?: string;
     }
   ): Promise<TriggerDetail> {
-    return await this.requestJson<TriggerDetail>(
+    requirePins(payload.trigger?.provider, payload.trigger?.model);
+    return await this.policyRequest<TriggerDetail>(
       'PUT',
       `/api/triggers/${encodeURIComponent(triggerId)}`,
       payload
@@ -1242,7 +1309,7 @@ export class CockpitTransport {
   }
 
   async tickTrigger(triggerId: string): Promise<TriggerTickOutcome> {
-    return await this.requestJson<TriggerTickOutcome>(
+    return await this.policyRequest<TriggerTickOutcome>(
       'POST',
       `/api/triggers/${encodeURIComponent(triggerId)}/tick`
     );
@@ -1277,16 +1344,23 @@ export class CockpitTransport {
     return this.requestJson<LocalRun[]>('GET', '/api/local-runs', undefined, AbortSignal.timeout(15000));
   }
 
-  previewLocalRun(request: LocalRunRequest) {
-    return this.requestJson<LocalRunPreview>('POST', '/api/local-runs/preview', request, AbortSignal.timeout(30000));
+  async previewLocalRun(request: LocalRunRequest) {
+    requirePins(request.provider_id, request.model_id);
+    return this.policyRequest<LocalRunPreview>('POST', '/api/local-runs/preview', request, AbortSignal.timeout(30000));
   }
 
-  startLocalRun({ request, digest }: LocalRunPreview, key: string) {
-    return this.requestJson<LocalRun>('POST', '/api/local-runs', { request, digest, key }, AbortSignal.timeout(30000));
+  async startLocalRun(preview: LocalRunPreview, key: string) {
+    const { request, digest } = preview;
+    requirePins(request.provider_id, request.model_id);
+    requirePins(preview.provider_id, preview.model_id);
+    for (const step of preview.models ?? []) requirePins(step.provider_id, step.model_id);
+    return this.policyRequest<LocalRun>('POST', '/api/local-runs', { request, digest, key }, AbortSignal.timeout(30000));
   }
 
   controlLocalRun(id: string, action: RunAction) {
-    return this.requestJson<LocalRun>('POST', `/api/local-runs/${encodeURIComponent(id)}/${action}`, undefined, AbortSignal.timeout(15000));
+    const path = `/api/local-runs/${encodeURIComponent(id)}/${action}`;
+    if (action === 'resume') return this.policyRequest<LocalRun>('POST', path, undefined, AbortSignal.timeout(15000));
+    return this.requestJson<LocalRun>('POST', path, undefined, AbortSignal.timeout(15000));
   }
 
   runSummaries(active: boolean, cursor?: string | null) {
@@ -1319,7 +1393,8 @@ export class CockpitTransport {
     checkCommands?: Record<string, string>;
     skipChecks?: string[];
   }): Promise<WorkflowRun> {
-    return await this.requestJson<WorkflowRun>('POST', '/api/runs', {
+    requirePins(params.providerId, params.modelId);
+    return await this.policyRequest<WorkflowRun>('POST', '/api/runs', {
       session_id: params.sessionId,
       workspace_id: params.workspaceId,
       expected_scope: params.expectedScope,
@@ -1358,12 +1433,9 @@ export class CockpitTransport {
         body.items = decision.items;
       }
     }
-    return await this.requestJson<WorkflowRun>(
-      'POST',
-      `/api/runs/${encodeURIComponent(runId)}/gates/${encodeURIComponent(gateId)}`,
-      body,
-      AbortSignal.timeout(15000)
-    );
+    const path = `/api/runs/${encodeURIComponent(runId)}/gates/${encodeURIComponent(gateId)}`;
+    if (decision.action === 'abort') return this.requestJson<WorkflowRun>('POST', path, body, AbortSignal.timeout(15000));
+    return this.policyRequest<WorkflowRun>('POST', path, body, AbortSignal.timeout(15000));
   }
 
   async readStepArtifact(step: WorkflowStepRun, file: string, signal: AbortSignal): Promise<string> {
@@ -1434,8 +1506,11 @@ export class CockpitTransport {
     return await this.requestJson<ToolLimitsConfig>('PUT', '/api/config/tool-limits', config);
   }
 
-  async getCapabilities(): Promise<{ providers: Record<string, BackendCapabilities> }> {
-    return await this.requestJson<{ providers: Record<string, BackendCapabilities> }>('GET', '/api/capabilities');
+  async getCapabilities() {
+    return this.requestJson<{
+      capabilities?: { model_policy_v1?: boolean };
+      providers: Record<string, BackendCapabilities>;
+    }>('GET', '/api/capabilities', undefined, AbortSignal.timeout(8000));
   }
 
   async listPermissionProfiles(): Promise<{
@@ -1677,7 +1752,7 @@ export class CockpitTransport {
   }
 
   async resumeWorkflowRun(runId: string, confirmUnknown = false): Promise<WorkflowRun> {
-    return await this.requestJson<WorkflowRun>(
+    return await this.policyRequest<WorkflowRun>(
       'POST',
       `/api/runs/${encodeURIComponent(runId)}/resume`,
       {

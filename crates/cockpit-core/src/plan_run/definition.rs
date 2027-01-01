@@ -85,6 +85,26 @@ pub struct Preview {
     pub isolation_steps: Option<Vec<String>>,
 }
 
+impl Preview {
+    pub(super) fn validate_model_selections(
+        &self,
+        workflows: &crate::PipelineRunner,
+    ) -> Result<(), String> {
+        use crate::model_policy::validate_selection;
+        validate_selection(
+            self.request.provider_id.as_deref().unwrap_or_default(),
+            self.request.model_id.as_deref().unwrap_or_default(),
+        )?;
+        if !self.provider_id.is_empty() || !self.model_id.is_empty() {
+            workflows.check_registered_model(&self.provider_id, &self.model_id)?;
+        }
+        for stage in &self.models {
+            workflows.check_registered_model(&stage.provider_id, &stage.model_id)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ItemResult {
     pub title: String,
@@ -151,6 +171,10 @@ impl Request {
     }
 
     pub(super) fn validate(&self) -> Result<(), String> {
+        crate::model_policy::validate_selection(
+            self.provider_id.as_deref().unwrap_or_default(),
+            self.model_id.as_deref().unwrap_or_default(),
+        )?;
         if serde_json::to_vec(self)
             .map_err(|_| "Invalid local run")?
             .len()

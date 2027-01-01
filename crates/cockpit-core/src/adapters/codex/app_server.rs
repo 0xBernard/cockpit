@@ -78,6 +78,22 @@ impl Wire {
     }
 }
 
+/// Check the effective selection reported by thread/start or thread/resume
+/// before binding the thread or sending input. A resumed thread may also
+/// carry its original provider in the nested thread record.
+pub(super) fn thread_selection(reply: &Value) -> Option<(&str, &str)> {
+    let provider = reply["modelProvider"].as_str()?;
+    let model = reply["model"].as_str()?;
+    crate::model_policy::validate_explicit_selection(provider, model).ok()?;
+    let thread = &reply["thread"];
+    crate::model_policy::validate_selection(
+        thread["modelProvider"].as_str().unwrap_or_default(),
+        thread["model"].as_str().unwrap_or_default(),
+    )
+    .ok()?;
+    Some((provider, model))
+}
+
 pub(super) fn turn_params(req: &TurnRequest, tid: &str, default_effort: Option<&str>) -> Value {
     let mut params = json!({
         "threadId": tid,

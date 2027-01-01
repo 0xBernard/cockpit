@@ -36,7 +36,7 @@ Resolved in this order:
 ### Additional OS-Specific Locations
 - **Windows Cloud API credentials**: Windows Credential Manager (`CRED_TYPE_GENERIC`) under `com.cockpit.desktop/api/ollama-cloud` and `com.cockpit.desktop/api/opencode-go` (legacy migration path: `~/.config/cockpit/keys/<provider_id>.key`).
 - **Global workflows & triggers**: `~/.config/cockpit/workflows/*.toml` and `~/.config/cockpit/workflows/triggers/*.toml`.
-- **Global instructions**: `~/.config/cockpit/AGENTS.md` and `~/.config/cockpit/CLAUDE.md`.
+- **Global instructions**: `~/.config/cockpit/AGENTS.md`.
 - **User skills**: `~/.agents/skills/<skill-name>/SKILL.md`.
 
 ---
@@ -73,12 +73,12 @@ Optional adviser routing budget and cache-price ratio. An exact `"provider:model
 | `cached_input_ratio` | `f64` | *(none)* | Cached input token price / regular input token price (`0.0..=1.0`). Enables cost-equivalent compact comparison. |
 
 ### `[providers.<id>]` & `[providers.<id>.tiers]`
-Built-in provider IDs are `gemini`, `codex`, `opencode`, `ollama`, `claude`, and (on Windows) `chatgpt`, `ollama-cloud`, and `opencode-go`. Custom IDs can be added freely.
+Built-in provider IDs are `gemini`, `codex`, `opencode`, `ollama`, and (on Windows) `chatgpt`, `ollama-cloud`, and `opencode-go`. Custom IDs can be added freely.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `enabled` | `bool` | `true` (`false` for built-in `claude`) | Enable or disable the provider. |
-| `transport` | `string` | *required* | One of `agy_acp`, `agy_cli`, `codex_cli`, `claude_cli`, `opencode_cli`, `openai_compat`. |
+| `enabled` | `bool` | `true` | Enable or disable the provider. |
+| `transport` | `string` | *required* | One of `agy_acp`, `agy_cli`, `codex_cli`, `opencode_cli`, `openai_compat`. |
 | `display_name` | `string` | derived from ID | UI label override. |
 | `binary` | `path` | built-in default | Executable name or path for CLI transports. |
 | `base_url` | `string` | — | OpenAI-compatible HTTP base URL (e.g., `http://localhost:11434/v1`). |
@@ -86,8 +86,6 @@ Built-in provider IDs are `gemini`, `codex`, `opencode`, `ollama`, `claude`, and
 | `api_key_file` | `string` | — | Absolute path to a file containing the API key (takes precedence over `api_key_env`). |
 | `auth_source` | `string` | — | Optional metadata included in consultation profile hashing. |
 | `default_effort` | `string` | per built-in | Default reasoning effort (`low`, `medium`, `high`, `xhigh`). |
-| `permission_mode` | `string` | — | `claude_cli` only: e.g., `"acceptEdits"`, `"dontAsk"`, `"bypassPermissions"`. |
-| `allowed_tools` | `string[]` | `[]` | `claude_cli` only: explicit allowed tool list. |
 | `model_catalog` | `string[]` | `[]` | Static/fallback model IDs. |
 | `billing_mode` | `string` | inferred | `"subscription"`, `"payg"`, or `"local"`. |
 | `credits_balance_usd` | `f64` | — | Optional manual starting credit balance for PAYG display. |
@@ -165,7 +163,7 @@ RUST_LOG = "info"
 | `VITE_COCKPITD_URL`, `VITE_COCKPITD_TOKEN` | UI dev server (`ui/`) | Attaches the Vite browser dev build directly to a running `cockpitd`. |
 
 ### Runtime-Injected Reserved Variables (Read-Only Inside Child Processes)
-- **Interactive CLI turns**: `COCKPIT_DRIVER_SESSION_ID` (`codex_cli`, `opencode_cli`, `claude_cli`), `COCKPIT_WORKSPACE_ROOT`, `COCKPIT_BASE_REPO_ROOT`, plus when a worktree is active: `COCKPIT_WORKTREE_PATH`, `COCKPIT_WORKTREE_BRANCH`, `COCKPIT_WORKTREE_BASE_REF`.
+- **Interactive CLI turns**: `COCKPIT_DRIVER_SESSION_ID` (`codex_cli`, `opencode_cli`), `COCKPIT_WORKSPACE_ROOT`, `COCKPIT_BASE_REPO_ROOT`, plus when a worktree is active: `COCKPIT_WORKTREE_PATH`, `COCKPIT_WORKTREE_BRANCH`, `COCKPIT_WORKTREE_BASE_REF`.
 - **Consultations & Swarm Planning/Synthesis**: `COCKPIT_CONSULT=1`.
 - **AGY Role MCP Relay (`cockpitd --role-mcp`)**: `COCKPIT_ROLE_PIPE`, `COCKPIT_ROLE_KEY`.
 - **Workflow Steps (`skill`, `check`, `script`)**: `COCKPIT_RUN_ID`, `COCKPIT_STEP_ID`, `COCKPIT_ATTEMPT`, `COCKPIT_RUN_DIR`, `COCKPIT_OUT`, `COCKPIT_WORKSPACE_ROOT`, `COCKPIT_BASE_REPO_ROOT`, `COCKPIT_USER_GOAL`, and when present: `COCKPIT_TRIGGER_JSON`, `COCKPIT_RUN_META`.
@@ -207,14 +205,14 @@ These settings default to empty lists. Configure each independently on the host 
 
 ```toml
 [workspaces."example-workspace-id"]
-native_workflow_providers = ["codex", "claude"]
+native_workflow_providers = ["codex"]
 guarded_ci_files = [".github/workflows/test.yml"]
 guarded_cli_workflows = ["document-change"]
 ```
 
-On macOS, `guarded_cli_workflows` selects [Cockpit file tools for Claude and Codex CLI steps](../guarded-cli.md). Configure the absolute path to each trusted executable. The CLI receives no workspace environment variables.
+On macOS, `guarded_cli_workflows` selects [Cockpit file tools for Codex CLI steps](../guarded-cli.md). Configure the absolute path to each trusted executable. The CLI receives no workspace environment variables.
 
-Use native permissions only for trusted manual work and local stacks. The Codex CLI and Claude CLI adapters can run with their own sandbox or tool controls. They cannot promise Cockpit’s complete protected-path, Git, shell or network enforcement. Claude CLI also lacks an OS-level filesystem boundary. The adapter opt-in excludes Claude's bypass mode. The launcher shows the trusted providers and the stack preview explains the relevant limitations.
+Use native permissions only for trusted manual work and local stacks. Codex CLI can use its own sandbox and tool controls. This mode cannot guarantee all of Cockpit’s protected path, Git, shell or network restrictions. The launcher shows trusted providers and the stack preview explains the limitations.
 
 Native execution applies to the built-in supervised default. Selecting an explicit workflow, workspace or session profile, changing the default profile or applying session overrides takes precedence. Automatic triggers keep their existing permissions. Read-only steps still request the provider’s read-only mode. A plan gate requires a planner with read-only support, a pinned definition and an editable decision before implementation. The provider name has no special role.
 
