@@ -1,6 +1,6 @@
 # 004 — NASA Pass: make it unmistakably NASA (not "NASA-adjacent dark UI")
 
-Follow-up to 003. Nathan's note: current result is generic. Goal: the app should read as flight-hardware documentation come alive — the 1976 NASA Graphics Standards Manual executed as a working console. No stars, planets, rockets, or sci-fi. The DNA is typographic and structural.
+Follow-up to 003. The project owner's note: current result is generic. Goal: the app should read as flight-hardware documentation come alive — the 1976 NASA Graphics Standards Manual executed as a working console. No stars, planets, rockets, or sci-fi. The DNA is typographic and structural.
 
 ## The five signature moves (do all of them)
 

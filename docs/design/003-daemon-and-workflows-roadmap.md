@@ -1,8 +1,8 @@
 # Cockpit — Daemon, Automation API & Deterministic Workflows Roadmap (003)
 
-- **Status:** Ratified by Nathan 2026-12-03 (approved `cockpitd` single-writer daemon split and opt-in workflows)
+- **Status:** Ratified by the project owner 2026-12-03 (approved `cockpitd` single-writer daemon split and opt-in workflows)
 - **Date:** 2026-12-02
-- **Audience:** Nathan (design sign-off), Mitchell (implementation & workflows)
+- **Audience:** Project owner (design sign-off), Mitchell (implementation & workflows)
 - **Builds on:** [001-architecture.md](001-architecture.md), Supervised Skill Chains (`crates/cockpit-core/src/workflow.rs`), and [openai-compat-adapter.md](../tasks/openai-compat-adapter.md).
 
 ---
@@ -47,7 +47,7 @@ Keep `cockpit-core` **100% generic and workbench-focused**. Every capability in 
 
 ---
 
-## 4. Open Questions for Nathan Before Slices 2–4
+## 4. Open Questions for the Project Owner Before Slices 2–4
 
 1. **Daemon architecture (Slice 2):** Comfortable moving to `cockpitd` as the single engine with `cockpit-desktop` auto-spawning/attaching to it (so desktop double-click UX is unchanged while enabling headless + remote attach)?
 2. **Triggers in core (Slice 3):** Happy having opt-in interval `[trigger]` blocks in `cockpitd` (only active when a user workflow declares `[trigger]`)?

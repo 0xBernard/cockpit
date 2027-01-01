@@ -242,7 +242,10 @@ impl CockpitDb {
                     && b.last_synced_msg_seq == session.messages.last().unwrap().seq
             })
             .map(|b| b.provider_session_id.clone());
-        let replay = matches!(thread.transport.as_str(), "openai_compat" | "chatgpt_plan");
+        let replay = matches!(
+            thread.transport.as_str(),
+            "openai_compat" | "chatgpt_plan" | "grok_oauth" | "grok_api"
+        );
         let usable = replay || binding.is_some();
         if policy != Policy::Compact && !usable {
             return Err("Provider binding unavailable. Use compact or fresh.".into());

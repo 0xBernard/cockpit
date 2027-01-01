@@ -1,6 +1,6 @@
 # 003 — UI Rework: Mission Control / NASA GSM / Moody Corporate Futurism
 
-Status: approved direction (Nathan, 2026-12-01). Implementation: Neon (agy) executing on branch `ui/mission-control-rework`.
+Status: approved direction (the project owner, 2026-12-01). Implementation: Neon (agy) executing on branch `ui/mission-control-rework`.
 Source briefs: `/srv/workspace/Art Style References/briefs/merged/04 - NASA Graphics Standards Manual.md`, `15 - Mission control rooms.md`, `20 - Moody corporate futurism.md`. Related: `21 - Flexoki paper.md` (available reference, NOT part of this rework).
 
 ## Direction in one line
@@ -49,7 +49,7 @@ Type:
 - **Settings/docs surfaces**: switch to the 04 printout register (light, ruled, metadata columns) — this is where the NASA manual look is most literal.
 - **Empty states / errors**: one line, mono, muted. No illustration, no cheer.
 - **Motion**: 60–120ms linear/ease-out; no springs, no glow except a ≤8px cyan glow on the single live trace/active indicator.
-- **Copy**: zero explanatory helper text. Status words and values only. (Nathan's standing rule.)
+- **Copy**: zero explanatory helper text. Status words and values only. (The project owner's standing rule.)
 
 ## Acceptance criteria
 

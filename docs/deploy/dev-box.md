@@ -76,7 +76,7 @@ different local port, add `-Port 17421`. To use a second Windows machine,
 configure its own trusted SSH access and run the same launcher there.
 
 Look for **Remote** and your host name. Add an absolute Linux project path
-such as `/home/nathan/projects/example`. Paths refer to the server. Opening
+such as `/home/operator/projects/example`. Paths refer to the server. Opening
 the EXE directly follows the normal desktop config instead of using this
 launcher. An existing HTTPS deployment can also use the remote settings in
 config.example.toml.

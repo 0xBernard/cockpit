@@ -583,6 +583,7 @@ fn build_cors() -> CorsLayer {
         ])
 }
 
+mod grok;
 mod local_runs;
 mod model_tiers;
 
@@ -593,6 +594,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         // Health & Capabilities
         .route("/api/capabilities", get(get_capabilities))
         .merge(model_tiers::router())
+        .merge(grok::router())
         // Automation core
         .route(
             "/api/workspaces",
@@ -3213,6 +3215,13 @@ async fn consult(State(state): State<Arc<DaemonState>>, Json(body): Json<Consult
     .await
 }
 
+fn replays_http_history(transport: &str) -> bool {
+    matches!(
+        transport,
+        "openai_compat" | "chatgpt_plan" | "grok_oauth" | "grok_api"
+    )
+}
+
 async fn consult_inner(
     state: Arc<DaemonState>,
     body: ConsultBody,
@@ -4074,7 +4083,7 @@ async fn consult_inner(
     };
     let resumed = decision.action == "resume"
         && !stale
-        && (matches!(adviser.transport.as_str(), "openai_compat" | "chatgpt_plan")
+        && (replays_http_history(&adviser.transport)
             || (plan.binding.is_some() && plan.binding == outcome.provider_session_id));
     if failure.is_none() {
         if let Err(e) = state
@@ -4241,7 +4250,7 @@ async fn preview_context(
     if body.mode == Mode::Chat {
         wiki.pages.retain(|p| !p.project);
     }
-    let after = if matches!(transport.as_str(), "openai_compat" | "chatgpt_plan") {
+    let after = if replays_http_history(&transport) {
         0
     } else {
         state
@@ -4335,17 +4344,18 @@ async fn send_turn_with_parent_delegation(
         .map(|p| p.transport.clone())
         .unwrap_or_else(|| body.provider_id.clone());
 
-    let has_active_binding = state
-        .db
-        .get_active_binding(
-            &session_id,
-            &body.provider_id,
-            &transport_kind,
-            &body.model_id,
-        )
-        .ok()
-        .flatten()
-        .is_some();
+    let has_active_binding = !matches!(transport_kind.as_str(), "grok_oauth" | "grok_api")
+        && state
+            .db
+            .get_active_binding(
+                &session_id,
+                &body.provider_id,
+                &transport_kind,
+                &body.model_id,
+            )
+            .ok()
+            .flatten()
+            .is_some();
 
     let (mut effective_profile, effective_overrides, _) = match resolve_session_permissions(
         &cfg_snapshot,
@@ -4462,13 +4472,7 @@ async fn send_turn_with_parent_delegation(
         && state.db.acp_roles(&session_id).unwrap_or(false);
     let mut swarm_delegation: Option<DelegationRecord> = None;
 
-    if acp
-        || swarm.is_some()
-        || matches!(
-            input.transport_kind.as_str(),
-            "openai_compat" | "chatgpt_plan"
-        )
-    {
+    if acp || swarm.is_some() || replays_http_history(&input.transport_kind) {
         let Ok(roles) = state.db.roles(&session_id) else {
             return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -5419,6 +5423,22 @@ async fn save_global_instruction(
     }
 }
 
+fn save_provider_config(
+    state: &DaemonState,
+    live: &mut Config,
+    updated: Config,
+    provider_id: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    updated.save(&state.config_path)?;
+    state
+        .registry
+        .write()
+        .unwrap()
+        .configure(provider_id, updated.providers.get(provider_id));
+    *live = updated;
+    Ok(())
+}
+
 async fn update_provider_config(
     State(state): State<Arc<DaemonState>>,
     Path(provider_id): Path<String>,
@@ -5549,19 +5569,13 @@ async fn update_provider_config(
                 }
             }
         }
-        if let Err(e) = cfg.save(&state.config_path) {
+        if let Err(e) = save_provider_config(&state, &mut live, cfg, &clean_id) {
             return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "config_save_failed",
                 e.to_string(),
             );
         }
-        state
-            .registry
-            .write()
-            .unwrap()
-            .configure(&clean_id, cfg.providers.get(&clean_id));
-        *live = cfg;
     }
     state.quotas.invalidate(&clean_id).await;
     state.provider_probes.invalidate(&clean_id);
@@ -5583,15 +5597,13 @@ async fn remove_provider(
         let mut live = state.config.write().unwrap();
         let mut cfg = live.clone();
         cfg.providers.remove(&provider_id);
-        if let Err(e) = cfg.save(&state.config_path) {
+        if let Err(e) = save_provider_config(&state, &mut live, cfg, &provider_id) {
             return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "config_save_failed",
                 e.to_string(),
             );
         }
-        state.registry.write().unwrap().configure(&provider_id, None);
-        *live = cfg;
     }
     state.quotas.invalidate(&provider_id).await;
     state.provider_probes.invalidate(&provider_id);

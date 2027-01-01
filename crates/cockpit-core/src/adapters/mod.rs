@@ -8,6 +8,7 @@ pub mod cloud;
 #[cfg(windows)]
 mod cloud_legacy;
 pub mod codex;
+pub mod grok_oauth;
 #[cfg(target_os = "macos")]
 pub(crate) mod guarded_cli;
 pub mod openai_compat;
@@ -218,6 +219,11 @@ fn build_with_aliases(
         }
         "openai_compat" => {
             let mut adapter = openai_compat::OpenAiCompatAdapter::new(provider_id.to_owned(), cfg);
+            adapter.aliases = aliases;
+            Some(Arc::new(adapter))
+        }
+        "grok_oauth" | "grok_api" => {
+            let mut adapter = grok_oauth::GrokOAuthAdapter::new(provider_id.to_owned(), cfg);
             adapter.aliases = aliases;
             Some(Arc::new(adapter))
         }

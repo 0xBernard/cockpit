@@ -1,8 +1,8 @@
 # Cockpit — Architecture Design (001)
 
-- **Status:** Ratified by Nathan 2026-11-25 ("looks good, we'll tweak as I use it"). Open items tracked in-section; revisit via PR.
+- **Status:** Ratified by the project owner 2026-11-25 ("looks good, we'll tweak as I use it"). Open items tracked in-section; revisit via PR.
 - **Date:** 2026-11-25
-- **Audience:** Nathan (review/decisions), Codex CLI (implementation)
+- **Audience:** Project owner (review/decisions), Codex CLI (implementation)
 - **Thesis:** A Tauri v2 desktop shell over a pure-Rust `cockpit-core` engine that fronts sanctioned AI CLIs and OpenAI-compatible HTTP endpoints behind one `Backend` trait, backed by local SQLite state, append-mostly workspace memory, and an embedded local MCP server so any driver model can invoke other models as inline tool calls.
 
 ---
@@ -87,7 +87,7 @@ Every CLI and HTTP backend implements one internal `Backend` trait registered in
    - Tool loop: `send_turn` loops in-process while `finish_reason == "tool_calls"`, executing tool calls via `SubagentBroker` (or Phase 4 local tools), emitting `ToolCallStart`/`ToolCallResult`/`UsageReport` per round, and sending tool results back in the next request.
    - Model catalog: `GET <base_url>/v1/models` (fallback `GET /api/tags` when `flavor = "ollama"`).
    - Auth: optional bearer token read from OS keychain or named env var (`api_key_env`); never persisted in SQLite.
-   - `VERIFY:` base URL, auth header, model IDs, and usage payload for Nathan's "ollama keyed usage" endpoint; whether local Ollama populates `usage` in `/v1/chat/completions` SSE chunks on the installed version.
+   - `VERIFY:` base URL, auth header, model IDs, and usage payload for the project owner's "ollama keyed usage" endpoint; whether local Ollama populates `usage` in `/v1/chat/completions` SSE chunks on the installed version.
 
 ---
 
@@ -140,7 +140,7 @@ Default location per workspace: `<workspace_root>/.cockpit/` (plain Markdown, re
 - **Tier 2 — Per-Turn Append Delta (prefixed to the new user message ONLY when changed):**
   - Emits `<cockpit_context_delta>` containing only diffs since `last_synced_msg_seq`:
     - Changed `git branch` / `git status --porcelain` summary (capped at e.g. 50 lines; omitted if unchanged).
-    - Updated `.cockpit/project.md` or `.cockpit/memory.md` diff if either file's SHA-256 changed on disk (edited by Nathan, another model, or a subagent); manual "Reset binding" UI button allows a clean Tier 1 re-seed if desired.
+    - Updated `.cockpit/project.md` or `.cockpit/memory.md` diff if either file's SHA-256 changed on disk (edited by the project owner, another model, or a subagent); manual "Reset binding" UI button allows a clean Tier 1 re-seed if desired.
     - `<handoff_delta>` of any turns run on a different model since `last_synced_msg_seq`.
   - Because Tier 2 appends at the tail, all earlier turns keep an identical prefix.
 - **Shared Memory Writes:** Models update `.cockpit/memory.md` via native file tools or Cockpit's `memory_append` MCP tool (file-locked append with `[YYYY-MM-DD][provider/model]` header). When `memory.md` exceeds a soft threshold (default 16 KB), UI shows a manual "Compact memory" button; Cockpit never silently rewrites history mid-session.
@@ -179,7 +179,7 @@ The driver model must invoke other models as **inline tool calls** and receive r
 ### What agy does natively (research: `docs/research/agy-swarm.md`, 2026-11-25)
 - agy has three multi-agent mechanisms: (1) native tool-driven subagents (`define_subagent` / `invoke_subagent` / `manage_subagent` / `send_message`) with async wakeup and per-worker workspace isolation (`inherit` | `branch` clone | `share` worktree, including uncommitted changes since 1.5.5); (2) `/swarm` — a user-only, quota-heavy coordinator + shared append-only board (`board.jsonl` + `members.json`), worker `@mention` wakeups, `waiting` members park at zero token cost; (3) `run_workflow` Python orchestration.
 - Print mode (`-p`) supports subagents out of the box; `subagent_info` events (`conversation_id`, `log_uri`, `workspace_uris`) stream in `stream-json`, so Cockpit can surface subagent state from an agy driver without any custom plumbing.
-- **Decision:** Cockpit's own `delegate_subagent` broker stays the canonical cross-provider path (it is the only option for codex/opencode/ollama drivers). The same UI inspector renders both agy-native subagents (parsed from `subagent_info`) and broker-dispatched ones. `/swarm` is NOT adopted: user-invoked only, quota-heavy, Gemini-only; if Nathan ever wants it, it's a future opt-in, not part of the core loop.
+- **Decision:** Cockpit's own `delegate_subagent` broker stays the canonical cross-provider path (it is the only option for codex/opencode/ollama drivers). The same UI inspector renders both agy-native subagents (parsed from `subagent_info`) and broker-dispatched ones. `/swarm` is NOT adopted: user-invoked only, quota-heavy, Gemini-only; if the project owner ever wants it, it's a future opt-in, not part of the core loop.
 - Useful borrow from agy: worktree/branch isolation for writing subagents. Phase 3+ should support `workspace: branch|share|inherit` on `delegate_subagent` instead of only a global write lock.
 
 ### Guardrails & UI Inspection
@@ -259,15 +259,15 @@ Three-pane collapsible layout, keyboard-first, dark/light theme:
 | **2: Work Mode, Shared Memory, & Model Switching** | Add `workspaces`, `.cockpit/` memory reader/editor, Tier 1 seed + Tier 2 append-only delta assembler, Chat vs Work isolation, file/image attachments, and mid-conversation model switching (`last_synced_msg_seq` handoff). | Work session in a git repo switches Gemini -> Codex -> Gemini without re-explaining context; returning to Gemini resumes its prior `provider_session_id` with delta-only input. |
 | **3: `opencode`, `ollama`, & Subagent Broker** | Implement `OpenCodeCliAdapter` and `OpenAiCompatHttpAdapter`. Build embedded loopback MCP server + `SubagentBroker` (`delegate_subagent`, `list_available_models`, `memory_append`), recursion cap, workspace write lock, inline subagent cards, and Subagent Inspector drawer. | Gemini or Codex driver delegates to `opencode` (GLM/DeepSeek) and receives inline tool result in the same turn; subagent usage logs under `role_kind='subagent'`; live output visible in inspector. |
 | **4: Usage Dashboard & Daily-Driver Hardening** | Build Usage Dashboard (aggregates, cache-hit %, exports), Providers & Health screen, keyboard shortcuts, crash/timeout/stale-binding recovery, and optional minimal Work tools for HTTP backends. | All 4 backends pass health check; Usage Dashboard matches SQLite queries; mid-turn CLI kill recovers cleanly without corrupting session state. |
-| **5: Direct Gemini Swap (Deferred)** | Triggered once Nathan's Google OAuth client is approved for the per-user-quota scope. Implement `GoogleAiPlanAdapter` per [002-google-ai-plan.md](002-google-ai-plan.md); swap via `providers.gemini.transport` in `config.toml`. | Existing Gemini sessions continue via handoff with zero schema or UI changes; plan-quota errors (daily limit, not-on-plan, kill switch) surface as first-class states. |
+| **5: Direct Gemini Swap (Deferred)** | Triggered once the project owner's Google OAuth client is approved for the per-user-quota scope. Implement `GoogleAiPlanAdapter` per [002-google-ai-plan.md](002-google-ai-plan.md); swap via `providers.gemini.transport` in `config.toml`. | Existing Gemini sessions continue via handoff with zero schema or UI changes; plan-quota errors (daily limit, not-on-plan, kill switch) surface as first-class states. |
 
 ---
 
-## 11. Open Questions for Nathan
+## 11. Open Questions for the project owner
 
-1. ~~**Target desktop OS(es):**~~ **Answered 2026-11-25:** Windows is Nathan's desktop; Cockpit is Windows-first (Tauri v2 + WebView2). Linux/macOS untested.
+1. ~~**Target desktop OS(es):**~~ **Answered 2026-11-25:** Windows is the project owner's desktop; Cockpit is Windows-first (Tauri v2 + WebView2). Linux/macOS untested.
 2. ~~**Work-mode tool approvals:**~~ **Answered 2026-11-25:** Both, as a per-session toggle — manual approve and YOLO/auto-approve, standard approval UX. Delegate to each CLI's sandbox/approval policy under the hood rather than building bespoke prompts in v1.
-3. ~~**`.cockpit/` memory location:**~~ **Decided 2026-11-25:** canonical memory lives in Cockpit app storage keyed by workspace root; repos stay untouched; export-to-repo is a possible later feature. (Nathan: "looks good, we'll tweak as I use it.")
+3. ~~**`.cockpit/` memory location:**~~ **Decided 2026-11-25:** canonical memory lives in Cockpit app storage keyed by workspace root; repos stay untouched; export-to-repo is a possible later feature. (Project owner: "looks good, we'll tweak as I use it.")
 4. **Ollama keyed usage:** Plain API key against the Ollama-hosted endpoint (same provider family as the agent box's ollama-cloud). Treat as OpenAI-compatible HTTP with bearer auth; no CLI. Open: whether Ollama models get built-in Work-mode file/shell tools (Phase 4) or stay Chat + subagent-only.
 5. ~~**Mid-conversation model switch UX:**~~ **Answered 2026-11-25:** inline switching in the same thread via handoff delta (as designed).
 6. ~~**Subagent defaults:**~~ **Answered 2026-11-25** (after Neon's agy swarm research — see `docs/research/agy-swarm.md`): `max_depth = 1`, `timeout_secs = 300`, parallel `readonly` subagents, serialized `work` subagents with per-workspace write lock, `work` subagents require explicit user confirmation. Rationale: mirrors agy's own shape (depth-1, worktree/branch isolation for writing workers) without cloning its quota-heavy coordinator swarm.

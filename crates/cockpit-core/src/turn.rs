@@ -274,7 +274,7 @@ impl TurnExecutor {
     pub fn start_turn(
         &self,
         backend: Arc<dyn Backend>,
-        input: TurnInput,
+        mut input: TurnInput,
     ) -> Result<StartedTurn, TurnStartError> {
         use crate::model_policy::{validate_explicit_selection, validate_selection};
         validate_explicit_selection(&input.provider_id, &input.model_id)
@@ -284,6 +284,10 @@ impl TurnExecutor {
         if let Some(team) = &input.team {
             team.validate_selections()
                 .map_err(TurnStartError::ModelPolicy)?;
+        }
+        if matches!(input.transport_kind.as_str(), "grok_oauth" | "grok_api") {
+            input.resume_binding = false;
+            input.explicit_provider_session_id = None;
         }
         if let Some(id) = &input.explicit_provider_session_id {
             self.db
@@ -506,7 +510,7 @@ impl TurnExecutor {
 
         let replay = matches!(
             input.transport_kind.as_str(),
-            "openai_compat" | "chatgpt_plan"
+            "openai_compat" | "chatgpt_plan" | "grok_oauth" | "grok_api"
         );
         let mut history = Vec::new();
         if replay || input.catch_up {
@@ -1401,9 +1405,23 @@ mod tests {
 
     #[tokio::test]
     async fn openai_compat_replays_bounded_history_without_a_session_binding() {
+        assert_stateless_history_replay("ollama", "openai_compat").await;
+    }
+
+    #[tokio::test]
+    async fn grok_oauth_replays_bounded_history_without_a_session_binding() {
+        assert_stateless_history_replay("grok", "grok_oauth").await;
+    }
+
+    #[tokio::test]
+    async fn grok_api_replays_bounded_history_without_a_session_binding() {
+        assert_stateless_history_replay("grok_api", "grok_api").await;
+    }
+
+    async fn assert_stateless_history_replay(provider_id: &str, transport: &str) {
         let (db, session_id) = setup_db_and_session();
         let executor = TurnExecutor::new(db.clone());
-        let (backend, recorded) = MockBackend::new("ollama", |_req| {
+        let (backend, recorded) = MockBackend::new(provider_id, |_req| {
             Box::pin(async move {
                 let (handle, tx, _cancel_rx) = TurnHandle::channel(4);
                 tx.send(TurnEvent::TurnComplete { stop_reason: None })
@@ -1418,8 +1436,8 @@ mod tests {
                     backend.clone(),
                     TurnInput::new(
                         &session_id,
-                        "ollama",
-                        "openai_compat",
+                        provider_id,
+                        transport,
                         "model",
                         Mode::Chat,
                         prompt,

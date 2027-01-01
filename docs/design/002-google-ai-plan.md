@@ -1,8 +1,8 @@
 # Cockpit — Google AI Plan Integration Plan (a.k.a. "Antigravity" / Gemini path)
 
-- **Status:** Proposal — not ratified, no code written. Nathan registers the OAuth client first; implementation starts only after this doc is ratified.
+- **Status:** Proposal — not ratified, no code written. The project owner registers the OAuth client first; implementation starts only after this doc is ratified.
 - **Date:** 2026-11-28
-- **Audience:** Nathan (decisions), Codex CLI (implementation, later)
+- **Audience:** Project owner (decisions), Codex CLI (implementation, later)
 - **Supersedes/details:** `001-architecture.md` §8 "Gemini Path" and Phase 5 of §10. That section assumed the only routes were `agy` today and an unannounced Google opening "~Dec 2". The opening has now effectively happened in public: `earendil-works/pi` PR #12614 ("Google AI plan", draft, opened 2026-11-27) implements exactly the third-party harness route we were waiting for.
 - **Source of truth for wire details:** the PR diff at commit `628d2cc` (`https://github.com/earendil-works/pi/pull/12614`, 29 files, +1710/−4, **draft, unmerged** as of 2026-11-28). Line references below point at that diff.
 
@@ -18,7 +18,7 @@ pi added a new provider, `google-ai-plan`, that lets the pi coding agent use the
 - **Scope:** `openid email profile https://www.googleapis.com/auth/generative-language.peruserquota`.
 - **Client approval is per-app:** "Google approves each app's client separately and does not allow one app to use another's, so pi-ai ships none." pi's own client (`1023131902207-qip7ip8p3hl0hi4cptjkv2dkigkt03om.apps.googleusercontent.com`) is approved for pi only. Forks/other apps must register their own (see the PR's `client-identity.ts` and `packages/ai/README.md` additions).
 - **Google identifies apps by `User-Agent`** (`<app>/<version>`), so cockpit must send a stable one.
-- **pi ships no client id in the library.** The coding-agent passes pi's own client into `googleAiPlanProvider({ clientId, clientSecret })`. Cockpit must do the same with Nathan's client.
+- **pi ships no client id in the library.** The coding-agent passes pi's own client into `googleAiPlanProvider({ clientId, clientSecret })`. Cockpit must do the same with the project owner's client.
 - **Secret handling:** the desktop-app client secret is treated as non-confidential (RFC 8252 §8.5) — installed apps can't keep secrets. Loopback + PKCE + DPoP are what actually protect sign-in. Keep it out of git anyway (config/keychain, not tree).
 
 ### Fixed model catalog (no list endpoint)
@@ -54,7 +54,7 @@ Google's docs (as cited in the PR) treat the refresh grant as expiring (~7 days)
 
 ---
 
-## 2. What Nathan has to do (the gating step)
+## 2. What the project owner has to do (the gating step)
 
 1. **Have an eligible Google AI plan.** Ultra is what the PR targets; it is unclear whether Pro gets the same per-user quota endpoint (see §7). Confirm the plan at https://one.google.com/ai.
 2. **Create a Google Cloud project** (or reuse one) and an **OAuth consent screen** (External; app name e.g. "Cockpit", support email, no sensitive scopes beyond the two below).
@@ -109,14 +109,14 @@ Implements the existing `Backend` trait. Sketch of the work, mapped from the PR:
 
 ## 4. Suggested sequencing
 
-1. Nathan: plan confirmed + Cloud project + Desktop client created; approval request submitted (§2). **Blocking for everything below except 2–3.**
+1. Project owner: plan confirmed + Cloud project + Desktop client created; approval request submitted (§2). **Blocking for everything below except 2–3.**
 2. Codex: mock-server fixture of the Interactions SSE stream + OAuth loopback harness (fixtures captured from the pi PR's behavior, or handwritten from §1). Implement adapter + tests behind a feature flag. (~Phase 5 scope, can be pulled forward in parallel with Phases 1–4 since it doesn't touch them.)
 3. When client approved: flip `transport = "google_ai_plan"`, run the §8-style acceptance test (multi-turn, tool call, resume after restart, usage rows, error paths: 429 daily, 403 SERVICE_DISABLED, 401 re-login).
 4. Update `001-architecture.md` §8 to "done" and renumber Phase 5 accordingly.
 
 ## 5. Risks / open questions
 
-1. **Approval is opaque and per-app.** No public form; the PR cites unpublished partner docs. If Google never approves a personal/third-party client, the whole route is dead and agy stays the answer. Mitigation: none technical — start the request early; Nathan to find the right Google channel (AI plan partner program / his Google contact).
+1. **Approval is opaque and per-app.** No public form; the PR cites unpublished partner docs. If Google never approves a personal/third-party client, the whole route is dead and agy stays the answer. Mitigation: none technical — start the request early; the project owner to find the right Google channel (AI plan partner program / his Google contact).
 2. **Plan tier vs model availability.** PR labels everything "Ultra"; PR discussion notes Hydrogen (all plans), Neon (Pro+), Carbon (Ultra-only), Flash-Lite (all plans) per Google's plan docs, and the 429 `limit: 0` classifier handles "not on plan". Exact entitlement per tier is unverified — treat as unknown until first live call.
 3. **The PR is a draft.** Endpoint shapes, scope, or model list could change before merge; the doc above describes commit `628d2cc`. Pin the fixtures to that commit and re-diff before implementing.
 4. **"Dec 2" date was never confirmed** and may have passed silently or slipped; nothing here depends on the date, only on approval of the client.
@@ -133,7 +133,7 @@ Implements the existing `Backend` trait. Sketch of the work, mapped from the PR:
 - Existing cockpit context: `docs/design/001-architecture.md` §2 (Backend trait), §3 (sessions/swap), §8 (Gemini path), Phase 5; `docs/research/agy-swarm.md` (agy capability baseline)
 - Plans page: https://one.google.com/ai
 
-## 7. Open questions for Nathan
+## 7. Open questions for the project owner
 
 1. Which Google AI plan are you on (Pro vs Ultra)? Determines which of the four models we should expect to work.
 2. Do you already have a route to request the per-user-quota approval (Google contact / partner program), or should we probe the Cloud Console for a self-serve path?
@@ -153,16 +153,16 @@ No public application process exists yet; everything below is inference from pub
 - **Pattern across both approved apps:** Google approves *applications* (Pi, Hermes), not individuals; approval is per-client, revocable per-client (kill switch), and (for Hermes at least) gated to a tester list until verification completes.
 - **Google's current official line** (discuss.ai.google.dev, Oct 2026): consumer plan quota in third-party harnesses is not a supported self-serve flow; supported paths are AI Studio API key or Gemini Enterprise.
 
-**Implications for cockpit:** a personal/tool client with no org behind it is unlikely to be approved today. Realistic paths after Dec 2: (a) official self-serve/partner program announced; (b) ride Hermes/Nous Portal's approved path from cockpit (Nathan is changing Hermes on/around Dec 2 anyway); (c) keep `agy` as the Gemini route. Registering our own client now is still useful as a probe (add Nathan as test user, attempt consent; success/failure is information) but expect `access_denied`/`disabled_client` until Google opens the program.
+**Implications for cockpit:** a personal/tool client with no org behind it is unlikely to be approved today. Realistic paths after Dec 2: (a) official self-serve/partner program announced; (b) ride Hermes/Nous Portal's approved path from cockpit (the project owner is changing Hermes on/around Dec 2 anyway); (c) keep `agy` as the Gemini route. Registering our own client now is still useful as a probe (add the project owner as test user, attempt consent; success/failure is information) but expect `access_denied`/`disabled_client` until Google opens the program.
 
 ---
 
 ## 9. Addendum — Antigravity ACP is the sanctioned Gemini path (2026-12-01)
 
-Nathan called the ACP route the clean path and the Google AI Plan / per-user-quota route (§1–§8) is no longer the intended way in for cockpit.
+The project owner called the ACP route the clean path and the Google AI Plan / per-user-quota route (§1–§8) is no longer the intended way in for cockpit.
 
 - **ToS basis.** Google Antigravity Additional Terms of Service (https://antigravity.google/terms/, §6): "running the unmodified Antigravity harness through its supported interfaces—such as wrapping it with a third-party UI (e.g., via agent client protocol), calling it as a tool or subagent from another harness, using the Antigravity CLI in headless mode … is permitted." What remains prohibited: lifting Antigravity OAuth tokens into third-party software, repurposing the harness as a raw model proxy, or sharing/pooling entitlements. Cockpit's `agy_acp` transport wraps the unmodified `agy` binary over `agy acp`, so it sits squarely in the permitted lane. The CLI owns sign-in. Cockpit uses only the exit status of `agy login --status` to check it.
 - **What changed in code (2026-12-01):** `gemini` provider (`agy_acp`, binary `agy`, effort `high`) flipped to `enabled = true` by default (`config.rs`, `config.example.toml`, UI seed); the "hold until Dec 2" gates removed. `~/.config/cockpit/config.toml` on the agent box enables it explicitly. ACP `initialize` handshake verified against agy 1.5.20 (returns protocolVersion 1, agentInfo "Antigravity ACP Server", authMethods incl. `oauth-personal`).
 - **What did NOT change:** §1–§8 remain the reference for the per-user-quota route. It is unimplemented and stays optional/blocked on Google approval; if it ever ships it would be an additional transport, not a replacement, and would need its own review against these terms.
-- **Usage/quota:** ACP turns ride Nathan's Antigravity entitlement; cockpit neither meters nor can enforce plan limits. Quota surfacing stays "not reported by agy" until Google exposes it.
+- **Usage/quota:** ACP turns ride the project owner's Antigravity entitlement; cockpit neither meters nor can enforce plan limits. Quota surfacing stays "not reported by agy" until Google exposes it.
 - **Residual risks:** unauthenticated `agy` (no `agy` Google login on the machine) fails at turn time, not at health-check time — health currently proves the binary/ACP handshake, not Google auth. UI surfaces this as turn errors. A real end-to-end turn through the desktop app has not been run yet.

@@ -71,8 +71,8 @@ I1125 10:58:32.151294     138 server.go:6369] [RemoteControl] Session toggle is 
 I1125 10:58:32.151302     138 server.go:6047] [RemoteControl] Resolved proxyServerURL: ""
 I1125 10:58:32.151316     154 keyring.go:64] keyringAuth: loaded token, expiry=2026-11-25 11:23:27.272467195 -0800 PST expired=false
 I1125 10:58:32.151344       1 auth.go:157] ChainedAuth: authenticated via keyring (effective: keyring)
-I1125 10:58:32.151353       1 server_oauth.go:221] applyAuthResult: email=nathan.reichlin@gmail.com, authMethod=consumer, quotaProject=
-I1125 10:58:32.151367       1 server_oauth.go:226] OAuth: authenticated successfully as nathan.reichlin@gmail.com
+I1125 10:58:32.151353       1 server_oauth.go:221] applyAuthResult: email=operator@example.invalid, authMethod=consumer, quotaProject=
+I1125 10:58:32.151367       1 server_oauth.go:226] OAuth: authenticated successfully as operator@example.invalid
 I1125 10:58:32.151374       1 server_oauth.go:235] b.codeAssistClient.AuthProvider (0x200e2054b1d0) is same as b.cliAuth (0x200e2054b1d0)
 I1125 10:58:32.151373     138 profiler.go:231] Continuous pprof profiling is disabled.
 I1125 10:58:32.151392     194 manager.go:98] Migration [MIGRATION_ID_SANITY_CHECK_PROJECT_URIS] is enabled

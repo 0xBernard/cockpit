@@ -2,8 +2,10 @@
 name = "cockpit-core"
 version = "0.1.0"
 edition = "2021"
+license-file = "../../LICENSE"
 
 [dependencies]
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
 fs2 = "0.4"
 getrandom = "0.2"
@@ -31,7 +33,6 @@ tree-sitter-go = "0.25"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-base64 = "0.22"
 jsonwebtoken = { version = "9", default-features = false }
 url = "2"
 uuid = { version = "1", features = ["v4"] }

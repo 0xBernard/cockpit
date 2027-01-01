@@ -35,6 +35,26 @@ heavy = "gpt-6.3-astra"
 medium = "gpt-6.3-astra"
 light = "gpt-6.2-sol"
 
+[providers.grok]
+# Sign in from Providers to use the shared Grok subscription weekly pool.
+enabled = true
+transport = "grok_oauth"
+display_name = "Grok"
+base_url = "https://cli-chat-proxy.grok.com/v1"
+billing_mode = "subscription"
+default_effort = "high"
+
+[providers.grok_api]
+# Metered separately from Grok subscriptions. Save a key from Providers or
+# supply it through the environment.
+enabled = true
+transport = "grok_api"
+display_name = "Grok API"
+base_url = "https://api.grok.com/v1"
+billing_mode = "payg"
+api_key_env = "XAI_API_KEY"
+default_effort = "high"
+
 [providers.opencode]
 enabled = false
 transport = "opencode_cli"

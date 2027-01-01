@@ -1,6 +1,6 @@
 # Cockpit: typed file tools + parallel tool dispatch for the in-process tool loop
 
-- **Status:** Approved by Nathan 2026-12-03 ("this repo got Gemini working ~5x faster than the agy cli using this harness... Cockpit: add native typed file tools + parallel tool dispatch to the in-process tool loop").
+- **Status:** Approved by 0xBernard 2026-12-03 ("this repo got Gemini working ~5x faster than the agy cli using this harness... Cockpit: add native typed file tools + parallel tool dispatch to the in-process tool loop").
 - **Audience:** Codex CLI (implementation). Read `docs/design/001-architecture.md` §2 (Backend trait / TurnRequest / TurnEvent) and `docs/tasks/openai-compat-adapter.md` first.
 - **Motivation:** rekursiv-ai/sagent's 5.3x Gemini speedup over Antigravity CLI (https://rekursiv.ai/blog/neon-5x-faster/) comes mostly from typed file tools (Read/Edit/Grep/Glob instead of bash) and batching independent tool calls per turn. Cockpit's `OpenAiCompatAdapter` currently has **no tool support at all** and `turn.rs` passes `tools: Vec::new()`. This adds the sagent-style loop for stateless HTTP backends (Ollama local/keyed, generic OpenAI-compatible endpoints) in Work mode. CLI adapters (agy/codex/opencode) keep their own native tools and ignore `req.tools`; do not touch them.
 

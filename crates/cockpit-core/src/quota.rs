@@ -7,6 +7,7 @@ pub use live::local_go_usage;
 use crate::{
     adapters::{build_command, resolve_binary},
     config::{Config, ProviderConfig},
+    xai_oauth::{self, DEFAULT_XAI_OAUTH_BASE_URL},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -426,6 +427,29 @@ async fn probe(id: &str, pcfg: &ProviderConfig, retry: &AtomicU64) -> ProviderQu
     let billing_mode = BillingMode::from_str_lossy(pcfg.resolved_billing_mode());
     let mut quota = parse_quota_json(id, &provider_name, &pcfg.transport, &Value::Null);
     quota.billing_mode = billing_mode;
+    if pcfg.transport == "grok_oauth" {
+        let mut weekly = QuotaWindow::empty(QuotaWindowKind::Weekly);
+        match grok_weekly_usage(pcfg).await {
+            Ok(percent) => {
+                weekly.used_percent = Some(percent);
+                weekly.used_label = Some(format!("{percent:.1}% of weekly pool used"));
+                quota.status = QuotaStatus::Partial;
+                quota.note = Some("Weekly pool shared across Grok and Grok Build".into());
+            }
+            Err(note) => quota.note = Some(note.into()),
+        }
+        quota.windows = vec![weekly];
+        return quota;
+    }
+    if pcfg.transport == "grok_api" {
+        if let Some(balance) = pcfg.credits_balance_usd {
+            quota.status = QuotaStatus::Partial;
+            quota.credits_remaining_usd = Some(balance);
+            quota.credits_total_usd = Some(balance);
+        }
+        quota.note = Some("Metered API credits; manage billing in console.x.ai".into());
+        return quota;
+    }
     if live::probe(&mut quota, pcfg, retry).await {
         return quota;
     }
@@ -480,12 +504,105 @@ async fn probe(id: &str, pcfg: &ProviderConfig, retry: &AtomicU64) -> ProviderQu
     quota
 }
 
+async fn grok_weekly_usage(config: &ProviderConfig) -> Result<f32, &'static str> {
+    let client = xai_oauth::http_client();
+    let token = xai_oauth::ensure_fresh_token(
+        &client,
+        &xai_oauth::issuer_from_env(),
+        &xai_oauth::token_path_for(config),
+        false,
+    )
+    .await
+    .map_err(|_| "Sign in with Grok OAuth to read weekly pool usage")?;
+    let base = config
+        .base_url
+        .as_deref()
+        .unwrap_or(DEFAULT_XAI_OAUTH_BASE_URL)
+        .trim_end_matches('/');
+    let mut headers = xai_oauth::oauth_headers(base, &token.access_token)
+        .map_err(|_| "Invalid Grok OAuth billing endpoint configuration")?;
+    headers.insert(
+        "x-xai-token-auth",
+        reqwest::header::HeaderValue::from_static("xai-grok-cli"),
+    );
+    let response = client
+        .get(format!("{base}/billing"))
+        .query(&[("format", "credits")])
+        .headers(headers)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|_| "Weekly pool quota endpoint unavailable; see grok.com/dashboard")?;
+    let body: Value = response
+        .json()
+        .await
+        .map_err(|_| "Could not read weekly pool quota; see grok.com/dashboard")?;
+    grok_weekly_percent(&body)
+        .ok_or("Weekly pool quota response has no usage percentage; see grok.com/dashboard")
+}
+
+fn grok_weekly_percent(body: &Value) -> Option<f32> {
+    [
+        &body["config"]["creditUsagePercent"],
+        &body["creditUsagePercent"],
+    ]
+    .into_iter()
+    .find_map(|value| {
+        value
+            .as_f64()
+            .or_else(|| value.as_str()?.trim().parse().ok())
+            .filter(|percent| percent.is_finite())
+    })
+    .map(|percent| percent.clamp(0.0, 100.0) as f32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::ProviderConfig;
     use serde_json::json;
     use std::path::PathBuf;
+
+    #[test]
+    fn grok_weekly_usage_accepts_numeric_and_string_percentages() {
+        assert_eq!(
+            grok_weekly_percent(&json!({"config": {"creditUsagePercent": 42.5}})),
+            Some(42.5)
+        );
+        assert_eq!(
+            grok_weekly_percent(&json!({"creditUsagePercent": "37"})),
+            Some(37.0)
+        );
+        assert_eq!(grok_weekly_percent(&json!({"creditUsagePercent": "NaN"})), None);
+        assert_eq!(grok_weekly_percent(&Value::Null), None);
+    }
+
+    #[tokio::test]
+    async fn grok_quota_reports_unavailable_without_credentials() {
+        let missing = std::env::temp_dir()
+            .join(crate::store::new_id())
+            .join("grok_oauth.json");
+        let mut config = Config::default_providers();
+        config.providers.get_mut("grok").unwrap().auth_source =
+            Some(missing.to_string_lossy().into_owned());
+        let retry = AtomicU64::new(0);
+        let oauth = probe("grok", &config.providers["grok"], &retry).await;
+        assert_eq!(oauth.status, QuotaStatus::Unavailable);
+        assert_eq!(oauth.billing_mode, BillingMode::Subscription);
+        assert_eq!(oauth.windows, [QuotaWindow::empty(QuotaWindowKind::Weekly)]);
+        assert_eq!(
+            oauth.note.as_deref(),
+            Some("Sign in with Grok OAuth to read weekly pool usage")
+        );
+        let api = probe("grok_api", &config.providers["grok_api"], &retry).await;
+        assert_eq!(api.status, QuotaStatus::Unavailable);
+        assert_eq!(api.billing_mode, BillingMode::Payg);
+        assert_eq!(
+            api.note.as_deref(),
+            Some("Metered API credits; manage billing in console.x.ai")
+        );
+    }
 
     #[tokio::test]
     async fn missing_configured_opencode_binary_returns_unavailable_cleanly() {

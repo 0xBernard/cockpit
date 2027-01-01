@@ -79,6 +79,7 @@
   --prov-codex: #65C18C;
   --prov-opencode: #D88A32;
   --prov-ollama: #A8A69C;
+  --prov-grok: #5EC8E5;
 
   /* Syntax highlighting */
   --tok-kw: #E8E4D8;
@@ -171,6 +172,7 @@
   --prov-codex: #176B4D;
   --prov-opencode: #8A5A00;
   --prov-ollama: #706B64;
+  --prov-grok: #0E7C8C;
 
   --tok-kw: #0B7285;
   --tok-type: #111111;
@@ -390,6 +392,7 @@ select:focus-visible,
 .prov-dot-codex { background: var(--prov-codex); }
 .prov-dot-opencode { background: var(--prov-opencode); }
 .prov-dot-ollama { background: var(--prov-ollama); }
+.prov-dot-grok { background: var(--prov-grok); }
 
 /* User message inline code override */
 .mc-user-body code {

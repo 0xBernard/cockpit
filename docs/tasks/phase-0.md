@@ -1,7 +1,7 @@
 # Phase 0 — Spike & Skeleton
 
 Dispatch: Codex CLI. Repo: this repo (`cockpit`). Read `docs/design/001-architecture.md`
-first — it is the source of truth for architecture. Nathan ratified it 2026-11-25.
+first — it is the source of truth for architecture. 0xBernard ratified it 2026-11-25.
 Do NOT redesign it; Phase 0 exists to de-risk the `VERIFY:` items and lay the skeleton.
 
 ## Deliverables

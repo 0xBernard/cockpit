@@ -1,5 +1,7 @@
 # Cockpit
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+
 **[Start here — install Cockpit and send your first message](docs/START-HERE.md)** · [Download for Windows](https://github.com/0xBernard/cockpit/releases/latest)
 
 Both Windows builds include the offline guide `START-HERE.txt`. No repository clone is required.
@@ -188,3 +190,11 @@ cargo build --release -p cockpitd -p cockpit-desktop
 ```
 
 On Windows x64, run `./scripts/build-windows.ps1` to build the portable ZIP, NSIS installer, and `SHA256SUMS.txt` under `target/release/bundle/`. See [Building, Testing & Releases](docs/reference/development.md) for full details.
+
+## License
+
+Cockpit is licensed under the MIT + No Capture License (`MITNC-1.1`). See the repository's [LICENSE](LICENSE) and the [published MITNC-1.1 text](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE).
+
+Commercial use, forks, and resale are free for everyone except Excluded Parties as defined in the license. The initials `NC` stand for No Capture.
+
+`SPDX-License-Identifier: LicenseRef-MITNC-1.1`

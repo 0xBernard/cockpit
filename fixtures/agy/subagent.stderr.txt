@@ -84,8 +84,8 @@ I1125 10:58:10.347900       1 printmode.go:410] Print mode: not authenticated, t
 I1125 10:58:10.347965     246 composite_token_storage.go:135] Using file-based token storage because SSH session detected
 I1125 10:58:10.348221     246 keyring.go:64] keyringAuth: loaded token, expiry=2026-11-25 11:23:27.272467195 -0800 PST expired=false
 I1125 10:58:10.348252       1 auth.go:157] ChainedAuth: authenticated via keyring (effective: keyring)
-I1125 10:58:10.348267       1 server_oauth.go:221] applyAuthResult: email=nathan.reichlin@gmail.com, authMethod=consumer, quotaProject=
-I1125 10:58:10.348280       1 server_oauth.go:226] OAuth: authenticated successfully as nathan.reichlin@gmail.com
+I1125 10:58:10.348267       1 server_oauth.go:221] applyAuthResult: email=operator@example.invalid, authMethod=consumer, quotaProject=
+I1125 10:58:10.348280       1 server_oauth.go:226] OAuth: authenticated successfully as operator@example.invalid
 I1125 10:58:10.348287       1 server_oauth.go:235] b.codeAssistClient.AuthProvider (0x1ed23e556ff0) is same as b.cliAuth (0x1ed23e556ff0)
 W1125 10:58:10.350490     257 cache.go:201] Failed to refresh cache in background: admin controls not applicable
 W1125 10:58:10.350573     280 cache.go:201] Failed to refresh cache in background: admin controls not applicable

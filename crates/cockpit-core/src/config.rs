@@ -778,7 +778,10 @@ pub fn is_builtin_provider(id: &str) -> bool {
     if id == "chatgpt" || crate::adapters::cloud::Cloud::from_id(id).is_some() {
         return true;
     }
-    matches!(id, "gemini" | "codex" | "opencode" | "ollama")
+    matches!(
+        id,
+        "gemini" | "codex" | "opencode" | "ollama" | "grok" | "grok_api"
+    )
 }
 
 impl Config {
@@ -850,6 +853,43 @@ impl Config {
                 ..Default::default()
             },
         );
+        for (id, transport, label, base_url, billing, api_key_env) in [
+            (
+                "grok",
+                "grok_oauth",
+                "Grok",
+                crate::xai_oauth::DEFAULT_XAI_OAUTH_BASE_URL,
+                "subscription",
+                None,
+            ),
+            (
+                "grok_api",
+                "grok_api",
+                "Grok API",
+                "https://api.grok.com/v1",
+                "payg",
+                Some("XAI_API_KEY"),
+            ),
+        ] {
+            providers.insert(
+                id.into(),
+                ProviderConfig {
+                    enabled: true,
+                    transport: transport.into(),
+                    display_name: Some(label.into()),
+                    base_url: Some(base_url.into()),
+                    api_key_env: api_key_env.map(String::from),
+                    default_effort: Some("high".into()),
+                    tiers: ModelTiersConfig {
+                        heavy: Some("grok-5-beta".into()),
+                        medium: Some("grok-4.7".into()),
+                        light: Some("grok-4.6".into()),
+                    },
+                    billing_mode: Some(billing.into()),
+                    ..Default::default()
+                },
+            );
+        }
         providers.insert(
             "opencode".into(),
             ProviderConfig {
@@ -1074,6 +1114,37 @@ mod tests {
         assert!(crate::BackendRegistry::from_config(&legacy)
             .get("claude")
             .is_none());
+    }
+
+    #[test]
+    fn grok_defaults_and_example_config_pass_model_policy() {
+        let defaults = Config::default_providers();
+        let example_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.toml");
+        let raw_example = Config::load(&example_path).unwrap();
+        let example = Config::load_or_default(example_path);
+        let registry = crate::BackendRegistry::from_config(&defaults);
+        for (id, transport, label, billing) in [
+            ("grok", "grok_oauth", "Grok", "subscription"),
+            ("grok_api", "grok_api", "Grok API", "payg"),
+        ] {
+            assert!(registry.get(id).is_some());
+            let provider = &raw_example.providers[id];
+            assert_eq!(provider.transport, transport);
+            crate::model_policy::validate_provider(id, provider).unwrap();
+            for config in [&defaults, &example] {
+                let provider = &config.providers[id];
+                crate::model_policy::validate_provider(id, provider).unwrap();
+                assert!(provider.enabled);
+                assert!(provider.binary.is_none());
+                assert_eq!(provider.transport, transport);
+                assert_eq!(provider.display_label(id), label);
+                assert_eq!(provider.resolved_billing_mode(), billing);
+                assert_eq!(provider.default_effort.as_deref(), Some("high"));
+                assert_eq!(provider.tiers.resolve("heavy"), Some("grok-5-beta"));
+                assert_eq!(provider.tiers.resolve("medium"), Some("grok-4.7"));
+                assert_eq!(provider.tiers.resolve("light"), Some("grok-4.6"));
+            }
+        }
     }
 
     #[test]
